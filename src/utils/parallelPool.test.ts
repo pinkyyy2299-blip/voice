@@ -1,0 +1,76 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { computeTtsConcurrency, runAdaptiveParallelPool } from './parallelPool';
+
+test('computeTtsConcurrency returns 2 for 1 key and scales up to max 4 for multiple ready keys', () => {
+  assert.equal(computeTtsConcurrency(0), 2);
+  assert.equal(computeTtsConcurrency(1), 2);
+  assert.equal(computeTtsConcurrency(2), 2);
+  assert.equal(computeTtsConcurrency(3), 3);
+  assert.equal(computeTtsConcurrency(4), 4);
+  assert.equal(computeTtsConcurrency(10), 4);
+});
+
+test('runAdaptiveParallelPool executes concurrently up to limit, preserves exact item order, and reports progress', async () => {
+  const items = [10, 20, 30, 40, 50, 60];
+  const progressEvents: Array<{ done: number; total: number }> = [];
+
+  const outcome = await runAdaptiveParallelPool(
+    items,
+    async (val, idx) => {
+      // Deliberately finish later indices faster to verify order preservation
+      await new Promise((r) => setTimeout(r, (items.length - idx) * 8));
+      return val * 2;
+    },
+    {
+      initialConcurrency: 3,
+      onItemComplete: (done, total) => {
+        progressEvents.push({ done, total });
+      },
+    }
+  );
+
+  assert.deepEqual(outcome.results, [20, 40, 60, 80, 100, 120]);
+  assert.equal(outcome.wasThrottled, false);
+  assert.ok(outcome.maxConcurrentObserved >= 2 && outcome.maxConcurrentObserved <= 3);
+  assert.equal(progressEvents.length, 6);
+  assert.equal(progressEvents[progressEvents.length - 1].done, 6);
+  assert.equal(progressEvents[progressEvents.length - 1].total, 6);
+});
+
+test('runAdaptiveParallelPool dynamically throttles concurrency to 1 when shouldThrottle signals a 429', async () => {
+  let saw429 = false;
+  let throttleCount = 0;
+  let activeAfterThrottle = 0;
+  let maxObservedAfterThrottle = 0;
+
+  const outcome = await runAdaptiveParallelPool(
+    [1, 2, 3, 4, 5, 6],
+    async (item) => {
+      if (saw429) {
+        activeAfterThrottle += 1;
+        maxObservedAfterThrottle = Math.max(maxObservedAfterThrottle, activeAfterThrottle);
+      }
+      await new Promise((r) => setTimeout(r, 15));
+      if (item === 1) {
+        saw429 = true;
+      }
+      if (saw429 && activeAfterThrottle > 0) {
+        activeAfterThrottle -= 1;
+      }
+      return item * 10;
+    },
+    {
+      initialConcurrency: 3,
+      shouldThrottle: () => saw429,
+      onThrottleDown: () => {
+        throttleCount += 1;
+      },
+    }
+  );
+
+  assert.deepEqual(outcome.results, [10, 20, 30, 40, 50, 60]);
+  assert.equal(outcome.wasThrottled, true);
+  assert.equal(throttleCount, 1);
+  assert.ok(maxObservedAfterThrottle <= 2); // In-flight batch drains then remaining run strictly at 1
+});

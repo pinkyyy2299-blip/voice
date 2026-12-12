@@ -1,0 +1,691 @@
+import type { FFmpeg } from '@ffmpeg/ffmpeg';
+import { detectVideoExportMimeSupport } from '../utils/autoSaveFolder';
+import {
+  buildFfmpegRemuxArgs,
+  clampOriginalVolumeRatio,
+  inferVideoInputExtension,
+  isMissingAudioStreamFfmpegLog,
+} from './ffmpegCommandBuilder';
+
+export type VideoMuxEngine = 'ffmpeg' | 'browser_fallback';
+
+export interface MuxVideoOptions {
+  videoUrl: string;
+  videoFile?: File | null;
+  videoFileName?: string;
+  videoDurationSec?: number;
+  audioBlob: Blob;
+  originalVolume?: number; // 0..0.3 (default 0: replace original audio cleanly with Khmer dub)
+  dubbedVolume?: number; // 0..1 (default 1)
+  signal?: AbortSignal;
+  onProgress?: (percent: number, label: string) => void;
+}
+
+export interface MuxVideoResult {
+  blob: Blob;
+  mimeType: string;
+  extension: 'mp4' | 'webm';
+  engine: VideoMuxEngine;
+  durationSec: number;
+  width: number;
+  height: number;
+  sizeBytes: number;
+}
+
+// Singleton single-threaded FFmpeg.wasm instance cache (NEVER @ffmpeg/core-mt, zero SharedArrayBuffer)
+let cachedFfmpeg: FFmpeg | null = null;
+let cachedFfmpegLoadPromise: Promise<FFmpeg> | null = null;
+let cachedCoreBlobUrl: string | null = null;
+let cachedWasmBlobUrl: string | null = null;
+let runCounter = 0;
+
+function resetCachedFfmpegInstance(): void {
+  const inst = cachedFfmpeg;
+  cachedFfmpeg = null;
+  cachedFfmpegLoadPromise = null;
+  if (inst) {
+    try {
+      inst.terminate();
+    } catch {
+      // Best-effort worker termination
+    }
+  }
+}
+
+async function getSingleThreadedFfmpeg(
+  signal: AbortSignal | undefined,
+  onProgress?: (percent: number, label: string) => void
+): Promise<FFmpeg> {
+  if (signal?.aborted) {
+    throw new DOMException('Đã hủy quá trình ghép video.', 'AbortError');
+  }
+  if (cachedFfmpeg && cachedFfmpeg.loaded) {
+    return cachedFfmpeg;
+  }
+  if (cachedFfmpegLoadPromise) {
+    return cachedFfmpegLoadPromise;
+  }
+
+  cachedFfmpegLoadPromise = (async () => {
+    onProgress?.(6, 'Đang nạp lõi FFmpeg đơn luồng (lần đầu)...');
+    const [{ FFmpeg: FFmpegCtor }, { toBlobURL }] = await Promise.all([
+      import('@ffmpeg/ffmpeg'),
+      import('@ffmpeg/util'),
+    ]);
+
+    if (signal?.aborted) {
+      throw new DOMException('Đã hủy quá trình ghép video.', 'AbortError');
+    }
+
+    const baseOrigin =
+      typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : '';
+
+    // Load single-threaded @ffmpeg/core from same-origin Express route first (zero external CDN dependency)
+    if (!cachedCoreBlobUrl || !cachedWasmBlobUrl) {
+      const localCoreUrl = `${baseOrigin}/ffmpeg-core/ffmpeg-core.js`;
+      const localWasmUrl = `${baseOrigin}/ffmpeg-core/ffmpeg-core.wasm`;
+      cachedCoreBlobUrl = await toBlobURL(localCoreUrl, 'text/javascript');
+      cachedWasmBlobUrl = await toBlobURL(localWasmUrl, 'application/wasm');
+    }
+
+    const ffmpeg = new FFmpegCtor();
+    await ffmpeg.load({
+      coreURL: cachedCoreBlobUrl,
+      wasmURL: cachedWasmBlobUrl,
+    });
+
+    cachedFfmpeg = ffmpeg;
+    return ffmpeg;
+  })();
+
+  try {
+    return await cachedFfmpegLoadPromise;
+  } catch (err) {
+    cachedFfmpegLoadPromise = null;
+    cachedFfmpeg = null;
+    throw err;
+  }
+}
+
+async function readSourceVideoBytes(
+  videoFile: File | null | undefined,
+  videoUrl: string
+): Promise<Uint8Array> {
+  if (videoFile) {
+    const ab = await videoFile.arrayBuffer();
+    return new Uint8Array(ab);
+  }
+  const resp = await fetch(videoUrl);
+  if (!resp.ok) {
+    throw new Error('Không đọc được dữ liệu nhị phân của file video gốc.');
+  }
+  const ab = await resp.arrayBuffer();
+  return new Uint8Array(ab);
+}
+
+/**
+ * Layer 1: Single-threaded FFmpeg.wasm lossless-video remuxing (`-c:v copy`).
+ * - Uses ONLY `@ffmpeg/core` single-threaded (no SharedArrayBuffer required in iframes).
+ * - Preserves original video quality untouched (`-c:v copy`).
+ * - At 0% original audio: replaces audio track directly (`-map 0:v:0 -map 1:a:0 -c:a aac`).
+ * - At 1%–30% original audio: blends via `amix`, automatically falling back to direct audio
+ *   replacement if the source video has NO audio stream (prevents `filter_complex` crash).
+ * - Always cleans up every virtual FS temp file in `try/finally` to prevent RAM growth.
+ */
+async function muxVideoViaFfmpegWasm(options: MuxVideoOptions): Promise<MuxVideoResult> {
+  const {
+    videoUrl,
+    videoFile,
+    videoFileName,
+    videoDurationSec,
+    audioBlob,
+    originalVolume = 0,
+    dubbedVolume = 1,
+    signal,
+    onProgress,
+  } = options;
+
+  const origVolClamped = clampOriginalVolumeRatio(originalVolume);
+  const ffmpeg = await getSingleThreadedFfmpeg(signal, onProgress);
+
+  if (signal?.aborted) {
+    throw new DOMException('Đã hủy quá trình ghép video.', 'AbortError');
+  }
+
+  const runId = ++runCounter;
+  const inputExt = inferVideoInputExtension(videoFileName || videoFile?.name, videoFile?.type);
+  const videoInputPath = `in_vid_${runId}.${inputExt}`;
+  const audioInputPath = `in_aud_${runId}.wav`;
+  const outputPath = `out_dub_${runId}.mp4`;
+
+  let logBuffer = '';
+  const handleLog = ({ message }: { message: string }) => {
+    logBuffer += `${message}\n`;
+    if (logBuffer.length > 16_000) {
+      logBuffer = logBuffer.slice(-8_000);
+    }
+  };
+  const handleProgress = ({ progress }: { progress: number }) => {
+    if (!Number.isFinite(progress)) return;
+    const clamped = Math.max(0, Math.min(1, progress));
+    const pct = Math.min(96, Math.max(18, Math.round(18 + clamped * 78)));
+    onProgress?.(pct, `FFmpeg đang ghép hình gốc (-c:v copy)... ${pct}%`);
+  };
+  const handleAbort = () => {
+    // Immediately stop active WASM worker & clear cached singleton so next export reloads cleanly
+    resetCachedFfmpegInstance();
+  };
+
+  ffmpeg.on('log', handleLog);
+  ffmpeg.on('progress', handleProgress);
+  signal?.addEventListener('abort', handleAbort, { once: true });
+
+  let wroteVideo = false;
+  let wroteAudio = false;
+  let wroteOutput = false;
+
+  try {
+    onProgress?.(12, 'Đang nạp video gốc và âm thanh Khmer vào FFmpeg...');
+    const [videoBytes, audioAb] = await Promise.all([
+      readSourceVideoBytes(videoFile, videoUrl),
+      audioBlob.arrayBuffer(),
+    ]);
+    const audioBytes = new Uint8Array(audioAb);
+
+    if (signal?.aborted) {
+      throw new DOMException('Đã hủy quá trình ghép video.', 'AbortError');
+    }
+
+    await ffmpeg.writeFile(videoInputPath, videoBytes);
+    wroteVideo = true;
+    await ffmpeg.writeFile(audioInputPath, audioBytes);
+    wroteAudio = true;
+
+    onProgress?.(20, 'FFmpeg đang ghép âm thanh Khmer (giữ nguyên hình gốc)...');
+
+    // Attempt 1: If originalVolume > 0, try mixing original audio track + Khmer dub; else direct replace
+    let args = buildFfmpegRemuxArgs({
+      videoInputPath,
+      audioInputPath,
+      outputPath,
+      originalVolume: origVolClamped,
+      dubbedVolume,
+      hasOriginalAudioTrack: origVolClamped > 0.001,
+    });
+
+    logBuffer = '';
+    let exitCode = await ffmpeg.exec(args);
+
+    if (signal?.aborted) {
+      throw new DOMException('Đã hủy quá trình ghép video.', 'AbortError');
+    }
+
+    // Silent-video safety guard: if user requested 1%–30% original audio on a video WITHOUT an audio track,
+    // FFmpeg's filter_complex exits non-zero. Retry cleanly with direct audio replacement (`-map 0:v:0 -map 1:a:0`).
+    if (exitCode !== 0 && origVolClamped > 0.001) {
+      const noOrigAudio = isMissingAudioStreamFfmpegLog(logBuffer);
+      if (noOrigAudio || exitCode !== 0) {
+        onProgress?.(35, 'Video gốc không có track âm thanh — đang ghép thẳng giọng Khmer...');
+        args = buildFfmpegRemuxArgs({
+          videoInputPath,
+          audioInputPath,
+          outputPath,
+          originalVolume: 0,
+          dubbedVolume,
+          hasOriginalAudioTrack: false,
+        });
+        logBuffer = '';
+        exitCode = await ffmpeg.exec(args);
+      }
+    }
+
+    if (signal?.aborted) {
+      throw new DOMException('Đã hủy quá trình ghép video.', 'AbortError');
+    }
+
+    if (exitCode !== 0) {
+      throw new Error(
+        `FFmpeg remux không tương thích luồng video này (exit=${exitCode}).`
+      );
+    }
+
+    const rawOut = await ffmpeg.readFile(outputPath);
+    wroteOutput = true;
+
+    if (typeof rawOut === 'string') {
+      throw new Error('Dữ liệu đầu ra FFmpeg không đúng định dạng nhị phân.');
+    }
+
+    // Copy into standalone ArrayBuffer-backed Uint8Array so WASM memory can be freed safely
+    const copyBytes = new Uint8Array(rawOut.byteLength);
+    copyBytes.set(rawOut);
+
+    if (copyBytes.byteLength === 0) {
+      throw new Error('File MP4 xuất từ FFmpeg bị rỗng.');
+    }
+
+    const outBlob = new Blob([copyBytes.buffer], { type: 'video/mp4' });
+    onProgress?.(98, 'Hoàn tất ghép MP4 chất lượng gốc bằng FFmpeg!');
+
+    return {
+      blob: outBlob,
+      mimeType: 'video/mp4',
+      extension: 'mp4',
+      engine: 'ffmpeg',
+      durationSec: videoDurationSec && videoDurationSec > 0 ? videoDurationSec : 0,
+      width: 0,
+      height: 0,
+      sizeBytes: outBlob.size,
+    };
+  } finally {
+    signal?.removeEventListener('abort', handleAbort);
+    try {
+      ffmpeg.off('log', handleLog);
+      ffmpeg.off('progress', handleProgress);
+    } catch {
+      // Ignore if terminated
+    }
+
+    // Strict virtual FS cleanup to prevent RAM leaks across consecutive exports
+    if (cachedFfmpeg === ffmpeg && ffmpeg.loaded) {
+      const filesToDelete: string[] = [];
+      if (wroteOutput) filesToDelete.push(outputPath);
+      if (wroteAudio) filesToDelete.push(audioInputPath);
+      if (wroteVideo) filesToDelete.push(videoInputPath);
+      // Also attempt deleting outputPath even if readFile failed midway
+      if (!wroteOutput) filesToDelete.push(outputPath);
+
+      for (const path of filesToDelete) {
+        try {
+          await ffmpeg.deleteFile(path);
+        } catch {
+          // File may not exist if exec aborted early
+        }
+      }
+    }
+  }
+}
+
+function getAudioContextConstructor(): typeof AudioContext {
+  const Ctor =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!Ctor) {
+    throw new Error('Trình duyệt không hỗ trợ Web Audio API để ghép âm thanh vào video.');
+  }
+  return Ctor;
+}
+
+function loadVideoMetadata(video: HTMLVideoElement, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Đã hủy quá trình ghép video.', 'AbortError'));
+      return;
+    }
+    const cleanup = () => {
+      video.removeEventListener('loadeddata', onLoaded);
+      video.removeEventListener('loadedmetadata', onMetadata);
+      video.removeEventListener('error', onError);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const onLoaded = () => {
+      cleanup();
+      resolve();
+    };
+    const onMetadata = () => {
+      if (video.readyState >= 2 && video.videoWidth > 0) {
+        cleanup();
+        resolve();
+      }
+    };
+    const onError = () => {
+      cleanup();
+      reject(new Error('Không thể giải mã khung hình từ file video gốc.'));
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(new DOMException('Đã hủy quá trình ghép video.', 'AbortError'));
+    };
+
+    if (video.readyState >= 2 && video.videoWidth > 0) {
+      resolve();
+      return;
+    }
+    video.addEventListener('loadeddata', onLoaded);
+    video.addEventListener('loadedmetadata', onMetadata);
+    video.addEventListener('error', onError);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Layer 2: Native Browser Fallback (`<video>` + `<canvas>` + `Web Audio API` + `MediaRecorder`).
+ * Automatically engaged whenever FFmpeg.wasm fails to load, is blocked by sandbox,
+ * or encounters a non-MP4-copyable codec (such as VP8/VP9 WebM).
+ */
+export async function muxVideoViaBrowserRecorder(
+  options: MuxVideoOptions
+): Promise<MuxVideoResult> {
+  const {
+    videoUrl,
+    audioBlob,
+    originalVolume = 0,
+    dubbedVolume = 1,
+    signal,
+    onProgress,
+  } = options;
+
+  const origVolClamped = clampOriginalVolumeRatio(originalVolume);
+
+  if (typeof MediaRecorder === 'undefined') {
+    throw new Error(
+      'Trình duyệt hiện tại không hỗ trợ MediaRecorder để ghép video trực tiếp. Vui lòng dùng Chrome/Edge bản mới.'
+    );
+  }
+
+  onProgress?.(5, 'Đang tải video gốc và giải mã âm thanh Khmer WAV...');
+
+  const AudioCtx = getAudioContextConstructor();
+  const audioCtx = new AudioCtx();
+  const video = document.createElement('video');
+  if (!videoUrl.startsWith('blob:') && !videoUrl.startsWith('data:')) {
+    video.crossOrigin = 'anonymous';
+  }
+  video.playsInline = true;
+  video.preload = 'auto';
+  video.muted = origVolClamped <= 0.001;
+  video.src = videoUrl;
+
+  let canvasStream: MediaStream | null = null;
+  let combinedStream: MediaStream | null = null;
+  let recorder: MediaRecorder | null = null;
+  let dubSource: AudioBufferSourceNode | null = null;
+  let rafId = 0;
+
+  try {
+    const [audioArrayBuffer] = await Promise.all([
+      audioBlob.arrayBuffer(),
+      loadVideoMetadata(video, signal),
+    ]);
+
+    if (signal?.aborted) {
+      throw new DOMException('Đã hủy quá trình ghép video.', 'AbortError');
+    }
+
+    const decodedAudio = await audioCtx.decodeAudioData(audioArrayBuffer.slice(0));
+    const videoDuration =
+      Number.isFinite(video.duration) && video.duration > 0 ? video.duration : decodedAudio.duration;
+    const targetDuration = Math.max(videoDuration, decodedAudio.duration);
+
+    // Cap dimensions to Full HD (1920x1080) while keeping exact aspect ratio & even dimensions
+    const srcW = Math.max(2, video.videoWidth || 1280);
+    const srcH = Math.max(2, video.videoHeight || 720);
+    const scale = Math.min(1, 1920 / Math.max(srcW, srcH));
+    const width = Math.max(2, Math.round((srcW * scale) / 2) * 2);
+    const height = Math.max(2, Math.round((srcH * scale) / 2) * 2);
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx2d = canvas.getContext('2d', { alpha: false });
+    if (!ctx2d) {
+      throw new Error('Không thể khởi tạo bộ vẽ khung hình Canvas 2D.');
+    }
+
+    // Build isolated Web Audio mix graph -> MediaStreamAudioDestinationNode (silent to speakers during export)
+    const audioDest = audioCtx.createMediaStreamDestination();
+
+    dubSource = audioCtx.createBufferSource();
+    dubSource.buffer = decodedAudio;
+    const dubGain = audioCtx.createGain();
+    dubGain.gain.value = Math.max(0, Math.min(1.5, dubbedVolume));
+    dubSource.connect(dubGain);
+    dubGain.connect(audioDest);
+
+    if (origVolClamped > 0.001) {
+      try {
+        const videoAudioSource = audioCtx.createMediaElementSource(video);
+        const origGain = audioCtx.createGain();
+        origGain.gain.value = origVolClamped;
+        videoAudioSource.connect(origGain);
+        origGain.connect(audioDest);
+      } catch {
+        // Fallback safely if media element audio capture is restricted
+        video.muted = true;
+      }
+    }
+
+    canvasStream = canvas.captureStream(30);
+    combinedStream = new MediaStream([
+      ...canvasStream.getVideoTracks(),
+      ...audioDest.stream.getAudioTracks(),
+    ]);
+
+    const preferred = detectVideoExportMimeSupport();
+    const candidateMimes = Array.from(
+      new Set<string>([
+        preferred.mimeType,
+        'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+        'video/mp4',
+        'video/webm;codecs=vp9,opus',
+        'video/webm;codecs=vp8,opus',
+        'video/webm',
+        '',
+      ])
+    );
+
+    let chosenMime = preferred.mimeType;
+    let lastRecorderErr: unknown = null;
+    for (const candidateMime of candidateMimes) {
+      if (candidateMime && !MediaRecorder.isTypeSupported(candidateMime)) {
+        continue;
+      }
+      const opts: MediaRecorderOptions = {
+        videoBitsPerSecond: 4_500_000,
+        audioBitsPerSecond: 192_000,
+      };
+      if (candidateMime) {
+        opts.mimeType = candidateMime;
+      }
+      try {
+        recorder = new MediaRecorder(combinedStream, opts);
+        chosenMime = recorder.mimeType || candidateMime || 'video/webm';
+        break;
+      } catch (err) {
+        lastRecorderErr = err;
+        recorder = null;
+      }
+    }
+    if (!recorder) {
+      throw lastRecorderErr instanceof Error
+        ? lastRecorderErr
+        : new Error('Trình duyệt không khởi tạo được MediaRecorder cho luồng video/âm thanh này.');
+    }
+
+    const mimeType = chosenMime;
+    const extension: 'mp4' | 'webm' = mimeType.toLowerCase().includes('mp4') ? 'mp4' : 'webm';
+    const chunks: Blob[] = [];
+
+    recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) {
+        chunks.push(ev.data);
+      }
+    };
+
+    const recordedPromise = new Promise<Blob>((resolve, reject) => {
+      recorder!.onstop = () => {
+        const actualMime = recorder?.mimeType || mimeType || 'video/webm';
+        resolve(new Blob(chunks, { type: actualMime }));
+      };
+      recorder!.onerror = () => {
+        reject(new Error('Lỗi MediaRecorder trong quá trình ghi file video thành phẩm.'));
+      };
+    });
+
+    if (audioCtx.state === 'suspended') {
+      await audioCtx.resume();
+    }
+
+    // Draw initial frame before starting recording so frame 0 is never black
+    video.currentTime = 0;
+    await new Promise<void>((r) => {
+      const onSeeked = () => {
+        video.removeEventListener('seeked', onSeeked);
+        r();
+      };
+      video.addEventListener('seeked', onSeeked, { once: true });
+      window.setTimeout(r, 120);
+    });
+    ctx2d.drawImage(video, 0, 0, width, height);
+
+    onProgress?.(10, `Đang ghép hình & giọng Khmer (${extension.toUpperCase()})...`);
+
+    const startWallMs = performance.now();
+    let stopped = false;
+
+    const finishRecording = () => {
+      if (stopped) return;
+      stopped = true;
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      try {
+        video.pause();
+      } catch {
+        // Ignore
+      }
+      try {
+        dubSource?.stop();
+      } catch {
+        // Ignore
+      }
+      if (recorder && recorder.state !== 'inactive') {
+        try {
+          recorder.stop();
+        } catch {
+          // Ignore
+        }
+      }
+    };
+
+    const onAbort = () => {
+      finishRecording();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    recorder.start(250);
+    dubSource.start(0);
+    await video.play();
+
+    const drawLoop = () => {
+      if (stopped) return;
+      if (video.readyState >= 2) {
+        ctx2d.drawImage(video, 0, 0, width, height);
+      }
+      const elapsedSec = (performance.now() - startWallMs) / 1000;
+      const pct = Math.min(96, Math.max(10, Math.round((elapsedSec / Math.max(0.2, targetDuration)) * 90 + 8)));
+      onProgress?.(
+        pct,
+        `Đang ghép video ${Math.min(elapsedSec, targetDuration).toFixed(1)}s / ${targetDuration.toFixed(1)}s...`
+      );
+
+      if (elapsedSec >= targetDuration || (video.ended && elapsedSec >= decodedAudio.duration)) {
+        finishRecording();
+        return;
+      }
+      rafId = requestAnimationFrame(drawLoop);
+    };
+    rafId = requestAnimationFrame(drawLoop);
+
+    // Hard safety timeout so recording can never hang indefinitely
+    const hardTimeoutId = window.setTimeout(() => {
+      finishRecording();
+    }, Math.ceil((targetDuration + 5) * 1000));
+
+    let finalBlob: Blob;
+    try {
+      finalBlob = await recordedPromise;
+    } finally {
+      window.clearTimeout(hardTimeoutId);
+      signal?.removeEventListener('abort', onAbort);
+    }
+
+    if (signal?.aborted) {
+      throw new DOMException('Đã hủy quá trình ghép video.', 'AbortError');
+    }
+    if (!finalBlob || finalBlob.size === 0) {
+      throw new Error('File video xuất ra bị rỗng. Vui lòng thử lại.');
+    }
+
+    const actualMime = finalBlob.type || mimeType;
+    const actualExt: 'mp4' | 'webm' = actualMime.toLowerCase().includes('mp4')
+      ? 'mp4'
+      : extension;
+
+    onProgress?.(100, 'Ghép video hoàn tất!');
+
+    return {
+      blob: finalBlob,
+      mimeType: actualMime,
+      extension: actualExt,
+      engine: 'browser_fallback',
+      durationSec: targetDuration,
+      width,
+      height,
+      sizeBytes: finalBlob.size,
+    };
+  } finally {
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+    }
+    try {
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+    } catch {
+      // Ignore cleanup errors
+    }
+    try {
+      dubSource?.disconnect();
+    } catch {
+      // Ignore
+    }
+    canvasStream?.getTracks().forEach((t) => t.stop());
+    combinedStream?.getTracks().forEach((t) => t.stop());
+    await audioCtx.close().catch(() => {});
+  }
+}
+
+/**
+ * Dual-Layer Video Export Orchestrator:
+ * - Layer 1 (Primary): Single-threaded FFmpeg.wasm (`@ffmpeg/core`, lossless `-c:v copy`, AAC 192k, virtual FS cleanup).
+ * - Layer 2 (Fallback): Native Browser `<video>` + `<canvas>` + `Web Audio` + `MediaRecorder` if FFmpeg fails or is sandboxed.
+ */
+export async function muxVideoWithDubbedAudio(
+  options: MuxVideoOptions
+): Promise<MuxVideoResult> {
+  if (options.signal?.aborted) {
+    throw new DOMException('Đã hủy quá trình ghép video.', 'AbortError');
+  }
+
+  try {
+    return await muxVideoViaFfmpegWasm(options);
+  } catch (ffmpegErr) {
+    if (
+      options.signal?.aborted ||
+      (ffmpegErr instanceof DOMException && ffmpegErr.name === 'AbortError')
+    ) {
+      throw new DOMException('Đã hủy quá trình ghép video.', 'AbortError');
+    }
+
+    // Seamless transition to Layer 2 (Native Browser Fallback) without crashing or freezing UI
+    options.onProgress?.(
+      8,
+      'Đang chuyển sang bộ ghép trực tiếp của trình duyệt (Fallback)...'
+    );
+    return muxVideoViaBrowserRecorder(options);
+  }
+}

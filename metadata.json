@@ -1,0 +1,6 @@
+{
+  "name": "Khmer AI Voice Studio Pro",
+  "description": "Phòng thu biên kịch, dịch hội thoại tiếng Khmer bản xứ, phân vai lồng tiếng đa nhân vật bằng Gemini AI và trộn nhạc nền, hiệu ứng âm thanh chuẩn phòng thu.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

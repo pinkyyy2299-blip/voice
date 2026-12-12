@@ -1,0 +1,158 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  formatFileSize,
+  inferMediaMimeType,
+  isVideoMedia,
+  MEDIA_EXTRACT_THRESHOLD_BYTES,
+  stripBase64DataUrlPrefix,
+  uint8ArrayToBase64,
+  validateMediaFile,
+} from './mediaExtractor';
+import {
+  buildCastAndLinesFromMediaAnalysis,
+  normalizeTimestampValue,
+} from '../utils/scriptHelpers';
+
+test('validateMediaFile accepts supported video and audio extensions and rejects unsupported formats', () => {
+  const mp4 = validateMediaFile({ name: 'clip.mp4', size: 2_400_000, type: 'video/mp4' });
+  assert.equal(mp4.ok, true);
+  if (mp4.ok) {
+    assert.equal(mp4.mimeType, 'video/mp4');
+    assert.equal(mp4.isVideo, true);
+  }
+
+  const m4a = validateMediaFile({ name: 'voice_note.M4A', size: 500_000, type: 'audio/x-m4a' });
+  assert.equal(m4a.ok, true);
+  if (m4a.ok) {
+    assert.equal(m4a.mimeType, 'audio/mp4');
+    assert.equal(m4a.isVideo, false);
+  }
+
+  const mkv = validateMediaFile({ name: 'scene.mkv', size: 18_000_000, type: '' });
+  assert.equal(mkv.ok, true);
+  if (mkv.ok) {
+    assert.equal(mkv.mimeType, 'video/x-matroska');
+    assert.equal(mkv.isVideo, true);
+  }
+
+  const badExt = validateMediaFile({ name: 'document.pdf', size: 120_000, type: 'application/pdf' });
+  assert.equal(badExt.ok, false);
+
+  const emptyFile = validateMediaFile({ name: 'empty.mp3', size: 0, type: 'audio/mpeg' });
+  assert.equal(emptyFile.ok, false);
+});
+
+test('inferMediaMimeType, isVideoMedia, formatFileSize, and uint8ArrayToBase64 work accurately', () => {
+  assert.equal(inferMediaMimeType('song.mp3', 'audio/mp3'), 'audio/mpeg');
+  assert.equal(inferMediaMimeType('talk.wav', 'audio/x-wav'), 'audio/wav');
+  assert.equal(isVideoMedia('clip.mov', 'video/quicktime'), true);
+  assert.equal(isVideoMedia('voice.ogg', 'audio/ogg'), false);
+
+  assert.equal(formatFileSize(512), '512 B');
+  assert.equal(formatFileSize(2048), '2.0 KB');
+  assert.equal(formatFileSize(15 * 1024 * 1024), '15.0 MB');
+
+  const bytes = new Uint8Array([72, 101, 108, 108, 111]);
+  assert.equal(uint8ArrayToBase64(bytes), 'SGVsbG8=');
+  assert.equal(MEDIA_EXTRACT_THRESHOLD_BYTES, 10 * 1024 * 1024);
+  assert.equal(stripBase64DataUrlPrefix('data:video/mp4;base64,SGVsbG8='), 'SGVsbG8=');
+  assert.equal(inferMediaMimeType('clip', ''), 'video/mp4');
+});
+
+test('normalizeTimestampValue handles MM:SS.s, HH:MM:SS.s, and numeric seconds', () => {
+  assert.equal(normalizeTimestampValue('0:5'), '00:05.0');
+  assert.equal(normalizeTimestampValue('00:11.4'), '00:11.4');
+  assert.equal(normalizeTimestampValue('00:01:25'), '01:25.0');
+  assert.equal(normalizeTimestampValue('01:02:09.5'), '01:02:09.5');
+  assert.equal(normalizeTimestampValue('75.2s'), '01:15.2');
+  assert.equal(normalizeTimestampValue(''), undefined);
+});
+
+test('buildCastAndLinesFromMediaAnalysis builds synchronized dual-speaker state with distinct voices & timestamps', () => {
+  const res = buildCastAndLinesFromMediaAnalysis({
+    speakerMode: 'duo',
+    title: 'Hội thoại mua trái cây',
+    detectedLanguage: 'Tiếng Việt',
+    contextSummary: 'Đối đáp thân mật ngoài chợ.',
+    characters: [
+      {
+        name: 'Người bán',
+        gender: 'Nữ',
+        ageGroup: 'Trung niên',
+        voiceName: 'Kore',
+        defaultTone: 'Niềm nở',
+      },
+      {
+        name: 'Khách hàng',
+        gender: 'Nam',
+        ageGroup: 'Thanh niên',
+        voiceName: 'Kore', // Duplicate voice intentionally tested -> must deduplicate!
+        defaultTone: 'Vui vẻ',
+      },
+    ],
+    lines: [
+      {
+        characterName: 'Người bán',
+        startTime: '00:01.2',
+        endTime: '00:06.4',
+        khmerText: 'សួស្តីបង! ស្វាយទុំផ្អែមណាស់ហ្នឹង!',
+        vietnameseMeaning: 'Chào anh! Xoài chín ngọt lắm đó!',
+        emotion: 'Vui vẻ',
+        actingNote: 'Mời chào niềm nở',
+      },
+      {
+        characterName: 'Khách hàng',
+        startTime: '00:07.0',
+        endTime: '00:12.5',
+        khmerText: 'មួយគីឡូប៉ុន្មានដែរមីង?',
+        vietnameseMeaning: 'Một ký bao nhiêu vậy cô?',
+        emotion: 'Thân thiện',
+        actingNote: 'Hỏi giá nhẹ nhàng',
+      },
+    ],
+  });
+
+  assert.equal(res.voiceMode, 'dual');
+  assert.equal(res.characters.length, 2);
+  assert.notEqual(res.characters[0].voiceId, res.characters[1].voiceId);
+  assert.equal(res.lines.length, 2);
+  assert.equal(res.lines[0].characterId, res.characters[0].id);
+  assert.equal(res.lines[1].characterId, res.characters[1].id);
+  assert.equal(res.lines[0].startTime, '00:01.2');
+  assert.equal(res.lines[0].endTime, '00:06.4');
+  assert.equal(res.lines[1].startTime, '00:07.0');
+  assert.equal(res.lines[1].endTime, '00:12.5');
+});
+
+test('buildCastAndLinesFromMediaAnalysis builds clean single-speaker state', () => {
+  const res = buildCastAndLinesFromMediaAnalysis({
+    speakerMode: 'single',
+    title: 'Review đồ ăn đường phố',
+    characters: [
+      {
+        name: 'Reviewer',
+        gender: 'Nam',
+        ageGroup: 'Thanh niên',
+        voiceName: 'Puck',
+      },
+    ],
+    lines: [
+      {
+        characterName: 'Reviewer',
+        startTime: '00:00.0',
+        endTime: '00:08.3',
+        khmerText: 'សួស្តីបងប្អូនទាំងអស់គ្នា ថ្ងៃនេះមកញ៉ាំគុយទាវឆ្ងាញ់ហ្មង!',
+        vietnameseMeaning: 'Chào cả nhà, hôm nay đi ăn hủ tiếu ngon hết sẩy luôn!',
+        emotion: 'Hào hứng',
+      },
+    ],
+  });
+
+  assert.equal(res.voiceMode, 'single');
+  assert.equal(res.characters.length, 1);
+  assert.equal(res.characters[0].voiceId, 'Puck');
+  assert.equal(res.lines[0].characterId, res.characters[0].id);
+  assert.equal(res.lines[0].startTime, '00:00.0');
+  assert.equal(res.lines[0].endTime, '00:08.3');
+});

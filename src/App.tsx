@@ -1,0 +1,3807 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AudioLines, KeyRound, Moon, Sun } from 'lucide-react';
+import type {
+  AiSpeakerDetectionBadge,
+  ApiKeyState,
+  BuiltinBgmId,
+  BuiltinSfxId,
+  CharacterProfile,
+  CustomAudioAsset,
+  DialogueLine,
+  KeyPoolStatus,
+  LineTimingMetrics,
+  MediaAnalysisApiResponse,
+  MixerSettings,
+  PipelineProgress,
+  RecordingTake,
+  ScriptContextId,
+  Step1InputTab,
+  StoredApiKey,
+  StoredRecordingRecord,
+  ThemeMode,
+  ToastItem,
+  ToastTone,
+  TtsModelId,
+  VoiceMode,
+} from './types';
+import {
+  BUILTIN_BGM_LIST,
+  GEMINI_VOICES,
+  INITIAL_CHARACTERS,
+  INITIAL_LINES,
+  SAMPLE_IDEAS,
+  TTS_MODEL_OPTIONS,
+} from './data/presets';
+import {
+  buildCastAndLinesFromMediaAnalysis,
+  buildCastAndLinesFromTranslation,
+  buildCharactersFromSpeakerDetection,
+  buildCombinedMasterAudioCacheKey,
+  buildCombinedSingleSpeakerStyle,
+  buildLineAudioCacheKey,
+  buildSpeechStylePrompt,
+  estimateTtsApiCalls,
+  getVisibleCharactersForMode,
+  parseTimestampToSeconds,
+  reorderList,
+  resolveCharacterLiveActingPrompt,
+  resolveCharacterPreviewGreeting,
+  resolveLineEffectiveVoice,
+  syncLinesForVoiceMode,
+} from './utils/scriptHelpers';
+import {
+  ageGroupCodeToVietnamese,
+  buildTtsActingPrompt,
+  genderCodeToVietnamese,
+  getDefaultAgeRangeForGroup,
+  normalizeAgeGroupCode,
+  normalizeGenderCode,
+  resolveCharacterVoiceProfile,
+} from './utils/voiceProfileEngine';
+import { mapVoiceModeToDetectedMode } from './utils/speakerDetection';
+import {
+  cloneScriptSnapshot,
+  enforceHistoryLimit,
+  formatRecordingDurationMMSS,
+  formatRecordingTimestamp,
+  generateRecordingAutoTitle,
+  MAX_RECORDING_HISTORY,
+  sanitizeWavDownloadFilename,
+} from './utils/recordingHistoryHelpers';
+import {
+  clearAllRecordingsFromDb,
+  clearAutoSaveFolderHandle,
+  deleteRecordingFromDb,
+  loadAutoSaveFolderHandle,
+  loadRecordingsFromDb,
+  renameRecordingInDb,
+  saveAutoSaveFolderHandle,
+  saveRecordingToDb,
+  updateRecordingScriptSnapshotInDb,
+} from './utils/recordingHistoryDb';
+import {
+  buildDubbedVideoFilename,
+  classifyFsError,
+  detectDirectoryPickerEnvironment,
+  IFRAME_BLOCKED_HINT,
+  pickAutoSaveDirectory,
+  requestFolderPermission,
+  triggerBrowserDownload,
+  verifyFolderPermission,
+  writeBlobToDirectory,
+  type ExportedVideoAsset,
+  type FileSystemDirectoryHandleLike,
+  type FolderPermissionState,
+} from './utils/autoSaveFolder';
+import {
+  DEFAULT_SYSTEM_KEY_META,
+  formatCountdownMs,
+  getActiveKeyCandidate,
+  getEarliestCooldownRecoveryMs,
+  loadApiKeyState,
+  resolvePoolStatus,
+  saveApiKeyState,
+  summarizePoolHealth,
+  SYSTEM_KEY_ID,
+  updatePoolKeyStatus,
+} from './utils/apiKeyManager';
+import { voicePreviewCache } from './utils/voicePreviewCache';
+import {
+  analyzeMediaFileUpload,
+  analyzeMediaInline,
+  autoCastCharacters,
+  detectMediaSpeakersFileUpload,
+  detectMediaSpeakersInline,
+  fetchAvailableAnalysisModels,
+  registerApiKeyExecutionContext,
+  StudioApiError,
+  synthesizeMultiSpeakerTts,
+  synthesizeSingleLineTts,
+  translateVietnameseToKhmer,
+} from './services/studioApi';
+import {
+  buildInitialModelQueue,
+  DEFAULT_ANALYSIS_MODEL,
+  DEFAULT_ANALYSIS_MODEL_OPTIONS,
+  isRecoverableMediaFormatError,
+  loadCachedModelsForKey,
+  saveCachedModelsForKey,
+  selectStableRescueModels,
+  type AnalysisModelOption,
+} from './utils/modelSelector';
+import {
+  formatMediaDiagnosticsRawError,
+  type MediaAnalysisAttemptDiagnostic,
+} from './utils/mediaResponseParser';
+import {
+  computeTtsConcurrency,
+  runAdaptiveParallelPool,
+} from './utils/parallelPool';
+import {
+  getBuiltinBgmBuffer,
+  getBuiltinSfxBuffer,
+  previewPlayer,
+} from './audio/synthLibrary';
+import {
+  decodeBase64GeminiAudio,
+  decodeUploadedAudioFile,
+  renderStudioMix,
+  type MixVoiceSegment,
+} from './audio/mixer';
+import {
+  blobToBase64,
+  extractMono16kWavFromFile,
+  isVideoMedia,
+  MAX_DIRECT_INLINE_BYTES,
+  MAX_ORIGINAL_VIDEO_RETRY_BYTES,
+  prepareMediaPayloadForAnalysis,
+  prepareOriginalMediaPayload,
+  validateMediaFile,
+  type PreparedMediaPayload,
+} from './audio/mediaExtractor';
+import { base64ToUint8Array } from './audio/wavEncoder';
+import { muxVideoWithDubbedAudio } from './audio/videoMuxer';
+import { ScriptTranslatorSection } from './components/ScriptTranslatorSection';
+import { CharacterCastSection } from './components/CharacterCastSection';
+import { DialogueTimelineSection } from './components/DialogueTimelineSection';
+import { PipelineStatusBar } from './components/PipelineStatusBar';
+import { AudioMixerPanel } from './components/AudioMixerPanel';
+import { RenderAndHistoryPanel } from './components/RenderAndHistoryPanel';
+import type { WaveformPlaySignal } from './components/WaveformPlayerCard';
+import {
+  ApiKeyManagerModal,
+  type ApiKeyModalTab,
+} from './components/ApiKeyManagerModal';
+import { SyncVideoPreviewModal } from './components/SyncVideoPreviewModal';
+import { ToastContainer } from './components/ToastContainer';
+
+const THEME_STORAGE_KEY = 'khmer_studio_theme_v1';
+const ANALYSIS_MODEL_STORAGE_KEY = 'khmer_studio_analysis_model_v1';
+const AUTO_ANALYZE_MEDIA_STORAGE_KEY = 'khmer_studio_auto_analyze_media_v1';
+const AUTO_SAVE_VIDEO_STORAGE_KEY = 'khmer_studio_auto_save_video_v1';
+
+function loadInitialTheme(): ThemeMode {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return 'dark';
+    const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
+    return stored === 'light' ? 'light' : 'dark';
+  } catch {
+    return 'dark';
+  }
+}
+
+function loadInitialAnalysisModel(): string {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return 'auto';
+    const stored = window.localStorage.getItem(ANALYSIS_MODEL_STORAGE_KEY)?.trim();
+    return stored && stored.length > 0 ? stored : 'auto';
+  } catch {
+    return 'auto';
+  }
+}
+
+function loadInitialAutoAnalyzeMedia(): boolean {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return true;
+    const stored = window.localStorage.getItem(AUTO_ANALYZE_MEDIA_STORAGE_KEY);
+    if (stored === 'false') return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+function loadInitialAutoSaveVideo(): boolean {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return true;
+    const stored = window.localStorage.getItem(AUTO_SAVE_VIDEO_STORAGE_KEY);
+    if (stored === 'false') return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+function base64ToBlob(base64: string, mimeType: string): Blob {
+  const bytes = base64ToUint8Array(base64);
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return new Blob([copy], { type: mimeType || 'audio/wav' });
+}
+
+export default function App() {
+  // Theme (Light / Dark Mode)
+  const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
+
+  // BYOK API Key Pool State
+  const [apiKeyState, setApiKeyState] = useState<ApiKeyState>(loadApiKeyState);
+  const [isApiKeyModalOpen, setIsApiKeyModalOpen] = useState(false);
+  const [apiKeyModalInitialTab, setApiKeyModalInitialTab] =
+    useState<ApiKeyModalTab>('single');
+  const [hasSystemEnvKey, setHasSystemEnvKey] = useState(true);
+
+  const openApiKeyModal = useCallback((tab: ApiKeyModalTab = 'single') => {
+    setApiKeyModalInitialTab(tab);
+    setIsApiKeyModalOpen(true);
+  }, []);
+
+  // Toast Notifications
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  // Step 1: Voice Mode, Tabs (Text vs Media) & Collapsible Script Translator
+  const [voiceMode, setVoiceMode] = useState<VoiceMode>('dual');
+  const [step1Tab, setStep1Tab] = useState<Step1InputTab>('text');
+  const [isStep1Collapsed, setIsStep1Collapsed] = useState(false);
+  const [vietnameseInput, setVietnameseInput] = useState<string>(
+    SAMPLE_IDEAS[0].vietnameseScript
+  );
+  const [selectedContext, setSelectedContext] = useState<ScriptContextId>('daily_family');
+  const [scriptTitle, setScriptTitle] = useState<string>('Quán cà phê sáng Phnom Penh');
+  const [contextSummary, setContextSummary] = useState<string>(
+    'Dùng cặp xưng hô បង / អូន thân mật kèm từ đệm khẩu ngữ ហ្នឹង, ណា, តើ tự nhiên.'
+  );
+  const [validationError, setValidationError] = useState<string | null>(null);
+
+  // Step 1 Tab 2: Video/Audio Drag & Drop State + Shared Analysis Model State
+  const [analysisModel, setAnalysisModel] = useState<string>(loadInitialAnalysisModel);
+  const [lastUsedAnalysisModel, setLastUsedAnalysisModel] = useState<string>(() => {
+    const initial = loadInitialAnalysisModel();
+    return initial === 'auto' ? DEFAULT_ANALYSIS_MODEL : initial;
+  });
+  const [discoveredModels, setDiscoveredModels] = useState<string[]>(() =>
+    loadCachedModelsForKey(loadApiKeyState().activeKeyId)
+  );
+  const discoveredModelsRef = useRef<string[]>(discoveredModels);
+  discoveredModelsRef.current = discoveredModels;
+  const [isLoadingModels, setIsLoadingModels] = useState(false);
+  const [autoAnalyzeOnDrop, setAutoAnalyzeOnDrop] = useState<boolean>(
+    loadInitialAutoAnalyzeMedia
+  );
+  const [mediaFile, setMediaFile] = useState<File | null>(null);
+  const [mediaPreviewUrl, setMediaPreviewUrl] = useState<string | null>(null);
+  const [mediaDurationSec, setMediaDurationSec] = useState<number | null>(null);
+  const [isSyncPreviewOpen, setIsSyncPreviewOpen] = useState(false);
+  const [mediaError, setMediaError] = useState<string | null>(null);
+  const [mediaRawError, setMediaRawError] = useState<string | null>(null);
+  const [mediaStepIndex, setMediaStepIndex] = useState<1 | 2 | 3 | null>(null);
+  const [mediaStepLabel, setMediaStepLabel] = useState<string>('');
+  const [aiSpeakerBadge, setAiSpeakerBadge] = useState<AiSpeakerDetectionBadge | null>(null);
+  const [isDetectingSpeakers, setIsDetectingSpeakers] = useState(false);
+  const [poolClockMs, setPoolClockMs] = useState<number>(() => Date.now());
+  const [hasRetryAction, setHasRetryAction] = useState(false);
+  const lastFailedActionRef = useRef<(() => void) | null>(null);
+  const lastMediaActionRef = useRef<(() => void) | null>(null);
+  const isAnalyzingMediaRef = useRef(false);
+  const mediaJobSeqRef = useRef(0);
+  const manualModeOverrideForMediaRef = useRef(false);
+  const preparedMediaCacheRef = useRef<{
+    file: File;
+    payload: PreparedMediaPayload;
+  } | null>(null);
+  const sawRateLimitInRenderRef = useRef(false);
+
+  // Step 2 & 3: Cast, Dialogue Timeline & Per-Line Timing Metrics State
+  const [characters, setCharacters] = useState<CharacterProfile[]>(INITIAL_CHARACTERS);
+  const charactersRef = useRef<CharacterProfile[]>(characters);
+  charactersRef.current = characters;
+  const [relationshipSummary, setRelationshipSummary] = useState<string>(
+    INITIAL_CHARACTERS[0]?.relationship || ''
+  );
+  const [lines, setLines] = useState<DialogueLine[]>(INITIAL_LINES);
+  const [lineTimingMetrics, setLineTimingMetrics] = useState<
+    Record<string, LineTimingMetrics>
+  >({});
+  const [cachedLineKeys, setCachedLineKeys] = useState<Set<string>>(() => new Set());
+  const [castingRationale, setCastingRationale] = useState<string>('');
+
+  // Right Column: Studio Mixer (Defaults to 1-Request Combined Mode; auto-switches to Video Time-Sync for Media Tab)
+  const [mixerSettings, setMixerSettings] = useState<MixerSettings>({
+    bgmSelection: 'bgm_khmer_lofi',
+    bgmVolume: 35,
+    sfxVolume: 80,
+    fadeInOut: true,
+    autoDucking: true,
+    playbackSpeed: 1.0,
+    linePauseSec: 0.5,
+    synthesisMode: 'seamless',
+    ttsModel: 'auto',
+    videoTimeSync: false,
+    autoFitToSlot: true,
+  });
+  const [customBgmList, setCustomBgmList] = useState<CustomAudioAsset[]>([]);
+  const [customSfxList, setCustomSfxList] = useState<CustomAudioAsset[]>([]);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+
+  // Preview Playback & Cache State
+  const [playingAudioKey, setPlayingAudioKey] = useState<string | null>(null);
+  const [previewingCharacterId, setPreviewingCharacterId] = useState<string | null>(null);
+  const [playingPreviewCharacterId, setPlayingPreviewCharacterId] = useState<string | null>(null);
+  const [cachedPreviewKeys, setCachedPreviewKeys] = useState<Set<string>>(() => new Set());
+
+  // Pipeline & Persistent IndexedDB Takes History (Max 10)
+  const [progress, setProgress] = useState<PipelineProgress>({
+    stage: 'idle',
+    message: 'Sẵn sàng biên kịch, phân vai và lồng tiếng Khmer bản xứ.',
+  });
+  const [history, setHistory] = useState<StoredRecordingRecord[]>([]);
+  const [isLoadingHistory, setIsLoadingHistory] = useState<boolean>(true);
+  const [activeTakeId, setActiveTakeId] = useState<string | null>(null);
+  const [playingHistoryTakeId, setPlayingHistoryTakeId] = useState<string | null>(null);
+  const [waveformPlaySignal, setWaveformPlaySignal] =
+    useState<WaveformPlaySignal | null>(null);
+  const [activeTakeUrls, setActiveTakeUrls] = useState<{
+    takeId: string;
+    mixedWavUrl: string;
+    voiceOnlyWavUrl: string;
+  } | null>(null);
+
+  const historyRef = useRef<StoredRecordingRecord[]>([]);
+  historyRef.current = history;
+
+  const activeTakeUrlsRef = useRef<{
+    takeId: string;
+    mixedWavUrl: string;
+    voiceOnlyWavUrl: string;
+  } | null>(null);
+  activeTakeUrlsRef.current = activeTakeUrls;
+
+  const playSignalSeqRef = useRef<number>(0);
+
+  const mediaPreviewUrlRef = useRef<string | null>(null);
+  mediaPreviewUrlRef.current = mediaPreviewUrl;
+
+  // Video Muxing Export + Auto-Save Folder State
+  const pickerEnv = useMemo(() => detectDirectoryPickerEnvironment(), []);
+  const [autoSaveVideoEnabled, setAutoSaveVideoEnabled] = useState<boolean>(
+    loadInitialAutoSaveVideo
+  );
+  const [autoSaveFolderHandle, setAutoSaveFolderHandle] =
+    useState<FileSystemDirectoryHandleLike | null>(null);
+  const [autoSaveFolderName, setAutoSaveFolderName] = useState<string | null>(null);
+  const [folderPermission, setFolderPermission] =
+    useState<FolderPermissionState>('unknown');
+  const [iframeBlockedHintVisible, setIframeBlockedHintVisible] =
+    useState<boolean>(false);
+  const [exportTrackMode, setExportTrackMode] = useState<'mix' | 'voice'>('mix');
+  const [originalAudioPercent, setOriginalAudioPercent] = useState<number>(0);
+  const [isExportingVideo, setIsExportingVideo] = useState<boolean>(false);
+  const [exportProgressPercent, setExportProgressPercent] = useState<number>(0);
+  const [exportProgressLabel, setExportProgressLabel] = useState<string>('');
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exportedVideo, setExportedVideo] = useState<ExportedVideoAsset | null>(null);
+  const [isSavingVideoCopy, setIsSavingVideoCopy] = useState<boolean>(false);
+
+  const autoSaveVideoEnabledRef = useRef<boolean>(autoSaveVideoEnabled);
+  autoSaveVideoEnabledRef.current = autoSaveVideoEnabled;
+  const autoSaveFolderHandleRef = useRef<FileSystemDirectoryHandleLike | null>(
+    autoSaveFolderHandle
+  );
+  autoSaveFolderHandleRef.current = autoSaveFolderHandle;
+  const exportedVideoUrlRef = useRef<string | null>(null);
+  exportedVideoUrlRef.current = exportedVideo?.url ?? null;
+  const videoExportAbortRef = useRef<AbortController | null>(null);
+
+  const toastTimersRef = useRef<number[]>([]);
+
+  const synthesizedLineCacheRef = useRef<
+    Map<string, { buffer: AudioBuffer; modelUsed: string }>
+  >(new Map());
+
+  const apiKeyStateRef = useRef<ApiKeyState>(apiKeyState);
+  apiKeyStateRef.current = apiKeyState;
+
+  // Synchronous pool updater so concurrent parallel TTS workers immediately see 429/403 status changes
+  const updateApiKeyStateSync = useCallback(
+    (updater: (prev: ApiKeyState) => ApiKeyState) => {
+      const next = updater(apiKeyStateRef.current);
+      apiKeyStateRef.current = next;
+      setApiKeyState(next);
+    },
+    []
+  );
+
+  // Apply Dark/Light class to <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [theme]);
+
+  // Persist BYOK API key state & hydrate cached models for active key from sessionStorage
+  useEffect(() => {
+    saveApiKeyState(apiKeyState);
+  }, [apiKeyState]);
+
+  useEffect(() => {
+    const cached = loadCachedModelsForKey(apiKeyState.activeKeyId);
+    setDiscoveredModels((prev) =>
+      prev.length === cached.length && prev.every((m, idx) => m === cached[idx])
+        ? prev
+        : cached
+    );
+  }, [apiKeyState.activeKeyId]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(ANALYSIS_MODEL_STORAGE_KEY, analysisModel);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [analysisModel]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        AUTO_ANALYZE_MEDIA_STORAGE_KEY,
+        autoAnalyzeOnDrop ? 'true' : 'false'
+      );
+    } catch {
+      // Ignore storage errors
+    }
+  }, [autoAnalyzeOnDrop]);
+
+  // Check server health for system default key status
+  useEffect(() => {
+    fetch('/api/health')
+      .then((res) => res.json())
+      .then((data: { hasApiKey?: boolean }) => {
+        if (typeof data.hasApiKey === 'boolean') {
+          setHasSystemEnvKey(data.hasApiKey);
+        }
+      })
+      .catch(() => {
+        // Ignore transient health errors
+      });
+  }, []);
+
+  // Toast helper
+  const pushToast = useCallback(
+    (
+      tone: ToastTone,
+      title: string,
+      description?: string,
+      action?: { label: string; onClick: () => void }
+    ) => {
+      const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      setToasts((prev) => [
+        ...prev.slice(-3),
+        {
+          id,
+          tone,
+          title,
+          description,
+          actionLabel: action?.label,
+          onAction: action?.onClick,
+        },
+      ]);
+      const timerId = window.setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+        toastTimersRef.current = toastTimersRef.current.filter((t) => t !== timerId);
+      }, 5200);
+      toastTimersRef.current.push(timerId);
+    },
+    []
+  );
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  // Register live API Key Pool & Auto-Failover + 503/500/504 Model Failover context with studioApi
+  useEffect(() => {
+    registerApiKeyExecutionContext({
+      getKeyState: () => apiKeyStateRef.current,
+      getAnalysisModelQueue: (preferredModel) =>
+        buildInitialModelQueue(preferredModel, discoveredModelsRef.current),
+      onRotateKey: ({ fromLabel, toLabel, toKeyId, reason }) => {
+        updateApiKeyStateSync((prev) => ({
+          ...prev,
+          activeKeyId: toKeyId,
+        }));
+        if (reason === 'rate_limit') {
+          sawRateLimitInRenderRef.current = true;
+          pushToast(
+            'warning',
+            `${fromLabel} hết lượt -> Đã tự chuyển sang ${toLabel} và tiếp tục chạy`,
+            'Hệ thống tự chạy lại đúng câu lệnh vừa lỗi mà không làm mất kịch bản hay các đoạn đã tạo.'
+          );
+        } else if (reason === 'invalid_key') {
+          pushToast(
+            'warning',
+            `${fromLabel} bị lỗi (400/403) -> Đã tự chuyển sang ${toLabel}`,
+            'Key lỗi đã được tự động bỏ qua khỏi vòng xoay.'
+          );
+        } else {
+          pushToast(
+            'info',
+            `Đã tự chuyển sang ${toLabel}`,
+            `${fromLabel} đang tạm nghỉ hoặc bị lỗi.`
+          );
+        }
+      },
+      onMarkKeyStatus: (keyId, status, options) => {
+        updateApiKeyStateSync((prev) => updatePoolKeyStatus(prev, keyId, status, options));
+      },
+      onTransientStatus: ({ message }) => {
+        setProgress((prev) => {
+          if (prev.stage === 'idle' || prev.stage === 'done' || prev.stage === 'error') {
+            return prev;
+          }
+          return {
+            ...prev,
+            message,
+          };
+        });
+        if (isAnalyzingMediaRef.current) {
+          setMediaStepLabel(message);
+        }
+      },
+      onModelFailover: ({ kind, toModel, message }) => {
+        if (kind === 'analysis') {
+          setLastUsedAnalysisModel(toModel);
+          setDiscoveredModels((prev) => (prev.includes(toModel) ? prev : [toModel, ...prev]));
+        } else if (
+          kind === 'tts' &&
+          TTS_MODEL_OPTIONS.some((opt) => opt.id === toModel)
+        ) {
+          setMixerSettings((prev) =>
+            prev.ttsModel === toModel ? prev : { ...prev, ttsModel: toModel as TtsModelId }
+          );
+        }
+        pushToast('warning', message);
+      },
+    });
+  }, [pushToast, updateApiKeyStateSync]);
+
+  // Hydrate up to 10 persisted WAV recordings from IndexedDB on initial mount
+  useEffect(() => {
+    let cancelled = false;
+    setIsLoadingHistory(true);
+    loadRecordingsFromDb()
+      .then((res) => {
+        if (cancelled) return;
+        if (res.ok && res.data.length > 0) {
+          setHistory(res.data);
+          setActiveTakeId((prev) => prev ?? res.data[0].id);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsLoadingHistory(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Persist auto-save video toggle preference
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        AUTO_SAVE_VIDEO_STORAGE_KEY,
+        autoSaveVideoEnabled ? 'true' : 'false'
+      );
+    } catch {
+      // Ignore storage errors
+    }
+  }, [autoSaveVideoEnabled]);
+
+  // Hydrate persisted Auto-Save Folder handle from IndexedDB (read-only permission check)
+  useEffect(() => {
+    let cancelled = false;
+    loadAutoSaveFolderHandle()
+      .then(async (res) => {
+        if (cancelled || !res.ok || !res.data) return;
+        const { handle, folderName } = res.data;
+        const perm = await verifyFolderPermission(handle, 'readwrite');
+        if (cancelled) return;
+        setAutoSaveFolderHandle(handle);
+        setAutoSaveFolderName(folderName || handle.name);
+        setFolderPermission(perm);
+      })
+      .catch(() => {
+        // Ignore IndexedDB hydration errors cleanly
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Cleanup media preview URLs, active take Object URLs, exported video URLs & pending timers on unmount / page unload
+  useEffect(() => {
+    const revokeLiveUrls = () => {
+      if (videoExportAbortRef.current) {
+        videoExportAbortRef.current.abort();
+        videoExportAbortRef.current = null;
+      }
+      if (mediaPreviewUrlRef.current) {
+        URL.revokeObjectURL(mediaPreviewUrlRef.current);
+        mediaPreviewUrlRef.current = null;
+      }
+      if (activeTakeUrlsRef.current) {
+        if (activeTakeUrlsRef.current.mixedWavUrl) {
+          URL.revokeObjectURL(activeTakeUrlsRef.current.mixedWavUrl);
+        }
+        if (activeTakeUrlsRef.current.voiceOnlyWavUrl) {
+          URL.revokeObjectURL(activeTakeUrlsRef.current.voiceOnlyWavUrl);
+        }
+        activeTakeUrlsRef.current = null;
+      }
+      if (exportedVideoUrlRef.current) {
+        URL.revokeObjectURL(exportedVideoUrlRef.current);
+        exportedVideoUrlRef.current = null;
+      }
+    };
+
+    window.addEventListener('beforeunload', revokeLiveUrls);
+    return () => {
+      window.removeEventListener('beforeunload', revokeLiveUrls);
+      previewPlayer.dispose();
+      toastTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
+      toastTimersRef.current = [];
+      revokeLiveUrls();
+    };
+  }, []);
+
+  // Automatically refresh header pool badge right when the earliest key cooldown expires
+  useEffect(() => {
+    const earliest = getEarliestCooldownRecoveryMs(apiKeyState, Date.now());
+    if (!earliest) return;
+    const waitMs = Math.max(250, earliest - Date.now() + 250);
+    const timer = window.setTimeout(() => {
+      setPoolClockMs(Date.now());
+    }, Math.min(waitMs, 60_000));
+    return () => window.clearTimeout(timer);
+  }, [apiKeyState, poolClockMs]);
+
+  const visibleCharacters = useMemo(
+    () => getVisibleCharactersForMode(characters, voiceMode),
+    [characters, voiceMode]
+  );
+
+  const validLines = useMemo(
+    () => lines.filter((l) => l.khmerText.trim().length > 0),
+    [lines]
+  );
+
+  const apiEstimate = useMemo(
+    () =>
+      estimateTtsApiCalls({
+        voiceMode,
+        synthesisMode: mixerSettings.synthesisMode,
+        validLines,
+        visibleCharacters,
+        videoTimeSync: mixerSettings.videoTimeSync,
+        cachedKeys: cachedLineKeys,
+        ttsModel: mixerSettings.ttsModel,
+      }),
+    [
+      voiceMode,
+      mixerSettings.synthesisMode,
+      mixerSettings.videoTimeSync,
+      mixerSettings.ttsModel,
+      validLines,
+      visibleCharacters,
+      cachedLineKeys,
+    ]
+  );
+
+  const hasVideoSource = Boolean(
+    mediaFile && mediaPreviewUrl && isVideoMedia(mediaFile.name, mediaFile.type)
+  );
+
+  const activeRecord = useMemo(
+    () => history.find((t) => t.id === activeTakeId) ?? history[0] ?? null,
+    [history, activeTakeId]
+  );
+
+  // Strict on-demand Object URL lifecycle: allocate only for the currently active take
+  // and immediately revoke previous URLs whenever switching, deleting, clearing, or unmounting.
+  const activeRecordId = activeRecord?.id ?? null;
+  const activeRecordAudioBlob = activeRecord?.audioBlob ?? null;
+  const activeRecordVoiceBlob = activeRecord?.voiceOnlyBlob ?? null;
+
+  useEffect(() => {
+    if (!activeRecordId || !activeRecordAudioBlob) {
+      setActiveTakeUrls(null);
+      return;
+    }
+
+    const mixedWavUrl = URL.createObjectURL(activeRecordAudioBlob);
+    const voiceOnlyWavUrl = activeRecordVoiceBlob
+      ? URL.createObjectURL(activeRecordVoiceBlob)
+      : '';
+
+    const nextUrls = {
+      takeId: activeRecordId,
+      mixedWavUrl,
+      voiceOnlyWavUrl,
+    };
+    setActiveTakeUrls(nextUrls);
+
+    return () => {
+      URL.revokeObjectURL(mixedWavUrl);
+      if (voiceOnlyWavUrl) {
+        URL.revokeObjectURL(voiceOnlyWavUrl);
+      }
+    };
+  }, [activeRecordId, activeRecordAudioBlob, activeRecordVoiceBlob]);
+
+  const activeTake = useMemo<RecordingTake | null>(() => {
+    if (!activeRecord) return null;
+    const urlsMatch = activeTakeUrls && activeTakeUrls.takeId === activeRecord.id;
+    return {
+      ...activeRecord,
+      mixedWavUrl: urlsMatch ? activeTakeUrls.mixedWavUrl : '',
+      voiceOnlyWavUrl: urlsMatch ? activeTakeUrls.voiceOnlyWavUrl : '',
+    };
+  }, [activeRecord, activeTakeUrls]);
+
+  const pauseWaveformPlayer = useCallback(() => {
+    playSignalSeqRef.current += 1;
+    setWaveformPlaySignal({
+      takeId: '',
+      seq: playSignalSeqRef.current,
+      action: 'pause',
+    });
+    setPlayingHistoryTakeId(null);
+  }, []);
+
+  const handleWaveformPlaybackChange = useCallback(
+    (takeId: string, isPlaying: boolean) => {
+      if (isPlaying) {
+        previewPlayer.stop();
+        setPlayingAudioKey(null);
+        setPlayingPreviewCharacterId(null);
+        setPlayingHistoryTakeId(takeId);
+      } else {
+        setPlayingHistoryTakeId((prev) => (prev === takeId ? null : prev));
+      }
+    },
+    []
+  );
+
+  // --- Auto-Save Folder & Video Muxing Export Handlers ---
+  const handlePickAutoSaveFolder = useCallback(async () => {
+    const res = await pickAutoSaveDirectory();
+    if (res.ok) {
+      setAutoSaveFolderHandle(res.handle);
+      setAutoSaveFolderName(res.handle.name);
+      setFolderPermission('granted');
+      setIframeBlockedHintVisible(false);
+      const saved = await saveAutoSaveFolderHandle(res.handle);
+      pushToast(
+        'success',
+        `Đã chọn thư mục lưu: ${res.handle.name}`,
+        saved.ok
+          ? 'Thư mục đã được ghi nhớ cho các lần xuất tiếp theo.'
+          : 'Đã kích hoạt cho phiên hiện tại (trình duyệt không lưu được handle vào IndexedDB).'
+      );
+      return;
+    }
+
+    if (res.kind === 'abort') {
+      return;
+    }
+
+    if (res.kind === 'iframe_blocked') {
+      setIframeBlockedHintVisible(true);
+      pushToast('warning', 'Không thể chọn thư mục trong khung Preview iframe', res.message);
+      return;
+    }
+
+    if (res.kind === 'unsupported') {
+      pushToast(
+        'info',
+        'Trình duyệt chưa hỗ trợ chọn thư mục cục bộ',
+        'Video sau khi ghép xong sẽ tự động tải về thư mục Downloads mặc định.'
+      );
+      return;
+    }
+
+    pushToast('warning', 'Chưa cấp quyền thư mục lưu', res.message);
+  }, [pushToast]);
+
+  const handleClearAutoSaveFolder = useCallback(async () => {
+    setAutoSaveFolderHandle(null);
+    setAutoSaveFolderName(null);
+    setFolderPermission('unknown');
+    await clearAutoSaveFolderHandle();
+    pushToast(
+      'info',
+      'Đã xóa thư mục lưu mặc định',
+      'Video ghép xong sẽ tự động tải về thư mục Downloads của trình duyệt.'
+    );
+  }, [pushToast]);
+
+  const handleRegrantFolderPermission = useCallback(async () => {
+    const handle = autoSaveFolderHandleRef.current;
+    if (!handle) return;
+    const res = await requestFolderPermission(handle, 'readwrite');
+    setFolderPermission(res.state);
+    if (res.state === 'granted') {
+      setIframeBlockedHintVisible(false);
+      pushToast(
+        'success',
+        `Đã cấp lại quyền ghi vào thư mục ${handle.name}`,
+        'Video ghép xong sẽ tự động lưu thẳng vào thư mục này.'
+      );
+    } else if (res.errorKind === 'iframe_blocked') {
+      setIframeBlockedHintVisible(true);
+      pushToast('warning', 'Khung Preview iframe chặn quyền ghi cục bộ', IFRAME_BLOCKED_HINT);
+    } else if (res.errorKind !== 'abort') {
+      pushToast(
+        'warning',
+        `Chưa có quyền ghi vào thư mục ${handle.name}`,
+        'Nếu xuất video ngay lúc này, ứng dụng sẽ tự động tải về thư mục Downloads.'
+      );
+    }
+  }, [pushToast]);
+
+  const saveVideoBlobWithFallback = useCallback(
+    async (
+      blob: Blob,
+      fileName: string,
+      options: { allowPromptOnClick: boolean; isManualCopy: boolean }
+    ): Promise<{ savedMode: 'folder' | 'downloads'; folderName?: string }> => {
+      const handle = autoSaveFolderHandleRef.current;
+      if (handle) {
+        let perm = await verifyFolderPermission(handle, 'readwrite');
+        if (perm !== 'granted' && options.allowPromptOnClick) {
+          const req = await requestFolderPermission(handle, 'readwrite');
+          perm = req.state;
+          if (req.errorKind === 'iframe_blocked') {
+            setIframeBlockedHintVisible(true);
+          }
+        }
+        setFolderPermission(perm);
+
+        if (perm === 'granted') {
+          try {
+            await writeBlobToDirectory(handle, fileName, blob);
+            pushToast(
+              'success',
+              options.isManualCopy
+                ? `Đã lưu ${fileName} vào thư mục ${handle.name}!`
+                : `Đã tự động lưu ${fileName} vào thư mục ${handle.name}!`
+            );
+            return { savedMode: 'folder', folderName: handle.name };
+          } catch (err) {
+            const kind = classifyFsError(err);
+            if (kind === 'permission_denied') {
+              setFolderPermission('prompt');
+            } else if (kind === 'iframe_blocked') {
+              setIframeBlockedHintVisible(true);
+            }
+            triggerBrowserDownload(blob, fileName);
+            pushToast(
+              'warning',
+              kind === 'iframe_blocked'
+                ? 'Đã tự động tải về Downloads'
+                : `Không ghi được vào "${handle.name}" — đã tải về Downloads`,
+              kind === 'iframe_blocked'
+                ? IFRAME_BLOCKED_HINT
+                : `Đã lưu an toàn file ${fileName} vào thư mục Downloads của trình duyệt.`
+            );
+            return { savedMode: 'downloads' };
+          }
+        }
+
+        // Folder chosen previously, but permission not granted right now -> safe Downloads fallback
+        triggerBrowserDownload(blob, fileName);
+        pushToast(
+          'info',
+          `Đã tự động tải ${fileName} về thư mục Downloads`,
+          `Bấm "Cấp lại quyền ghi vào thư mục ${handle.name}" để lần sau lưu trực tiếp không cần tải qua trình duyệt.`
+        );
+        return { savedMode: 'downloads' };
+      }
+
+      // No folder selected -> safe default browser download
+      triggerBrowserDownload(blob, fileName);
+      if (pickerEnv.inIframe && !pickerEnv.canPickFolder) {
+        setIframeBlockedHintVisible(true);
+        pushToast('info', `Đã tải ${fileName} về Downloads`, IFRAME_BLOCKED_HINT);
+      } else {
+        pushToast(
+          'success',
+          options.isManualCopy
+            ? `Đã tải xuống ${fileName}`
+            : `Đã tự động tải ${fileName} về thư mục Downloads!`
+        );
+      }
+      return { savedMode: 'downloads' };
+    },
+    [pickerEnv.inIframe, pickerEnv.canPickFolder, pushToast]
+  );
+
+  const handleCancelExportVideo = useCallback(() => {
+    if (videoExportAbortRef.current) {
+      videoExportAbortRef.current.abort();
+      videoExportAbortRef.current = null;
+    }
+  }, []);
+
+  const handleClearExportedVideo = useCallback(() => {
+    if (exportedVideoUrlRef.current) {
+      URL.revokeObjectURL(exportedVideoUrlRef.current);
+      exportedVideoUrlRef.current = null;
+    }
+    setExportedVideo(null);
+  }, []);
+
+  const handleExportDubbedVideo = useCallback(async () => {
+    if (!hasVideoSource || !mediaPreviewUrl) {
+      pushToast(
+        'warning',
+        'Chưa có Video gốc để ghép',
+        'Hãy tải lên tệp Video (.mp4, .mov, .webm) ở Bước 1 → Tab 2 trước.'
+      );
+      return;
+    }
+    if (!activeRecord?.audioBlob) {
+      pushToast(
+        'warning',
+        'Chưa có bản thu lồng tiếng để ghép',
+        'Hãy bấm "Tạo lồng tiếng & Mix âm thanh" trước khi ghép video.'
+      );
+      return;
+    }
+
+    // Stop live audio previews so muxing runs cleanly
+    previewPlayer.stop();
+    pauseWaveformPlayer();
+    setPlayingAudioKey(null);
+    setPlayingPreviewCharacterId(null);
+
+    if (videoExportAbortRef.current) {
+      videoExportAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    videoExportAbortRef.current = controller;
+
+    const chosenAudioBlob =
+      exportTrackMode === 'voice' && activeRecord.voiceOnlyBlob
+        ? activeRecord.voiceOnlyBlob
+        : activeRecord.audioBlob;
+
+    setIsExportingVideo(true);
+    setExportError(null);
+    setExportProgressPercent(3);
+    setExportProgressLabel('Đang chuẩn bị video gốc & âm thanh lồng tiếng...');
+
+    try {
+      const result = await muxVideoWithDubbedAudio({
+        videoUrl: mediaPreviewUrl,
+        videoFile: mediaFile,
+        videoFileName: mediaFile?.name,
+        videoDurationSec: mediaDurationSec ?? undefined,
+        audioBlob: chosenAudioBlob,
+        originalVolume: Math.min(30, Math.max(0, originalAudioPercent)) / 100,
+        dubbedVolume: 1,
+        signal: controller.signal,
+        onProgress: (percent, label) => {
+          setExportProgressPercent(percent);
+          setExportProgressLabel(label);
+        },
+      });
+
+      const fileName = buildDubbedVideoFilename({
+        originalVideoName: mediaFile?.name,
+        scriptTitle: activeRecord.title || scriptTitle,
+        extension: result.extension,
+      });
+
+      // Revoke previous exported video Object URL before creating the new one
+      if (exportedVideoUrlRef.current) {
+        URL.revokeObjectURL(exportedVideoUrlRef.current);
+        exportedVideoUrlRef.current = null;
+      }
+      const objectUrl = URL.createObjectURL(result.blob);
+      exportedVideoUrlRef.current = objectUrl;
+
+      let savedMode: ExportedVideoAsset['savedMode'] = 'unsaved';
+      let savedFolderName: string | undefined;
+
+      if (autoSaveVideoEnabledRef.current) {
+        setExportProgressPercent(99);
+        setExportProgressLabel('Đang tự động lưu video...');
+        const saveOutcome = await saveVideoBlobWithFallback(result.blob, fileName, {
+          allowPromptOnClick: false,
+          isManualCopy: false,
+        });
+        savedMode = saveOutcome.savedMode;
+        savedFolderName = saveOutcome.folderName;
+      } else {
+        pushToast(
+          'success',
+          `Đã ghép xong video ${fileName}!`,
+          'Bấm "Lưu vào thư mục / Tải xuống" trên khung xem trước để lưu tệp.'
+        );
+      }
+
+      setExportedVideo({
+        blob: result.blob,
+        url: objectUrl,
+        fileName,
+        mimeType: result.mimeType,
+        extension: result.extension,
+        engine: result.engine,
+        durationSec: result.durationSec,
+        sizeBytes: result.blob.size,
+        savedMode,
+        savedFolderName,
+      });
+      setExportProgressPercent(100);
+      setExportProgressLabel('Hoàn tất ghép video!');
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        pushToast('info', 'Đã hủy quá trình ghép video.');
+      } else {
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Không thể ghép video với bản thu âm hiện tại.';
+        setExportError(message);
+        pushToast('error', 'Ghép video thất bại', message);
+      }
+    } finally {
+      if (videoExportAbortRef.current === controller) {
+        videoExportAbortRef.current = null;
+      }
+      setIsExportingVideo(false);
+    }
+  }, [
+    activeRecord,
+    exportTrackMode,
+    hasVideoSource,
+    mediaDurationSec,
+    mediaFile,
+    mediaPreviewUrl,
+    originalAudioPercent,
+    pauseWaveformPlayer,
+    pushToast,
+    saveVideoBlobWithFallback,
+    scriptTitle,
+  ]);
+
+  const handleSaveExportedVideoAgain = useCallback(async () => {
+    if (!exportedVideo || isSavingVideoCopy) return;
+    setIsSavingVideoCopy(true);
+    try {
+      const freshFileName = buildDubbedVideoFilename({
+        originalVideoName: mediaFile?.name,
+        scriptTitle: activeRecord?.title || scriptTitle,
+        extension: exportedVideo.extension,
+      });
+      const outcome = await saveVideoBlobWithFallback(
+        exportedVideo.blob,
+        freshFileName,
+        {
+          allowPromptOnClick: true,
+          isManualCopy: true,
+        }
+      );
+      setExportedVideo((prev) =>
+        prev
+          ? {
+              ...prev,
+              fileName: freshFileName,
+              savedMode: outcome.savedMode,
+              savedFolderName: outcome.folderName,
+            }
+          : null
+      );
+    } finally {
+      setIsSavingVideoCopy(false);
+    }
+  }, [
+    activeRecord?.title,
+    exportedVideo,
+    isSavingVideoCopy,
+    mediaFile?.name,
+    saveVideoBlobWithFallback,
+    scriptTitle,
+  ]);
+
+  const activeKeyCandidate = useMemo(
+    () => getActiveKeyCandidate(apiKeyState),
+    [apiKeyState]
+  );
+
+  const poolHealth = useMemo(
+    () => summarizePoolHealth(apiKeyState, poolClockMs),
+    [apiKeyState, poolClockMs]
+  );
+
+  const activeKeyEffectiveStatus = useMemo(
+    () =>
+      resolvePoolStatus(
+        activeKeyCandidate.status,
+        activeKeyCandidate.cooldownUntil,
+        poolClockMs
+      ),
+    [activeKeyCandidate, poolClockMs]
+  );
+
+  const availableAnalysisModels = useMemo<AnalysisModelOption[]>(() => {
+    const result: AnalysisModelOption[] = DEFAULT_ANALYSIS_MODEL_OPTIONS.map((opt) =>
+      opt.id === 'auto'
+        ? { ...opt, label: `Tự động (${lastUsedAnalysisModel})` }
+        : opt
+    );
+    const seen = new Set(result.map((opt) => opt.id));
+    const extras = [...discoveredModels];
+    if (analysisModel !== 'auto') extras.push(analysisModel);
+    if (lastUsedAnalysisModel) extras.push(lastUsedAnalysisModel);
+
+    for (const modelId of extras) {
+      if (!modelId || seen.has(modelId)) continue;
+      seen.add(modelId);
+      result.push({
+        id: modelId,
+        label: modelId,
+        hint: 'Model khả dụng được tự động phát hiện từ API Key hiện tại',
+      });
+    }
+    return result;
+  }, [discoveredModels, analysisModel, lastUsedAnalysisModel]);
+
+  const recordUsedAnalysisModel = useCallback(
+    (
+      modelUsed?: string,
+      autoFallbackUsed?: boolean,
+      fallbackReason?: 'not_found' | 'overload'
+    ) => {
+      if (!modelUsed) return;
+      setLastUsedAnalysisModel(modelUsed);
+      setDiscoveredModels((prev) => {
+        const next = prev.includes(modelUsed) ? prev : [modelUsed, ...prev];
+        saveCachedModelsForKey(apiKeyStateRef.current.activeKeyId, next);
+        return next;
+      });
+      if (autoFallbackUsed) {
+        if (fallbackReason === 'overload') {
+          pushToast(
+            'warning',
+            `Model đang quá tải (503) -> Đã tự chuyển sang ${modelUsed} và tiếp tục chạy`
+          );
+        } else {
+          setAnalysisModel(modelUsed);
+          pushToast(
+            'info',
+            `Đã tự đổi sang model ${modelUsed}`,
+            'Model trước đó không khả dụng với API Key này (404) — hệ thống đã tự dò và lưu lại model hoạt động cho các lần sau.'
+          );
+        }
+      }
+    },
+    [pushToast]
+  );
+
+  const recordUsedTtsModel = useCallback(
+    (
+      modelUsed?: string,
+      autoFallbackUsed?: boolean,
+      fallbackReason?: 'not_found' | 'overload'
+    ) => {
+      if (!modelUsed || !autoFallbackUsed) return;
+      const knownOption = TTS_MODEL_OPTIONS.find((opt) => opt.id === modelUsed);
+      if (knownOption) {
+        setMixerSettings((prev) =>
+          prev.ttsModel === knownOption.id
+            ? prev
+            : { ...prev, ttsModel: knownOption.id as TtsModelId }
+        );
+      }
+      if (fallbackReason === 'overload') {
+        pushToast(
+          'warning',
+          `Model giọng đọc đang quá tải (503) -> Đã tự chuyển sang ${modelUsed} và tiếp tục chạy`
+        );
+      } else {
+        pushToast(
+          'info',
+          `Đã tự đổi sang model giọng đọc ${modelUsed}`,
+          'Model TTS trước đó không khả dụng với API Key này (404) — hệ thống đã tự dò và chuyển sang model TTS đang hoạt động.'
+        );
+      }
+    },
+    [pushToast]
+  );
+
+  const clearFailedAction = useCallback(() => {
+    lastFailedActionRef.current = null;
+    setHasRetryAction(false);
+  }, []);
+
+  // Unified error reporter (highlights 503 overload + pool exhaustion + countdown + raw API error details)
+  const reportApiError = useCallback(
+    (fallbackTitle: string, err: unknown, retryAction?: () => void) => {
+      lastFailedActionRef.current = retryAction ?? null;
+      setHasRetryAction(Boolean(retryAction));
+
+      if (err instanceof StudioApiError) {
+        if (err.isTransientOverload) {
+          setProgress({
+            stage: 'error',
+            message: err.message,
+            detail: err.detail || undefined,
+            rawError: err.rawError || `[HTTP ${err.status}] ${err.detail || err.message}`,
+            statusCode: err.status,
+            isTransientOverload: true,
+            triedModels: err.triedModels,
+          });
+          pushToast(
+            'error',
+            `Máy chủ Gemini quá tải tạm thời (${err.status})`,
+            'Vui lòng đợi 15–30 giây rồi bấm thử lại hoặc đổi model khác ở thanh phía trên.',
+            retryAction
+              ? {
+                  label: 'Thử lại ngay',
+                  onClick: retryAction,
+                }
+              : undefined
+          );
+          return;
+        }
+
+        setProgress({
+          stage: 'error',
+          message: err.exhaustedPool
+            ? err.message
+            : err.isRateLimit
+              ? `${fallbackTitle} — Giới hạn lượt gọi (429)`
+              : fallbackTitle,
+          detail: err.detail || err.message,
+          rawError: err.rawError || `[HTTP ${err.status}] ${err.detail || err.message}`,
+          statusCode: err.status,
+          isRateLimit: err.isRateLimit,
+          retryAfterSec: err.retryAfterSec,
+          exhaustedPool: err.exhaustedPool,
+          triedKeyCount: err.triedKeyCount,
+          earliestRecoveryMs: err.earliestRecoveryMs,
+        });
+
+        if (err.exhaustedPool || err.isRateLimit) {
+          const waitText = err.earliestRecoveryMs
+            ? `Key sớm nhất hồi lại sau ${formatCountdownMs(
+                Math.max(0, err.earliestRecoveryMs - Date.now())
+              )}.`
+            : err.retryAfterSec
+              ? `Cần chờ khoảng ${err.retryAfterSec}s hoặc thêm API Key mới.`
+              : 'Hãy thêm API Key mới vào kho hoặc đổi Model TTS.';
+          pushToast(
+            'error',
+            err.exhaustedPool
+              ? `Toàn bộ ${err.triedKeyCount ?? 1} API Key đều hết lượt`
+              : 'Chạm giới hạn API (429)',
+            waitText,
+            {
+              label: 'Thêm Key mới',
+              onClick: () => openApiKeyModal('bulk'),
+            }
+          );
+        } else {
+          pushToast('error', fallbackTitle, err.detail || err.message);
+        }
+        return;
+      }
+
+      const msg = err instanceof Error ? err.message : String(err);
+      setProgress({
+        stage: 'error',
+        message: fallbackTitle,
+        detail: msg,
+        rawError: msg,
+      });
+      pushToast('error', fallbackTitle, msg);
+    },
+    [pushToast, openApiKeyModal]
+  );
+
+  const handleRefreshAnalysisModels = async () => {
+    setIsLoadingModels(true);
+    clearFailedAction();
+    try {
+      const res = await fetchAvailableAnalysisModels();
+      const models = Array.isArray(res.models) ? res.models : [];
+      if (models.length > 0) {
+        setDiscoveredModels(models);
+        saveCachedModelsForKey(apiKeyStateRef.current.activeKeyId, models);
+        pushToast(
+          'success',
+          `Đã dò được ${models.length} Model Gemini khả dụng`,
+          `Ưu tiên hàng đầu cho API Key này: ${models[0]} (đã lưu bộ nhớ phiên)`
+        );
+      } else {
+        pushToast(
+          'warning',
+          'Không tìm thấy Model mới nào',
+          'Vẫn đang giữ danh sách Model mặc định.'
+        );
+      }
+    } catch (err) {
+      reportApiError('Không thể tải danh sách Model của API Key', err, () => {
+        void handleRefreshAnalysisModels();
+      });
+    } finally {
+      setIsLoadingModels(false);
+    }
+  };
+
+  // API Key Pool CRUD & Bulk Import handlers (sync ref immediately for concurrent API calls)
+  const handleAddApiKey = (label: string, key: string) => {
+    const newItem: StoredApiKey = {
+      id: `key_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      label,
+      key,
+      addedAt: new Date().toISOString(),
+      status: 'ready',
+    };
+    updateApiKeyStateSync((prev) => ({
+      ...prev,
+      keys: [...prev.keys, newItem],
+      activeKeyId: newItem.id,
+    }));
+    pushToast(
+      'success',
+      `Đã thêm và kích hoạt "${label}"`,
+      'Key đã lưu vào localStorage và sẵn sàng tự động xoay vòng.'
+    );
+  };
+
+  const handleBulkAddKeys = (
+    added: StoredApiKey[],
+    options?: { autoRotateOn429?: boolean; activateFirstIfSystemInactive?: boolean }
+  ) => {
+    if (added.length === 0) return;
+    updateApiKeyStateSync((prev) => {
+      const shouldActivateNew =
+        Boolean(options?.activateFirstIfSystemInactive) ||
+        resolvePoolStatus(
+          getActiveKeyCandidate(prev).status,
+          getActiveKeyCandidate(prev).cooldownUntil
+        ) !== 'ready';
+      return {
+        ...prev,
+        keys: [...prev.keys, ...added],
+        activeKeyId: shouldActivateNew ? added[0].id : prev.activeKeyId,
+        autoRotateOn429:
+          typeof options?.autoRotateOn429 === 'boolean'
+            ? options.autoRotateOn429
+            : prev.autoRotateOn429,
+      };
+    });
+  };
+
+  const handleSelectActiveKey = (keyId: string) => {
+    updateApiKeyStateSync((prev) => ({ ...prev, activeKeyId: keyId }));
+    const label =
+      keyId === SYSTEM_KEY_ID
+        ? 'Key mặc định của hệ thống'
+        : apiKeyStateRef.current.keys.find((k) => k.id === keyId)?.label || 'Key cá nhân';
+    pushToast('info', `Đang sử dụng: ${label}`);
+  };
+
+  const handleDeleteApiKey = (keyId: string) => {
+    updateApiKeyStateSync((prev) => {
+      const nextKeys = prev.keys.filter((k) => k.id !== keyId);
+      const nextActive =
+        prev.activeKeyId === keyId ? SYSTEM_KEY_ID : prev.activeKeyId;
+      return {
+        ...prev,
+        keys: nextKeys,
+        activeKeyId: nextActive,
+      };
+    });
+    pushToast('info', 'Đã xóa API Key khỏi kho trình duyệt');
+  };
+
+  const handleToggleAutoRotate = (enabled: boolean) => {
+    updateApiKeyStateSync((prev) => ({ ...prev, autoRotateOn429: enabled }));
+  };
+
+  const handleUpdateKeyStatus = (
+    keyId: string,
+    status: KeyPoolStatus,
+    options?: { cooldownUntil?: number; lastError?: string }
+  ) => {
+    updateApiKeyStateSync((prev) => updatePoolKeyStatus(prev, keyId, status, options));
+  };
+
+  const handleResetAllStatuses = () => {
+    updateApiKeyStateSync((prev) => ({
+      ...prev,
+      systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+      keys: prev.keys.map((k) => ({
+        ...k,
+        status: 'ready',
+        cooldownUntil: undefined,
+        lastError: undefined,
+      })),
+    }));
+  };
+
+  // Switch cleanly between 1-speaker and 2-speaker modes (manual override hides AI auto-detected badge)
+  const handleChangeVoiceMode = (nextMode: VoiceMode) => {
+    // Cancel any in-flight background quick speaker scan so it cannot override user's manual selection
+    mediaJobSeqRef.current += 1;
+    setIsDetectingSpeakers(false);
+    // Clicking either mode manually clears the "AI tự nhận diện" badge so user knows manual mode is active
+    if (aiSpeakerBadge) {
+      setAiSpeakerBadge(null);
+    }
+    if (mediaFile) {
+      manualModeOverrideForMediaRef.current = true;
+    }
+    if (nextMode === voiceMode) return;
+
+    previewPlayer.stop();
+    pauseWaveformPlayer();
+    setPlayingAudioKey(null);
+    setPlayingPreviewCharacterId(null);
+
+    const nextVisible = getVisibleCharactersForMode(characters, nextMode);
+    if (nextMode === 'dual' && characters.length < 2) {
+      setCharacters(nextVisible);
+    }
+
+    setVoiceMode(nextMode);
+    setLines((prev) => syncLinesForVoiceMode(prev, nextMode, nextVisible));
+    setCastingRationale('');
+    setProgress({
+      stage: 'idle',
+      message:
+        nextMode === 'single'
+          ? 'Đã chuyển sang chế độ 1 Người nói (Đơn thoại / Kể chuyện / Review).'
+          : 'Đã chuyển sang chế độ 2 Người nói (Hội thoại / Đối đáp).',
+    });
+  };
+
+  // Step 1: Translate Vietnamese -> Natural Spoken Khmer JSON
+  const handleTranslate = async () => {
+    setValidationError(null);
+    if (!vietnameseInput.trim()) {
+      setValidationError(
+        'Vui lòng nhập ý tưởng hoặc đoạn hội thoại tiếng Việt trước khi dịch sang tiếng Khmer.'
+      );
+      return;
+    }
+
+    // Cancel any in-flight Tab 2 quick speaker scan so it cannot overwrite the freshly translated script
+    mediaJobSeqRef.current += 1;
+    setIsDetectingSpeakers(false);
+
+    clearFailedAction();
+    setProgress({
+      stage: 'translating',
+      message:
+        voiceMode === 'single'
+          ? 'Đang chuyển thể sang bài độc thoại tiếng Khmer khẩu ngữ (1 người nói)...'
+          : 'Đang dịch & chuyển thể sang hội thoại 2 vai tiếng Khmer bản xứ...',
+    });
+
+    try {
+      const result = await translateVietnameseToKhmer(
+        vietnameseInput,
+        selectedContext,
+        voiceMode,
+        analysisModel
+      );
+      recordUsedAnalysisModel(
+        result.modelUsed,
+        result.autoFallbackUsed,
+        result.fallbackReason
+      );
+      const {
+        characters: nextChars,
+        lines: nextLines,
+        relationshipSummary: nextRel,
+      } = buildCastAndLinesFromTranslation(
+        result.lines,
+        characters,
+        voiceMode,
+        result.characters,
+        result.relationship
+      );
+      setAiSpeakerBadge(null);
+      setScriptTitle(result.title || 'Kịch bản Khmer mới');
+      setContextSummary(result.contextSummary || '');
+      setRelationshipSummary(nextRel || '');
+      setCharacters(nextChars);
+      setLines(nextLines);
+      setLineTimingMetrics({});
+      setMixerSettings((prev) =>
+        prev.videoTimeSync ? { ...prev, videoTimeSync: false } : prev
+      );
+      setCastingRationale('');
+      setProgress({
+        stage: 'idle',
+        message:
+          voiceMode === 'single'
+            ? `Đã chuyển thể xong ${nextLines.length} đoạn độc thoại cho Nhân vật chính${result.modelUsed ? ` (${result.modelUsed})` : ''}.`
+            : `Đã chuyển thể xong ${nextLines.length} lượt thoại đối đáp cho 2 nhân vật${result.modelUsed ? ` (${result.modelUsed})` : ''}.`,
+      });
+      pushToast(
+        'success',
+        `Đã dịch xong ${nextLines.length} đoạn thoại Khmer`,
+        'Bạn có thể thu gọn Bước 1 để rộng không gian chỉnh sửa kịch bản.',
+        {
+          label: 'Thu gọn Bước 1',
+          onClick: () => setIsStep1Collapsed(true),
+        }
+      );
+    } catch (err) {
+      reportApiError('Dịch kịch bản thất bại', err, () => {
+        void handleTranslate();
+      });
+    }
+  };
+
+  // Helper: Reuse prepared payload (inline base64 / extracted WAV / Files API blob) for the same file
+  const getOrPrepareMediaPayload = async (
+    targetFile: File
+  ): Promise<PreparedMediaPayload> => {
+    if (preparedMediaCacheRef.current?.file === targetFile) {
+      return preparedMediaCacheRef.current.payload;
+    }
+    const prepared = await prepareMediaPayloadForAnalysis(targetFile);
+    preparedMediaCacheRef.current = { file: targetFile, payload: prepared };
+    if (prepared.durationSec && prepared.durationSec > 0) {
+      setMediaDurationSec((prev) => prev ?? prepared.durationSec ?? null);
+    }
+    return prepared;
+  };
+
+  // Helper: Build compact WAV fallback payload when a raw video container/codec is rejected by Gemini
+  const buildExtractedWavFallbackPayload = async (
+    targetFile: File
+  ): Promise<PreparedMediaPayload> => {
+    const extracted = await extractMono16kWavFromFile(targetFile);
+    if (extracted.durationSec && extracted.durationSec > 0) {
+      setMediaDurationSec((prev) => prev ?? extracted.durationSec);
+    }
+    const fallbackPayload: PreparedMediaPayload =
+      extracted.sizeBytes <= MAX_DIRECT_INLINE_BYTES
+        ? {
+            transport: 'inline',
+            base64: await blobToBase64(extracted.wavBlob),
+            mimeType: 'audio/wav',
+            extractedAudio: true,
+            originalSizeBytes: targetFile.size,
+            payloadSizeBytes: extracted.sizeBytes,
+            durationSec: extracted.durationSec,
+          }
+        : {
+            transport: 'files_api',
+            blob: extracted.wavBlob,
+            mimeType: 'audio/wav',
+            fileName: 'extracted-audio.wav',
+            extractedAudio: true,
+            originalSizeBytes: targetFile.size,
+            payloadSizeBytes: extracted.sizeBytes,
+            durationSec: extracted.durationSec,
+          };
+    preparedMediaCacheRef.current = { file: targetFile, payload: fallbackPayload };
+    return fallbackPayload;
+  };
+
+  // Step 1 Tab 2 (Case 2: Auto-Analyze OFF or Re-scan button): Quick Audio+Visual Speaker Detection
+  const handleQuickDetectSpeakers = async (
+    fileOverride?: File,
+    options?: { forceRescan?: boolean }
+  ) => {
+    if (isAnalyzingMediaRef.current) return;
+    const targetFile = fileOverride ?? mediaFile;
+    if (!targetFile) return;
+
+    const jobSeq = ++mediaJobSeqRef.current;
+    if (options?.forceRescan) {
+      manualModeOverrideForMediaRef.current = false;
+    }
+
+    setIsDetectingSpeakers(true);
+    setMediaError(null);
+    setMediaRawError(null);
+
+    const sendDetectionPayload = (payload: PreparedMediaPayload) =>
+      payload.transport === 'inline'
+        ? detectMediaSpeakersInline({
+            mediaBase64: payload.base64,
+            mimeType: payload.mimeType,
+            analysisModel,
+          })
+        : detectMediaSpeakersFileUpload({
+            blob: payload.blob,
+            mimeType: payload.mimeType,
+            fileName: payload.fileName,
+            analysisModel,
+          });
+
+    try {
+      const prepared = await getOrPrepareMediaPayload(targetFile);
+      if (jobSeq !== mediaJobSeqRef.current || isAnalyzingMediaRef.current) return;
+
+      let result;
+      try {
+        result = await sendDetectionPayload(prepared);
+      } catch (sendErr) {
+        if (
+          !prepared.extractedAudio &&
+          isVideoMedia(targetFile.name, prepared.mimeType) &&
+          isRecoverableMediaFormatError(sendErr)
+        ) {
+          const fallbackPayload = await buildExtractedWavFallbackPayload(targetFile);
+          if (jobSeq !== mediaJobSeqRef.current || isAnalyzingMediaRef.current) return;
+          result = await sendDetectionPayload(fallbackPayload);
+        } else {
+          throw sendErr;
+        }
+      }
+
+      if (jobSeq !== mediaJobSeqRef.current || isAnalyzingMediaRef.current) return;
+
+      recordUsedAnalysisModel(
+        result.modelUsed,
+        result.autoFallbackUsed,
+        result.fallbackReason
+      );
+      const built = buildCharactersFromSpeakerDetection(result, charactersRef.current);
+      const nextVisible = getVisibleCharactersForMode(built.characters, built.voiceMode);
+
+      // Synchronized update order: voiceMode -> characters -> lines (never wiped) -> AI badge
+      manualModeOverrideForMediaRef.current = false;
+      setVoiceMode(built.voiceMode);
+      setCharacters(built.characters);
+      setRelationshipSummary(built.relationshipSummary || '');
+      setLines((prev) => syncLinesForVoiceMode(prev, built.voiceMode, nextVisible));
+      setAiSpeakerBadge(built.detectionBadge);
+      setProgress({
+        stage: 'idle',
+        message: `AI tự nhận diện ${
+          built.voiceMode === 'single' ? '1 Người nói' : '2 Người nói'
+        } (${built.detectionBadge.speakersSummary}) — sẵn sàng bấm dịch thoại tiếng Khmer.`,
+      });
+
+      pushToast(
+        'success',
+        `AI tự nhận diện: ${built.voiceMode === 'single' ? '1 Người nói' : '2 Người nói'}`,
+        `${built.detectionBadge.speakersSummary} · ${built.detectionBadge.reason}`
+      );
+    } catch (err) {
+      if (jobSeq !== mediaJobSeqRef.current) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      const rawDiag =
+        err instanceof StudioApiError
+          ? err.rawError || `[HTTP ${err.status}] ${err.detail || err.message}`
+          : msg;
+      const retryScan = () => {
+        void handleQuickDetectSpeakers(targetFile, { forceRescan: true });
+      };
+      lastMediaActionRef.current = retryScan;
+      setMediaError(msg);
+      setMediaRawError(rawDiag);
+      reportApiError('Quét nhanh số người nói thất bại', err, retryScan);
+    } finally {
+      if (jobSeq === mediaJobSeqRef.current) {
+        setIsDetectingSpeakers(false);
+      }
+    }
+  };
+
+  // Step 1 Tab 2: Select, Clear & Analyze Video/Audio with Shared Model + 404 Auto-Fallback + Key Failover
+  const handleSelectMediaFile = (file: File) => {
+    if (isAnalyzingMediaRef.current) return;
+    setMediaError(null);
+    setMediaRawError(null);
+    const validation = validateMediaFile(file);
+    if (!validation.ok) {
+      setMediaError(validation.error);
+      pushToast('error', 'File không hợp lệ', validation.error);
+      return;
+    }
+
+    // Cancel any previous in-flight speaker scan or video muxing for an older file
+    if (videoExportAbortRef.current) {
+      videoExportAbortRef.current.abort();
+      videoExportAbortRef.current = null;
+      setIsExportingVideo(false);
+    }
+    mediaJobSeqRef.current += 1;
+    setIsDetectingSpeakers(false);
+    setAiSpeakerBadge(null);
+    manualModeOverrideForMediaRef.current = false;
+    preparedMediaCacheRef.current = null;
+
+    if (mediaPreviewUrlRef.current) {
+      URL.revokeObjectURL(mediaPreviewUrlRef.current);
+    }
+    const nextUrl = URL.createObjectURL(file);
+    setMediaFile(file);
+    setMediaPreviewUrl(nextUrl);
+    setMediaDurationSec(null);
+
+    if (autoAnalyzeOnDrop && !isAnalyzingMediaRef.current) {
+      // Case 1: Combined single Gemini API call (detect speakers + extract lines + translate Khmer)
+      void handleAnalyzeMedia(file, { autoTriggered: true });
+    } else {
+      // Case 2: Quick speaker scan to pre-select 1-speaker or 2-speaker mode before user clicks translate
+      void handleQuickDetectSpeakers(file);
+    }
+  };
+
+  const handleClearMediaFile = () => {
+    if (videoExportAbortRef.current) {
+      videoExportAbortRef.current.abort();
+      videoExportAbortRef.current = null;
+      setIsExportingVideo(false);
+    }
+    mediaJobSeqRef.current += 1;
+    setIsDetectingSpeakers(false);
+    setAiSpeakerBadge(null);
+    manualModeOverrideForMediaRef.current = false;
+    preparedMediaCacheRef.current = null;
+    if (mediaPreviewUrlRef.current) {
+      URL.revokeObjectURL(mediaPreviewUrlRef.current);
+    }
+    setMediaFile(null);
+    setMediaPreviewUrl(null);
+    setMediaDurationSec(null);
+    setIsSyncPreviewOpen(false);
+    setMediaError(null);
+    setMediaRawError(null);
+  };
+
+  const handleAnalyzeMedia = async (
+    fileOverride?: File,
+    options?: { autoTriggered?: boolean }
+  ) => {
+    if (isAnalyzingMediaRef.current) return;
+    const targetFile = fileOverride ?? mediaFile;
+    if (!targetFile) {
+      setMediaError('Vui lòng kéo thả hoặc chọn một file Video / Âm thanh trước.');
+      return;
+    }
+
+    // Supersede any in-flight quick speaker scan cleanly
+    mediaJobSeqRef.current += 1;
+    setIsDetectingSpeakers(false);
+    isAnalyzingMediaRef.current = true;
+    setMediaError(null);
+    setMediaRawError(null);
+    previewPlayer.stop();
+    pauseWaveformPlayer();
+    setPlayingAudioKey(null);
+    setPlayingPreviewCharacterId(null);
+
+    const analysisStartedAt = performance.now();
+    const forcedSpeakerMode =
+      !options?.autoTriggered && manualModeOverrideForMediaRef.current
+        ? mapVoiceModeToDetectedMode(voiceMode)
+        : undefined;
+    const activeAnalysisModelLabel =
+      analysisModel === 'auto' ? 'auto' : analysisModel;
+
+    const sendPreparedPayload = (
+      payload: PreparedMediaPayload,
+      opts?: {
+        responseFormat?: 'json_markdown' | 'plain_text';
+        clientManagedRescue?: boolean;
+        modelOverride?: string;
+        excludeModels?: string[];
+        preferStableFallbackModel?: boolean;
+        forceFilesApiUpload?: boolean;
+      }
+    ) => {
+      const targetModel = opts?.modelOverride ?? analysisModel;
+      if (opts?.forceFilesApiUpload || payload.transport === 'files_api') {
+        const uploadBlob =
+          payload.transport === 'files_api'
+            ? payload.blob
+            : payload.extractedAudio
+              ? new Blob(
+                  [Uint8Array.from(atob(payload.base64), (c) => c.charCodeAt(0))],
+                  { type: payload.mimeType }
+                )
+              : targetFile;
+        const uploadFileName =
+          payload.transport === 'files_api'
+            ? payload.fileName
+            : payload.extractedAudio
+              ? `${targetFile.name.replace(/\.[^.]+$/, '') || 'audio'}.wav`
+              : targetFile.name;
+        return analyzeMediaFileUpload({
+          blob: uploadBlob,
+          mimeType: payload.mimeType,
+          fileName: uploadFileName,
+          context: selectedContext,
+          analysisModel: targetModel,
+          forcedSpeakerMode,
+          usedAudioExtraction: payload.extractedAudio,
+          originalFileSizeBytes: payload.originalSizeBytes,
+          responseFormat: opts?.responseFormat,
+          clientManagedRescue: opts?.clientManagedRescue,
+          excludeModels: opts?.excludeModels,
+          preferStableFallbackModel: opts?.preferStableFallbackModel,
+        });
+      }
+      return analyzeMediaInline({
+        mediaBase64: payload.base64,
+        mimeType: payload.mimeType,
+        context: selectedContext,
+        analysisModel: targetModel,
+        forcedSpeakerMode,
+        usedAudioExtraction: payload.extractedAudio,
+        originalFileSizeBytes: payload.originalSizeBytes,
+        responseFormat: opts?.responseFormat,
+        clientManagedRescue: opts?.clientManagedRescue,
+        excludeModels: opts?.excludeModels,
+        preferStableFallbackModel: opts?.preferStableFallbackModel,
+      });
+    };
+
+    let activePayloadUsed: PreparedMediaPayload | null = null;
+    const diagnosticAttempts: MediaAnalysisAttemptDiagnostic[] = [];
+    const modelsTriedForEmpty = new Set<string>();
+
+    const isRecoverableEmptyOrZeroError = (err: unknown): boolean => {
+      if (!(err instanceof StudioApiError)) return false;
+      if (err.isRateLimit || err.isInvalidKey || err.isTransientOverload) return false;
+      return err.status === 502 || isRecoverableMediaFormatError(err);
+    };
+
+    const appendAttemptDiagnosticsFromError = (
+      stepLabel: string,
+      err: unknown,
+      payloadUsed: PreparedMediaPayload,
+      fallbackModel: string,
+      transportOverride?: 'inline' | 'files_api'
+    ) => {
+      if (err instanceof StudioApiError) {
+        if (err.modelAttempted) {
+          modelsTriedForEmpty.add(err.modelAttempted);
+        }
+        if (Array.isArray(err.attempts) && err.attempts.length > 0) {
+          for (const a of err.attempts) {
+            if (a.model && a.model !== 'unknown') {
+              modelsTriedForEmpty.add(a.model);
+            }
+            diagnosticAttempts.push({
+              ...a,
+              step: a.step || stepLabel,
+            });
+          }
+          return;
+        }
+        let parsedRawText: string | undefined;
+        let parsedApiFinish: string | null = err.apiFinishReason ?? null;
+        let parsedBlock: string | null = err.blockReason ?? null;
+        if (err.rawError) {
+          try {
+            const parsed = JSON.parse(err.rawError) as Record<string, unknown>;
+            if (typeof parsed.rawModelText === 'string') {
+              parsedRawText = parsed.rawModelText;
+            }
+            if (!parsedApiFinish && typeof parsed.apiFinishReason === 'string') {
+              parsedApiFinish = parsed.apiFinishReason;
+            } else if (!parsedApiFinish && typeof parsed.finishReason === 'string') {
+              parsedApiFinish = parsed.finishReason;
+            }
+            if (!parsedBlock && typeof parsed.blockReason === 'string') {
+              parsedBlock = parsed.blockReason;
+            }
+          } catch {
+            parsedRawText = err.rawError;
+          }
+        }
+        diagnosticAttempts.push({
+          step: stepLabel,
+          model: err.modelAttempted || fallbackModel,
+          transport: transportOverride ?? payloadUsed.transport,
+          mimeType: payloadUsed.mimeType,
+          usedAudioExtraction: payloadUsed.extractedAudio,
+          fileSizeMB: payloadUsed.originalSizeBytes / (1024 * 1024),
+          base64Chars:
+            (transportOverride ?? payloadUsed.transport) === 'inline' &&
+            payloadUsed.transport === 'inline'
+              ? payloadUsed.base64.length
+              : undefined,
+          apiFinishReason: parsedApiFinish,
+          blockReason: parsedBlock,
+          parsedSegmentCount: 0,
+          rawModelText: parsedRawText,
+          error: parsedRawText ? undefined : err.message,
+        });
+        return;
+      }
+
+      diagnosticAttempts.push({
+        step: stepLabel,
+        model: fallbackModel,
+        transport: transportOverride ?? payloadUsed.transport,
+        mimeType: payloadUsed.mimeType,
+        usedAudioExtraction: payloadUsed.extractedAudio,
+        apiFinishReason: null,
+        parsedSegmentCount: 0,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    };
+
+    try {
+      // Progress Step 1/3: Prepare file (<=10MB sent directly; >10MB extracts verified non-silent Mono 16kHz WAV)
+      setMediaStepIndex(1);
+      setMediaStepLabel('1/3: Đang chuẩn bị dữ liệu video/âm thanh...');
+      setProgress({
+        stage: 'translating',
+        message: '1/3: Đang chuẩn bị dữ liệu video/âm thanh...',
+        currentStep: 1,
+        totalSteps: 3,
+      });
+
+      const prepared = await getOrPrepareMediaPayload(targetFile);
+      activePayloadUsed = prepared;
+
+      // Progress Step 2/3: Attempt 1 — Primary multimodal call (JSON-in-Markdown prompt, NO responseSchema)
+      setMediaStepIndex(2);
+      setMediaStepLabel('2/3: AI đang nhận diện người nói, nghe & dịch tiếng Khmer...');
+      setProgress({
+        stage: 'translating',
+        message: '2/3: AI đang nhận diện người nói, nghe & dịch tiếng Khmer...',
+        currentStep: 2,
+        totalSteps: 3,
+      });
+
+      let result: MediaAnalysisApiResponse | null = null;
+      let built: ReturnType<typeof buildCastAndLinesFromMediaAnalysis> | null = null;
+      let rescueWavPayload: PreparedMediaPayload | null = prepared.extractedAudio
+        ? prepared
+        : null;
+
+      // --- ATTEMPT 1: Primary Video / Media (JSON-in-Markdown, no responseSchema) ---
+      try {
+        const res1 = await sendPreparedPayload(prepared, {
+          responseFormat: 'json_markdown',
+          clientManagedRescue: true,
+        });
+        const built1 = buildCastAndLinesFromMediaAnalysis(res1);
+        if (built1.lines.length > 0) {
+          result = res1;
+          built = built1;
+        } else {
+          if (res1.modelUsed) modelsTriedForEmpty.add(res1.modelUsed);
+          diagnosticAttempts.push({
+            step: `Lần 1: Phân tích ${prepared.extractedAudio ? 'Âm thanh WAV' : 'Video/Media gốc'} (JSON Markdown)`,
+            model: res1.modelUsed || activeAnalysisModelLabel,
+            transport: prepared.transport,
+            mimeType: prepared.mimeType,
+            usedAudioExtraction: prepared.extractedAudio,
+            fileSizeMB: prepared.originalSizeBytes / (1024 * 1024),
+            base64Chars:
+              prepared.transport === 'inline' ? prepared.base64.length : undefined,
+            apiFinishReason: res1.apiFinishReason ?? null,
+            blockReason: res1.blockReason ?? null,
+            parsedSegmentCount: 0,
+            rawModelText: res1.rawModelText || JSON.stringify(res1).slice(0, 600),
+          });
+        }
+      } catch (err1) {
+        if (!isRecoverableEmptyOrZeroError(err1)) {
+          throw err1;
+        }
+        appendAttemptDiagnosticsFromError(
+          `Lần 1: Phân tích ${prepared.extractedAudio ? 'Âm thanh WAV' : 'Video/Media gốc'} (JSON Markdown)`,
+          err1,
+          prepared,
+          activeAnalysisModelLabel
+        );
+      }
+
+      // --- BƯỚC CỨU 1 (BẮT BUỘC): Trích xuất âm thanh WAV Mono 16kHz nhẹ + Định dạng văn bản thuần (MODE + từng dòng) ---
+      if (!built || built.lines.length === 0) {
+        setMediaStepIndex(2);
+        setMediaStepLabel(
+          '2/3: Bước cứu 1 — Đang tách nhanh âm thanh WAV nhẹ (Mono 16kHz) & thử lại định dạng văn bản thuần...'
+        );
+        setProgress({
+          stage: 'translating',
+          message:
+            '2/3: Bước cứu 1 — Tách âm thanh WAV nhẹ (Mono 16kHz) & trích xuất văn bản thuần...',
+          currentStep: 2,
+          totalSteps: 3,
+        });
+
+        let step1Payload: PreparedMediaPayload = prepared;
+        if (!prepared.extractedAudio) {
+          try {
+            rescueWavPayload = await buildExtractedWavFallbackPayload(targetFile);
+            step1Payload = rescueWavPayload;
+          } catch (extractErr) {
+            // If browser cannot decode exotic video audio track, still run Plain-Text rescue on original media
+            diagnosticAttempts.push({
+              step: 'Bước cứu 1 (Chuẩn bị WAV Mono 16kHz)',
+              model: activeAnalysisModelLabel,
+              mimeType: targetFile.type || 'video/mp4',
+              usedAudioExtraction: true,
+              apiFinishReason: null,
+              error:
+                extractErr instanceof Error
+                  ? `Không thể tách WAV trong trình duyệt (${extractErr.message}) — tiếp tục gửi media gốc ở chế độ văn bản thuần.`
+                  : 'Không thể tách WAV — tiếp tục gửi media gốc ở chế độ văn bản thuần.',
+            });
+            step1Payload = prepared;
+          }
+        } else if (targetFile.size <= MAX_ORIGINAL_VIDEO_RETRY_BYTES) {
+          // If Attempt 1 already used extracted WAV, try original media (captures on-screen subtitles too!)
+          try {
+            step1Payload = await prepareOriginalMediaPayload(targetFile);
+          } catch {
+            step1Payload = prepared;
+          }
+        }
+
+        activePayloadUsed = step1Payload;
+
+        try {
+          const resRescue1 = await sendPreparedPayload(step1Payload, {
+            responseFormat: 'plain_text',
+            clientManagedRescue: true,
+          });
+          const builtRescue1 = buildCastAndLinesFromMediaAnalysis(resRescue1);
+          if (builtRescue1.lines.length > 0) {
+            result = resRescue1;
+            built = builtRescue1;
+          } else {
+            if (resRescue1.modelUsed) modelsTriedForEmpty.add(resRescue1.modelUsed);
+            diagnosticAttempts.push({
+              step: `Bước cứu 1: ${step1Payload.extractedAudio ? 'Âm thanh WAV Mono 16kHz' : 'Media gốc'} (Plain-Text)`,
+              model: resRescue1.modelUsed || activeAnalysisModelLabel,
+              transport: step1Payload.transport,
+              mimeType: step1Payload.mimeType,
+              usedAudioExtraction: step1Payload.extractedAudio,
+              fileSizeMB: step1Payload.originalSizeBytes / (1024 * 1024),
+              base64Chars:
+                step1Payload.transport === 'inline'
+                  ? step1Payload.base64.length
+                  : undefined,
+              apiFinishReason: resRescue1.apiFinishReason ?? null,
+              blockReason: resRescue1.blockReason ?? null,
+              parsedSegmentCount: 0,
+              rawModelText:
+                resRescue1.rawModelText || JSON.stringify(resRescue1).slice(0, 600),
+            });
+          }
+        } catch (errRescue1) {
+          if (!isRecoverableEmptyOrZeroError(errRescue1)) {
+            throw errRescue1;
+          }
+          appendAttemptDiagnosticsFromError(
+            `Bước cứu 1: ${step1Payload.extractedAudio ? 'Âm thanh WAV Mono 16kHz' : 'Media gốc'} (Plain-Text)`,
+            errRescue1,
+            step1Payload,
+            activeAnalysisModelLabel
+          );
+        }
+      }
+
+      // --- BƯỚC CỨU 2 (BẮT BUỘC): Tự đổi sang Model Flash ổn định khác + tải file qua Gemini Files API (ai.files.upload) ---
+      if (!built || built.lines.length === 0) {
+        const excludedList = Array.from(modelsTriedForEmpty);
+        const stableCandidates = selectStableRescueModels(
+          discoveredModels,
+          excludedList
+        );
+        const rescueModel = stableCandidates[0] || 'auto';
+        const step2Payload = rescueWavPayload ?? prepared;
+        activePayloadUsed = step2Payload;
+
+        setMediaStepIndex(2);
+        setMediaStepLabel(
+          `2/3: Bước cứu 2 — Đang tự đổi sang model ổn định (${rescueModel === 'auto' ? 'Flash ổn định khác' : rescueModel}) & tải qua Files API...`
+        );
+        setProgress({
+          stage: 'translating',
+          message: `2/3: Bước cứu 2 — Đổi model ổn định (${rescueModel === 'auto' ? 'tự chọn' : rescueModel}) + Files API...`,
+          currentStep: 2,
+          totalSteps: 3,
+        });
+
+        try {
+          const resRescue2 = await sendPreparedPayload(step2Payload, {
+            responseFormat: 'plain_text',
+            clientManagedRescue: true,
+            modelOverride: rescueModel,
+            excludeModels: excludedList,
+            preferStableFallbackModel: true,
+            forceFilesApiUpload: true,
+          });
+          const builtRescue2 = buildCastAndLinesFromMediaAnalysis(resRescue2);
+          if (builtRescue2.lines.length > 0) {
+            result = resRescue2;
+            built = builtRescue2;
+          } else {
+            diagnosticAttempts.push({
+              step: 'Bước cứu 2: Đổi Model Flash ổn định + Files API (Plain-Text)',
+              model: resRescue2.modelUsed || rescueModel,
+              transport: 'files_api',
+              mimeType: step2Payload.mimeType,
+              usedAudioExtraction: step2Payload.extractedAudio,
+              fileSizeMB: step2Payload.originalSizeBytes / (1024 * 1024),
+              apiFinishReason: resRescue2.apiFinishReason ?? null,
+              blockReason: resRescue2.blockReason ?? null,
+              parsedSegmentCount: 0,
+              rawModelText:
+                resRescue2.rawModelText || JSON.stringify(resRescue2).slice(0, 600),
+            });
+          }
+        } catch (errRescue2) {
+          if (!isRecoverableEmptyOrZeroError(errRescue2)) {
+            throw errRescue2;
+          }
+          appendAttemptDiagnosticsFromError(
+            'Bước cứu 2: Đổi Model Flash ổn định + Files API (Plain-Text)',
+            errRescue2,
+            step2Payload,
+            rescueModel,
+            'files_api'
+          );
+        }
+      }
+
+      if (!result || !built || built.lines.length === 0) {
+        const lastWithApiFinish = [...diagnosticAttempts]
+          .reverse()
+          .find((a) => Boolean(a.apiFinishReason));
+        const firstAttempt = diagnosticAttempts[0];
+        const realApiFinishReason = lastWithApiFinish?.apiFinishReason ?? null;
+        const realBlockReason =
+          [...diagnosticAttempts].reverse().find((a) => Boolean(a.blockReason))
+            ?.blockReason ?? null;
+        const reportedModel =
+          lastWithApiFinish?.model || firstAttempt?.model || activeAnalysisModelLabel;
+
+        const realDiag = formatMediaDiagnosticsRawError({
+          model: reportedModel,
+          apiFinishReason: realApiFinishReason,
+          blockReason: realBlockReason,
+          sentPayload: {
+            mimeType: activePayloadUsed.mimeType,
+            fileSizeMB: activePayloadUsed.originalSizeBytes / (1024 * 1024),
+            base64Chars:
+              activePayloadUsed.transport === 'inline'
+                ? activePayloadUsed.base64.length
+                : undefined,
+            usedAudioExtraction: activePayloadUsed.extractedAudio,
+            transport: activePayloadUsed.transport,
+          },
+          rawModelText: firstAttempt?.rawModelText || '(empty response.text)',
+          attempts: diagnosticAttempts,
+        });
+
+        throw new StudioApiError({
+          message:
+            'AI không tách được câu thoại nào từ file này sau cả 3 bước phân tích & tự phục hồi. Vui lòng bấm "Xem chi tiết lỗi gốc" để xem log từng bước từ Gemini.',
+          status: 502,
+          detail: `Đã thử ${diagnosticAttempts.length} bước (apiFinishReason: ${realApiFinishReason ?? 'UNKNOWN'}${realBlockReason ? `, blockReason: ${realBlockReason}` : ''}).`,
+          rawError: realDiag,
+          modelAttempted: reportedModel,
+          apiFinishReason: realApiFinishReason,
+          blockReason: realBlockReason,
+          attempts: diagnosticAttempts,
+        });
+      }
+
+      recordUsedAnalysisModel(
+        result.modelUsed,
+        result.autoFallbackUsed,
+        result.fallbackReason
+      );
+
+      // Progress Step 3/3: Populate voiceMode -> characters -> dialogue cards atomically + auto-enable Video Time-Sync
+      setMediaStepIndex(3);
+      setMediaStepLabel('3/3: Đang điền nhân vật & thẻ thoại...');
+      setProgress({
+        stage: 'translating',
+        message: '3/3: Đang điền nhân vật & thẻ thoại...',
+        currentStep: 3,
+        totalSteps: 3,
+      });
+
+      const elapsedSec = ((performance.now() - analysisStartedAt) / 1000).toFixed(1);
+
+      // Exact synchronous order: voiceMode -> characters -> lines -> AI badge (zero useEffect conflicts)
+      setVoiceMode(built.voiceMode);
+      setCharacters(built.characters);
+      setRelationshipSummary(built.relationshipSummary || '');
+      setLines(built.lines);
+      setAiSpeakerBadge(forcedSpeakerMode ? null : built.detectionBadge);
+      setLineTimingMetrics({});
+      setScriptTitle(built.title);
+      setContextSummary(built.contextSummary);
+      setMixerSettings((prev) => ({
+        ...prev,
+        videoTimeSync: true,
+      }));
+      setCastingRationale(
+        `${
+          forcedSpeakerMode ? 'Chế độ chọn tay' : 'AI tự nhận diện'
+        } ${built.voiceMode === 'single' ? '1 người nói' : '2 người nói'} (${
+          built.detectionBadge.speakersSummary
+        } · ${built.detectedLanguage}) và đã tự bật chế độ Khớp mốc thời gian Video${
+          result.modelUsed ? ` · Model: ${result.modelUsed}` : ''
+        }.`
+      );
+      clearFailedAction();
+      setProgress({
+        stage: 'idle',
+        message: `Đã tách ${built.lines.length} câu thoại trong ${elapsedSec}s từ "${targetFile.name}"${result.modelUsed ? ` (${result.modelUsed})` : ''}.`,
+      });
+
+      pushToast(
+        'success',
+        `Đã tách ${built.lines.length} câu thoại trong ${elapsedSec}s`,
+        `${
+          forcedSpeakerMode
+            ? `Chế độ ${built.voiceMode === 'single' ? '1 Người nói' : '2 Người nói'}`
+            : `AI nhận diện: ${built.voiceMode === 'single' ? '1 Người nói' : '2 Người nói'} (${built.detectionBadge.speakersSummary})`
+        }${result.rescueStepUsed ? ` · ${result.rescueStepUsed}` : result.usedPlainTextFallback ? ' · Đã phục hồi văn bản thuần' : ''} · Đã bật Khớp mốc thời gian Video`
+      );
+
+      // Smoothly scroll down to Step 3 Dialogue Timeline
+      window.setTimeout(() => {
+        document
+          .getElementById('step-3-timeline')
+          ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 150);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const rawDiag =
+        err instanceof StudioApiError && err.rawError
+          ? err.rawError
+          : formatMediaDiagnosticsRawError({
+              model:
+                (err instanceof StudioApiError && err.modelAttempted) ||
+                activeAnalysisModelLabel,
+              apiFinishReason:
+                err instanceof StudioApiError ? err.apiFinishReason ?? null : null,
+              blockReason:
+                err instanceof StudioApiError ? err.blockReason ?? null : null,
+              sentPayload: {
+                mimeType: activePayloadUsed?.mimeType || targetFile.type || 'video/mp4',
+                fileSizeMB: targetFile.size / (1024 * 1024),
+                base64Chars:
+                  activePayloadUsed?.transport === 'inline'
+                    ? activePayloadUsed.base64.length
+                    : undefined,
+                usedAudioExtraction: Boolean(activePayloadUsed?.extractedAudio),
+                transport: activePayloadUsed?.transport,
+              },
+              attempts: diagnosticAttempts.length > 0 ? diagnosticAttempts : undefined,
+              sdkError: msg,
+            });
+      const retryAnalyze = () => {
+        void handleAnalyzeMedia(targetFile, options);
+      };
+      lastMediaActionRef.current = retryAnalyze;
+      setMediaError(msg);
+      setMediaRawError(rawDiag);
+      reportApiError('Phân tích Video / Âm thanh thất bại', err, retryAnalyze);
+    } finally {
+      isAnalyzingMediaRef.current = false;
+      setMediaStepIndex(null);
+      setMediaStepLabel('');
+    }
+  };
+
+  // Step 2: Smart Auto-Casting
+  const handleAutoCast = async () => {
+    if (lines.length === 0) {
+      setProgress({
+        stage: 'error',
+        message: 'Chưa có đoạn thoại để phân vai',
+        detail: 'Vui lòng dịch kịch bản hoặc thêm ít nhất 1 đoạn thoại trước.',
+      });
+      return;
+    }
+
+    // Cancel any in-flight Tab 2 quick speaker scan so it cannot race with AI Auto-Cast
+    mediaJobSeqRef.current += 1;
+    setIsDetectingSpeakers(false);
+
+    clearFailedAction();
+    setProgress({
+      stage: 'casting',
+      message:
+        voiceMode === 'single'
+          ? 'AI đang chọn giọng phù hợp nhất cho Nhân vật chính...'
+          : 'AI đang phân tích vai vế để phối 2 giọng đối đáp phù hợp...',
+    });
+
+    try {
+      const targetNames = visibleCharacters.map((c) => c.name);
+      const result = await autoCastCharacters(
+        lines,
+        selectedContext,
+        voiceMode,
+        targetNames,
+        analysisModel
+      );
+      recordUsedAnalysisModel(
+        result.modelUsed,
+        result.autoFallbackUsed,
+        result.fallbackReason
+      );
+
+      const usedVoices = new Set<string>();
+      const sharedRel =
+        (result.relationship || '').trim() ||
+        result.characters?.map((rc) => (rc.relationship || '').trim()).find(Boolean) ||
+        relationshipSummary;
+
+      const updatedVisible: CharacterProfile[] = visibleCharacters.map((existing, idx) => {
+        const match =
+          result.characters?.find(
+            (rc) => rc.name.trim().toLowerCase() === existing.name.trim().toLowerCase()
+          ) ?? result.characters?.[idx];
+        if (!match) {
+          usedVoices.add(existing.voiceId);
+          return existing;
+        }
+        const resolved = resolveCharacterVoiceProfile(
+          {
+            name: existing.name,
+            gender: match.gender || existing.gender,
+            ageGroup: match.ageGroup || existing.ageGroup,
+            ageRange: match.ageRange,
+            socialRole: match.socialRole || existing.socialRole,
+            relationship: match.relationship || sharedRel,
+            toneStyle: match.toneStyle || match.defaultTone || existing.toneStyle || existing.defaultTone,
+            voiceId: match.voiceId,
+          },
+          usedVoices
+        );
+        usedVoices.add(resolved.voiceId);
+        return {
+          ...existing,
+          voiceId: resolved.voiceId,
+          gender: resolved.gender,
+          ageGroup: resolved.ageGroup,
+          ageRange: resolved.ageRange,
+          socialRole: resolved.socialRole || existing.socialRole,
+          relationship: (match.relationship || sharedRel || '').trim() || existing.relationship,
+          toneStyle: resolved.toneStyle,
+          analysisReason: (match.analysisReason || '').trim() || existing.analysisReason,
+          ttsActingPrompt: resolved.ttsActingPrompt,
+          defaultTone: resolved.toneStyle,
+          actingDirection: match.actingDirection || existing.actingDirection,
+          previewGreetingKhmer:
+            match.previewGreetingKhmer || existing.previewGreetingKhmer,
+          previewGreetingVi: match.previewGreetingVi || existing.previewGreetingVi,
+        };
+      });
+
+      setCharacters((prev) => {
+        if (voiceMode === 'single') {
+          return prev[1] ? [updatedVisible[0], prev[1]] : [updatedVisible[0]];
+        }
+        return updatedVisible;
+      });
+      if (sharedRel) {
+        setRelationshipSummary(sharedRel);
+      }
+      setCastingRationale(result.castingRationale || '');
+      setProgress({
+        stage: 'idle',
+        message:
+          voiceMode === 'single'
+            ? `Đã chọn giọng ${updatedVisible[0]?.voiceId} cho Nhân vật chính.`
+            : 'Đã hoàn tất phân vai 2 giọng đối đáp cho Nhân vật 1 & Nhân vật 2.',
+      });
+      pushToast(
+        'success',
+        'AI đã tự chọn giọng phù hợp',
+        result.castingRationale || undefined
+      );
+    } catch (err) {
+      reportApiError('AI phân vai tự động gặp sự cố', err, () => {
+        void handleAutoCast();
+      });
+    }
+  };
+
+  // Character Update with Strict Profile-to-Voice Engine & live sync to Step 3 + IndexedDB history
+  const handleUpdateCharacter = (id: string, patch: Partial<CharacterProfile>) => {
+    const currentChars = charactersRef.current;
+    const targetChar = currentChars.find((ch) => ch.id === id);
+    if (!targetChar) return;
+
+    const genderOrAgeChanged =
+      (patch.gender !== undefined && patch.gender !== targetChar.gender) ||
+      (patch.ageGroup !== undefined && patch.ageGroup !== targetChar.ageGroup);
+
+    let nextChar: CharacterProfile;
+
+    if (genderOrAgeChanged) {
+      const nextGender = patch.gender ?? targetChar.gender;
+      const nextAgeGroup = patch.ageGroup ?? targetChar.ageGroup;
+      const nextAgeGroupCode = normalizeAgeGroupCode(nextAgeGroup);
+      const nextAgeRange =
+        patch.ageRange !== undefined
+          ? patch.ageRange
+          : patch.ageGroup !== undefined
+            ? getDefaultAgeRangeForGroup(nextAgeGroupCode)
+            : targetChar.ageRange;
+
+      const excludeVoiceIds =
+        voiceMode === 'dual'
+          ? visibleCharacters
+              .filter((c) => c.id !== id)
+              .map((c) => c.voiceId)
+          : [];
+
+      const resolved = resolveCharacterVoiceProfile(
+        {
+          ...targetChar,
+          ...patch,
+          gender: nextGender,
+          ageGroup: nextAgeGroup,
+          ageRange: nextAgeRange,
+        },
+        excludeVoiceIds,
+        {
+          forceReselectVoice: true,
+          refreshSuggestedTone: true,
+        }
+      );
+
+      const genderChanged = patch.gender !== undefined && patch.gender !== targetChar.gender;
+      const nextGreetingKhmer = genderChanged
+        ? resolved.gender === 'Nam'
+          ? targetChar.previewGreetingKhmer.replace(/^ចាស៎\s*/u, 'បាទ ')
+          : targetChar.previewGreetingKhmer.replace(/^បាទ\s*/u, 'ចាស៎ ')
+        : targetChar.previewGreetingKhmer;
+
+      nextChar = {
+        ...targetChar,
+        ...patch,
+        gender: resolved.gender,
+        ageGroup: resolved.ageGroup,
+        ageRange: resolved.ageRange,
+        voiceId: resolved.voiceId,
+        toneStyle: resolved.toneStyle,
+        defaultTone: resolved.toneStyle,
+        ttsActingPrompt: resolved.ttsActingPrompt,
+        previewGreetingKhmer: nextGreetingKhmer,
+      };
+    } else {
+      const merged: CharacterProfile = {
+        ...targetChar,
+        ...patch,
+      };
+      if (patch.toneStyle !== undefined && patch.defaultTone === undefined) {
+        merged.defaultTone = patch.toneStyle;
+      } else if (patch.defaultTone !== undefined && patch.toneStyle === undefined) {
+        merged.toneStyle = patch.defaultTone;
+      }
+      const needsActingPromptRefresh =
+        patch.socialRole !== undefined ||
+        patch.toneStyle !== undefined ||
+        patch.defaultTone !== undefined ||
+        patch.ageRange !== undefined ||
+        patch.voiceId !== undefined;
+      if (needsActingPromptRefresh) {
+        const genderCode = normalizeGenderCode(merged.gender);
+        const ageGroupCode = normalizeAgeGroupCode(
+          merged.ageGroup,
+          merged.ageRange,
+          merged.socialRole
+        );
+        merged.ttsActingPrompt = buildTtsActingPrompt({
+          genderCode,
+          ageGroupCode,
+          ageRange: merged.ageRange,
+          socialRole: merged.socialRole,
+          toneStyle: merged.toneStyle || merged.defaultTone,
+        });
+      }
+      nextChar = merged;
+    }
+
+    const nextChars = currentChars.map((ch) => (ch.id === id ? nextChar : ch));
+    setCharacters(nextChars);
+
+    let nextLines = lines;
+    if (patch.name !== undefined) {
+      nextLines = lines.map((line) =>
+        line.characterId === id ? { ...line, characterName: patch.name! } : line
+      );
+      setLines(nextLines);
+    }
+
+    const voiceOrDeliveryChanged =
+      genderOrAgeChanged ||
+      patch.voiceId !== undefined ||
+      patch.toneStyle !== undefined ||
+      patch.defaultTone !== undefined ||
+      patch.socialRole !== undefined ||
+      patch.ageRange !== undefined ||
+      patch.actingDirection !== undefined;
+
+    if (voiceOrDeliveryChanged) {
+      const affectedLineIds = new Set(
+        lines.filter((line) => line.characterId === id).map((line) => line.id)
+      );
+      if (affectedLineIds.size > 0) {
+        setLineTimingMetrics((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const lineId of affectedLineIds) {
+            if (next[lineId]) {
+              delete next[lineId];
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      }
+    }
+
+    // Live sync into active IndexedDB history take ONLY when its scriptSnapshot genuinely matches the current script
+    if (
+      activeRecord &&
+      activeRecord.scriptSnapshot.characters.some((c) => c.id === id) &&
+      activeRecord.scriptSnapshot.lines.some((sl) => nextLines.some((l) => l.id === sl.id))
+    ) {
+      const updatedSnapshot = cloneScriptSnapshot({
+        ...activeRecord.scriptSnapshot,
+        voiceMode,
+        scriptTitle,
+        contextSummary,
+        relationshipSummary: relationshipSummary || undefined,
+        characters: nextChars,
+        lines: nextLines,
+      });
+      setHistory((prev) =>
+        prev.map((item) =>
+          item.id === activeRecord.id
+            ? { ...item, scriptSnapshot: updatedSnapshot }
+            : item
+        )
+      );
+      void updateRecordingScriptSnapshotInDb(activeRecord.id, updatedSnapshot);
+    }
+  };
+
+  // Preview single character voice with in-memory AudioBlob cache (saves API calls!)
+  const handlePreviewCharacterVoice = async (char: CharacterProfile) => {
+    if (playingPreviewCharacterId === char.id) {
+      previewPlayer.stop();
+      setPlayingPreviewCharacterId(null);
+      setPlayingAudioKey(null);
+      return;
+    }
+
+    previewPlayer.stop();
+    pauseWaveformPlayer();
+    setPlayingAudioKey(null);
+    setPlayingPreviewCharacterId(null);
+
+    const greeting = resolveCharacterPreviewGreeting(char);
+
+    // Check browser memory cache first — zero Gemini API calls on repeat previews!
+    const cached = voicePreviewCache.get(char.voiceId, greeting);
+    if (cached) {
+      setPlayingPreviewCharacterId(char.id);
+      previewPlayer.playBuffer(`char:${char.id}`, cached.buffer, {
+        loop: false,
+        volume: 0.95,
+        onEnded: () => setPlayingPreviewCharacterId(null),
+      });
+      pushToast(
+        'info',
+        `Đang phát giọng ${char.voiceId} từ bộ nhớ tạm`,
+        'Phát trực tiếp từ AudioBlob đã lưu — không tốn lượt gọi Gemini API.'
+      );
+      return;
+    }
+
+    setPreviewingCharacterId(char.id);
+    clearFailedAction();
+    try {
+      const style = buildSpeechStylePrompt(char, 'Thân thiện');
+      const res = await synthesizeSingleLineTts({
+        text: greeting,
+        voiceName: char.voiceId,
+        style,
+        ttsModel: mixerSettings.ttsModel,
+      });
+      recordUsedTtsModel(res.modelUsed, res.autoFallbackUsed, res.fallbackReason);
+
+      const blob = base64ToBlob(res.audioBase64, res.mimeType);
+      const buffer = decodeBase64GeminiAudio(res.audioBase64, res.sampleRate);
+      const entry = voicePreviewCache.set(char.voiceId, greeting, blob, buffer);
+      setCachedPreviewKeys((prev) => {
+        const next = new Set(prev);
+        next.add(entry.cacheKey);
+        return next;
+      });
+
+      setPlayingPreviewCharacterId(char.id);
+      previewPlayer.playBuffer(`char:${char.id}`, buffer, {
+        loop: false,
+        volume: 0.95,
+        onEnded: () => setPlayingPreviewCharacterId(null),
+      });
+    } catch (err) {
+      reportApiError(`Không thể nghe thử giọng ${char.name}`, err, () => {
+        void handlePreviewCharacterVoice(char);
+      });
+    } finally {
+      setPreviewingCharacterId(null);
+    }
+  };
+
+  // Dialogue Line CRUD
+  const handleAddLine = () => {
+    const defaultChar =
+      voiceMode === 'single'
+        ? visibleCharacters[0]
+        : visibleCharacters[lines.length % visibleCharacters.length];
+    const newLine: DialogueLine = {
+      id: `line_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      characterId: defaultChar?.id ?? 'char_1',
+      characterName: defaultChar?.name ?? 'Nhân vật 1',
+      khmerText: '',
+      vietnameseMeaning: '',
+      emotion: 'Tự nhiên',
+      actingNote: '',
+      voiceOverride: '',
+      sfxBefore: 'none',
+      sfxAfter: 'none',
+    };
+    setLines((prev) => [...prev, newLine]);
+  };
+
+  const handleUpdateLine = (id: string, patch: Partial<DialogueLine>) => {
+    setLines((prev) => prev.map((l) => (l.id === id ? { ...l, ...patch } : l)));
+    const speechChanged =
+      patch.khmerText !== undefined ||
+      patch.characterId !== undefined ||
+      patch.voiceOverride !== undefined ||
+      patch.emotion !== undefined ||
+      patch.actingNote !== undefined;
+    if (speechChanged) {
+      setLineTimingMetrics((prev) => {
+        if (!prev[id]) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    }
+  };
+
+  const handleDeleteLine = (id: string) => {
+    setLines((prev) => prev.filter((l) => l.id !== id));
+    setLineTimingMetrics((prev) => {
+      if (!prev[id]) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  };
+
+  const handleMoveLine = (index: number, direction: 'up' | 'down') => {
+    const target = direction === 'up' ? index - 1 : index + 1;
+    setLines((prev) => reorderList(prev, index, target));
+  };
+
+  // Built-in & Custom BGM / SFX Audition
+  const handleAuditionBgm = async (bgmId: string) => {
+    const key = `bgm:${bgmId}`;
+    if (playingAudioKey === key) {
+      previewPlayer.stop();
+      setPlayingAudioKey(null);
+      return;
+    }
+
+    setUploadError(null);
+    pauseWaveformPlayer();
+    setPlayingPreviewCharacterId(null);
+    try {
+      const custom = customBgmList.find((c) => c.id === bgmId);
+      const buffer = custom
+        ? custom.buffer
+        : await getBuiltinBgmBuffer(bgmId as BuiltinBgmId);
+      if (!buffer) return;
+      setPlayingAudioKey(key);
+      previewPlayer.playBuffer(key, buffer, {
+        loop: true,
+        volume: Math.max(0.15, (mixerSettings.bgmVolume / 100) * 0.75),
+        onEnded: () => setPlayingAudioKey(null),
+      });
+    } catch (err) {
+      setUploadError(
+        err instanceof Error ? err.message : 'Không thể phát thử nhạc nền này.'
+      );
+    }
+  };
+
+  const handleAuditionSfx = async (sfxId: string) => {
+    if (!sfxId || sfxId === 'none') return;
+    const key = `sfx:${sfxId}`;
+    if (playingAudioKey === key) {
+      previewPlayer.stop();
+      setPlayingAudioKey(null);
+      return;
+    }
+
+    setUploadError(null);
+    pauseWaveformPlayer();
+    setPlayingPreviewCharacterId(null);
+    try {
+      const custom = customSfxList.find((c) => c.id === sfxId);
+      const buffer = custom
+        ? custom.buffer
+        : await getBuiltinSfxBuffer(sfxId as BuiltinSfxId);
+      if (!buffer) return;
+      setPlayingAudioKey(key);
+      previewPlayer.playBuffer(key, buffer, {
+        loop: false,
+        volume: Math.max(0.2, mixerSettings.sfxVolume / 100),
+        onEnded: () => setPlayingAudioKey(null),
+      });
+    } catch (err) {
+      setUploadError(
+        err instanceof Error ? err.message : 'Không thể phát thử hiệu ứng SFX này.'
+      );
+    }
+  };
+
+  // Custom Audio Upload Handlers
+  const handleUploadBgm = async (file: File) => {
+    setUploadError(null);
+    try {
+      const buffer = await decodeUploadedAudioFile(file);
+      const asset: CustomAudioAsset = {
+        id: `custom_bgm_${Date.now()}`,
+        name: file.name,
+        duration: buffer.duration,
+        buffer,
+      };
+      setCustomBgmList((prev) => [...prev, asset]);
+      setMixerSettings((prev) => ({ ...prev, bgmSelection: asset.id }));
+      pushToast('success', 'Đã tải nhạc nền mới', file.name);
+    } catch {
+      setUploadError(
+        `Không thể giải mã file nhạc nền "${file.name}". Vui lòng chọn file MP3 hoặc WAV hợp lệ.`
+      );
+    }
+  };
+
+  const handleUploadSfx = async (file: File) => {
+    setUploadError(null);
+    try {
+      const buffer = await decodeUploadedAudioFile(file);
+      const asset: CustomAudioAsset = {
+        id: `custom_sfx_${Date.now()}`,
+        name: file.name,
+        duration: buffer.duration,
+        buffer,
+      };
+      setCustomSfxList((prev) => [...prev, asset]);
+      pushToast('success', 'Đã tải hiệu ứng SFX mới', file.name);
+    } catch {
+      setUploadError(
+        `Không thể giải mã file SFX "${file.name}". Vui lòng chọn file MP3 hoặc WAV hợp lệ.`
+      );
+    }
+  };
+
+  // Full Render & Mix Pipeline — 1-Request Combined by default!
+  const handleRenderMix = async () => {
+    if (validLines.length === 0) {
+      setProgress({
+        stage: 'error',
+        message: 'Chưa có nội dung lời thoại tiếng Khmer',
+        detail: 'Vui lòng nhập hoặc dịch ít nhất 1 đoạn thoại có chữ Khmer trước khi tạo bản thu.',
+      });
+      return;
+    }
+
+    previewPlayer.stop();
+    pauseWaveformPlayer();
+    setPlayingAudioKey(null);
+    setPlayingPreviewCharacterId(null);
+
+    const renderStartedAt = performance.now();
+    const voiceSegments: MixVoiceSegment[] = [];
+    const { strategy } = apiEstimate;
+    let modelUsed = '';
+
+    try {
+      if (strategy === 'single_combined') {
+        const firstResolved = resolveLineEffectiveVoice(
+          validLines[0],
+          voiceMode,
+          visibleCharacters
+        );
+        const masterCacheKey = buildCombinedMasterAudioCacheKey({
+          strategy: 'single_combined',
+          voiceMode,
+          validLines,
+          visibleCharacters,
+          ttsModel: mixerSettings.ttsModel,
+        });
+        const cachedMaster = synthesizedLineCacheRef.current.get(masterCacheKey);
+        let buffer: AudioBuffer;
+
+        if (cachedMaster) {
+          modelUsed = cachedMaster.modelUsed || mixerSettings.ttsModel;
+          buffer = cachedMaster.buffer;
+          setProgress({
+            stage: 'synthesizing',
+            message: 'Tái sử dụng giọng đọc đã tạo trong bộ nhớ tạm — 0 lượt gọi API...',
+            currentStep: 1,
+            totalSteps: 1,
+          });
+          pushToast(
+            'info',
+            'Tái sử dụng giọng đọc từ bộ nhớ tạm (0 lượt API)',
+            'Đang trộn lại nhạc nền BGM/SFX & tốc độ mà không cần gọi lại Gemini TTS.'
+          );
+        } else {
+          setProgress({
+            stage: 'synthesizing',
+            message: `Đang gộp ${validLines.length} đoạn vào 1 lượt gọi API (${firstResolved.character.name} — ${firstResolved.voiceId})...`,
+            currentStep: 1,
+            totalSteps: 1,
+          });
+
+          const combinedText = validLines.map((l) => l.khmerText.trim()).join('\n\n');
+          const style = buildCombinedSingleSpeakerStyle(
+            firstResolved.character,
+            validLines
+          );
+
+          const res = await synthesizeSingleLineTts({
+            text: combinedText,
+            voiceName: firstResolved.voiceId,
+            style,
+            ttsModel: mixerSettings.ttsModel,
+          });
+          recordUsedTtsModel(res.modelUsed, res.autoFallbackUsed, res.fallbackReason);
+          modelUsed = res.modelUsed;
+          buffer = decodeBase64GeminiAudio(res.audioBase64, res.sampleRate);
+
+          const resolvedMasterKey = buildCombinedMasterAudioCacheKey({
+            strategy: 'single_combined',
+            voiceMode,
+            validLines,
+            visibleCharacters,
+            ttsModel:
+              res.modelUsed &&
+              TTS_MODEL_OPTIONS.some((opt) => opt.id === res.modelUsed)
+                ? (res.modelUsed as TtsModelId)
+                : mixerSettings.ttsModel,
+          });
+          const keysToCache =
+            resolvedMasterKey === masterCacheKey
+              ? [masterCacheKey]
+              : [masterCacheKey, resolvedMasterKey];
+          for (const k of keysToCache) {
+            if (synthesizedLineCacheRef.current.size >= 150) {
+              const oldestKey = synthesizedLineCacheRef.current.keys().next().value;
+              if (oldestKey) synthesizedLineCacheRef.current.delete(oldestKey);
+            }
+            synthesizedLineCacheRef.current.set(k, { buffer, modelUsed: res.modelUsed });
+          }
+          setCachedLineKeys((prev) => {
+            if (keysToCache.every((k) => prev.has(k))) return prev;
+            const next = new Set(prev);
+            for (const k of keysToCache) next.add(k);
+            return next;
+          });
+        }
+
+        voiceSegments.push({
+          id: 'single_combined_master',
+          buffer,
+          sfxBefore: validLines[0]?.sfxBefore ?? 'none',
+          sfxAfter: validLines[validLines.length - 1]?.sfxAfter ?? 'none',
+        });
+      } else if (strategy === 'dual_multispeaker') {
+        const masterCacheKey = buildCombinedMasterAudioCacheKey({
+          strategy: 'dual_multispeaker',
+          voiceMode,
+          validLines,
+          visibleCharacters,
+          ttsModel: mixerSettings.ttsModel,
+        });
+        const cachedMaster = synthesizedLineCacheRef.current.get(masterCacheKey);
+        let buffer: AudioBuffer;
+
+        if (cachedMaster) {
+          modelUsed = cachedMaster.modelUsed || mixerSettings.ttsModel;
+          buffer = cachedMaster.buffer;
+          setProgress({
+            stage: 'synthesizing',
+            message: 'Tái sử dụng hội thoại 2 vai đã tạo trong bộ nhớ tạm — 0 lượt gọi API...',
+            currentStep: 1,
+            totalSteps: 1,
+          });
+          pushToast(
+            'info',
+            'Tái sử dụng giọng đọc từ bộ nhớ tạm (0 lượt API)',
+            'Đang trộn lại nhạc nền BGM/SFX & tốc độ mà không cần gọi lại Gemini TTS.'
+          );
+        } else {
+          setProgress({
+            stage: 'synthesizing',
+            message: 'Đang gộp hội thoại 2 nhân vật vào 1 lượt gọi Multi-Speaker...',
+            currentStep: 1,
+            totalSteps: 1,
+          });
+
+          const char1 = visibleCharacters[0];
+          const char2 = visibleCharacters[1];
+          const speaker1Label = char1.name.trim() || 'Nhân vật 1';
+          const speaker2Label =
+            char2.name.trim() &&
+            char2.name.trim().toLowerCase() !== speaker1Label.toLowerCase()
+              ? char2.name.trim()
+              : `${char2.name.trim() || 'Nhân vật'} 2`;
+
+          const payloadLines = validLines.map((line) => {
+            const resolved = resolveLineEffectiveVoice(line, 'dual', visibleCharacters);
+            const speakerLabel =
+              resolved.character.id === char2.id ? speaker2Label : speaker1Label;
+            return {
+              speaker: speakerLabel,
+              text: line.khmerText.trim(),
+              style: buildSpeechStylePrompt(resolved.character, line.emotion, line.actingNote),
+            };
+          });
+
+          const res = await synthesizeMultiSpeakerTts({
+            lines: payloadLines,
+            speakers: [
+              { speaker: speaker1Label, voiceName: char1.voiceId },
+              { speaker: speaker2Label, voiceName: char2.voiceId },
+            ],
+            ttsModel: mixerSettings.ttsModel,
+          });
+          recordUsedTtsModel(res.modelUsed, res.autoFallbackUsed, res.fallbackReason);
+          modelUsed = res.modelUsed;
+          buffer = decodeBase64GeminiAudio(res.audioBase64, res.sampleRate);
+
+          const resolvedMasterKey = buildCombinedMasterAudioCacheKey({
+            strategy: 'dual_multispeaker',
+            voiceMode,
+            validLines,
+            visibleCharacters,
+            ttsModel:
+              res.modelUsed &&
+              TTS_MODEL_OPTIONS.some((opt) => opt.id === res.modelUsed)
+                ? (res.modelUsed as TtsModelId)
+                : mixerSettings.ttsModel,
+          });
+          const keysToCache =
+            resolvedMasterKey === masterCacheKey
+              ? [masterCacheKey]
+              : [masterCacheKey, resolvedMasterKey];
+          for (const k of keysToCache) {
+            if (synthesizedLineCacheRef.current.size >= 150) {
+              const oldestKey = synthesizedLineCacheRef.current.keys().next().value;
+              if (oldestKey) synthesizedLineCacheRef.current.delete(oldestKey);
+            }
+            synthesizedLineCacheRef.current.set(k, { buffer, modelUsed: res.modelUsed });
+          }
+          setCachedLineKeys((prev) => {
+            if (keysToCache.every((k) => prev.has(k))) return prev;
+            const next = new Set(prev);
+            for (const k of keysToCache) next.add(k);
+            return next;
+          });
+        }
+
+        voiceSegments.push({
+          id: 'dual_multispeaker_master',
+          buffer,
+          sfxBefore: validLines[0]?.sfxBefore ?? 'none',
+          sfxAfter: validLines[validLines.length - 1]?.sfxAfter ?? 'none',
+        });
+      } else {
+        // Segmented / Video Time-Sync mode: Multi-Layer Cache + Adaptive Parallel TTS Worker Pool + Round-Robin Keys
+        const totalLines = validLines.length;
+        const activeTtsModel: TtsModelId = mixerSettings.ttsModel;
+        const orderedSegments = new Array<MixVoiceSegment>(totalLines);
+
+        interface PendingTtsTask {
+          lineIndex: number;
+          line: DialogueLine;
+          voiceId: CharacterProfile['voiceId'];
+          characterName: string;
+          voiceProfileStyle: string;
+          style: string;
+          segCacheKey: string;
+          targetStartSec?: number;
+          targetEndSec?: number;
+        }
+
+        const pendingTasks: PendingTtsTask[] = [];
+        let reusedFromCache = 0;
+
+        for (let i = 0; i < totalLines; i++) {
+          const line = validLines[i];
+          const resolved = resolveLineEffectiveVoice(line, voiceMode, visibleCharacters);
+          const voiceProfileStyle = resolveCharacterLiveActingPrompt(resolved.character);
+          const segCacheKey = buildLineAudioCacheKey({
+            khmerText: line.khmerText,
+            voiceId: resolved.voiceId,
+            emotion: line.emotion,
+            actingNote: line.actingNote,
+            ttsModel: activeTtsModel,
+            voiceProfileStyle,
+          });
+          const targetStartSec = parseTimestampToSeconds(line.startTime);
+          const targetEndSec = parseTimestampToSeconds(line.endTime);
+          const cachedSegment = synthesizedLineCacheRef.current.get(segCacheKey);
+
+          if (cachedSegment) {
+            reusedFromCache++;
+            modelUsed = cachedSegment.modelUsed || modelUsed;
+            orderedSegments[i] = {
+              id: line.id,
+              buffer: cachedSegment.buffer,
+              sfxBefore: line.sfxBefore,
+              sfxAfter: line.sfxAfter,
+              targetStartSec,
+              targetEndSec,
+            };
+          } else {
+            pendingTasks.push({
+              lineIndex: i,
+              line,
+              voiceId: resolved.voiceId,
+              characterName: resolved.character.name,
+              voiceProfileStyle,
+              style: buildSpeechStylePrompt(
+                resolved.character,
+                line.emotion,
+                line.actingNote
+              ),
+              segCacheKey,
+              targetStartSec: targetStartSec ?? undefined,
+              targetEndSec: targetEndSec ?? undefined,
+            });
+          }
+        }
+
+        if (pendingTasks.length === 0) {
+          setProgress({
+            stage: 'synthesizing',
+            message: `Tái sử dụng 100% bộ nhớ tạm (${reusedFromCache}/${totalLines} câu) — 0 lượt API...`,
+            currentStep: totalLines,
+            totalSteps: totalLines,
+          });
+          pushToast(
+            'info',
+            `Tái sử dụng 100% cache (${reusedFromCache} câu)`,
+            'Đang trộn lại mốc thời gian & BGM bằng 0 lượt gọi Gemini API.'
+          );
+        } else {
+          const liveHealth = summarizePoolHealth(apiKeyStateRef.current, Date.now());
+          const concurrency = computeTtsConcurrency(liveHealth.ready);
+          sawRateLimitInRenderRef.current = false;
+          let completedTotal = reusedFromCache;
+          const newlyCachedKeys: string[] = [];
+
+          setProgress({
+            stage: 'synthesizing',
+            message: `Đang tạo giọng song song: ${completedTotal}/${totalLines} câu (${concurrency} luồng)...`,
+            currentStep: completedTotal,
+            totalSteps: totalLines,
+          });
+
+          const poolOutcome = await runAdaptiveParallelPool(
+            pendingTasks,
+            async (task) => {
+              const res = await synthesizeSingleLineTts({
+                text: task.line.khmerText.trim(),
+                voiceName: task.voiceId,
+                style: task.style,
+                ttsModel: activeTtsModel,
+                loadBalance: 'round_robin',
+              });
+              recordUsedTtsModel(res.modelUsed, res.autoFallbackUsed, res.fallbackReason);
+              const buffer = decodeBase64GeminiAudio(res.audioBase64, res.sampleRate);
+
+              const resolvedCacheKey = buildLineAudioCacheKey({
+                khmerText: task.line.khmerText,
+                voiceId: task.voiceId,
+                emotion: task.line.emotion,
+                actingNote: task.line.actingNote,
+                ttsModel:
+                  res.modelUsed &&
+                  TTS_MODEL_OPTIONS.some((opt) => opt.id === res.modelUsed)
+                    ? (res.modelUsed as TtsModelId)
+                    : activeTtsModel,
+                voiceProfileStyle: task.voiceProfileStyle,
+              });
+              const keysToStore =
+                resolvedCacheKey === task.segCacheKey
+                  ? [task.segCacheKey]
+                  : [task.segCacheKey, resolvedCacheKey];
+
+              for (const k of keysToStore) {
+                if (synthesizedLineCacheRef.current.size >= 150) {
+                  const oldestKey = synthesizedLineCacheRef.current.keys().next().value;
+                  if (oldestKey) synthesizedLineCacheRef.current.delete(oldestKey);
+                }
+                synthesizedLineCacheRef.current.set(k, {
+                  buffer,
+                  modelUsed: res.modelUsed,
+                });
+                newlyCachedKeys.push(k);
+              }
+
+              return {
+                task,
+                buffer,
+                modelUsed: res.modelUsed,
+              };
+            },
+            {
+              initialConcurrency: concurrency,
+              shouldThrottle: () => sawRateLimitInRenderRef.current,
+              isRateLimitError: (err) =>
+                err instanceof StudioApiError
+                  ? err.isRateLimit || err.status === 429
+                  : false,
+              onItemComplete: (doneInPool) => {
+                completedTotal = reusedFromCache + doneInPool;
+                setProgress({
+                  stage: 'synthesizing',
+                  message: `Đang tạo giọng song song: ${completedTotal}/${totalLines} câu...`,
+                  currentStep: completedTotal,
+                  totalSteps: totalLines,
+                });
+              },
+              onThrottleDown: (_newLimit, reason) => {
+                pushToast('warning', 'Tự động giảm luồng song song về 1', reason);
+              },
+            }
+          );
+
+          for (const item of poolOutcome.results) {
+            modelUsed = item.modelUsed || modelUsed;
+            orderedSegments[item.task.lineIndex] = {
+              id: item.task.line.id,
+              buffer: item.buffer,
+              sfxBefore: item.task.line.sfxBefore,
+              sfxAfter: item.task.line.sfxAfter,
+              targetStartSec: item.task.targetStartSec,
+              targetEndSec: item.task.targetEndSec,
+            };
+          }
+
+          if (newlyCachedKeys.length > 0) {
+            setCachedLineKeys((prev) => {
+              if (newlyCachedKeys.every((k) => prev.has(k))) return prev;
+              const next = new Set(prev);
+              for (const k of newlyCachedKeys) next.add(k);
+              return next;
+            });
+          }
+        }
+
+        for (const seg of orderedSegments) {
+          if (seg) voiceSegments.push(seg);
+        }
+      }
+
+      // Mix voices + SFX + Auto-Ducked BGM via OfflineAudioContext (exact Video Time-Sync when enabled)
+      setProgress({
+        stage: 'mixing',
+        message: mixerSettings.videoTimeSync
+          ? 'Đang cắt im lặng thừa, căn khớp từng mốc giờ Video & xuất WAV 16-bit...'
+          : 'Đang trộn giọng lồng tiếng, SFX và nhạc nền Auto-Ducking (WAV 16-bit)...',
+      });
+
+      const effectiveSettings: MixerSettings =
+        !mixerSettings.videoTimeSync && strategy !== 'segmented'
+          ? { ...mixerSettings, linePauseSec: Math.min(mixerSettings.linePauseSec, 0.25) }
+          : mixerSettings;
+
+      const mixResult = await renderStudioMix({
+        voiceSegments,
+        settings: effectiveSettings,
+        customBgmList,
+        customSfxList,
+        videoDurationSec: mediaDurationSec ?? undefined,
+      });
+
+      // Record per-line timing metrics so Step 3 cards show exact "Khung: X.Xs | Đọc: Y.Ys" & overflow warnings
+      if (strategy === 'segmented') {
+        const nextMetrics: Record<string, LineTimingMetrics> = {};
+        for (const ev of mixResult.voiceEvents) {
+          nextMetrics[ev.id] = {
+            rawDurationSec: mixResult.rawDurationById[ev.id] ?? ev.durationSec,
+            trimmedDurationSec: mixResult.trimmedDurationById[ev.id] ?? ev.durationSec,
+            fittedDurationSec: ev.durationSec,
+            playbackRate: ev.playbackRate,
+            actualStartSec: ev.startSec,
+            actualEndSec: ev.endSec,
+            wasPushed: Boolean(ev.wasPushed),
+          };
+        }
+        setLineTimingMetrics(nextMetrics);
+      }
+
+      const bgmMeta =
+        BUILTIN_BGM_LIST.find((b) => b.id === mixerSettings.bgmSelection)?.name ||
+        customBgmList.find((c) => c.id === mixerSettings.bgmSelection)?.name ||
+        'Không nhạc nền';
+
+      const nowMs = Date.now();
+      const autoTitle = generateRecordingAutoTitle({
+        mediaFileName: mediaFile?.name,
+        lines: validLines,
+        scriptTitle,
+      });
+
+      const scriptSnapshot = cloneScriptSnapshot({
+        voiceMode,
+        scriptTitle,
+        contextSummary,
+        relationshipSummary: relationshipSummary || undefined,
+        videoTimeSync: mixerSettings.videoTimeSync,
+        characters,
+        lines,
+      });
+
+      const newRecord: StoredRecordingRecord = {
+        id: `take_${nowMs}_${Math.random().toString(36).slice(2, 6)}`,
+        title: autoTitle,
+        createdAt: formatRecordingTimestamp(nowMs),
+        createdAtMs: nowMs,
+        duration: formatRecordingDurationMMSS(mixResult.durationSec),
+        durationSec: mixResult.durationSec,
+        voiceMode,
+        lineCount: validLines.length,
+        mode: strategy === 'segmented' ? 'segmented' : 'seamless',
+        videoTimeSync: mixerSettings.videoTimeSync,
+        bgmLabel: bgmMeta,
+        modelUsed,
+        audioBlob: mixResult.mixedBlob,
+        voiceOnlyBlob: mixResult.voiceOnlyBlob,
+        mixedPeaks: mixResult.mixedPeaks,
+        voicePeaks: mixResult.voicePeaks,
+        scriptSnapshot,
+      };
+
+      const { kept: nextHistory, evictedIds } = enforceHistoryLimit(
+        [newRecord, ...historyRef.current],
+        MAX_RECORDING_HISTORY
+      );
+      setHistory(nextHistory);
+      setActiveTakeId(newRecord.id);
+
+      // Persist asynchronously to IndexedDB with strict 10-recording ceiling (safe try/catch inside)
+      const saveResult = await saveRecordingToDb(newRecord);
+
+      const renderElapsedSec = ((performance.now() - renderStartedAt) / 1000).toFixed(1);
+
+      clearFailedAction();
+      setProgress({
+        stage: 'done',
+        message: mixerSettings.videoTimeSync
+          ? `Tạo & mix xong WAV khớp Video (${mixResult.durationSec.toFixed(1)}s) trong ${renderElapsedSec}s — sẵn sàng kéo vào CapCut/Premiere.`
+          : `Tạo & mix xong WAV (${mixResult.durationSec.toFixed(1)}s) trong ${renderElapsedSec}s — Đã lưu lịch sử (${nextHistory.length}/${MAX_RECORDING_HISTORY}).`,
+      });
+      pushToast(
+        'success',
+        `Tạo & mix xong WAV trong ${renderElapsedSec}s`,
+        saveResult.unavailable
+          ? `Thời lượng ${mixResult.durationSec.toFixed(1)}s · Trình duyệt đang ở chế độ ẩn danh nên chỉ lưu tạm trong phiên.`
+          : evictedIds.length > 0
+            ? `Thời lượng ${mixResult.durationSec.toFixed(1)}s · Đã lưu lịch sử (${nextHistory.length}/${MAX_RECORDING_HISTORY}) và giải phóng bản cũ nhất.`
+            : `Thời lượng ${mixResult.durationSec.toFixed(1)}s · ${
+                mixerSettings.videoTimeSync
+                  ? 'Khớp mốc giờ Video từ 00:00'
+                  : strategy === 'segmented'
+                    ? `Đã xử lý ${validLines.length} câu song song`
+                    : 'Gộp gọn trong 1 lượt gọi API'
+              } · ${modelUsed || 'Gemini TTS'}`
+      );
+    } catch (err) {
+      reportApiError('Tạo lồng tiếng & Mix âm thanh thất bại', err, () => {
+        void handleRenderMix();
+      });
+    }
+  };
+
+  // Persistent History Actions: Play/Pause, Download WAV, Restore Script, Rename, Delete, Clear All
+  const handlePlayPauseTake = (record: StoredRecordingRecord) => {
+    previewPlayer.stop();
+    setPlayingAudioKey(null);
+    setPlayingPreviewCharacterId(null);
+
+    playSignalSeqRef.current += 1;
+    const seq = playSignalSeqRef.current;
+
+    if (activeRecord?.id === record.id) {
+      setWaveformPlaySignal({
+        takeId: record.id,
+        seq,
+        action: 'toggle',
+      });
+    } else {
+      setActiveTakeId(record.id);
+      setWaveformPlaySignal({
+        takeId: record.id,
+        seq,
+        action: 'play',
+      });
+    }
+  };
+
+  const handleDownloadTake = (
+    record: StoredRecordingRecord,
+    variant: 'mix' | 'voice'
+  ) => {
+    const targetBlob =
+      variant === 'voice' && record.voiceOnlyBlob
+        ? record.voiceOnlyBlob
+        : record.audioBlob;
+    if (!targetBlob) return;
+
+    const tempUrl = URL.createObjectURL(targetBlob);
+    const link = document.createElement('a');
+    link.href = tempUrl;
+    link.download = sanitizeWavDownloadFilename(record.title, variant);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.setTimeout(() => {
+      URL.revokeObjectURL(tempUrl);
+    }, 1000);
+  };
+
+  const handleRestoreScript = (record: StoredRecordingRecord) => {
+    const snapshot = cloneScriptSnapshot(record.scriptSnapshot);
+    if (snapshot.lines.length === 0) {
+      pushToast(
+        'warning',
+        'Không có dữ liệu kịch bản kèm theo',
+        'Bản thu này không chứa danh sách câu thoại để khôi phục.'
+      );
+      return;
+    }
+
+    // Cancel any in-flight Tab 2 quick speaker scan before restoring saved script
+    mediaJobSeqRef.current += 1;
+    setIsDetectingSpeakers(false);
+    previewPlayer.stop();
+    pauseWaveformPlayer();
+    setPlayingAudioKey(null);
+    setPlayingPreviewCharacterId(null);
+
+    const restoredChars = (
+      snapshot.characters.length > 0
+        ? snapshot.characters
+        : getVisibleCharactersForMode(INITIAL_CHARACTERS, snapshot.voiceMode)
+    ).map((ch) => {
+      const genderCode = normalizeGenderCode(ch.gender);
+      const ageCode = normalizeAgeGroupCode(ch.ageGroup, ch.ageRange, ch.socialRole);
+      return {
+        ...ch,
+        gender: genderCodeToVietnamese(genderCode),
+        ageGroup: ageGroupCodeToVietnamese(ageCode),
+        ageRange: ch.ageRange?.trim() || getDefaultAgeRangeForGroup(ageCode),
+      };
+    });
+
+    // Synchronized state restoration (voiceMode -> characters -> lines -> metadata)
+    setVoiceMode(snapshot.voiceMode);
+    setCharacters(restoredChars);
+    setRelationshipSummary(
+      snapshot.relationshipSummary || restoredChars[0]?.relationship || ''
+    );
+    setLines(snapshot.lines);
+    setAiSpeakerBadge(null);
+    setScriptTitle(snapshot.scriptTitle || record.title);
+    setContextSummary(snapshot.contextSummary || '');
+    setLineTimingMetrics({});
+    setCastingRationale('');
+    setMixerSettings((prev) => ({
+      ...prev,
+      videoTimeSync: Boolean(snapshot.videoTimeSync),
+    }));
+    setProgress({
+      stage: 'idle',
+      message: `Đã nạp lại kịch bản "${record.title}" (${snapshot.lines.length} đoạn · ${
+        snapshot.voiceMode === 'single' ? '1 người nói' : '2 người nói'
+      }) về Bước 2 & Bước 3.`,
+    });
+    pushToast(
+      'success',
+      `Đã nạp lại kịch bản "${record.title}"`,
+      `Khôi phục ${snapshot.lines.length} thẻ thoại Khmer và cấu hình nhân vật để chỉnh sửa & xuất lại.`
+    );
+
+    window.setTimeout(() => {
+      document
+        .getElementById('step-2-characters')
+        ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 120);
+  };
+
+  const handleRenameTake = (id: string, nextTitle: string) => {
+    const trimmed = nextTitle.trim();
+    if (!trimmed) return;
+    setHistory((prev) =>
+      prev.map((item) => (item.id === id ? { ...item, title: trimmed } : item))
+    );
+    void renameRecordingInDb(id, trimmed);
+    pushToast('info', 'Đã đổi tên bản thu', trimmed);
+  };
+
+  const handleDeleteTake = (id: string) => {
+    if (playingHistoryTakeId === id) {
+      pauseWaveformPlayer();
+    }
+    const nextHistory = historyRef.current.filter((t) => t.id !== id);
+    setHistory(nextHistory);
+    if (activeTakeId === id) {
+      setActiveTakeId(nextHistory[0]?.id ?? null);
+    }
+    void deleteRecordingFromDb(id);
+    pushToast('info', 'Đã xóa bản thu khỏi lịch sử');
+  };
+
+  const handleClearAllTakes = () => {
+    pauseWaveformPlayer();
+    setHistory([]);
+    setActiveTakeId(null);
+    setPlayingHistoryTakeId(null);
+    void clearAllRecordingsFromDb();
+    pushToast('info', 'Đã xóa toàn bộ lịch sử bản thu và giải phóng bộ nhớ');
+  };
+
+  const handleUpdateMixerSettings = (patch: Partial<MixerSettings>) => {
+    if (
+      patch.bgmSelection !== undefined &&
+      patch.bgmSelection !== mixerSettings.bgmSelection &&
+      playingAudioKey?.startsWith('bgm:')
+    ) {
+      previewPlayer.stop();
+      setPlayingAudioKey(null);
+    }
+    setMixerSettings((prev) => ({ ...prev, ...patch }));
+  };
+
+  const isRendering =
+    progress.stage === 'synthesizing' || progress.stage === 'mixing';
+
+  return (
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col transition-colors">
+      {/* Compact Top Header */}
+      <header className="sticky top-0 z-30 bg-white/90 dark:bg-slate-950/90 backdrop-blur-md border-b border-slate-200 dark:border-white/10">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
+          <a
+            href="#step-1-script"
+            className="inline-flex items-center gap-2.5 min-w-0"
+          >
+            <span className="w-8 h-8 rounded-xl bg-gradient-to-br from-cyan-500 to-amber-500 flex items-center justify-center text-slate-950 shrink-0 shadow-xs">
+              <AudioLines className="w-4 h-4" aria-hidden="true" />
+            </span>
+            <span className="text-sm sm:text-base font-bold tracking-tight text-slate-900 dark:text-slate-50 truncate">
+              Khmer AI Voice Studio Pro
+            </span>
+          </a>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {/* API Key Pool Button with active key name, pool counter & live status dot */}
+            <button
+              type="button"
+              onClick={() => openApiKeyModal('single')}
+              aria-label={`Quản lý API Key (đang dùng: ${activeKeyCandidate.label}, sẵn sàng ${poolHealth.ready}/${poolHealth.total})`}
+              title="Kho API Key & Tự động xoay vòng khi gặp lỗi 429"
+              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-900 dark:hover:bg-slate-800 border border-slate-200 dark:border-white/10 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors max-w-[230px] sm:max-w-[280px]"
+            >
+              <KeyRound className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" aria-hidden="true" />
+              <span className="truncate">{activeKeyCandidate.label}</span>
+              {poolHealth.total > 1 ? (
+                <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300 shrink-0">
+                  {poolHealth.ready}/{poolHealth.total}
+                </span>
+              ) : null}
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  activeKeyEffectiveStatus === 'cooldown'
+                    ? 'bg-orange-500'
+                    : activeKeyEffectiveStatus === 'invalid'
+                      ? 'bg-slate-400'
+                      : 'bg-emerald-500'
+                }`}
+                aria-hidden="true"
+              />
+            </button>
+
+            {/* Light / Dark Mode Toggle */}
+            <button
+              type="button"
+              onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+              aria-label={
+                theme === 'dark'
+                  ? 'Chuyển sang giao diện Sáng'
+                  : 'Chuyển sang giao diện Tối'
+              }
+              title={
+                theme === 'dark'
+                  ? 'Chuyển sang giao diện Sáng (Light Mode)'
+                  : 'Chuyển sang giao diện Tối (Dark Mode)'
+              }
+              className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-900 dark:hover:bg-slate-800 border border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200 transition-colors shrink-0"
+            >
+              {theme === 'dark' ? (
+                <Sun className="w-4 h-4 text-amber-400" aria-hidden="true" />
+              ) : (
+                <Moon className="w-4 h-4 text-slate-700" aria-hidden="true" />
+              )}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main 2-Column Studio Workspace (~61% Left / ~39% Sticky Right) */}
+      <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-5">
+        <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.58fr)_minmax(340px,1fr)] gap-5 items-start">
+          {/* LEFT COLUMN: 3 Clear Numbered Workflow Steps */}
+          <div className="space-y-5 min-w-0">
+            <ScriptTranslatorSection
+              voiceMode={voiceMode}
+              onChangeVoiceMode={handleChangeVoiceMode}
+              activeTab={step1Tab}
+              onChangeTab={setStep1Tab}
+              vietnameseInput={vietnameseInput}
+              onVietnameseInputChange={(val) => {
+                setVietnameseInput(val);
+                if (validationError) setValidationError(null);
+              }}
+              selectedContext={selectedContext}
+              onSelectContext={setSelectedContext}
+              onTranslate={handleTranslate}
+              isTranslating={progress.stage === 'translating' && mediaStepIndex === null}
+              validationError={validationError}
+              scriptTitle={scriptTitle}
+              contextSummary={contextSummary}
+              isCollapsed={isStep1Collapsed}
+              onToggleCollapse={() => setIsStep1Collapsed((v) => !v)}
+              analysisModel={analysisModel}
+              onChangeAnalysisModel={(m) => {
+                setAnalysisModel(m);
+                if (m !== 'auto') setLastUsedAnalysisModel(m);
+              }}
+              lastUsedAnalysisModel={lastUsedAnalysisModel}
+              availableAnalysisModels={availableAnalysisModels}
+              isLoadingModels={isLoadingModels}
+              onRefreshModels={handleRefreshAnalysisModels}
+              aiSpeakerBadge={aiSpeakerBadge}
+              isDetectingSpeakers={isDetectingSpeakers}
+              onRescanSpeakers={() =>
+                void handleQuickDetectSpeakers(undefined, { forceRescan: true })
+              }
+              mediaFile={mediaFile}
+              mediaPreviewUrl={mediaPreviewUrl}
+              mediaDurationSec={mediaDurationSec}
+              onMediaDurationDetected={(dur) => setMediaDurationSec(dur)}
+              mediaError={mediaError}
+              mediaRawError={mediaRawError}
+              isAnalyzingMedia={mediaStepIndex !== null}
+              mediaStepIndex={mediaStepIndex}
+              mediaStepLabel={mediaStepLabel}
+              autoAnalyzeOnDrop={autoAnalyzeOnDrop}
+              onToggleAutoAnalyzeOnDrop={setAutoAnalyzeOnDrop}
+              onSelectMediaFile={handleSelectMediaFile}
+              onClearMediaFile={handleClearMediaFile}
+              onAnalyzeMedia={() => void handleAnalyzeMedia()}
+              onRetryMediaAction={() => {
+                if (lastMediaActionRef.current) {
+                  lastMediaActionRef.current();
+                } else {
+                  void handleAnalyzeMedia();
+                }
+              }}
+            />
+
+            <CharacterCastSection
+              voiceMode={voiceMode}
+              characters={visibleCharacters}
+              relationshipSummary={relationshipSummary}
+              onUpdateCharacter={handleUpdateCharacter}
+              onAutoCast={handleAutoCast}
+              isAutoCasting={progress.stage === 'casting'}
+              castingRationale={castingRationale}
+              onPreviewCharacterVoice={handlePreviewCharacterVoice}
+              previewingCharacterId={previewingCharacterId}
+              playingPreviewCharacterId={playingPreviewCharacterId}
+              cachedPreviewKeys={cachedPreviewKeys}
+            />
+
+            <DialogueTimelineSection
+              voiceMode={voiceMode}
+              lines={lines}
+              characters={visibleCharacters}
+              customSfxList={customSfxList}
+              videoTimeSync={mixerSettings.videoTimeSync}
+              lineTimingMetrics={lineTimingMetrics}
+              onAddLine={handleAddLine}
+              onUpdateLine={handleUpdateLine}
+              onDeleteLine={handleDeleteLine}
+              onMoveLine={handleMoveLine}
+              onAuditionSfx={handleAuditionSfx}
+            />
+          </div>
+
+          {/* RIGHT COLUMN: Sticky Studio Panel (Progress -> Mixer -> Render & History) */}
+          <aside className="space-y-4 lg:sticky lg:top-[72px] lg:max-h-[calc(100vh-88px)] lg:overflow-y-auto studio-scroll lg:pr-0.5 min-w-0">
+            <PipelineStatusBar
+              progress={progress}
+              onDismissError={() => {
+                clearFailedAction();
+                setProgress({
+                  stage: 'idle',
+                  message: 'Sẵn sàng biên kịch, phân vai và lồng tiếng Khmer bản xứ.',
+                });
+              }}
+              onOpenApiKeyModal={(tab) => openApiKeyModal(tab ?? 'single')}
+              onRetry={
+                hasRetryAction
+                  ? () => {
+                      lastFailedActionRef.current?.();
+                    }
+                  : undefined
+              }
+            />
+
+            <AudioMixerPanel
+              settings={mixerSettings}
+              onUpdateSettings={handleUpdateMixerSettings}
+              customBgmList={customBgmList}
+              customSfxList={customSfxList}
+              onUploadBgm={handleUploadBgm}
+              onUploadSfx={handleUploadSfx}
+              onAuditionBgm={handleAuditionBgm}
+              onAuditionSfx={handleAuditionSfx}
+              playingAudioKey={playingAudioKey}
+              uploadError={uploadError}
+            />
+
+            <RenderAndHistoryPanel
+              voiceMode={voiceMode}
+              theme={theme}
+              settings={mixerSettings}
+              apiEstimate={apiEstimate}
+              mediaDurationSec={mediaDurationSec}
+              hasVideoSource={hasVideoSource}
+              onOpenSyncVideoPreview={() => {
+                previewPlayer.stop();
+                pauseWaveformPlayer();
+                setPlayingAudioKey(null);
+                setPlayingPreviewCharacterId(null);
+                setIsSyncPreviewOpen(true);
+              }}
+              onUpdateSettings={handleUpdateMixerSettings}
+              onRenderMix={handleRenderMix}
+              isRendering={isRendering}
+              canRender={validLines.length > 0}
+              statusMessage={progress.message}
+              activeTake={activeTake}
+              history={history}
+              isLoadingHistory={isLoadingHistory}
+              playingHistoryTakeId={playingHistoryTakeId}
+              waveformPlaySignal={waveformPlaySignal}
+              onWaveformPlaybackChange={handleWaveformPlaybackChange}
+              onSelectTake={(take) => setActiveTakeId(take.id)}
+              onPlayPauseTake={handlePlayPauseTake}
+              onDownloadTake={handleDownloadTake}
+              onRestoreScript={handleRestoreScript}
+              onRenameTake={handleRenameTake}
+              onDeleteTake={handleDeleteTake}
+              onClearAllTakes={handleClearAllTakes}
+              videoExport={{
+                videoFileName: mediaFile?.name,
+                autoSaveEnabled: autoSaveVideoEnabled,
+                onToggleAutoSave: setAutoSaveVideoEnabled,
+                folderName: autoSaveFolderName,
+                folderPermission,
+                canPickFolderInEnv: pickerEnv.canPickFolder,
+                isIframeEnv: pickerEnv.inIframe,
+                iframeBlockedHintVisible,
+                onPickFolder: handlePickAutoSaveFolder,
+                onClearFolder: handleClearAutoSaveFolder,
+                onRegrantFolderPermission: handleRegrantFolderPermission,
+                exportTrackMode,
+                onChangeExportTrackMode: setExportTrackMode,
+                originalAudioPercent,
+                onChangeOriginalAudioPercent: setOriginalAudioPercent,
+                isExportingVideo,
+                exportProgressPercent,
+                exportProgressLabel,
+                exportError,
+                onExportVideo: handleExportDubbedVideo,
+                onCancelExport: handleCancelExportVideo,
+                exportedVideo,
+                isSavingCopy: isSavingVideoCopy,
+                onSaveExportedVideoAgain: handleSaveExportedVideoAgain,
+                onClearExportedVideo: handleClearExportedVideo,
+              }}
+            />
+          </aside>
+        </div>
+      </main>
+
+      {/* API Key Pool & Auto-Failover Modal */}
+      <ApiKeyManagerModal
+        open={isApiKeyModalOpen}
+        initialTab={apiKeyModalInitialTab}
+        onClose={() => setIsApiKeyModalOpen(false)}
+        apiKeyState={apiKeyState}
+        hasSystemEnvKey={hasSystemEnvKey}
+        onAddKey={handleAddApiKey}
+        onBulkAddKeys={handleBulkAddKeys}
+        onSelectActiveKey={handleSelectActiveKey}
+        onDeleteKey={handleDeleteApiKey}
+        onToggleAutoRotate={handleToggleAutoRotate}
+        onUpdateKeyStatus={handleUpdateKeyStatus}
+        onResetAllStatuses={handleResetAllStatuses}
+        onNotify={(tone, title, desc) => pushToast(tone, title, desc)}
+      />
+
+      {/* Synchronized Original Video + Dubbed WAV Preview Modal */}
+      <SyncVideoPreviewModal
+        open={isSyncPreviewOpen}
+        onClose={() => setIsSyncPreviewOpen(false)}
+        videoUrl={mediaPreviewUrl}
+        videoFileName={mediaFile?.name || 'Video gốc'}
+        take={activeTake}
+        lines={lines}
+        lineTimingMetrics={lineTimingMetrics}
+      />
+
+      {/* Corner Toast Notifications */}
+      <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+    </div>
+  );
+}

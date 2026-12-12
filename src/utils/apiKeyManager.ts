@@ -1,0 +1,638 @@
+import type {
+  ApiKeyState,
+  KeyEffectiveVisualState,
+  KeyPoolStatus,
+  StoredApiKey,
+  SystemKeyMeta,
+} from '../types';
+
+export const SYSTEM_KEY_ID = 'system';
+export const API_KEY_STORAGE_KEY = 'khmer_studio_gemini_keys_v1';
+export const DEFAULT_COOLDOWN_SEC = 15 * 60; // 15 minutes default when 429 omits retryDelay
+export const MAX_POOL_KEYS = 200;
+
+export const DEFAULT_SYSTEM_KEY_META: SystemKeyMeta = {
+  status: 'ready',
+};
+
+export const DEFAULT_API_KEY_STATE: ApiKeyState = {
+  keys: [],
+  activeKeyId: SYSTEM_KEY_ID,
+  autoRotateOn429: true,
+  systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+};
+
+/**
+ * Masks the middle characters of an API key for safe display (e.g. AIzaSy...8x9Q).
+ */
+export function maskApiKey(rawKey: string): string {
+  const trimmed = rawKey.trim();
+  if (trimmed.length <= 10) {
+    if (trimmed.length <= 4) return '••••';
+    return `${trimmed.slice(0, 2)}...${trimmed.slice(-2)}`;
+  }
+  return `${trimmed.slice(0, 6)}...${trimmed.slice(-4)}`;
+}
+
+function migrateLegacyStatus(raw: unknown): KeyPoolStatus {
+  if (raw === 'cooldown' || raw === 'rate_limited') return 'cooldown';
+  if (raw === 'invalid') return 'invalid';
+  return 'ready';
+}
+
+function normalizeCooldownUntil(raw: unknown, status: KeyPoolStatus): number | undefined {
+  if (status !== 'cooldown') return undefined;
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw;
+  }
+  return undefined;
+}
+
+/**
+ * Loads persisted BYOK key pool safely from localStorage (migrating v1 entries cleanly).
+ */
+export function loadApiKeyState(): ApiKeyState {
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return DEFAULT_API_KEY_STATE;
+  }
+  try {
+    const raw = window.localStorage.getItem(API_KEY_STORAGE_KEY);
+    if (!raw) return DEFAULT_API_KEY_STATE;
+    const parsed = JSON.parse(raw) as
+      | (Partial<ApiKeyState> & {
+          keys?: Array<Record<string, unknown>>;
+        })
+      | null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return DEFAULT_API_KEY_STATE;
+    }
+
+    const seenKeys = new Set<string>();
+    const validKeys: StoredApiKey[] = [];
+
+    if (Array.isArray(parsed.keys)) {
+      for (const item of parsed.keys) {
+        if (validKeys.length >= MAX_POOL_KEYS) break;
+        if (!item || typeof item.key !== 'string') continue;
+        const cleanKey = item.key.trim();
+        if (cleanKey.length < 10 || /[\r\n]/.test(cleanKey) || seenKeys.has(cleanKey)) {
+          continue;
+        }
+        seenKeys.add(cleanKey);
+
+        const status = migrateLegacyStatus(item.status ?? item.lastStatus);
+        const cooldownUntil = normalizeCooldownUntil(item.cooldownUntil, status);
+        validKeys.push({
+          id:
+            typeof item.id === 'string' && item.id.trim()
+              ? item.id
+              : `key_${Date.now()}_${validKeys.length}`,
+          label:
+            typeof item.label === 'string' && item.label.trim()
+              ? item.label.trim().slice(0, 60)
+              : `Key #${validKeys.length + 1}`,
+          key: cleanKey,
+          addedAt:
+            typeof item.addedAt === 'string' ? item.addedAt : new Date().toISOString(),
+          status,
+          cooldownUntil,
+          lastError: typeof item.lastError === 'string' ? item.lastError : undefined,
+        });
+      }
+    }
+
+    const sysRaw = parsed.systemKeyMeta as Partial<SystemKeyMeta> | undefined;
+    const sysStatus = migrateLegacyStatus(sysRaw?.status);
+    const systemKeyMeta: SystemKeyMeta = {
+      status: sysStatus,
+      cooldownUntil: normalizeCooldownUntil(sysRaw?.cooldownUntil, sysStatus),
+      lastError: typeof sysRaw?.lastError === 'string' ? sysRaw.lastError : undefined,
+    };
+
+    const activeExists =
+      parsed.activeKeyId === SYSTEM_KEY_ID ||
+      validKeys.some((k) => k.id === parsed.activeKeyId);
+
+    return {
+      keys: validKeys,
+      activeKeyId:
+        activeExists && typeof parsed.activeKeyId === 'string'
+          ? parsed.activeKeyId
+          : SYSTEM_KEY_ID,
+      autoRotateOn429:
+        typeof parsed.autoRotateOn429 === 'boolean' ? parsed.autoRotateOn429 : true,
+      systemKeyMeta,
+    };
+  } catch {
+    return DEFAULT_API_KEY_STATE;
+  }
+}
+
+export function saveApiKeyState(state: ApiKeyState): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(API_KEY_STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore storage quota errors cleanly
+  }
+}
+
+export interface KeyCandidate {
+  id: string;
+  label: string;
+  apiKey: string | null; // null => use default server environment key
+  status: KeyPoolStatus;
+  cooldownUntil?: number;
+  lastError?: string;
+}
+
+/**
+ * Resolves the effective pool availability ('ready' | 'cooldown' | 'invalid') at a given timestamp.
+ * Automatically recovers expired cooldowns back to 'ready'.
+ */
+export function resolvePoolStatus(
+  status: KeyPoolStatus,
+  cooldownUntil: number | undefined,
+  nowMs: number = Date.now()
+): KeyPoolStatus {
+  if (status === 'invalid') return 'invalid';
+  if (status === 'cooldown') {
+    if (cooldownUntil && cooldownUntil > nowMs) {
+      return 'cooldown';
+    }
+    return 'ready';
+  }
+  return 'ready';
+}
+
+/**
+ * Resolves the 4-state UI badge for any key card:
+ * - 'invalid'  -> Gray (400/403 key error)
+ * - 'cooldown' -> Orange/Red (429 rate-limited with countdown)
+ * - 'active'   -> Blue (currently selected & ready)
+ * - 'ready'    -> Green (standby & ready to take over)
+ */
+export function getKeyVisualState(
+  isActive: boolean,
+  status: KeyPoolStatus,
+  cooldownUntil: number | undefined,
+  nowMs: number = Date.now()
+): KeyEffectiveVisualState {
+  const effective = resolvePoolStatus(status, cooldownUntil, nowMs);
+  if (effective === 'invalid') return 'invalid';
+  if (effective === 'cooldown') return 'cooldown';
+  return isActive ? 'active' : 'ready';
+}
+
+export function getAllPoolCandidates(state: ApiKeyState): KeyCandidate[] {
+  const sysMeta = state.systemKeyMeta ?? DEFAULT_SYSTEM_KEY_META;
+  return [
+    {
+      id: SYSTEM_KEY_ID,
+      label: 'Key mặc định',
+      apiKey: null,
+      status: sysMeta.status,
+      cooldownUntil: sysMeta.cooldownUntil,
+      lastError: sysMeta.lastError,
+    },
+    ...state.keys.map((k) => ({
+      id: k.id,
+      label: k.label,
+      apiKey: k.key,
+      status: k.status,
+      cooldownUntil: k.cooldownUntil,
+      lastError: k.lastError,
+    })),
+  ];
+}
+
+export function getActiveKeyCandidate(state: ApiKeyState): KeyCandidate {
+  const all = getAllPoolCandidates(state);
+  return all.find((c) => c.id === state.activeKeyId) ?? all[0];
+}
+
+/**
+ * Builds the ordered rotation ring starting at activeKeyId and wrapping around cleanly.
+ */
+export function buildKeyRotationOrder(state: ApiKeyState): KeyCandidate[] {
+  const allCandidates = getAllPoolCandidates(state);
+  const activeIdx = Math.max(
+    0,
+    allCandidates.findIndex((c) => c.id === state.activeKeyId)
+  );
+  return [
+    ...allCandidates.slice(activeIdx),
+    ...allCandidates.slice(0, activeIdx),
+  ];
+}
+
+/**
+ * Picks the initial candidate to run a request with:
+ * - Prefers activeKeyId if it is ready (or auto-rotate is off).
+ * - If activeKeyId is currently in cooldown or invalid and autoRotateOn429 is ON,
+ *   proactively starts on the next ready key in the pool to avoid wasted 429/403 calls!
+ */
+export function pickInitialKeyCandidate(
+  state: ApiKeyState,
+  nowMs: number = Date.now()
+): { candidate: KeyCandidate; rotatedFrom?: KeyCandidate } {
+  const active = getActiveKeyCandidate(state);
+  const activeStatus = resolvePoolStatus(active.status, active.cooldownUntil, nowMs);
+  if (activeStatus === 'ready' || !state.autoRotateOn429) {
+    return { candidate: active };
+  }
+
+  const next = findNextAvailableKey(state, new Set([active.id]), nowMs);
+  if (next) {
+    return { candidate: next, rotatedFrom: active };
+  }
+  return { candidate: active };
+}
+
+/**
+ * Finds the next untried candidate in the pool that is READY (skipping 'invalid' 400/403
+ * keys and skipping keys still inside their cooldown window).
+ */
+export function findNextAvailableKey(
+  state: ApiKeyState,
+  triedKeyIds: Set<string>,
+  nowMs: number = Date.now()
+): KeyCandidate | null {
+  if (!state.autoRotateOn429) return null;
+  const ordered = buildKeyRotationOrder(state);
+  for (const candidate of ordered) {
+    if (triedKeyIds.has(candidate.id)) continue;
+    const effective = resolvePoolStatus(candidate.status, candidate.cooldownUntil, nowMs);
+    if (effective === 'ready') {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+/**
+ * Returns all currently READY candidates in rotation order (starting from activeKeyId).
+ */
+export function getReadyPoolCandidates(
+  state: ApiKeyState,
+  nowMs: number = Date.now()
+): KeyCandidate[] {
+  const ordered = buildKeyRotationOrder(state);
+  return ordered.filter(
+    (c) => resolvePoolStatus(c.status, c.cooldownUntil, nowMs) === 'ready'
+  );
+}
+
+/**
+ * Picks a READY candidate using Round-Robin load balancing across the healthy key pool
+ * so parallel TTS workers distribute RPM evenly across multiple keys.
+ * Falls back to standard active key selection when auto-rotate is off or only 1 key is ready.
+ */
+export function pickRoundRobinKeyCandidate(
+  state: ApiKeyState,
+  cursorIndex: number,
+  nowMs: number = Date.now()
+): KeyCandidate {
+  if (!state.autoRotateOn429) {
+    return getActiveKeyCandidate(state);
+  }
+  const ready = getReadyPoolCandidates(state, nowMs);
+  if (ready.length === 0) {
+    return getActiveKeyCandidate(state);
+  }
+  const safeIdx = ((Math.floor(cursorIndex) % ready.length) + ready.length) % ready.length;
+  return ready[safeIdx];
+}
+
+/**
+ * Computes the earliest timestamp (epoch ms) when any cooling key in the pool recovers.
+ */
+export function getEarliestCooldownRecoveryMs(
+  state: ApiKeyState,
+  nowMs: number = Date.now()
+): number | undefined {
+  const all = getAllPoolCandidates(state);
+  let earliest: number | undefined;
+  for (const c of all) {
+    if (c.status === 'cooldown' && c.cooldownUntil && c.cooldownUntil > nowMs) {
+      if (earliest === undefined || c.cooldownUntil < earliest) {
+        earliest = c.cooldownUntil;
+      }
+    }
+  }
+  return earliest;
+}
+
+/**
+ * Pure helper to update a specific key's status (supports both system key & custom keys).
+ */
+export function updatePoolKeyStatus(
+  state: ApiKeyState,
+  keyId: string,
+  status: KeyPoolStatus,
+  options?: { cooldownUntil?: number; lastError?: string }
+): ApiKeyState {
+  const cooldownUntil = status === 'cooldown' ? options?.cooldownUntil : undefined;
+  const lastError = status === 'ready' ? undefined : options?.lastError;
+
+  if (keyId === SYSTEM_KEY_ID) {
+    return {
+      ...state,
+      systemKeyMeta: {
+        status,
+        cooldownUntil,
+        lastError,
+      },
+    };
+  }
+
+  return {
+    ...state,
+    keys: state.keys.map((k) =>
+      k.id === keyId
+        ? {
+            ...k,
+            status,
+            cooldownUntil,
+            lastError,
+          }
+        : k
+    ),
+  };
+}
+
+/**
+ * Computes the pool status breakdown counts for UI summary badges.
+ */
+export function summarizePoolHealth(
+  state: ApiKeyState,
+  nowMs: number = Date.now()
+): { total: number; ready: number; cooldown: number; invalid: number } {
+  const all = getAllPoolCandidates(state);
+  let ready = 0;
+  let cooldown = 0;
+  let invalid = 0;
+  for (const c of all) {
+    const eff = resolvePoolStatus(c.status, c.cooldownUntil, nowMs);
+    if (eff === 'ready') ready += 1;
+    else if (eff === 'cooldown') cooldown += 1;
+    else invalid += 1;
+  }
+  return { total: all.length, ready, cooldown, invalid };
+}
+
+/**
+ * Extracts a retry-after wait duration (in seconds) from Gemini API error payloads/messages.
+ */
+export function parseRetryAfterSeconds(detail: string | undefined): number | undefined {
+  if (!detail) return undefined;
+  const secPatterns = [
+    /retry\s+in\s+([0-9]+(?:\.[0-9]+)?)\s*s/i,
+    /retryDelay["']?\s*[:=]\s*["']?([0-9]+(?:\.[0-9]+)?)s/i,
+    /after\s+([0-9]+)\s*(?:seconds|sec|s\b)/i,
+  ];
+  for (const regex of secPatterns) {
+    const match = detail.match(regex);
+    if (match?.[1]) {
+      const num = Math.ceil(Number(match[1]));
+      if (Number.isFinite(num) && num > 0 && num < 86400) {
+        return num;
+      }
+    }
+  }
+  const minMatch = detail.match(/retryDelay["']?\s*[:=]\s*["']?([0-9]+(?:\.[0-9]+)?)m/i);
+  if (minMatch?.[1]) {
+    const num = Math.ceil(Number(minMatch[1]) * 60);
+    if (Number.isFinite(num) && num > 0 && num < 86400) {
+      return num;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Formats remaining milliseconds into a readable MM:SS or HH:MM:SS countdown string.
+ */
+export function formatCountdownMs(remainingMs: number): string {
+  const totalSec = Math.max(0, Math.ceil(remainingMs / 1000));
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const mm = String(mins).padStart(2, '0');
+  const ss = String(secs).padStart(2, '0');
+  if (hrs > 0) {
+    return `${hrs}:${mm}:${ss}`;
+  }
+  return `${mm}:${ss}`;
+}
+
+export interface BulkImportParseResult {
+  added: StoredApiKey[];
+  duplicateCount: number;
+  invalidLineCount: number;
+  truncatedByLimit: boolean;
+}
+
+/**
+ * Parses a multi-line pasted list of API keys.
+ * Supports BOTH:
+ *   - `AIzaSy...`
+ *   - `Tên gợi nhớ | AIzaSy...`
+ * Filters blank lines, trims whitespace, deduplicates against existing keys and within batch.
+ */
+export function parseBulkApiKeys(
+  rawText: string,
+  existingKeys: StoredApiKey[],
+  nowIso: string = new Date().toISOString()
+): BulkImportParseResult {
+  const seen = new Set(existingKeys.map((k) => k.key.trim()));
+  const added: StoredApiKey[] = [];
+  let duplicateCount = 0;
+  let invalidLineCount = 0;
+  let truncatedByLimit = false;
+
+  const lines = rawText.split(/\r?\n/);
+  let nextSeq = existingKeys.length + 1;
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i].trim();
+    if (!rawLine) continue;
+
+    let label = '';
+    let keyVal = '';
+
+    const pipeIdx = rawLine.indexOf('|');
+    if (pipeIdx !== -1) {
+      label = rawLine.slice(0, pipeIdx).trim().slice(0, 60);
+      keyVal = rawLine.slice(pipeIdx + 1).trim();
+    } else {
+      keyVal = rawLine;
+    }
+
+    // Strip wrapping quotes if pasted from CSV/JSON
+    keyVal = keyVal.replace(/^["'`]+|["'`,;]+$/g, '').trim();
+
+    if (keyVal.length < 16 || /\s/.test(keyVal)) {
+      invalidLineCount += 1;
+      continue;
+    }
+
+    if (seen.has(keyVal)) {
+      duplicateCount += 1;
+      continue;
+    }
+
+    if (existingKeys.length + added.length >= MAX_POOL_KEYS) {
+      truncatedByLimit = true;
+      break;
+    }
+
+    seen.add(keyVal);
+    added.push({
+      id: `key_${Date.now()}_${nextSeq}_${Math.random().toString(36).slice(2, 6)}`,
+      label: label || `Key #${nextSeq}`,
+      key: keyVal,
+      addedAt: nowIso,
+      status: 'ready',
+    });
+    nextSeq += 1;
+  }
+
+  return { added, duplicateCount, invalidLineCount, truncatedByLimit };
+}
+
+export interface ApiKeyBackupPayload {
+  schemaVersion: 1;
+  app: 'khmer-ai-voice-studio-pro';
+  exportedAt: string;
+  autoRotateOn429: boolean;
+  keys: Array<{
+    label: string;
+    key: string;
+  }>;
+}
+
+/**
+ * Serializes ONLY user BYOK keys (never server environment secrets) into a portable JSON backup.
+ */
+export function buildApiKeysBackupJson(state: ApiKeyState): string {
+  const payload: ApiKeyBackupPayload = {
+    schemaVersion: 1,
+    app: 'khmer-ai-voice-studio-pro',
+    exportedAt: new Date().toISOString(),
+    autoRotateOn429: state.autoRotateOn429,
+    keys: state.keys.map((k) => ({
+      label: k.label,
+      key: k.key,
+    })),
+  };
+  return JSON.stringify(payload, null, 2);
+}
+
+export interface BackupRestoreResult {
+  ok: true;
+  added: StoredApiKey[];
+  duplicateCount: number;
+  invalidCount: number;
+  autoRotateOn429?: boolean;
+}
+
+export interface BackupRestoreError {
+  ok: false;
+  error: string;
+}
+
+/**
+ * Validates and parses a JSON backup file cleanly without trusting arbitrary fields.
+ */
+export function parseApiKeysBackupJson(
+  rawJson: string,
+  existingKeys: StoredApiKey[],
+  nowIso: string = new Date().toISOString()
+): BackupRestoreResult | BackupRestoreError {
+  if (rawJson.length > 512 * 1024) {
+    return { ok: false, error: 'File sao lưu quá lớn (tối đa 512 KB).' };
+  }
+
+  const cleanedJson = rawJson
+    .replace(/^\uFEFF/, '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(cleanedJson);
+  } catch {
+    return { ok: false, error: 'File JSON không hợp lệ hoặc bị hỏng cú pháp.' };
+  }
+
+  // Support either { keys: [...] } object or bare array [...]
+  let rawEntries: unknown[];
+  let autoRotateOn429: boolean | undefined;
+
+  if (Array.isArray(parsed)) {
+    rawEntries = parsed;
+  } else if (parsed && typeof parsed === 'object' && Array.isArray((parsed as Record<string, unknown>).keys)) {
+    const obj = parsed as Record<string, unknown>;
+    rawEntries = obj.keys as unknown[];
+    if (typeof obj.autoRotateOn429 === 'boolean') {
+      autoRotateOn429 = obj.autoRotateOn429;
+    }
+  } else {
+    return {
+      ok: false,
+      error: 'Cấu trúc file JSON không đúng định dạng danh sách API Key.',
+    };
+  }
+
+  const seen = new Set(existingKeys.map((k) => k.key.trim()));
+  const added: StoredApiKey[] = [];
+  let duplicateCount = 0;
+  let invalidCount = 0;
+  let nextSeq = existingKeys.length + 1;
+
+  for (const entry of rawEntries) {
+    if (existingKeys.length + added.length >= MAX_POOL_KEYS) break;
+
+    let label = '';
+    let keyVal = '';
+
+    if (typeof entry === 'string') {
+      keyVal = entry.trim();
+    } else if (entry && typeof entry === 'object') {
+      const rec = entry as Record<string, unknown>;
+      if (typeof rec.key === 'string') keyVal = rec.key.trim();
+      if (typeof rec.label === 'string') label = rec.label.trim().slice(0, 60);
+    }
+
+    if (!keyVal || keyVal.length < 16 || /[\s\r\n]/.test(keyVal)) {
+      invalidCount += 1;
+      continue;
+    }
+
+    if (seen.has(keyVal)) {
+      duplicateCount += 1;
+      continue;
+    }
+
+    seen.add(keyVal);
+    added.push({
+      id: `key_${Date.now()}_${nextSeq}_${Math.random().toString(36).slice(2, 6)}`,
+      label: label || `Key #${nextSeq}`,
+      key: keyVal,
+      addedAt: nowIso,
+      status: 'ready',
+    });
+    nextSeq += 1;
+  }
+
+  return {
+    ok: true,
+    added,
+    duplicateCount,
+    invalidCount,
+    autoRotateOn429,
+  };
+}
