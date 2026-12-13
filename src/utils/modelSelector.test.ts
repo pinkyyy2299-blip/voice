@@ -8,6 +8,7 @@ import {
   FALLBACK_ANALYSIS_MODEL,
   isModelNotFoundError,
   isRecoverableMediaFormatError,
+  isRetiredDefaultModel,
   isTransientUnavailableError,
   normalizeModelId,
   parsePcmSampleRateFromMime,
@@ -18,26 +19,29 @@ import {
   selectStableRescueModels,
 } from './modelSelector';
 
-test('buildInitialModelQueue shares working Tab 1 default model and deduplicates preference', () => {
+test('buildInitialModelQueue enforces Pro-first hierarchy and strips retired gemini-3.5-flash-lite', () => {
   assert.deepEqual(buildInitialModelQueue('auto'), [
     DEFAULT_ANALYSIS_MODEL,
     FALLBACK_ANALYSIS_MODEL,
     SECONDARY_FALLBACK_ANALYSIS_MODEL,
   ]);
   assert.deepEqual(buildInitialModelQueue('auto'), [
-    'gemini-2.5-flash',
     'gemini-2.5-pro',
+    'gemini-2.5-flash',
     'gemini-2.0-flash',
   ]);
 
-  assert.deepEqual(buildInitialModelQueue('gemini-2.5-flash-lite'), [
-    'gemini-2.5-flash-lite',
-    DEFAULT_ANALYSIS_MODEL,
-    FALLBACK_ANALYSIS_MODEL,
-    SECONDARY_FALLBACK_ANALYSIS_MODEL,
-  ]);
+  assert.equal(isRetiredDefaultModel('gemini-3.5-flash-lite'), true);
+  assert.equal(isRetiredDefaultModel('models/gemini-3.5-flash-lite'), true);
+  assert.equal(isRetiredDefaultModel('gemini-2.5-pro'), false);
 
-  assert.deepEqual(buildInitialModelQueue('models/gemini-2.5-flash', ['gemini-2.5-flash-lite']), [
+  // Retired gemini-3.5-flash-lite must NEVER enter the queue
+  assert.deepEqual(
+    buildInitialModelQueue('gemini-3.5-flash-lite', ['gemini-3.5-flash-lite', 'gemini-3.1-pro-preview']),
+    ['gemini-3.1-pro-preview', 'gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.0-flash']
+  );
+
+  assert.deepEqual(buildInitialModelQueue('models/gemini-2.5-pro', ['gemini-2.5-flash-lite']), [
     DEFAULT_ANALYSIS_MODEL,
     FALLBACK_ANALYSIS_MODEL,
     SECONDARY_FALLBACK_ANALYSIS_MODEL,
@@ -45,21 +49,27 @@ test('buildInitialModelQueue shares working Tab 1 default model and deduplicates
   ]);
 });
 
-test('selectRankedGenerateContentModels excludes TTS/Embedding/Imagen and prioritizes reliable active Flash models', () => {
+test('selectRankedGenerateContentModels excludes TTS/Embedding/Imagen/gemini-3.5-flash-lite and prioritizes highest Pro models first', () => {
   const ranked = selectRankedGenerateContentModels([
     { name: 'models/text-embedding-004', supportedActions: ['embedContent'] },
     { name: 'models/gemini-2.5-flash-preview-tts', supportedActions: ['generateContent'] },
     { name: 'models/gemini-3.8-flash-tts', supportedActions: ['generateContent'] },
     { name: 'models/imagen-4.0-generate-001', supportedActions: ['predict'] },
+    { name: 'models/gemini-3.5-flash-lite', supportedActions: ['generateContent'] },
     { name: 'models/gemini-2.0-flash', supportedActions: ['generateContent'] },
     { name: 'models/gemini-2.5-pro', supportedActions: ['generateContent'] },
+    { name: 'models/gemini-3.1-pro-preview', supportedActions: ['generateContent'] },
+    { name: 'models/gemini-3-pro-preview', supportedActions: ['generateContent'] },
     { name: 'models/gemini-2.5-flash', supportedActions: ['generateContent'] },
     { name: 'models/gemini-2.5-flash-lite', supportedActions: ['generateContent'] },
   ]);
 
-  assert.equal(ranked[0], 'gemini-2.5-flash');
-  assert.equal(ranked.includes('gemini-2.5-pro'), true);
+  assert.equal(ranked[0], 'gemini-3.1-pro-preview');
+  assert.equal(ranked[1], 'gemini-3-pro-preview');
+  assert.equal(ranked[2], 'gemini-2.5-pro');
+  assert.equal(ranked.includes('gemini-2.5-flash'), true);
   assert.equal(ranked.includes('gemini-2.0-flash'), true);
+  assert.equal(ranked.includes('gemini-3.5-flash-lite'), false);
   assert.equal(ranked.includes('gemini-2.5-flash-preview-tts'), false);
   assert.equal(ranked.includes('gemini-3.8-flash-tts'), false);
   assert.equal(ranked.includes('text-embedding-004'), false);
@@ -69,13 +79,14 @@ test('selectRankedGenerateContentModels excludes TTS/Embedding/Imagen and priori
 test('selectRankedGenerateContentModels skips already-tried models', () => {
   const ranked = selectRankedGenerateContentModels(
     [
+      { name: 'models/gemini-2.5-pro', supportedActions: ['generateContent'] },
       { name: 'models/gemini-2.5-flash', supportedActions: ['generateContent'] },
       { name: 'models/gemini-2.0-flash', supportedActions: ['generateContent'] },
     ],
-    new Set(['gemini-2.5-flash'])
+    new Set(['gemini-2.5-pro'])
   );
 
-  assert.deepEqual(ranked, ['gemini-2.0-flash']);
+  assert.deepEqual(ranked, ['gemini-2.5-flash', 'gemini-2.0-flash']);
 });
 
 test('error classifiers and raw error sanitizer behave safely', () => {
@@ -108,44 +119,36 @@ test('error classifiers and raw error sanitizer behave safely', () => {
   assert.equal(sanitized.includes('REDACTED'), true);
 });
 
-test('selectRankedTtsModels strictly keeps only Gemini TTS models and ranks newest first', () => {
+test('selectRankedTtsModels strictly keeps only Gemini TTS models and ranks Pro TTS above Flash TTS', () => {
   const ranked = selectRankedTtsModels(
     [
       { name: 'models/gemini-2.5-pro', supportedActions: ['generateContent'] },
       { name: 'models/gemini-2.5-flash', supportedActions: ['generateContent'] },
       { name: 'models/text-embedding-004', supportedActions: ['embedContent'] },
-      { name: 'models/gemini-2.5-pro-preview-tts', supportedActions: ['generateContent'] },
       { name: 'models/gemini-2.5-flash-preview-tts', supportedActions: ['generateContent'] },
-      { name: 'models/gemini-3.8-flash-tts', supportedActions: ['generateContent'] },
-      { name: 'models/gemini-3.8-flash-lite-tts', supportedActions: ['generateContent'] },
-    ],
-    new Set(['gemini-3.8-flash-lite-tts'])
+      { name: 'models/gemini-2.5-pro-preview-tts', supportedActions: ['generateContent'] },
+    ]
   );
 
   assert.deepEqual(ranked, [
-    'gemini-3.8-flash-tts',
-    'gemini-2.5-flash-preview-tts',
     'gemini-2.5-pro-preview-tts',
+    'gemini-2.5-flash-preview-tts',
   ]);
   assert.equal(ranked.includes('gemini-2.5-pro'), false);
   assert.equal(ranked.includes('gemini-2.5-flash'), false);
 });
 
-test('buildInitialTtsModelQueue orders requested -> fallback -> remaining known TTS models without duplicates', () => {
-  assert.deepEqual(buildInitialTtsModelQueue('auto', 'gemini-2.5-flash-preview-tts'), [
-    'gemini-2.5-flash-preview-tts',
+test('buildInitialTtsModelQueue defaults to Pro TTS first -> Flash TTS without duplicates', () => {
+  assert.deepEqual(buildInitialTtsModelQueue('auto', 'gemini-2.5-pro-preview-tts'), [
     'gemini-2.5-pro-preview-tts',
-    'gemini-3.8-flash-lite-tts',
-    'gemini-3.8-flash-tts',
+    'gemini-2.5-flash-preview-tts',
   ]);
 
   assert.deepEqual(
-    buildInitialTtsModelQueue('gemini-2.5-pro-preview-tts', 'gemini-2.5-flash-preview-tts'),
+    buildInitialTtsModelQueue('gemini-2.5-flash-preview-tts', 'gemini-2.5-pro-preview-tts'),
     [
-      'gemini-2.5-pro-preview-tts',
       'gemini-2.5-flash-preview-tts',
-      'gemini-3.8-flash-lite-tts',
-      'gemini-3.8-flash-tts',
+      'gemini-2.5-pro-preview-tts',
     ]
   );
 });
@@ -179,7 +182,7 @@ test('isTransientUnavailableError and extractTransientStatusCode accurately clas
   assert.equal(isTransientUnavailableError({ status: 503, isRateLimit: true, message: '429' }), false);
 });
 
-test('selectStableRescueModels prioritizes stable non-preview Flash models and excludes already-tried models', () => {
+test('selectStableRescueModels prioritizes stable non-preview models and excludes already-tried & retired models', () => {
   const candidates = selectStableRescueModels(
     [
       'gemini-2.5-flash-preview-05-20',
@@ -195,7 +198,7 @@ test('selectStableRescueModels prioritizes stable non-preview Flash models and e
 
   assert.equal(candidates.includes('gemini-4-hydrogen'), false);
   assert.equal(candidates.includes('gemini-2.5-flash-preview-tts'), false);
-  // Stable non-preview Flash models come BEFORE preview/exp models
+  assert.equal(candidates.includes('gemini-3.5-flash-lite'), false);
   const stableFlashIdx = candidates.indexOf('gemini-2.5-flash');
   const previewIdx = candidates.indexOf('gemini-2.5-flash-preview-05-20');
   const expIdx = candidates.indexOf('gemini-2.0-flash-exp');
@@ -203,5 +206,6 @@ test('selectStableRescueModels prioritizes stable non-preview Flash models and e
   assert.ok(previewIdx > stableFlashIdx);
   assert.ok(expIdx > stableFlashIdx);
 });
+
 
 

@@ -218,6 +218,18 @@ function persistClientSessionToken(
   }
 }
 
+function readClientSessionToken(storages: {
+  local: StorageLike | null;
+  session: StorageLike | null;
+}): string | null {
+  try {
+    const raw = storages.session?.getItem(ACTIVE_SESSION_TOKEN_KEY);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 async function fetchSupabaseUserProfile(user: {
   id: string;
   email?: string;
@@ -874,8 +886,18 @@ export function subscribeSupabaseAuthChanges(callbacks: {
         return;
       }
       if ((event === 'SIGNED_IN' || event === 'USER_UPDATED') && session?.user) {
+        const localTokenBeforeFetch = readClientSessionToken(getDefaultStorages());
         void fetchSupabaseUserProfile(session.user)
           .then((profile) => {
+            const latestLocalToken =
+              readClientSessionToken(getDefaultStorages()) || localTokenBeforeFetch;
+            if (event === 'SIGNED_IN' && latestLocalToken) {
+              callbacks.onUserUpdated({
+                ...profile,
+                activeSessionToken: latestLocalToken,
+              });
+              return;
+            }
             callbacks.onUserUpdated(profile);
           })
           .catch(() => {

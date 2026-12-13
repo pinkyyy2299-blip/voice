@@ -30,15 +30,16 @@ export default defineConfig(({mode}) => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const rootDir = import.meta.dirname;
+          const distDir = path.resolve(rootDir, 'dist');
+          const srcAssets = path.resolve(rootDir, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
 
           // Copy single-threaded @ffmpeg/core WASM assets so Vercel static builds serve `/ffmpeg-core/*` same-origin
-          const ffmpegCoreSrcDir = path.resolve(__dirname, 'node_modules/@ffmpeg/core/dist/esm');
+          const ffmpegCoreSrcDir = path.resolve(rootDir, 'node_modules/@ffmpeg/core/dist/esm');
           const ffmpegCoreDistDir = path.resolve(distDir, 'ffmpeg-core');
           if (fs.existsSync(distDir) && fs.existsSync(ffmpegCoreSrcDir)) {
             fs.mkdirSync(ffmpegCoreDistDir, {recursive: true});
@@ -53,12 +54,53 @@ export default defineConfig(({mode}) => {
         },
       },
     ],
+    build: {
+      chunkSizeWarningLimit: 700,
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              {
+                name: 'vendor-react',
+                test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+                priority: 30,
+              },
+              {
+                name: 'vendor-supabase',
+                test: /node_modules[\\/]@supabase[\\/]/,
+                priority: 25,
+              },
+              {
+                name: 'vendor-ffmpeg',
+                test: /node_modules[\\/]@ffmpeg[\\/]/,
+                priority: 20,
+              },
+              {
+                name: 'vendor-icons',
+                test: /node_modules[\\/]lucide-react[\\/]/,
+                priority: 15,
+              },
+              {
+                name: 'studio-admin',
+                test: /src[\\/](components[\\/](AdminDashboardModal|AdminVietQrTab|LicenseActivationModal|ApiKeyManagerModal|DiagnosticsModal)|services[\\/](commercialService|paymentService))/,
+                priority: 12,
+              },
+              {
+                name: 'studio-audio',
+                test: /src[\\/]audio[\\/]/,
+                priority: 10,
+              },
+            ],
+          },
+        },
+      },
+    },
     optimizeDeps: {
       exclude: ['@ffmpeg/ffmpeg', '@ffmpeg/util'],
     },
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(import.meta.dirname, '.'),
       },
     },
     server: {

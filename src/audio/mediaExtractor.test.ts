@@ -3,12 +3,17 @@ import assert from 'node:assert/strict';
 import {
   formatFileSize,
   inferMediaMimeType,
+  isValidWavHeader,
   isVideoMedia,
+  MAX_DIRECT_INLINE_BYTES,
   MEDIA_EXTRACT_THRESHOLD_BYTES,
+  prepareMediaPayloadForAnalysis,
+  SilentMediaError,
   stripBase64DataUrlPrefix,
   uint8ArrayToBase64,
   validateMediaFile,
 } from './mediaExtractor';
+import { encodeWav16BitPcm } from './wavEncoder';
 import {
   buildCastAndLinesFromMediaAnalysis,
   normalizeTimestampValue,
@@ -156,3 +161,69 @@ test('buildCastAndLinesFromMediaAnalysis builds clean single-speaker state', () 
   assert.equal(res.lines[0].startTime, '00:00.0');
   assert.equal(res.lines[0].endTime, '00:08.3');
 });
+
+test('prepareMediaPayloadForAnalysis enforces strict 1.5MB inline ceiling and routes larger media to Files API', async () => {
+  assert.equal(MAX_DIRECT_INLINE_BYTES, Math.floor(1.5 * 1024 * 1024));
+
+  const smallBytes = new Uint8Array(64 * 1024);
+  const smallFile = new File([smallBytes], 'clip_small.wav', { type: 'audio/wav' });
+  const smallPrepared = await prepareMediaPayloadForAnalysis(smallFile);
+  assert.equal(smallPrepared.transport, 'inline');
+
+  const mediumBytes = new Uint8Array(2 * 1024 * 1024);
+  const mediumFile = new File([mediumBytes], 'clip_2mb.wav', { type: 'audio/wav' });
+  const mediumPrepared = await prepareMediaPayloadForAnalysis(mediumFile);
+  assert.equal(mediumPrepared.transport, 'files_api');
+
+  const largeWavBytes = new Uint8Array(Math.floor(6.664 * 1024 * 1024));
+  const largeWavFile = new File([largeWavBytes], 'clip_6_6mb.wav', { type: 'audio/wav' });
+  const largeWavPrepared = await prepareMediaPayloadForAnalysis(largeWavFile);
+  assert.equal(largeWavPrepared.transport, 'files_api');
+});
+
+test('encodeWav16BitPcm outputs valid 44-byte RIFF/WAVE 16kHz mono 16-bit PCM header and handles NaN safely', () => {
+  const samples = new Float32Array([0, 0.5, -0.5, Number.NaN, 1.5, -1.5]);
+  const wavBuffer = encodeWav16BitPcm([samples], 16000);
+  const wav = new Uint8Array(wavBuffer);
+  assert.equal(wav.byteLength, 44 + samples.length * 2);
+
+  const view = new DataView(wavBuffer);
+  const riff = String.fromCharCode(wav[0], wav[1], wav[2], wav[3]);
+  const wave = String.fromCharCode(wav[8], wav[9], wav[10], wav[11]);
+  const fmt = String.fromCharCode(wav[12], wav[13], wav[14], wav[15]);
+  const data = String.fromCharCode(wav[36], wav[37], wav[38], wav[39]);
+
+  assert.equal(riff, 'RIFF');
+  assert.equal(wave, 'WAVE');
+  assert.equal(fmt, 'fmt ');
+  assert.equal(data, 'data');
+  assert.equal(view.getUint32(4, true), 36 + samples.length * 2);
+  assert.equal(view.getUint16(20, true), 1); // PCM
+  assert.equal(view.getUint16(22, true), 1); // Mono
+  assert.equal(view.getUint32(24, true), 16000); // 16kHz
+  assert.equal(view.getUint32(28, true), 32000); // ByteRate = 16000 * 1 * 2
+  assert.equal(view.getUint16(32, true), 2); // BlockAlign
+  assert.equal(view.getUint16(34, true), 16); // BitsPerSample
+  assert.equal(view.getUint32(40, true), samples.length * 2);
+  // NaN sample at index 3 must be clamped cleanly to 0
+  assert.equal(view.getInt16(44 + 3 * 2, true), 0);
+});
+
+test('isValidWavHeader validates RIFF/WAVE headers > 44 bytes and rejects truncated or malformed buffers', () => {
+  const validWav = encodeWav16BitPcm([new Float32Array([0.1, -0.2, 0.3])], 16000);
+  assert.equal(isValidWavHeader(validWav), true);
+
+  const headerOnly = encodeWav16BitPcm([new Float32Array(0)], 16000);
+  assert.equal(headerOnly.byteLength, 44);
+  assert.equal(isValidWavHeader(headerOnly), false);
+
+  const invalidMagic = new Uint8Array(64);
+  invalidMagic.set([0x49, 0x44, 0x33, 0x03], 0); // ID3 instead of RIFF
+  assert.equal(isValidWavHeader(invalidMagic.buffer), false);
+
+  const silentErr = new SilentMediaError();
+  assert.equal(silentErr.name, 'SilentMediaError');
+  assert.equal(silentErr.message, 'Video không có âm thanh để tách thoại.');
+});
+
+

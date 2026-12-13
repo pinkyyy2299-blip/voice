@@ -94,10 +94,35 @@ export function decodeBase64GeminiAudio(
   return audioBuffer;
 }
 
+const MAX_DECODED_AUDIO_CACHE = 24;
+const decodedAudioFileCache = new Map<string, AudioBuffer>();
+
+export function buildAudioFileCacheKey(file: Pick<File, 'name' | 'size' | 'lastModified'>): string {
+  return `${file.name}::${file.size}::${file.lastModified}`;
+}
+
+export function getDecodedAudioCacheSize(): number {
+  return decodedAudioFileCache.size;
+}
+
+export function clearDecodedAudioCache(): void {
+  decodedAudioFileCache.clear();
+}
+
 /**
- * Decodes a user-uploaded MP3/WAV file into an AudioBuffer.
+ * Decodes a user-uploaded MP3/WAV/Video file into an AudioBuffer with in-session RAM caching
+ * so subsequent previews, re-mixes, and exports reuse the decoded buffer in 0ms.
  */
 export async function decodeUploadedAudioFile(file: File): Promise<AudioBuffer> {
+  const cacheKey = buildAudioFileCacheKey(file);
+  const cached = decodedAudioFileCache.get(cacheKey);
+  if (cached) {
+    // Refresh LRU order
+    decodedAudioFileCache.delete(cacheKey);
+    decodedAudioFileCache.set(cacheKey, cached);
+    return cached;
+  }
+
   const arrayBuffer = await file.arrayBuffer();
   const AudioCtx =
     window.AudioContext ||
@@ -105,9 +130,14 @@ export async function decodeUploadedAudioFile(file: File): Promise<AudioBuffer> 
   const ctx = new AudioCtx();
   try {
     const decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
+    if (decodedAudioFileCache.size >= MAX_DECODED_AUDIO_CACHE) {
+      const oldest = decodedAudioFileCache.keys().next().value;
+      if (oldest) decodedAudioFileCache.delete(oldest);
+    }
+    decodedAudioFileCache.set(cacheKey, decoded);
     return decoded;
   } finally {
-    await ctx.close();
+    await ctx.close().catch(() => {});
   }
 }
 
@@ -311,8 +341,6 @@ export async function renderStudioMix(params: {
     src.start(vEv.startSec);
   }
 
-  const mixedBuffer = await masterCtx.startRendering();
-
   // Render Pass 2: Clean Voice-Only track (identical timing & exact video duration, no BGM/SFX)
   const voiceCtx = new OfflineAudioContext(2, totalSamples, MIX_SAMPLE_RATE);
   for (const vEv of timeline.voiceEvents) {
@@ -324,7 +352,12 @@ export async function renderStudioMix(params: {
     src.connect(voiceCtx.destination);
     src.start(vEv.startSec);
   }
-  const voiceOnlyBuffer = await voiceCtx.startRendering();
+
+  // Execute both OfflineAudioContext renders concurrently for near-instant multi-track output
+  const [mixedBuffer, voiceOnlyBuffer] = await Promise.all([
+    masterCtx.startRendering(),
+    voiceCtx.startRendering(),
+  ]);
 
   return {
     mixedBlob: audioBufferToWavBlob(mixedBuffer),

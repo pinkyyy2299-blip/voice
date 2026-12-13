@@ -27,6 +27,7 @@ import type {
   AuthBackendMode,
   KeyEffectiveVisualState,
   KeyPoolStatus,
+  ModelPriorityMode,
   StoredApiKey,
 } from '../types';
 import {
@@ -40,6 +41,14 @@ import {
   summarizePoolHealth,
   SYSTEM_KEY_ID,
 } from '../utils/apiKeyManager';
+import {
+  clearAllKeyModelQuotas,
+  clearKeyModelQuotasForKey,
+  getKeyTierBadgeStatus,
+  MODEL_PRIORITY_MODE_OPTIONS,
+  subscribeKeyModelQuotas,
+  type KeyTierBadgeStatus,
+} from '../utils/geminiModelSelector';
 import { testGeminiApiKey } from '../services/studioApi';
 
 export type ApiKeyModalTab = 'single' | 'bulk';
@@ -66,6 +75,8 @@ interface ApiKeyManagerModalProps {
     options?: { cooldownUntil?: number; lastError?: string }
   ) => void;
   onResetAllStatuses: () => void;
+  modelPriorityMode?: ModelPriorityMode;
+  onChangeModelPriorityMode?: (mode: ModelPriorityMode) => void;
   syncState?: AccountSyncState;
   authMode?: AuthBackendMode;
   onNotify: (
@@ -133,6 +144,8 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   onToggleAutoRotate,
   onUpdateKeyStatus,
   onResetAllStatuses,
+  modelPriorityMode = 'pro_first',
+  onChangeModelPriorityMode,
   syncState = 'synced',
   authMode = 'local',
   onNotify,
@@ -154,6 +167,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   // Testing & ticking clock for live cooldown countdowns
   const [testingKeyId, setTestingKeyId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [quotaVersion, setQuotaVersion] = useState<number>(0);
   const restoreInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -165,13 +179,20 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     }
   }, [open, initialTab]);
 
-  // Tick every second while modal is open so cooldown countdowns update live
+  // Subscribe to per-(Key + Model) quota changes + tick every second while modal is open
   useEffect(() => {
     if (!open) return;
+    const unsubscribe = subscribeKeyModelQuotas(() => {
+      setQuotaVersion((v) => v + 1);
+      setNowMs(Date.now());
+    });
     const timer = window.setInterval(() => {
       setNowMs(Date.now());
     }, 1000);
-    return () => window.clearInterval(timer);
+    return () => {
+      unsubscribe();
+      window.clearInterval(timer);
+    };
   }, [open]);
 
   useEffect(() => {
@@ -187,6 +208,27 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     () => summarizePoolHealth(apiKeyState, nowMs),
     [apiKeyState, nowMs]
   );
+
+  const hasAnyPerModelCooldown = useMemo(() => {
+    void quotaVersion;
+    const allIds: Array<{ id: string; status: KeyPoolStatus; cooldownUntil?: number }> = [
+      {
+        id: SYSTEM_KEY_ID,
+        status: apiKeyState.systemKeyMeta?.status ?? 'ready',
+        cooldownUntil: apiKeyState.systemKeyMeta?.cooldownUntil,
+      },
+      ...apiKeyState.keys.map((k) => ({
+        id: k.id,
+        status: k.status,
+        cooldownUntil: k.cooldownUntil,
+      })),
+    ];
+    return allIds.some((item) => {
+      const pro = getKeyTierBadgeStatus(item.id, 'pro', item.status, item.cooldownUntil, nowMs);
+      const flash = getKeyTierBadgeStatus(item.id, 'flash', item.status, item.cooldownUntil, nowMs);
+      return pro.state !== 'ready' || flash.state !== 'ready';
+    });
+  }, [apiKeyState, nowMs, quotaVersion]);
 
   const bulkNonEmptyLineCount = useMemo(
     () =>
@@ -377,6 +419,12 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
       } else {
         onNotify('error', `Kiểm tra ${displayName} thất bại`, res.detail || res.error);
       }
+    } catch (err) {
+      onNotify(
+        'error',
+        `Kiểm tra ${displayName} thất bại`,
+        err instanceof Error ? err.message : 'Lỗi kết nối bất ngờ.'
+      );
     } finally {
       setTestingKeyId(null);
     }
@@ -409,6 +457,52 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
       visualState === 'cooldown' && params.cooldownUntil
         ? Math.max(0, params.cooldownUntil - nowMs)
         : 0;
+    const proBadge: KeyTierBadgeStatus = getKeyTierBadgeStatus(
+      params.id,
+      'pro',
+      params.poolStatus,
+      params.cooldownUntil,
+      nowMs
+    );
+    const flashBadge: KeyTierBadgeStatus = getKeyTierBadgeStatus(
+      params.id,
+      'flash',
+      params.poolStatus,
+      params.cooldownUntil,
+      nowMs
+    );
+    const hasTierWarning = proBadge.state !== 'ready' || flashBadge.state !== 'ready';
+
+    const renderTierBadge = (tierName: 'Pro' | 'Flash', badge: KeyTierBadgeStatus) => {
+      const colorClass =
+        badge.state === 'ready'
+          ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+          : badge.state === 'cooldown'
+            ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/35'
+            : 'bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border-slate-300 dark:border-slate-700';
+      return (
+        <span
+          data-testid={`key-tier-badge-${tierName.toLowerCase()}`}
+          data-tier-state={badge.state}
+          title={badge.reason || `${tierName}: ${badge.label}`}
+          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-semibold tabular-nums ${colorClass}`}
+        >
+          <span className="font-bold">{tierName}:</span>
+          {badge.state === 'cooldown' && badge.remainingMs > 0 ? (
+            <>
+              <Clock className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+              <span>Nghỉ {formatCountdownMs(badge.remainingMs)}</span>
+            </>
+          ) : badge.state === 'ready' ? (
+            <span>Sẵn sàng</span>
+          ) : badge.state === 'unavailable' ? (
+            <span>Không hỗ trợ</span>
+          ) : (
+            <span>Key lỗi</span>
+          )}
+        </span>
+      );
+    };
 
     const commitRename = () => {
       const cleaned = editingLabel.trim().slice(0, 60);
@@ -498,23 +592,30 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             </span>
           </div>
 
+          {/* Dual Independent Pro & Flash Quota Badges */}
+          <div className="mt-1.5 pl-4 flex flex-wrap items-center gap-1.5">
+            {renderTierBadge('Pro', proBadge)}
+            {renderTierBadge('Flash', flashBadge)}
+          </div>
+
           <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 pl-4">
             {visualState === 'cooldown'
               ? `Hết lượt (429) — Tự động mở lại sau ${formatCountdownMs(remainingMs)}.`
               : visualState === 'invalid'
                 ? params.lastError ||
-                  'Lỗi 400/403 (sai key hoặc chưa bật quyền) — Tự động bỏ qua khi xoay vòng.'
+                  'Lỗi 401/403 (sai key hoặc chưa bật quyền) — Tự động bỏ qua khi xoay vòng.'
                 : params.subtitle}
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-          {(visualState === 'cooldown' || visualState === 'invalid') ? (
+          {(visualState === 'cooldown' || visualState === 'invalid' || hasTierWarning) ? (
             <button
               type="button"
               onClick={() => {
+                clearKeyModelQuotasForKey(params.id);
                 onUpdateKeyStatus(params.id, 'ready');
-                onNotify('info', `Đã reset trạng thái "${params.label}"`, 'Key đã sẵn sàng xoay vòng trở lại.');
+                onNotify('info', `Đã reset trạng thái "${params.label}"`, 'Cả tầng Pro và Flash của Key đã sẵn sàng xoay vòng trở lại.');
               }}
               aria-label={`Reset trạng thái ${params.label}`}
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-orange-500/35 bg-orange-500/10 hover:bg-orange-500/20 text-orange-700 dark:text-orange-300 text-[11px] font-semibold transition-colors"
@@ -891,6 +992,69 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             />
           </label>
 
+          {/* 3-Mode Pro-Priority Model Strategy Selector */}
+          <div
+            data-testid="model-priority-selector"
+            className="rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-white/10 p-3.5 space-y-2.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                  Chế độ ưu tiên Model AI (Phân tích Video &amp; Giọng đọc TTS)
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  Tách biệt hạn mức theo từng cặp (API Key + Model) — hết Pro trên Key #1 sẽ xoay sang Key #2 giữ nguyên Pro.
+                </p>
+              </div>
+            </div>
+            <div className="grid grid-cols-1 gap-2" role="radiogroup" aria-label="Chế độ ưu tiên Model AI">
+              {MODEL_PRIORITY_MODE_OPTIONS.map((opt) => {
+                const selected = modelPriorityMode === opt.id;
+                return (
+                  <label
+                    key={opt.id}
+                    data-testid={`model-priority-option-${opt.id}`}
+                    className={`flex items-start gap-2.5 rounded-lg border px-3 py-2.5 cursor-pointer transition-colors ${
+                      selected
+                        ? 'bg-blue-500/10 dark:bg-blue-500/15 border-blue-500/60 dark:border-blue-400/60'
+                        : 'bg-white dark:bg-slate-900/60 border-slate-200 dark:border-white/10 hover:border-slate-300 dark:hover:border-white/20'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="model-priority-mode"
+                      value={opt.id}
+                      checked={selected}
+                      onChange={() => onChangeModelPriorityMode?.(opt.id)}
+                      className="mt-0.5 h-3.5 w-3.5 accent-blue-600 shrink-0"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                          {opt.title}
+                        </span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                            opt.id === 'pro_only'
+                              ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                              : opt.id === 'pro_first'
+                                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                          }`}
+                        >
+                          {opt.badge}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
+                        {opt.description}
+                      </p>
+                    </div>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+
           {/* Pool Health Summary + List */}
           <div className="space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -913,12 +1077,13 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 ) : null}
               </div>
 
-              {poolSummary.cooldown > 0 || poolSummary.invalid > 0 ? (
+              {poolSummary.cooldown > 0 || poolSummary.invalid > 0 || hasAnyPerModelCooldown ? (
                 <button
                   type="button"
                   onClick={() => {
+                    clearAllKeyModelQuotas();
                     onResetAllStatuses();
-                    onNotify('info', 'Đã reset toàn bộ trạng thái kho Key', 'Tất cả Key đã trở về trạng thái Sẵn sàng.');
+                    onNotify('info', 'Đã reset toàn bộ trạng thái kho Key', 'Cả hạn mức Pro & Flash của tất cả Key đã trở về trạng thái Sẵn sàng.');
                   }}
                   className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 dark:text-blue-400 hover:underline"
                 >

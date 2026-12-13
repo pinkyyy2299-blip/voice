@@ -1,5 +1,5 @@
-export const DEFAULT_ANALYSIS_MODEL = 'gemini-2.5-flash';
-export const FALLBACK_ANALYSIS_MODEL = 'gemini-2.5-pro';
+export const DEFAULT_ANALYSIS_MODEL = 'gemini-2.5-pro';
+export const FALLBACK_ANALYSIS_MODEL = 'gemini-2.5-flash';
 
 export interface AnalysisModelOption {
   id: string;
@@ -11,26 +11,21 @@ export const DEFAULT_ANALYSIS_MODEL_OPTIONS: AnalysisModelOption[] = [
   {
     id: 'auto',
     label: `Tự động (${DEFAULT_ANALYSIS_MODEL})`,
-    hint: 'Ưu tiên gemini-2.5-flash, tự động chuyển sang gemini-2.5-pro / gemini-2.0-flash khi gặp 404 hoặc quá tải',
-  },
-  {
-    id: 'gemini-2.5-flash',
-    label: 'gemini-2.5-flash',
-    hint: 'Mặc định đa phương thức ổn định (video, âm thanh, dịch & bóc băng nhanh)',
+    hint: 'Ưu tiên dòng Pro cao nhất (gemini-3.1-pro-preview / gemini-2.5-pro) qua toàn bộ API Key trước khi chuyển sang gemini-2.5-flash / gemini-2.0-flash',
   },
   {
     id: 'gemini-2.5-pro',
-    label: 'gemini-2.5-pro',
-    hint: 'Phân tích sâu ngữ cảnh & hội thoại khó, dự phòng chất lượng cao',
+    label: 'gemini-2.5-pro (Tầng 1 · Pro)',
+    hint: 'Mặc định ưu tiên cao nhất — phân tích video/âm thanh & dịch khẩu ngữ Khmer chính xác nhất',
   },
   {
-    id: 'gemini-2.5-flash-lite',
-    label: 'gemini-2.5-flash-lite',
-    hint: 'Nhẹ, nhanh, tiết kiệm hạn mức cho dịch & tách thoại cơ bản',
+    id: 'gemini-2.5-flash',
+    label: 'gemini-2.5-flash (Tầng 2 · Flash)',
+    hint: 'Tầng dự phòng tốc độ cao, đa phương thức ổn định',
   },
   {
     id: 'gemini-2.0-flash',
-    label: 'gemini-2.0-flash',
+    label: 'gemini-2.0-flash (Tầng 3 · Tương thích)',
     hint: 'Dự phòng tương thích rộng cho mọi Gemini API Key',
   },
 ];
@@ -42,6 +37,11 @@ export function normalizeModelId(raw: string | undefined): string {
   const stripped = raw.trim().replace(/^models\//i, '');
   if (!SAFE_MODEL_ID_REGEX.test(stripped)) return '';
   return stripped;
+}
+
+export function isRetiredDefaultModel(raw: string | undefined): boolean {
+  const clean = normalizeModelId(raw).toLowerCase();
+  return clean === 'gemini-3.5-flash-lite';
 }
 
 export function isModelNotFoundError(err: unknown): boolean {
@@ -179,6 +179,7 @@ const EXCLUDED_MODEL_PATTERNS = [
   /nano-banana/i,
   /omni/i,
   /thinking-exp/i,
+  /^gemini-3\.5-flash-lite$/i,
 ];
 
 function scoreGenerateContentModel(modelId: string): number {
@@ -187,6 +188,7 @@ function scoreGenerateContentModel(modelId: string): number {
 
   // Prefer general Gemini multimodal models
   if (!id.startsWith('gemini-')) return -1000;
+  if (id === 'gemini-3.5-flash-lite') return -1000;
 
   // Generation version score (newer preferred)
   const verMatch = id.match(/^gemini-(\d+)(?:\.(\d+))?/);
@@ -196,17 +198,18 @@ function scoreGenerateContentModel(modelId: string): number {
     score += major * 100 + minor * 10;
   }
 
-  // Strongly prioritize reliable Flash multimodal models for fast/accurate media + JSON
-  if (id === 'gemini-2.5-flash') score += 95;
-  if (id === 'gemini-2.5-pro') score += 75;
-  if (id === 'gemini-2.0-flash') score += 65;
-  if (id.includes('flash')) score += 60;
-  if (id.includes('flash-lite')) score += 40;
-  if (id.includes('pro')) score += 25;
+  // Strictly prioritize Pro tier models (3.1 Pro > 3 Pro > 2.5 Pro) above Flash & Compat
+  if (id === 'gemini-3.1-pro-preview' || id === 'gemini-3.1-pro') score += 500;
+  else if (id === 'gemini-3-pro-preview' || id === 'gemini-3-pro') score += 450;
+  else if (id === 'gemini-2.5-pro') score += 400;
+  else if (id.includes('-pro')) score += 320;
+  else if (id === 'gemini-2.5-flash') score += 200;
+  else if (id === 'gemini-2.0-flash') score += 120;
+  else if (id.includes('flash-lite')) score += 40;
+  else if (id.includes('flash')) score += 140;
 
   // Prefer stable aliases over dated/experimental snapshots
   if (id.includes('-exp') || id.includes('experimental')) score -= 35;
-  if (id.includes('preview')) score -= 10;
   if (/\d{4}$/.test(id) || /-\d{2}-\d{2}/.test(id)) score -= 8;
   if (id.includes('-latest')) score += 5;
 
@@ -303,14 +306,31 @@ export function buildInitialModelQueue(
   const queue: string[] = [];
   const pushUnique = (m: string) => {
     const clean = normalizeModelId(m);
-    if (clean && !queue.includes(clean)) {
+    if (clean && !isRetiredDefaultModel(clean) && !queue.includes(clean)) {
       queue.push(clean);
     }
   };
 
-  if (preferredModel && preferredModel !== 'auto') {
+  if (preferredModel && preferredModel !== 'auto' && !isRetiredDefaultModel(preferredModel)) {
     pushUnique(preferredModel);
   }
+
+  // Promote discovered higher-tier Pro models (e.g. gemini-3.1-pro-preview, gemini-3-pro-preview) ahead of gemini-2.5-pro
+  const discoveredProExtras = extraCandidates
+    .map((m) => normalizeModelId(m))
+    .filter(
+      (m) =>
+        Boolean(m) &&
+        !isRetiredDefaultModel(m) &&
+        !EXCLUDED_MODEL_PATTERNS.some((re) => re.test(m)) &&
+        /\bpro\b/i.test(m.replace(/-/g, ' '))
+    )
+    .sort((a, b) => scoreGenerateContentModel(b) - scoreGenerateContentModel(a));
+
+  for (const proModel of discoveredProExtras) {
+    pushUnique(proModel);
+  }
+
   pushUnique(DEFAULT_ANALYSIS_MODEL);
   pushUnique(FALLBACK_ANALYSIS_MODEL);
   pushUnique(SECONDARY_FALLBACK_ANALYSIS_MODEL);
@@ -321,10 +341,8 @@ export function buildInitialModelQueue(
 }
 
 export const DEFAULT_TTS_FALLBACK_ORDER = [
-  'gemini-2.5-flash-preview-tts',
   'gemini-2.5-pro-preview-tts',
-  'gemini-3.8-flash-lite-tts',
-  'gemini-3.8-flash-tts',
+  'gemini-2.5-flash-preview-tts',
 ] as const;
 
 function scoreTtsModel(modelId: string): number {
@@ -332,17 +350,19 @@ function scoreTtsModel(modelId: string): number {
   if (!id.startsWith('gemini-') || !id.includes('tts')) return -1000;
 
   let score = 0;
+  if (id === 'gemini-2.5-pro-preview-tts') score += 600;
+  else if (id.includes('-pro') && id.includes('tts')) score += 520;
+  else if (id === 'gemini-2.5-flash-preview-tts') score += 400;
+  else if (id.includes('flash') && id.includes('tts')) score += 300;
+  else score += 100;
+
   const verMatch = id.match(/^gemini-(\d+)(?:\.(\d+))?/);
   if (verMatch) {
     const major = Number(verMatch[1]) || 0;
     const minor = Number(verMatch[2]) || 0;
-    score += major * 100 + minor * 10;
+    score += major * 10 + minor;
   }
 
-  if (id.includes('flash')) score += 35;
-  if (id.includes('flash-lite')) score += 20;
-  if (id.includes('pro')) score += 15;
-  if (id.includes('preview')) score -= 6;
   if (id.includes('-exp') || id.includes('experimental')) score -= 25;
 
   return score;
@@ -446,7 +466,7 @@ export function loadCachedModelsForKey(keyId: string): string[] {
     if (!Array.isArray(parsed)) return [];
     return parsed
       .map((item) => (typeof item === 'string' ? normalizeModelId(item) : ''))
-      .filter((id): id is string => id.length > 0);
+      .filter((id): id is string => id.length > 0 && !isRetiredDefaultModel(id));
   } catch {
     return [];
   }
@@ -456,7 +476,11 @@ export function saveCachedModelsForKey(keyId: string, models: string[]): void {
   if (typeof window === 'undefined' || !window.sessionStorage) return;
   try {
     const cleaned = Array.from(
-      new Set(models.map((m) => normalizeModelId(m)).filter((m): m is string => m.length > 0))
+      new Set(
+        models
+          .map((m) => normalizeModelId(m))
+          .filter((m): m is string => m.length > 0 && !isRetiredDefaultModel(m))
+      )
     ).slice(0, 30);
     window.sessionStorage.setItem(
       getModelListSessionCacheKey(keyId),

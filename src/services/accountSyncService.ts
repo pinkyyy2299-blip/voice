@@ -16,6 +16,7 @@ import {
 import { decryptVaultPayload, encryptVaultPayload } from '../utils/authCrypto';
 import { getAuthBackendMode, getSupabaseClient } from './supabaseClient';
 import type { StorageLike } from './authService';
+import { addDiagnosticLog } from '../utils/diagnosticsLog';
 
 export interface AccountVaultData {
   apiKeyState: ApiKeyState;
@@ -144,6 +145,13 @@ function sanitizeSettingsSnapshot(raw: unknown): AccountSettingsSnapshot {
   const settings: AccountSettingsSnapshot = {};
   if (typeof obj.analysisModel === 'string' && obj.analysisModel.trim()) {
     settings.analysisModel = obj.analysisModel.trim();
+  }
+  if (
+    obj.modelPriorityMode === 'pro_first' ||
+    obj.modelPriorityMode === 'pro_only' ||
+    obj.modelPriorityMode === 'flash_first'
+  ) {
+    settings.modelPriorityMode = obj.modelPriorityMode;
   }
   if (typeof obj.autoAnalyzeOnDrop === 'boolean') {
     settings.autoAnalyzeOnDrop = obj.autoAnalyzeOnDrop;
@@ -367,7 +375,29 @@ export async function syncAccountVault(
           .upsert(basePayload, { onConflict: 'user_id' });
         error = retry.error;
       }
+      if (
+        error &&
+        (error.code === 'PGRST204' ||
+          error.code === '42703' ||
+          /settings/i.test(error.message || ''))
+      ) {
+        const retryMinimal = await supabase.from('user_api_vault').upsert(
+          {
+            user_id: userId,
+            encrypted_keys: encryptedKeys,
+            updated_at: nowIso,
+          },
+          { onConflict: 'user_id' }
+        );
+        error = retryMinimal.error;
+      }
       if (error) {
+        addDiagnosticLog({
+          level: 'error',
+          category: 'supabase',
+          message: 'Đồng bộ Kho API Key lên Supabase thất bại',
+          detail: `${error.code || 'ERR'}: ${error.message || 'Unknown error'}`,
+        });
         return {
           ok: false,
           mode,
@@ -382,10 +412,17 @@ export async function syncAccountVault(
       syncedAtIso: nowIso,
     };
   } catch (err) {
+    const errMsg = err instanceof Error ? err.message : 'Lỗi đồng bộ dữ liệu tài khoản.';
+    addDiagnosticLog({
+      level: 'error',
+      category: 'supabase',
+      message: 'Ngoại lệ khi đồng bộ Kho API Key',
+      detail: errMsg,
+    });
     return {
       ok: false,
       mode,
-      error: err instanceof Error ? err.message : 'Lỗi đồng bộ dữ liệu tài khoản.',
+      error: errMsg,
     };
   }
 }

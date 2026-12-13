@@ -16,7 +16,7 @@ export const MEDIA_ACCEPT_ATTRIBUTE =
   '.mp4,.mov,.webm,.mkv,.mp3,.wav,.m4a,.ogg,video/mp4,video/quicktime,video/webm,video/x-matroska,audio/mpeg,audio/wav,audio/mp4,audio/x-m4a,audio/ogg';
 
 export const MEDIA_EXTRACT_THRESHOLD_BYTES = 10 * 1024 * 1024; // 10 MB: <=10MB sends original file directly (audio + on-screen subtitles)
-export const MAX_DIRECT_INLINE_BYTES = 12 * 1024 * 1024; // 12 MB binary (~16 MB base64 JSON)
+export const MAX_DIRECT_INLINE_BYTES = Math.floor(1.5 * 1024 * 1024); // 1.5 MB strict ceiling for inlineData base64; anything >1.5MB MUST use Gemini Files API (ai.files.upload)
 export const MAX_ORIGINAL_VIDEO_RETRY_BYTES = 15 * 1024 * 1024; // 15 MB ceiling for automatic original-video retry when extracted WAV yields 0 lines
 export const MAX_UPLOAD_MEDIA_BYTES = 60 * 1024 * 1024; // 60 MB ceiling for Files API upload
 export const EXTRACT_TARGET_SAMPLE_RATE = 16000; // 16kHz Mono 16-bit PCM WAV (~1.92 MB/min)
@@ -198,10 +198,36 @@ export interface ExtractedAudioResult {
   rms: number;
 }
 
+export class SilentMediaError extends Error {
+  readonly code = 'SILENT_MEDIA';
+  constructor(message = 'Video không có âm thanh để tách thoại.') {
+    super(message);
+    this.name = 'SilentMediaError';
+  }
+}
+
+/**
+ * Verifies a 44-byte RIFF/WAVE header and ensures PCM payload data exists (> 44 bytes).
+ */
+export function isValidWavHeader(buffer: ArrayBuffer | Uint8Array): boolean {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  if (bytes.byteLength <= 44) return false;
+  return (
+    bytes[0] === 0x52 && // R
+    bytes[1] === 0x49 && // I
+    bytes[2] === 0x46 && // F
+    bytes[3] === 0x46 && // F
+    bytes[8] === 0x57 && // W
+    bytes[9] === 0x41 && // A
+    bytes[10] === 0x56 && // V
+    bytes[11] === 0x45 // E
+  );
+}
+
 /**
  * Extracts audio from a video or audio File in-browser using Web Audio API,
  * resamples to compact Mono 16kHz 16-bit PCM WAV (~1.9 MB/min),
- * and validates RMS/peak amplitude so silent/corrupted audio decodes never silently fail.
+ * and validates RMS/peak amplitude + RIFF/WAVE header so silent/corrupted audio decodes never trigger HTTP 400.
  */
 export async function extractMono16kWavFromFile(file: File): Promise<ExtractedAudioResult> {
   const arrayBuffer = await file.arrayBuffer();
@@ -224,7 +250,7 @@ export async function extractMono16kWavFromFile(file: File): Promise<ExtractedAu
   }
 
   if (!decoded || decoded.duration <= 0 || decoded.length === 0) {
-    throw new Error('File không chứa rãnh âm thanh hợp lệ.');
+    throw new SilentMediaError('Video không có âm thanh để tách thoại.');
   }
 
   const targetFrames = Math.max(1, Math.ceil(decoded.duration * EXTRACT_TARGET_SAMPLE_RATE));
@@ -238,15 +264,17 @@ export async function extractMono16kWavFromFile(file: File): Promise<ExtractedAu
   const renderedMono = await offlineCtx.startRendering();
   const monoData = renderedMono.getChannelData(0);
 
-  // Anti-silence guard: reject all-zero / silent decodes so caller falls back to original file
+  // Anti-silence guard: reject completely mute / silent audio cleanly
   const metrics = computeAudioAmplitudeMetrics(monoData);
   if (metrics.isSilent) {
-    throw new Error(
-      `Âm thanh tách ra bị im lặng (peak=${metrics.peak.toFixed(5)}, rms=${metrics.rms.toFixed(5)}).`
-    );
+    throw new SilentMediaError('Video không có âm thanh để tách thoại.');
   }
 
   const wavArrayBuffer = encodeWav16BitPcm([monoData], EXTRACT_TARGET_SAMPLE_RATE);
+  if (!isValidWavHeader(wavArrayBuffer)) {
+    throw new Error('Dữ liệu WAV tách ra không hợp lệ (thiếu header RIFF/WAVE hoặc không có mẫu âm thanh).');
+  }
+
   const wavBlob = new Blob([wavArrayBuffer], { type: 'audio/wav' });
 
   return {
@@ -322,12 +350,13 @@ export async function prepareOriginalMediaPayload(
 }
 
 /**
- * Smart media payload optimizer (10MB threshold + anti-silence fallback):
- * - Files <= 10MB: sends the ORIGINAL file directly via FileReader Base64 (`extractedAudio: false`),
- *   so Gemini hears original audio cleanly AND reads on-screen subtitles in video frames.
- * - Files > 10MB: extracts lightweight Mono 16kHz WAV client-side + checks RMS/peak amplitude.
- *   If extraction fails OR audio is silent, automatically falls back to sending the original file
- *   (inline if <= 12MB, else Gemini Files API up to 60MB).
+ * Smart Audio-First media payload optimizer (1.5MB inlineData ceiling):
+ * - Video files (MP4/MOV/MKV/WebM) in browser: ALWAYS extract compact Mono 16kHz 16-bit PCM WAV
+ *   (~1.92 MB/min instead of uploading tens/hundreds of MB of raw video frames) via OfflineAudioContext,
+ *   immediately rejecting completely mute videos (< 0.5s) via `SilentMediaError` without wasting an API call.
+ * - Audio files <= 10MB: sent directly (inline if <= 1.5MB, else Gemini Files API).
+ * - Audio files > 10MB: downsampled to Mono 16kHz 16-bit PCM WAV.
+ * - Any final payload <= 1.5MB -> `inlineData`; any payload > 1.5MB -> Gemini Files API (`ai.files.upload`).
  */
 export async function prepareMediaPayloadForAnalysis(
   file: File
@@ -337,20 +366,45 @@ export async function prepareMediaPayloadForAnalysis(
     throw new Error(validation.error);
   }
 
-  // Rule 1: <= 10MB -> Always send original file directly (zero unnecessary WAV re-encoding)
-  if (file.size <= MEDIA_EXTRACT_THRESHOLD_BYTES) {
-    const base64 = await blobToBase64(file);
-    return {
-      transport: 'inline',
-      base64,
-      mimeType: validation.mimeType,
-      extractedAudio: false,
-      originalSizeBytes: file.size,
-      payloadSizeBytes: file.size,
-    };
+  const hasBrowserAudioDecode =
+    typeof window !== 'undefined' &&
+    Boolean(
+      window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+    );
+
+  // Audio-First Pipeline: extract lightweight Mono 16kHz WAV for video files (and large >10MB audio)
+  // whenever browser Web Audio decoding is available.
+  const shouldExtractAudioFirst =
+    hasBrowserAudioDecode &&
+    (validation.isVideo || file.size > MEDIA_EXTRACT_THRESHOLD_BYTES);
+
+  if (!shouldExtractAudioFirst) {
+    if (file.size <= MAX_DIRECT_INLINE_BYTES) {
+      const base64 = await blobToBase64(file);
+      return {
+        transport: 'inline',
+        base64,
+        mimeType: validation.mimeType,
+        extractedAudio: false,
+        originalSizeBytes: file.size,
+        payloadSizeBytes: file.size,
+      };
+    }
+    if (file.size <= MAX_UPLOAD_MEDIA_BYTES) {
+      return {
+        transport: 'files_api',
+        blob: file,
+        mimeType: validation.mimeType,
+        fileName: file.name,
+        extractedAudio: false,
+        originalSizeBytes: file.size,
+        payloadSizeBytes: file.size,
+      };
+    }
   }
 
-  // Rule 2: > 10MB -> Extract lightweight Mono 16kHz WAV with RMS/peak anti-silence verification
+  // Extract lightweight Mono 16kHz 16-bit PCM WAV with instant RMS/peak anti-silence verification
   try {
     const extracted = await extractMono16kWavFromFile(file);
     if (extracted.sizeBytes <= MAX_DIRECT_INLINE_BYTES) {
@@ -381,7 +435,11 @@ export async function prepareMediaPayloadForAnalysis(
       `Âm thanh tách ra quá dài (${formatFileSize(extracted.sizeBytes)}). Vui lòng cắt ngắn video/âm thanh xuống dưới 25 phút.`
     );
   } catch (extractErr) {
-    // Automatic fallback: send original file cleanly when extraction fails OR extracted PCM is silent
+    // Re-throw explicit SilentMediaError immediately so mute videos fail fast (<0.5s) with 0 API calls
+    if (extractErr instanceof SilentMediaError) {
+      throw extractErr;
+    }
+    // Automatic fallback: send original file cleanly when browser codec decoding fails (e.g., MKV AC-3)
     if (file.size <= MAX_DIRECT_INLINE_BYTES) {
       const base64 = await blobToBase64(file);
       return {

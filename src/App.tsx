@@ -8,6 +8,7 @@ import {
   Moon,
   Shield,
   Sun,
+  Terminal,
 } from 'lucide-react';
 import type {
   AccountSyncState,
@@ -23,6 +24,7 @@ import type {
   LineTimingMetrics,
   MediaAnalysisApiResponse,
   MixerSettings,
+  ModelPriorityMode,
   PipelineProgress,
   RecordingTake,
   ScriptContextId,
@@ -117,6 +119,13 @@ import {
   SYSTEM_KEY_ID,
   updatePoolKeyStatus,
 } from './utils/apiKeyManager';
+import {
+  clearAllKeyModelQuotas,
+  clearKeyModelQuotasForKey,
+  DEFAULT_ANALYSIS_PRO_MODEL,
+  loadModelPriorityMode,
+  saveModelPriorityMode,
+} from './utils/geminiModelSelector';
 import { evaluateAccountAccess } from './utils/authCrypto';
 import {
   checkVideoDurationAllowance,
@@ -165,6 +174,7 @@ import {
   DEFAULT_ANALYSIS_MODEL,
   DEFAULT_ANALYSIS_MODEL_OPTIONS,
   isRecoverableMediaFormatError,
+  isRetiredDefaultModel,
   loadCachedModelsForKey,
   saveCachedModelsForKey,
   selectStableRescueModels,
@@ -203,9 +213,11 @@ import {
   MAX_ORIGINAL_VIDEO_RETRY_BYTES,
   prepareMediaPayloadForAnalysis,
   prepareOriginalMediaPayload,
+  SilentMediaError,
   validateMediaFile,
   type PreparedMediaPayload,
 } from './audio/mediaExtractor';
+import { addDiagnosticLog } from './utils/diagnosticsLog';
 import { muxVideoWithDubbedAudio } from './audio/videoMuxer';
 import { ScriptTranslatorSection } from './components/ScriptTranslatorSection';
 import { CharacterCastSection } from './components/CharacterCastSection';
@@ -219,6 +231,7 @@ import {
   type ApiKeyModalTab,
 } from './components/ApiKeyManagerModal';
 import { SyncVideoPreviewModal } from './components/SyncVideoPreviewModal';
+import { DiagnosticsModal } from './components/DiagnosticsModal';
 import { ToastContainer } from './components/ToastContainer';
 import { AuthGateScreen } from './components/AuthGateScreen';
 import { AccountMenuHeader } from './components/AccountMenuHeader';
@@ -287,7 +300,8 @@ function loadInitialAnalysisModel(): string {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return 'auto';
     const stored = window.localStorage.getItem(ANALYSIS_MODEL_STORAGE_KEY)?.trim();
-    return stored && stored.length > 0 ? stored : 'auto';
+    if (!stored || isRetiredDefaultModel(stored)) return 'auto';
+    return stored;
   } catch {
     return 'auto';
   }
@@ -333,11 +347,13 @@ export default function App() {
   const [forcedLogoutNotice, setForcedLogoutNotice] = useState<string | null>(null);
   const [isLicenseModalOpen, setIsLicenseModalOpen] = useState<boolean>(false);
   const [isAdminModalOpen, setIsAdminModalOpen] = useState<boolean>(false);
+  const [isDiagnosticsModalOpen, setIsDiagnosticsModalOpen] = useState<boolean>(false);
   const [systemAnnouncement, setSystemAnnouncement] = useState<SystemAnnouncement | null>(null);
   const [dismissedAnnouncementKey, setDismissedAnnouncementKey] = useState<string | null>(null);
   const [accountSyncState, setAccountSyncState] = useState<AccountSyncState>('idle');
   const [lastSyncedAtIso, setLastSyncedAtIso] = useState<string | null>(null);
   const hydratedUserIdRef = useRef<string | null>(null);
+  const lastSyncedFingerprintRef = useRef<string | null>(null);
   const syncDebounceTimerRef = useRef<number | null>(null);
   const ensureActionAllowedRef = useRef<
     (options?: {
@@ -381,9 +397,14 @@ export default function App() {
 
   // Step 1 Tab 2: Video/Audio Drag & Drop State + Shared Analysis Model State
   const [analysisModel, setAnalysisModel] = useState<string>(loadInitialAnalysisModel);
+  const [modelPriorityMode, setModelPriorityMode] = useState<ModelPriorityMode>(
+    loadModelPriorityMode
+  );
+  const modelPriorityModeRef = useRef<ModelPriorityMode>(modelPriorityMode);
+  modelPriorityModeRef.current = modelPriorityMode;
   const [lastUsedAnalysisModel, setLastUsedAnalysisModel] = useState<string>(() => {
     const initial = loadInitialAnalysisModel();
-    return initial === 'auto' ? DEFAULT_ANALYSIS_MODEL : initial;
+    return initial === 'auto' ? DEFAULT_ANALYSIS_PRO_MODEL : initial;
   });
   const [discoveredModels, setDiscoveredModels] = useState<string[]>(() =>
     loadCachedModelsForKey(SYSTEM_KEY_ID)
@@ -619,11 +640,13 @@ export default function App() {
   useEffect(() => {
     if (!currentUser?.id) {
       hydratedUserIdRef.current = null;
+      lastSyncedFingerprintRef.current = null;
       return;
     }
     let cancelled = false;
     const targetUserId = currentUser.id;
     hydratedUserIdRef.current = null;
+    lastSyncedFingerprintRef.current = null;
     setAccountSyncState('syncing');
 
     loadAccountVault(targetUserId)
@@ -631,26 +654,68 @@ export default function App() {
         if (cancelled) return;
         apiKeyStateRef.current = vault.apiKeyState;
         setApiKeyState(vault.apiKeyState);
+        const resolvedAnalysisModel = vault.settings.analysisModel
+          ? isRetiredDefaultModel(vault.settings.analysisModel)
+            ? 'auto'
+            : vault.settings.analysisModel
+          : analysisModel;
+        const resolvedPriorityMode = vault.settings.modelPriorityMode ?? modelPriorityMode;
+        const resolvedAutoAnalyze =
+          typeof vault.settings.autoAnalyzeOnDrop === 'boolean'
+            ? vault.settings.autoAnalyzeOnDrop
+            : autoAnalyzeOnDrop;
+        const resolvedAutoSave =
+          typeof vault.settings.autoSaveVideoEnabled === 'boolean'
+            ? vault.settings.autoSaveVideoEnabled
+            : autoSaveVideoEnabled;
+
         if (vault.settings.analysisModel) {
-          setAnalysisModel(vault.settings.analysisModel);
-          if (vault.settings.analysisModel !== 'auto') {
-            setLastUsedAnalysisModel(vault.settings.analysisModel);
+          setAnalysisModel(resolvedAnalysisModel);
+          if (resolvedAnalysisModel !== 'auto') {
+            setLastUsedAnalysisModel(resolvedAnalysisModel);
           }
         }
+        if (vault.settings.modelPriorityMode) {
+          setModelPriorityMode(resolvedPriorityMode);
+        }
         if (typeof vault.settings.autoAnalyzeOnDrop === 'boolean') {
-          setAutoAnalyzeOnDrop(vault.settings.autoAnalyzeOnDrop);
+          setAutoAnalyzeOnDrop(resolvedAutoAnalyze);
         }
         if (typeof vault.settings.autoSaveVideoEnabled === 'boolean') {
-          setAutoSaveVideoEnabled(vault.settings.autoSaveVideoEnabled);
+          setAutoSaveVideoEnabled(resolvedAutoSave);
         }
+
+        // Snapshot hydrated fingerprint so newly registered accounts with 0 edits do NOT trigger a redundant upsert
+        lastSyncedFingerprintRef.current = JSON.stringify({
+          userId: targetUserId,
+          activeKeyId: vault.apiKeyState.activeKeyId,
+          autoRotateOn429: vault.apiKeyState.autoRotateOn429,
+          keys: vault.apiKeyState.keys.map((k) => [k.id, k.label, k.key]),
+          analysisModel: resolvedAnalysisModel,
+          modelPriorityMode: resolvedPriorityMode,
+          autoAnalyzeOnDrop: resolvedAutoAnalyze,
+          autoSaveVideoEnabled: resolvedAutoSave,
+          theme,
+        });
         hydratedUserIdRef.current = targetUserId;
         setAccountSyncState('synced');
         setLastSyncedAtIso(vault.syncedAtIso ?? new Date().toISOString());
+        addDiagnosticLog({
+          level: 'info',
+          category: 'supabase',
+          message: `Đã nạp Kho API Key (${vault.apiKeyState.keys.length} Key · nguồn: ${vault.source})`,
+        });
       })
-      .catch(() => {
+      .catch((err) => {
         if (cancelled) return;
         hydratedUserIdRef.current = targetUserId;
         setAccountSyncState('error');
+        addDiagnosticLog({
+          level: 'error',
+          category: 'supabase',
+          message: 'Nạp Kho API Key thất bại',
+          detail: err instanceof Error ? err.message : String(err),
+        });
       });
 
     return () => {
@@ -665,6 +730,22 @@ export default function App() {
       return;
     }
 
+    const currentFingerprint = JSON.stringify({
+      userId,
+      activeKeyId: apiKeyState.activeKeyId,
+      autoRotateOn429: apiKeyState.autoRotateOn429,
+      keys: apiKeyState.keys.map((k) => [k.id, k.label, k.key]),
+      analysisModel,
+      modelPriorityMode,
+      autoAnalyzeOnDrop,
+      autoSaveVideoEnabled,
+      theme,
+    });
+
+    if (lastSyncedFingerprintRef.current === currentFingerprint) {
+      return;
+    }
+
     if (syncDebounceTimerRef.current !== null) {
       window.clearTimeout(syncDebounceTimerRef.current);
       syncDebounceTimerRef.current = null;
@@ -676,12 +757,14 @@ export default function App() {
       if (hydratedUserIdRef.current !== userId) return;
       void syncAccountVault(userId, apiKeyStateRef.current, {
         analysisModel,
+        modelPriorityMode,
         autoAnalyzeOnDrop,
         autoSaveVideoEnabled,
         theme,
       }).then((res) => {
         if (hydratedUserIdRef.current !== userId) return;
         if (res.ok) {
+          lastSyncedFingerprintRef.current = currentFingerprint;
           setAccountSyncState('synced');
           if (res.syncedAtIso) setLastSyncedAtIso(res.syncedAtIso);
         } else {
@@ -696,7 +779,19 @@ export default function App() {
         syncDebounceTimerRef.current = null;
       }
     };
-  }, [currentUser?.id, apiKeyState, analysisModel, autoAnalyzeOnDrop, autoSaveVideoEnabled, theme]);
+  }, [
+    currentUser?.id,
+    apiKeyState,
+    analysisModel,
+    modelPriorityMode,
+    autoAnalyzeOnDrop,
+    autoSaveVideoEnabled,
+    theme,
+  ]);
+
+  useEffect(() => {
+    saveModelPriorityMode(modelPriorityMode);
+  }, [modelPriorityMode]);
 
   useEffect(() => {
     const cached = loadCachedModelsForKey(apiKeyState.activeKeyId);
@@ -777,83 +872,56 @@ export default function App() {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  // Register live API Key Pool & Auto-Failover + 503/500/504 Model Failover context with studioApi
+  // Register live API Key Pool & Pro-First Auto-Failover context with studioApi
   useEffect(() => {
     registerApiKeyExecutionContext({
       getKeyState: () => apiKeyStateRef.current,
       getAnalysisModelQueue: (preferredModel) =>
         buildInitialModelQueue(preferredModel, discoveredModelsRef.current),
-      onRotateKey: ({ fromLabel, toLabel, toKeyId, reason }) => {
+      getModelPriorityMode: () => modelPriorityModeRef.current,
+      getDiscoveredModels: () => discoveredModelsRef.current,
+      onActiveExecution: ({ keyLabel, model, tier, kind }) => {
+        if (kind === 'analysis') {
+          setLastUsedAnalysisModel(model);
+        }
+        setProgress((prev) => ({
+          ...prev,
+          activeKeyLabel: keyLabel,
+          activeModelName: model,
+          activeModelTier: tier,
+        }));
+      },
+      onTierDowngrade: ({ kind, toModel }) => {
+        // Silent Rotation: update active model state quietly without popups/toasts/banners
+        if (kind === 'analysis') {
+          setLastUsedAnalysisModel(toModel);
+        }
+      },
+      onRotateKey: ({ toKeyId, reason }) => {
+        // Silent Rotation: switch active key & update internal pool status without interrupting the user
         updateApiKeyStateSync((prev) => ({
           ...prev,
           activeKeyId: toKeyId,
         }));
         if (reason === 'rate_limit') {
           sawRateLimitInRenderRef.current = true;
-          pushToast(
-            'warning',
-            `${fromLabel} hết lượt -> Đã tự chuyển sang ${toLabel} và tiếp tục chạy`,
-            'Hệ thống tự chạy lại đúng câu lệnh vừa lỗi mà không làm mất kịch bản hay các đoạn đã tạo.'
-          );
-        } else if (reason === 'invalid_key') {
-          pushToast(
-            'warning',
-            `${fromLabel} bị lỗi (400/403) -> Đã tự chuyển sang ${toLabel}`,
-            'Key lỗi đã được tự động bỏ qua khỏi vòng xoay.'
-          );
-        } else if (reason === 'overload') {
-          pushToast(
-            'info',
-            `Máy chủ quá tải (503) -> Đã xoay sang ${toLabel}`,
-            'Hệ thống tự động thử tiếp trên API Key dự phòng mà không đánh lỗi Key cũ.'
-          );
-        } else if (reason === 'tts_fallback') {
-          pushToast(
-            'info',
-            `Đã chuyển sang ${toLabel} & model TTS dự phòng`,
-            'Tự động khôi phục câu thoại vừa bị Gemini TTS trả về trống.'
-          );
-        } else {
-          pushToast(
-            'info',
-            `Đã tự chuyển sang ${toLabel}`,
-            `${fromLabel} đang tạm nghỉ hoặc bị lỗi.`
-          );
         }
       },
       onMarkKeyStatus: (keyId, status, options) => {
         updateApiKeyStateSync((prev) => updatePoolKeyStatus(prev, keyId, status, options));
       },
-      onTransientStatus: ({ message }) => {
-        setProgress((prev) => {
-          if (prev.stage === 'idle' || prev.stage === 'done' || prev.stage === 'error') {
-            return prev;
-          }
-          return {
-            ...prev,
-            message,
-          };
-        });
-        if (isAnalyzingMediaRef.current) {
-          setMediaStepLabel(message);
-        }
+      onTransientStatus: () => {
+        // Keep transient 429/503 retries silent in UI; only surface errors if all keys & fallbacks fail
       },
-      onModelFailover: ({ kind, toModel, message }) => {
+      onModelFailover: ({ kind, toModel }) => {
+        // Silent failover: keep 'auto' intact so future requests still prioritize Pro first
         if (kind === 'analysis') {
           setLastUsedAnalysisModel(toModel);
           setDiscoveredModels((prev) => (prev.includes(toModel) ? prev : [toModel, ...prev]));
-        } else if (
-          kind === 'tts' &&
-          TTS_MODEL_OPTIONS.some((opt) => opt.id === toModel)
-        ) {
-          setMixerSettings((prev) =>
-            prev.ttsModel === toModel ? prev : { ...prev, ttsModel: toModel as TtsModelId }
-          );
         }
-        pushToast('warning', message);
       },
     });
-  }, [pushToast, updateApiKeyStateSync]);
+  }, [updateApiKeyStateSync]);
 
   // Hydrate up to 10 persisted WAV recordings from IndexedDB scoped to the active account
   useEffect(() => {
@@ -1480,8 +1548,8 @@ export default function App() {
   const recordUsedAnalysisModel = useCallback(
     (
       modelUsed?: string,
-      autoFallbackUsed?: boolean,
-      fallbackReason?: 'not_found' | 'overload'
+      _autoFallbackUsed?: boolean,
+      _fallbackReason?: 'not_found' | 'overload'
     ) => {
       if (!modelUsed) return;
       setLastUsedAnalysisModel(modelUsed);
@@ -1490,54 +1558,19 @@ export default function App() {
         saveCachedModelsForKey(apiKeyStateRef.current.activeKeyId, next);
         return next;
       });
-      if (autoFallbackUsed) {
-        if (fallbackReason === 'overload') {
-          pushToast(
-            'warning',
-            `Model đang quá tải (503) -> Đã tự chuyển sang ${modelUsed} và tiếp tục chạy`
-          );
-        } else {
-          setAnalysisModel(modelUsed);
-          pushToast(
-            'info',
-            `Đã tự đổi sang model ${modelUsed}`,
-            'Model trước đó không khả dụng với API Key này (404) — hệ thống đã tự dò và lưu lại model hoạt động cho các lần sau.'
-          );
-        }
-      }
     },
-    [pushToast]
+    []
   );
 
   const recordUsedTtsModel = useCallback(
     (
-      modelUsed?: string,
-      autoFallbackUsed?: boolean,
-      fallbackReason?: 'not_found' | 'overload'
+      _modelUsed?: string,
+      _autoFallbackUsed?: boolean,
+      _fallbackReason?: 'not_found' | 'overload'
     ) => {
-      if (!modelUsed || !autoFallbackUsed) return;
-      const knownOption = TTS_MODEL_OPTIONS.find((opt) => opt.id === modelUsed);
-      if (knownOption) {
-        setMixerSettings((prev) =>
-          prev.ttsModel === knownOption.id
-            ? prev
-            : { ...prev, ttsModel: knownOption.id as TtsModelId }
-        );
-      }
-      if (fallbackReason === 'overload') {
-        pushToast(
-          'warning',
-          `Model giọng đọc đang quá tải (503) -> Đã tự chuyển sang ${modelUsed} và tiếp tục chạy`
-        );
-      } else {
-        pushToast(
-          'info',
-          `Đã tự đổi sang model giọng đọc ${modelUsed}`,
-          'Model TTS trước đó không khả dụng với API Key này (404) — hệ thống đã tự dò và chuyển sang model TTS đang hoạt động.'
-        );
-      }
+      // Silent Rotation: keep TTS fallback silent and preserve 'auto' so future lines keep Pro-first priority
     },
-    [pushToast]
+    []
   );
 
   const clearFailedAction = useCallback(() => {
@@ -2014,10 +2047,14 @@ export default function App() {
     status: KeyPoolStatus,
     options?: { cooldownUntil?: number; lastError?: string }
   ) => {
+    if (status === 'ready') {
+      clearKeyModelQuotasForKey(keyId);
+    }
     updateApiKeyStateSync((prev) => updatePoolKeyStatus(prev, keyId, status, options));
   };
 
   const handleResetAllStatuses = () => {
+    clearAllKeyModelQuotas();
     updateApiKeyStateSync((prev) => ({
       ...prev,
       systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
@@ -2503,6 +2540,7 @@ export default function App() {
           return;
         }
         let parsedRawText: string | undefined;
+        let parsedRawApiError: string | undefined;
         let parsedApiFinish: string | null = err.apiFinishReason ?? null;
         let parsedBlock: string | null = err.blockReason ?? null;
         if (err.rawError) {
@@ -2510,6 +2548,11 @@ export default function App() {
             const parsed = JSON.parse(err.rawError) as Record<string, unknown>;
             if (typeof parsed.rawModelText === 'string') {
               parsedRawText = parsed.rawModelText;
+            }
+            if (typeof parsed.rawApiError === 'string' && parsed.rawApiError.trim()) {
+              parsedRawApiError = parsed.rawApiError;
+            } else if (typeof parsed.sdkError === 'string' && parsed.sdkError.trim()) {
+              parsedRawApiError = parsed.sdkError;
             }
             if (!parsedApiFinish && typeof parsed.apiFinishReason === 'string') {
               parsedApiFinish = parsed.apiFinishReason;
@@ -2520,8 +2563,11 @@ export default function App() {
               parsedBlock = parsed.blockReason;
             }
           } catch {
-            parsedRawText = err.rawError;
+            parsedRawApiError = err.rawError;
           }
+        }
+        if (!parsedRawApiError) {
+          parsedRawApiError = err.detail || err.message;
         }
         diagnosticAttempts.push({
           step: stepLabel,
@@ -2539,11 +2585,13 @@ export default function App() {
           blockReason: parsedBlock,
           parsedSegmentCount: 0,
           rawModelText: parsedRawText,
+          rawApiError: parsedRawApiError,
           error: parsedRawText ? undefined : err.message,
         });
         return;
       }
 
+      const errMsg = err instanceof Error ? err.message : String(err);
       diagnosticAttempts.push({
         step: stepLabel,
         model: fallbackModel,
@@ -2552,7 +2600,8 @@ export default function App() {
         usedAudioExtraction: payloadUsed.extractedAudio,
         apiFinishReason: null,
         parsedSegmentCount: 0,
-        error: err instanceof Error ? err.message : String(err),
+        rawApiError: errMsg,
+        error: errMsg,
       });
     };
 
@@ -2821,6 +2870,11 @@ export default function App() {
             ?.blockReason ?? null;
         const reportedModel =
           lastWithApiFinish?.model || firstAttempt?.model || activeAnalysisModelLabel;
+        const lastRawApiError =
+          [...diagnosticAttempts]
+            .reverse()
+            .find((a) => Boolean(a.rawApiError || a.error))?.rawApiError ||
+          [...diagnosticAttempts].reverse().find((a) => Boolean(a.error))?.error;
 
         const realDiag = formatMediaDiagnosticsRawError({
           model: reportedModel,
@@ -2837,6 +2891,7 @@ export default function App() {
             transport: activePayloadUsed.transport,
           },
           rawModelText: firstAttempt?.rawModelText || '(empty response.text)',
+          rawApiError: lastRawApiError,
           attempts: diagnosticAttempts,
         });
 
@@ -2909,6 +2964,13 @@ export default function App() {
         }${result.rescueStepUsed ? ` · ${result.rescueStepUsed}` : result.usedPlainTextFallback ? ' · Đã phục hồi văn bản thuần' : ''} · Đã bật Khớp mốc thời gian Video`
       );
 
+      addDiagnosticLog({
+        level: 'success',
+        category: 'media',
+        message: `Đã tách ${built.lines.length} câu thoại từ "${targetFile.name}" (${result.modelUsed || activeAnalysisModelLabel})`,
+        durationMs: Math.max(0, performance.now() - analysisStartedAt),
+      });
+
       const activeUser = currentUserRef.current;
       if (activeUser) {
         void logUsageEvent({
@@ -2928,7 +2990,12 @@ export default function App() {
           ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }, 150);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg =
+        err instanceof SilentMediaError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : String(err);
       const rawDiag =
         err instanceof StudioApiError && err.rawError
           ? err.rawError
@@ -2952,7 +3019,18 @@ export default function App() {
               },
               attempts: diagnosticAttempts.length > 0 ? diagnosticAttempts : undefined,
               sdkError: msg,
+              rawApiError:
+                err instanceof StudioApiError
+                  ? err.detail || err.message
+                  : msg,
             });
+      addDiagnosticLog({
+        level: 'error',
+        category: 'media',
+        message: `Phân tích media thất bại: ${msg}`,
+        durationMs: Math.max(0, performance.now() - analysisStartedAt),
+        detail: rawDiag,
+      });
       const retryAnalyze = () => {
         void handleAnalyzeMedia(targetFile, options);
       };
@@ -3911,8 +3989,8 @@ export default function App() {
                   totalSteps: totalLines,
                 });
               },
-              onThrottleDown: (_newLimit, reason) => {
-                pushToast('warning', 'Tự động giảm luồng song song về 1', reason);
+              onThrottleDown: () => {
+                // Silent Rotation: throttle concurrency quietly on 429 without popups/toasts
               },
             }
           );
@@ -4417,6 +4495,7 @@ export default function App() {
               lastSyncedAtIso={lastSyncedAtIso}
               onSyncNow={handleManualSyncKeysNow}
               onOpenLicenseModal={() => setIsLicenseModalOpen(true)}
+              onOpenDiagnosticsModal={() => setIsDiagnosticsModalOpen(true)}
               onSignOut={handleSignOut}
               onNotify={(tone, title, desc) => pushToast(tone, title, desc)}
             />
@@ -4720,6 +4799,21 @@ export default function App() {
         </div>
       </main>
 
+      {/* Compact Subtle Footer with Diagnostics Button */}
+      <footer className="max-w-[1440px] w-full mx-auto px-4 sm:px-6 pb-4 pt-1 flex items-center justify-between gap-3 text-[11px] text-slate-400 dark:text-slate-500">
+        <span>Khmer AI Voice Studio Pro</span>
+        <button
+          type="button"
+          onClick={() => setIsDiagnosticsModalOpen(true)}
+          data-testid="footer-open-diagnostics-button"
+          title="Mở Nhật ký hệ thống (Diagnostics)"
+          className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg hover:bg-slate-200/70 dark:hover:bg-slate-800/80 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 transition-colors"
+        >
+          <Terminal className="w-3.5 h-3.5" aria-hidden="true" />
+          <span>Nhật ký hệ thống</span>
+        </button>
+      </footer>
+
       {/* API Key Pool & Auto-Failover Modal */}
       <ApiKeyManagerModal
         open={isApiKeyModalOpen}
@@ -4736,6 +4830,18 @@ export default function App() {
         onToggleAutoRotate={handleToggleAutoRotate}
         onUpdateKeyStatus={handleUpdateKeyStatus}
         onResetAllStatuses={handleResetAllStatuses}
+        modelPriorityMode={modelPriorityMode}
+        onChangeModelPriorityMode={(nextMode) => {
+          setModelPriorityMode(nextMode);
+          pushToast(
+            'info',
+            nextMode === 'pro_only'
+              ? 'Đã bật: Khóa cứng dòng Pro (Chất lượng tối đa)'
+              : nextMode === 'flash_first'
+                ? 'Đã bật: Ưu tiên tốc độ (Flash)'
+                : 'Đã bật: Ưu tiên Model cao nhất (Pro → Flash)'
+          );
+        }}
         syncState={accountSyncState}
         authMode={currentUser.authMode}
         onNotify={(tone, title, desc) => pushToast(tone, title, desc)}
@@ -4776,6 +4882,15 @@ export default function App() {
         take={activeTake}
         lines={lines}
         lineTimingMetrics={lineTimingMetrics}
+      />
+
+      {/* Session Diagnostics & Activity Log Modal */}
+      <DiagnosticsModal
+        open={isDiagnosticsModalOpen}
+        onClose={() => setIsDiagnosticsModalOpen(false)}
+        authMode={currentUser.authMode}
+        activeModel={lastUsedAnalysisModel}
+        onNotify={(tone, title, desc) => pushToast(tone, title, desc)}
       />
 
       {/* Corner Toast Notifications */}

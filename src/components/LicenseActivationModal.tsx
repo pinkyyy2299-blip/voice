@@ -128,6 +128,12 @@ export const LicenseActivationModal: React.FC<LicenseActivationModalProps> = ({
             : fetchedPlans.find((p) => p.id === 'pro_180')?.id ?? fetchedPlans[0].id
         );
       }
+    } catch (err) {
+      setQrErrorMsg(
+        err instanceof Error
+          ? `Không tải được bảng giá VietQR: ${err.message}`
+          : 'Không tải được dữ liệu thanh toán. Vui lòng thử mở lại hộp thoại.'
+      );
     } finally {
       setIsLoadingCheckout(false);
     }
@@ -169,28 +175,40 @@ export const LicenseActivationModal: React.FC<LicenseActivationModalProps> = ({
   useEffect(() => {
     if (!open || !activeOrder || paidOrder) return;
     let settled = false;
+    let isPollingInFlight = false;
 
     const handleOrderConfirmed = async (confirmedOrder: PaymentOrderRecord, latestProfile?: UserProfile) => {
       if (settled) return;
       settled = true;
-      let resolvedProfile = latestProfile;
-      if (!resolvedProfile) {
-        const res = await checkOrderPaymentStatus(profileRef.current, confirmedOrder.id);
-        resolvedProfile = res.refreshedProfile;
-      }
-      const isLife = confirmedOrder.durationDays >= LIFETIME_DURATION_DAYS;
-      const msg = isLife
-        ? `Thanh toán thành công! Đã kích hoạt gói PRO Vĩnh viễn (${confirmedOrder.orderCode}).`
-        : `Thanh toán thành công! Đã kích hoạt ${confirmedOrder.planName} (${confirmedOrder.orderCode}).`;
+      try {
+        let resolvedProfile = latestProfile;
+        if (!resolvedProfile) {
+          const res = await checkOrderPaymentStatus(profileRef.current, confirmedOrder.id);
+          resolvedProfile = res.refreshedProfile;
+        }
+        const isLife = confirmedOrder.durationDays >= LIFETIME_DURATION_DAYS;
+        const msg = isLife
+          ? `Thanh toán thành công! Đã kích hoạt gói PRO Vĩnh viễn (${confirmedOrder.orderCode}).`
+          : `Thanh toán thành công! Đã kích hoạt ${confirmedOrder.planName} (${confirmedOrder.orderCode}).`;
 
-      setPaidOrder({ ...confirmedOrder, status: 'paid' });
-      setPaidMessage(msg);
-      setActiveOrder(null);
-      if (resolvedProfile) {
-        onActivatedRef.current(resolvedProfile, msg);
+        setPaidOrder({ ...confirmedOrder, status: 'paid' });
+        setPaidMessage(msg);
+        setActiveOrder(null);
+        if (resolvedProfile) {
+          onActivatedRef.current(resolvedProfile, msg);
+        }
+        const refreshedOrders = await fetchUserPaymentOrders(profileRef.current).catch(() => null);
+        if (refreshedOrders) {
+          setUserOrders(refreshedOrders);
+        }
+      } catch (err) {
+        settled = false;
+        setQrErrorMsg(
+          err instanceof Error
+            ? `Đơn đã thanh toán nhưng chưa đồng bộ kịp hồ sơ: ${err.message}`
+            : 'Đơn đã thanh toán, vui lòng tải lại trang để cập nhật gói.'
+        );
       }
-      const refreshedOrders = await fetchUserPaymentOrders(profileRef.current);
-      setUserOrders(refreshedOrders);
     };
 
     const unsubscribe = subscribeToPaymentOrderPaid(
@@ -202,10 +220,18 @@ export const LicenseActivationModal: React.FC<LicenseActivationModalProps> = ({
     );
 
     const pollInterval = window.setInterval(() => {
+      if (settled || isPollingInFlight) return;
+      isPollingInFlight = true;
       void (async () => {
-        const check = await checkOrderPaymentStatus(profileRef.current, activeOrder.id);
-        if (check.order && check.order.status === 'paid') {
-          await handleOrderConfirmed(check.order, check.refreshedProfile);
+        try {
+          const check = await checkOrderPaymentStatus(profileRef.current, activeOrder.id);
+          if (check.order && check.order.status === 'paid') {
+            await handleOrderConfirmed(check.order, check.refreshedProfile);
+          }
+        } catch {
+          // Transient polling error — next 5s tick will retry cleanly
+        } finally {
+          isPollingInFlight = false;
         }
       })();
     }, 5000);
@@ -288,6 +314,10 @@ export const LicenseActivationModal: React.FC<LicenseActivationModalProps> = ({
       setActiveOrder(res.data);
       setNowMs(Date.now());
       setUserOrders((prev) => [res.data!, ...prev.filter((o) => o.id !== res.data!.id)]);
+    } catch (err) {
+      setQrErrorMsg(
+        err instanceof Error ? err.message : 'Không thể khởi tạo mã QR thanh toán.'
+      );
     } finally {
       setIsCreatingOrder(false);
     }
@@ -312,8 +342,14 @@ export const LicenseActivationModal: React.FC<LicenseActivationModalProps> = ({
       if (res.data.updatedProfile) {
         onActivated(res.data.updatedProfile, msg);
       }
-      const refreshedOrders = await fetchUserPaymentOrders(profile);
-      setUserOrders(refreshedOrders);
+      const refreshedOrders = await fetchUserPaymentOrders(profile).catch(() => null);
+      if (refreshedOrders) {
+        setUserOrders(refreshedOrders);
+      }
+    } catch (err) {
+      setQrErrorMsg(
+        err instanceof Error ? err.message : 'Lỗi khi giả lập thanh toán.'
+      );
     } finally {
       setIsSimulatingPay(false);
     }
@@ -341,6 +377,10 @@ export const LicenseActivationModal: React.FC<LicenseActivationModalProps> = ({
       setKeySuccessMsg(msg);
       setCodeInput('');
       onActivated(res.updatedProfile, msg);
+    } catch (err) {
+      setKeyErrorMsg(
+        err instanceof Error ? err.message : 'Lỗi kết nối khi kích hoạt mã bản quyền.'
+      );
     } finally {
       setIsSubmittingKey(false);
     }

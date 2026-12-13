@@ -179,6 +179,12 @@ export const AdminVietQrTab: React.FC<AdminVietQrTabProps> = ({
       setAccountNumber(res.data.accountNumber);
       onSettingsSaved(res.data);
       onNotify('success', res.message || 'Đã lưu cấu hình VietQR.');
+    } catch (err) {
+      onNotify(
+        'error',
+        'Lưu cấu hình VietQR thất bại',
+        err instanceof Error ? err.message : 'Lỗi kết nối bất ngờ.'
+      );
     } finally {
       setIsSavingBank(false);
     }
@@ -203,6 +209,12 @@ export const AdminVietQrTab: React.FC<AdminVietQrTabProps> = ({
       }
       onPlansSaved(res.data);
       onNotify('success', res.message || 'Đã cập nhật bảng giá 5 gói cước.');
+    } catch (err) {
+      onNotify(
+        'error',
+        'Lưu bảng giá thất bại',
+        err instanceof Error ? err.message : 'Lỗi kết nối bất ngờ.'
+      );
     } finally {
       setIsSavingPlans(false);
     }
@@ -220,6 +232,12 @@ export const AdminVietQrTab: React.FC<AdminVietQrTabProps> = ({
       onNotify(
         'success',
         res.message || `Đã duyệt tay đơn ${order.orderCode} thành công.`
+      );
+    } catch (err) {
+      onNotify(
+        'error',
+        'Duyệt đơn hàng thất bại',
+        err instanceof Error ? err.message : 'Lỗi kết nối bất ngờ.'
       );
     } finally {
       setApprovingOrderId(null);

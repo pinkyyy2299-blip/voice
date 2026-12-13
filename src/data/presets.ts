@@ -20,18 +20,18 @@ export interface TtsModelOption {
 export const TTS_MODEL_OPTIONS: TtsModelOption[] = [
   {
     id: 'auto',
-    label: 'Mặc định (Gemini 2.5 TTS tự động)',
-    hint: 'Ưu tiên gemini-2.5-flash-preview-tts, tự chuyển sang gemini-2.5-pro-preview-tts khi cần',
-  },
-  {
-    id: 'gemini-2.5-flash-preview-tts',
-    label: 'gemini-2.5-flash-preview-tts',
-    hint: 'Nhanh, ổn định, hỗ trợ đa số API Key Google AI Studio (1 & 2 vai)',
+    label: 'Tự động — Ưu tiên Pro TTS cao nhất',
+    hint: 'Ưu tiên gemini-2.5-pro-preview-tts trên toàn bộ Key, tự hạ xuống gemini-2.5-flash-preview-tts khi hết hạn mức Pro',
   },
   {
     id: 'gemini-2.5-pro-preview-tts',
-    label: 'gemini-2.5-pro-preview-tts',
-    hint: 'Biểu cảm giàu sắc thái, chất lượng cao cho hội thoại 2 vai & dự phòng',
+    label: 'gemini-2.5-pro-preview-tts (Pro)',
+    hint: 'Ngữ điệu Khmer tự nhiên, phát âm giàu sắc thái nhất (1 & 2 vai)',
+  },
+  {
+    id: 'gemini-2.5-flash-preview-tts',
+    label: 'gemini-2.5-flash-preview-tts (Flash)',
+    hint: 'Nhanh, ổn định, dùng làm tầng dự phòng tốc độ cao',
   },
   {
     id: 'gemini-3.8-flash-lite-tts',

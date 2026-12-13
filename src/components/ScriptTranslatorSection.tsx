@@ -18,6 +18,7 @@ import {
   Upload,
   User,
   Users,
+  Zap,
 } from 'lucide-react';
 import type {
   AiSpeakerDetectionBadge,
@@ -75,6 +76,10 @@ interface ScriptTranslatorSectionProps {
   mediaStepLabel: string;
   autoAnalyzeOnDrop: boolean;
   onToggleAutoAnalyzeOnDrop: (enabled: boolean) => void;
+  autoPilotEnabled?: boolean;
+  onToggleAutoPilot?: (enabled: boolean) => void;
+  onRunAutoPilot?: () => void;
+  isRunningAutoPilot?: boolean;
   onSelectMediaFile: (file: File) => void;
   onClearMediaFile: () => void;
   onAnalyzeMedia: () => void;
@@ -150,6 +155,10 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
   mediaStepLabel,
   autoAnalyzeOnDrop,
   onToggleAutoAnalyzeOnDrop,
+  autoPilotEnabled = false,
+  onToggleAutoPilot,
+  onRunAutoPilot,
+  isRunningAutoPilot = false,
   onSelectMediaFile,
   onClearMediaFile,
   onAnalyzeMedia,
@@ -623,6 +632,62 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                 }}
               />
 
+              {/* 1-Click Auto-Pilot Switch (Dịch -> Tạo giọng -> Mix -> Xuất file) */}
+              {onToggleAutoPilot ? (
+                <div
+                  className={`flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 transition-colors ${
+                    autoPilotEnabled
+                      ? 'bg-gradient-to-r from-cyan-500/12 via-sky-500/8 to-amber-500/12 border-cyan-500/45 dark:border-amber-500/45'
+                      : 'bg-slate-50/90 dark:bg-slate-950/60 border-slate-200 dark:border-white/10'
+                  }`}
+                >
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <span
+                      className={`mt-0.5 w-6 h-6 rounded-lg flex items-center justify-center shrink-0 ${
+                        autoPilotEnabled
+                          ? 'bg-cyan-600 dark:bg-amber-500 text-white dark:text-slate-950'
+                          : 'bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      <Zap className="w-3.5 h-3.5" aria-hidden="true" />
+                    </span>
+                    <div className="min-w-0">
+                      <label
+                        htmlFor="auto-pilot-pipeline-toggle"
+                        className="text-xs font-bold text-slate-900 dark:text-slate-100 cursor-pointer block"
+                      >
+                        Chạy trọn gói tự động (Dịch → Tạo giọng → Mix → Xuất file)
+                      </label>
+                      <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-snug">
+                        {autoPilotEnabled
+                          ? 'Đang bật Auto-Pilot: chỉ cần kéo thả video vào là hệ thống tự chạy liên hoàn 4 bước và tự lưu thành phẩm.'
+                          : 'Bật để xử lý 1 chạm từ lúc thả video đến khi xuất xong MP4/WAV tự động.'}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    id="auto-pilot-pipeline-toggle"
+                    type="button"
+                    role="switch"
+                    aria-checked={autoPilotEnabled}
+                    data-testid="auto-pilot-toggle"
+                    onClick={() => onToggleAutoPilot(!autoPilotEnabled)}
+                    className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
+                      autoPilotEnabled
+                        ? 'bg-cyan-600 dark:bg-amber-500 border-cyan-600 dark:border-amber-500'
+                        : 'bg-slate-300 dark:bg-slate-700 border-slate-300 dark:border-slate-600'
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`pointer-events-none inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
+                        autoPilotEnabled ? 'translate-x-4' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </button>
+                </div>
+              ) : null}
+
               {/* Auto-Analyze On Drop / File Select Toggle */}
               <div className="flex items-center justify-between gap-3 rounded-xl bg-slate-50/90 dark:bg-slate-950/60 border border-slate-200 dark:border-white/10 px-3.5 py-2">
                 <div className="min-w-0">
@@ -633,20 +698,22 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                     Tự động nghe &amp; dịch ngay khi thả file
                   </label>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
-                    {autoAnalyzeOnDrop
-                      ? 'Đang bật: gộp nhận diện 1 hay 2 người nói, tách thoại & dịch Khmer trong 1 lượt gọi AI ngay khi thả file.'
-                      : 'Đang tắt: tự quét nhanh 1 hay 2 người nói ngay khi tải file, chờ bạn bấm nút mới dịch thoại.'}
+                    {autoPilotEnabled
+                      ? 'Auto-Pilot đang bật: thả file sẽ tự động chạy trọn gói cả 4 bước.'
+                      : autoAnalyzeOnDrop
+                        ? 'Đang bật: tách nhanh âm thanh Mono 16kHz & dịch khẩu ngữ Khmer ngay khi thả file.'
+                        : 'Đang tắt: tự quét nhanh 1 hay 2 người nói ngay khi tải file, chờ bạn bấm nút mới dịch thoại.'}
                   </p>
                 </div>
                 <button
                   id="auto-analyze-media-toggle"
                   type="button"
                   role="switch"
-                  aria-checked={autoAnalyzeOnDrop}
+                  aria-checked={autoAnalyzeOnDrop || autoPilotEnabled}
                   data-testid="auto-analyze-toggle"
                   onClick={() => onToggleAutoAnalyzeOnDrop(!autoAnalyzeOnDrop)}
                   className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
-                    autoAnalyzeOnDrop
+                    autoAnalyzeOnDrop || autoPilotEnabled
                       ? 'bg-cyan-600 dark:bg-amber-500 border-cyan-600 dark:border-amber-500'
                       : 'bg-slate-300 dark:bg-slate-700 border-slate-300 dark:border-slate-600'
                   }`}
@@ -654,7 +721,7 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                   <span
                     aria-hidden="true"
                     className={`pointer-events-none inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
-                      autoAnalyzeOnDrop ? 'translate-x-4' : 'translate-x-0.5'
+                      autoAnalyzeOnDrop || autoPilotEnabled ? 'translate-x-4' : 'translate-x-0.5'
                     }`}
                   />
                 </button>
@@ -761,18 +828,25 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                               </span>
                             </>
                           ) : null}
-                          {willAutoExtract ? (
+                          {isSelectedVideo ? (
                             <>
                               <span>·</span>
                               <span className="text-cyan-700 dark:text-amber-300 font-medium">
-                                &gt;10 MB: Tự tách âm thanh nhẹ (Mono 16kHz) trước khi gửi
+                                Audio-First: Tách siêu nhẹ Mono 16kHz (~1.9 MB/phút)
+                              </span>
+                            </>
+                          ) : willAutoExtract ? (
+                            <>
+                              <span>·</span>
+                              <span className="text-cyan-700 dark:text-amber-300 font-medium">
+                                &gt;10 MB: Tự nén âm thanh nhẹ (Mono 16kHz) trước khi gửi
                               </span>
                             </>
                           ) : (
                             <>
                               <span>·</span>
                               <span className="text-emerald-700 dark:text-emerald-300 font-medium">
-                                ≤10 MB: Gửi trực tiếp file gốc (nghe tiếng &amp; đọc phụ đề)
+                                File âm thanh nhẹ: Gửi trực tiếp
                               </span>
                             </>
                           )}
@@ -951,31 +1025,57 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
               {/* Media Action Row */}
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-1">
                 <p className="text-xs text-slate-500 dark:text-slate-400 flex-1 min-w-0 leading-relaxed">
-                  Dùng chung model{' '}
+                  Model{' '}
                   <span className="font-mono text-slate-700 dark:text-slate-200 font-medium">
                     {effectiveModelLabel}
                   </span>{' '}
-                  · Tự dò model thay thế nếu gặp 404 &amp; xoay vòng Key nếu gặp 429
+                  · Phím tắt: <span className="font-mono">Ctrl+Enter</span> dịch ·{' '}
+                  <span className="font-mono">Ctrl+Shift+G</span> tạo giọng ·{' '}
+                  <span className="font-mono">Ctrl+Shift+E</span> xuất MP4
                 </p>
-                <button
-                  type="button"
-                  onClick={onAnalyzeMedia}
-                  disabled={!mediaFile || isBusy || isCreationLocked}
-                  data-testid="analyze-media-button"
-                  className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-cyan-600 to-sky-600 hover:from-cyan-500 hover:to-sky-500 dark:from-amber-500 dark:to-orange-500 dark:hover:from-amber-400 dark:hover:to-orange-400 disabled:opacity-55 disabled:cursor-not-allowed text-white dark:text-slate-950 font-bold text-xs sm:text-sm shadow-sm transition-all whitespace-nowrap shrink-0"
-                >
-                  {isAnalyzingMedia ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                      Đang tách thoại &amp; dịch Khmer...
-                    </>
-                  ) : (
-                    <>
-                      <Sparkles className="w-4 h-4" aria-hidden="true" />
-                      {isCreationLocked ? 'Gói đã hết hạn — Cần gia hạn' : 'AI Nghe & Tạo thẻ thoại tiếng Khmer'}
-                    </>
-                  )}
-                </button>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {onRunAutoPilot && mediaFile ? (
+                    <button
+                      type="button"
+                      onClick={onRunAutoPilot}
+                      disabled={!mediaFile || isBusy || isRunningAutoPilot || isCreationLocked}
+                      data-testid="run-auto-pilot-button"
+                      title="Chạy tự động trọn gói 4 bước: Dịch -> Tạo giọng -> Mix -> Xuất file"
+                      className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 dark:bg-emerald-500 dark:hover:bg-emerald-400 disabled:opacity-55 disabled:cursor-not-allowed text-white dark:text-slate-950 font-bold text-xs shadow-sm transition-all whitespace-nowrap"
+                    >
+                      {isRunningAutoPilot ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                          Đang chạy trọn gói...
+                        </>
+                      ) : (
+                        <>
+                          <Zap className="w-3.5 h-3.5" aria-hidden="true" />
+                          Chạy trọn gói 1 chạm
+                        </>
+                      )}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={onAnalyzeMedia}
+                    disabled={!mediaFile || isBusy || isRunningAutoPilot || isCreationLocked}
+                    data-testid="analyze-media-button"
+                    className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-cyan-600 to-sky-600 hover:from-cyan-500 hover:to-sky-500 dark:from-amber-500 dark:to-orange-500 dark:hover:from-amber-400 dark:hover:to-orange-400 disabled:opacity-55 disabled:cursor-not-allowed text-white dark:text-slate-950 font-bold text-xs sm:text-sm shadow-sm transition-all whitespace-nowrap shrink-0"
+                  >
+                    {isAnalyzingMedia ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                        Đang tách thoại &amp; dịch Khmer...
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="w-4 h-4" aria-hidden="true" />
+                        {isCreationLocked ? 'Gói đã hết hạn — Cần gia hạn' : 'AI Nghe & Tạo thẻ thoại tiếng Khmer'}
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
             </div>
           )}

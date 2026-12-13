@@ -163,6 +163,12 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
       if (ordersRes.ok && ordersRes.data) {
         setPaymentOrders(ordersRes.data);
       }
+    } catch (err) {
+      onNotifyRef.current(
+        'error',
+        'Không tải được dữ liệu Quản trị',
+        err instanceof Error ? err.message : 'Lỗi kết nối bất ngờ.'
+      );
     } finally {
       setIsLoading(false);
     }
@@ -233,6 +239,12 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
       setAnnMessage(res.data.message);
       onAnnouncementUpdated(res.data);
       onNotify('success', res.message || 'Đã cập nhật thông báo hệ thống.');
+    } catch (err) {
+      onNotify(
+        'error',
+        'Lưu thông báo thất bại',
+        err instanceof Error ? err.message : 'Lỗi kết nối bất ngờ.'
+      );
     } finally {
       setIsSavingAnn(false);
     }
@@ -249,6 +261,12 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
       }
       syncProfileRow(res.data);
       onNotify('success', res.message || `Đã cộng +${days} ngày.`);
+    } catch (err) {
+      onNotify(
+        'error',
+        'Gia hạn thất bại',
+        err instanceof Error ? err.message : 'Lỗi kết nối bất ngờ.'
+      );
     } finally {
       setBusyRowId(null);
     }
@@ -265,6 +283,12 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
       }
       syncProfileRow(res.data);
       onNotify('success', res.message || `Đã đổi sang gói ${nextPlan.toUpperCase()}.`);
+    } catch (err) {
+      onNotify(
+        'error',
+        'Đổi gói thất bại',
+        err instanceof Error ? err.message : 'Lỗi kết nối bất ngờ.'
+      );
     } finally {
       setBusyRowId(null);
     }
@@ -281,6 +305,12 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
       }
       syncProfileRow(res.data);
       onNotify('info', res.message || 'Đã cập nhật trạng thái tài khoản.');
+    } catch (err) {
+      onNotify(
+        'error',
+        'Không thể thay đổi trạng thái khóa',
+        err instanceof Error ? err.message : 'Lỗi kết nối bất ngờ.'
+      );
     } finally {
       setBusyRowId(null);
     }
@@ -299,6 +329,12 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
         'warning',
         `Đã ép đăng xuất ${target.email}`,
         'Thiết bị đang đăng nhập sẽ bị đăng xuất ở lần kiểm tra tiếp theo.'
+      );
+    } catch (err) {
+      onNotify(
+        'error',
+        'Ép đăng xuất thất bại',
+        err instanceof Error ? err.message : 'Lỗi kết nối bất ngờ.'
       );
     } finally {
       setBusyRowId(null);
@@ -324,6 +360,12 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
       setGenNote('');
       setLicenseFilter('unused');
       onNotify('success', res.message || `Đã tạo ${res.data.length} mã kích hoạt mới.`);
+    } catch (err) {
+      onNotify(
+        'error',
+        'Tạo mã kích hoạt thất bại',
+        err instanceof Error ? err.message : 'Lỗi kết nối bất ngờ.'
+      );
     } finally {
       setIsGeneratingKeys(false);
     }
@@ -359,13 +401,25 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   };
 
   const handleDeleteUnusedKey = async (item: LicenseKeyRecord) => {
-    const res = await adminDeleteUnusedLicenseKey(adminUser, item.id);
-    if (!res.ok) {
-      onNotify('error', 'Xóa mã thất bại', res.error);
-      return;
+    if (busyRowId === item.id) return;
+    setBusyRowId(item.id);
+    try {
+      const res = await adminDeleteUnusedLicenseKey(adminUser, item.id);
+      if (!res.ok) {
+        onNotify('error', 'Xóa mã thất bại', res.error);
+        return;
+      }
+      setLicenseKeys((prev) => prev.filter((k) => k.id !== item.id));
+      onNotify('info', res.message || `Đã xóa mã ${item.code}`);
+    } catch (err) {
+      onNotify(
+        'error',
+        'Xóa mã thất bại',
+        err instanceof Error ? err.message : 'Lỗi kết nối bất ngờ.'
+      );
+    } finally {
+      setBusyRowId(null);
     }
-    setLicenseKeys((prev) => prev.filter((k) => k.id !== item.id));
-    onNotify('info', res.message || `Đã xóa mã ${item.code}`);
   };
 
   const tabs: Array<{

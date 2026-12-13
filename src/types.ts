@@ -268,6 +268,19 @@ export type PipelineStage =
   | 'done'
   | 'error';
 
+export interface PipelineTimingSummary {
+  translateMs?: number;
+  ttsMs?: number;
+  mixMs?: number;
+  exportMs?: number;
+  totalMs: number;
+  cacheHits?: number;
+  totalLines?: number;
+  concurrencyUsed?: number;
+  muxMode?: 'stream_copy' | 'ultrafast_transcode' | 'browser_recorder';
+  isAutoPilot?: boolean;
+}
+
 export interface PipelineProgress {
   stage: PipelineStage;
   message: string;
@@ -283,6 +296,10 @@ export interface PipelineProgress {
   exhaustedPool?: boolean;
   triedKeyCount?: number;
   earliestRecoveryMs?: number;
+  activeKeyLabel?: string;
+  activeModelName?: string;
+  activeModelTier?: 'pro' | 'flash' | 'compat';
+  timingSummary?: PipelineTimingSummary;
 }
 
 export interface RecordingScriptSnapshot {
@@ -355,8 +372,11 @@ export interface UserProfile {
 
 export type AccountSyncState = 'idle' | 'syncing' | 'synced' | 'error';
 
+export type ModelPriorityMode = 'pro_first' | 'pro_only' | 'flash_first';
+
 export interface AccountSettingsSnapshot {
   analysisModel?: string;
+  modelPriorityMode?: ModelPriorityMode;
   autoAnalyzeOnDrop?: boolean;
   autoSaveVideoEnabled?: boolean;
   theme?: ThemeMode;

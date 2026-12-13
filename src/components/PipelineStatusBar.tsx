@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Clock,
   Code2,
+  Gauge,
   KeyRound,
   Loader2,
   RotateCcw,
@@ -11,6 +12,7 @@ import {
 } from 'lucide-react';
 import type { PipelineProgress, PipelineStage } from '../types';
 import { formatCountdownMs } from '../utils/apiKeyManager';
+import { formatPipelineTimingLine } from '../utils/pipelineTiming';
 
 interface PipelineStatusBarProps {
   progress: PipelineProgress;
@@ -103,6 +105,35 @@ export const PipelineStatusBar: React.FC<PipelineStatusBarProps> = ({
           );
         })}
       </div>
+
+      {progress.activeKeyLabel && progress.activeModelName ? (
+        <div
+          data-testid="pipeline-active-key-model"
+          className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] ${
+            progress.activeModelTier === 'pro'
+              ? 'bg-violet-500/8 dark:bg-violet-500/12 border-violet-500/30 text-violet-800 dark:text-violet-200'
+              : 'bg-sky-500/8 dark:bg-sky-500/12 border-sky-500/30 text-sky-800 dark:text-sky-200'
+          }`}
+        >
+          <span className="inline-flex items-center gap-1.5 truncate font-medium">
+            <KeyRound className="w-3 h-3 shrink-0 opacity-80" aria-hidden="true" />
+            <span className="truncate">
+              {isBusy ? 'Đang chạy:' : 'Lần chạy gần nhất:'}{' '}
+              <strong className="font-semibold">{progress.activeKeyLabel}</strong> ·{' '}
+              <span className="font-mono">{progress.activeModelName}</span>
+            </span>
+          </span>
+          <span
+            className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+              progress.activeModelTier === 'pro'
+                ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+            }`}
+          >
+            {progress.activeModelTier === 'pro' ? 'Pro' : 'Flash'}
+          </span>
+        </div>
+      ) : null}
 
       {progress.stage === 'error' ? (
         <div
@@ -244,6 +275,36 @@ export const PipelineStatusBar: React.FC<PipelineStatusBarProps> = ({
           ) : null}
         </div>
       )}
+
+      {progress.stage === 'done' && progress.timingSummary ? (
+        <div
+          data-testid="pipeline-timing-summary"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-emerald-500/8 dark:bg-emerald-500/12 border border-emerald-500/30 px-3 py-2 text-[11px] text-emerald-800 dark:text-emerald-200"
+        >
+          <span className="inline-flex items-center gap-1.5 font-mono tabular-nums font-medium">
+            <Gauge className="w-3.5 h-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+            <span>{formatPipelineTimingLine(progress.timingSummary)}</span>
+          </span>
+          <span className="flex flex-wrap items-center gap-1.5 text-[10px] font-semibold">
+            {progress.timingSummary.cacheHits && progress.timingSummary.cacheHits > 0 ? (
+              <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                Cache {progress.timingSummary.cacheHits}
+                {progress.timingSummary.totalLines ? `/${progress.timingSummary.totalLines}` : ''} câu
+              </span>
+            ) : null}
+            {progress.timingSummary.muxMode === 'stream_copy' ? (
+              <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 font-mono">
+                -c:v copy
+              </span>
+            ) : null}
+            {progress.timingSummary.isAutoPilot ? (
+              <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-800 dark:text-amber-300">
+                Auto-Pilot
+              </span>
+            ) : null}
+          </span>
+        </div>
+      ) : null}
     </section>
   );
 };

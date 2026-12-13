@@ -4,6 +4,7 @@ import type {
   DialogueLine,
   KeyPoolStatus,
   MediaAnalysisApiResponse,
+  ModelPriorityMode,
   ScriptContextId,
   SpeakerDetectionApiResponse,
   SpeakerDetectionMode,
@@ -29,20 +30,26 @@ import {
   extractTransientStatusCode,
   isTransientUnavailableError,
   sanitizeRawApiError,
+  type RawGeminiModelInfo,
 } from '../utils/modelSelector';
 import {
-  clientAnalyzeMediaFileUpload,
-  clientAnalyzeMediaInline,
-  clientAutoCastCharacters,
-  clientDetectMediaSpeakersFileUpload,
-  clientDetectMediaSpeakersInline,
-  ClientGeminiEngineError,
-  clientListAvailableAnalysisModels,
-  clientSynthesizeMultiSpeakerTts,
-  clientSynthesizeSingleLineTts,
-  clientTestGeminiApiKey,
-  clientTranslateVietnameseToKhmer,
-} from './geminiClientEngine';
+  buildTieredModelPlan,
+  classifyCooldownSeconds,
+  discoverProPriorityModelsForKey,
+  getCachedDiscoveredModelsForKey,
+  getEarliestTierRecoveryMs,
+  isAccountInvalidKeyError,
+  isKeyModelAvailable,
+  isModelSpecificUnavailableError,
+  markKeyModelCooldown,
+  markKeyModelReady,
+  markKeyModelUnavailable,
+  RPM_COOLDOWN_SEC,
+  TTS_PRO_MODEL,
+  type ModelTaskKind,
+  type ModelTier,
+} from '../utils/geminiModelSelector';
+import { addDiagnosticLog } from '../utils/diagnosticsLog';
 
 export const TRANSIENT_RETRY_DELAY_MS = 2000;
 
@@ -91,6 +98,7 @@ export interface TtsApiResponse {
 
 export interface AvailableModelsApiResponse {
   models: string[];
+  rawModels?: RawGeminiModelInfo[];
 }
 
 export interface TestKeyApiResponse {
@@ -173,6 +181,27 @@ export interface KeyRotationEvent {
   toLabel: string;
   reason: 'rate_limit' | 'invalid_key' | 'skip_unavailable' | 'overload' | 'tts_fallback';
   cooldownSec?: number;
+  model?: string;
+  tier?: ModelTier;
+}
+
+export interface ActiveExecutionEvent {
+  keyId: string;
+  keyLabel: string;
+  model: string;
+  tier: ModelTier;
+  kind: ModelTaskKind;
+}
+
+export interface TierDowngradeEvent {
+  kind: ModelTaskKind;
+  fromTier: ModelTier;
+  toTier: ModelTier;
+  toModel: string;
+  toKeyId: string;
+  toKeyLabel: string;
+  exhaustedKeyCount: number;
+  message: string;
 }
 
 export interface TransientStatusEvent {
@@ -199,6 +228,10 @@ export interface ModelFailoverConfig {
 export interface ApiKeyExecutionContext {
   getKeyState: () => ApiKeyState;
   getAnalysisModelQueue?: (preferredModel?: string) => string[];
+  getModelPriorityMode?: () => ModelPriorityMode;
+  getDiscoveredModels?: () => string[];
+  onActiveExecution?: (event: ActiveExecutionEvent) => void;
+  onTierDowngrade?: (event: TierDowngradeEvent) => void;
   onRotateKey?: (event: KeyRotationEvent) => void;
   onMarkKeyStatus?: (
     keyId: string,
@@ -247,23 +280,6 @@ function toStudioApiError(err: unknown, operation: string, modelAttempted?: stri
   if (err instanceof StudioApiError) {
     return err;
   }
-  if (err instanceof ClientGeminiEngineError) {
-    return new StudioApiError({
-      message: err.message,
-      status: err.status,
-      detail: err.detail,
-      rawError: err.rawError,
-      isRateLimit: err.isRateLimit,
-      isInvalidKey: err.isInvalidKey,
-      isTransientOverload: err.isTransientOverload,
-      isTtsEmptyAudio: err.isTtsEmptyAudio,
-      retryAfterSec: err.retryAfterSec,
-      modelAttempted: err.modelAttempted || modelAttempted,
-      apiFinishReason: err.apiFinishReason,
-      blockReason: err.blockReason,
-      attempts: err.attempts,
-    });
-  }
   const fallbackRawMsg = err instanceof Error ? err.message : String(err ?? 'Unknown error');
   const status =
     typeof (err as { status?: number })?.status === 'number'
@@ -281,19 +297,6 @@ function toStudioApiError(err: unknown, operation: string, modelAttempted?: stri
       /API_KEY_INVALID|PERMISSION_DENIED/i.test(fallbackRawMsg),
     isTransientOverload: isTransientUnavailableError(err),
     modelAttempted,
-  });
-}
-
-function createMissingClientKeyError(operation: string, model?: string): StudioApiError {
-  const modelLabel = model && model !== 'auto' ? model : 'auto';
-  return new StudioApiError({
-    status: 401,
-    isInvalidKey: true,
-    message: 'Chưa có Gemini API Key cá nhân trong Kho API Key.',
-    detail:
-      'Ứng dụng gọi trực tiếp Google Gemini từ trình duyệt bằng API Key cá nhân của bạn. Hãy bấm nút "Kho API Key" ở thanh trên cùng để dán Gemini API Key hợp lệ.',
-    rawError: `[401 - ${modelLabel}] (${operation}) Không có API Key cá nhân trong Kho API Key và không có Key mặc định trên máy chủ.`,
-    modelAttempted: modelLabel,
   });
 }
 
@@ -330,9 +333,7 @@ async function parseApiResponseOrThrow<T>(
 
     const errMsg =
       (typeof payload.error === 'string' && payload.error.trim()) ||
-      (response.status === 404
-        ? `Không tìm thấy API máy chủ (${endpointLabel} · HTTP 404). Vui lòng thêm API Key cá nhân trong Kho API Key để gọi trực tiếp Google Gemini.`
-        : `Lỗi máy chủ (${endpointLabel} · HTTP ${response.status})`);
+      `Lỗi máy chủ (${endpointLabel} · HTTP ${response.status})`;
 
     const detail =
       typeof payload.detail === 'string' && payload.detail.trim()
@@ -347,25 +348,28 @@ async function parseApiResponseOrThrow<T>(
         : '';
     const combinedText = `${errMsg} ${detail} ${rawPayloadError}`;
 
-    const isRateLimit = Boolean(
-      payload.isRateLimit ||
-        response.status === 429 ||
-        /RESOURCE_EXHAUSTED|quota|rate limit/i.test(combinedText)
-    );
-    const isInvalidKey = Boolean(
-      payload.isInvalidKey ||
-        response.status === 401 ||
-        response.status === 403 ||
-        (response.status === 400 && /API_KEY_INVALID|không hợp lệ/i.test(combinedText))
-    );
+    const isRateLimit =
+      typeof payload.isRateLimit === 'boolean'
+        ? payload.isRateLimit
+        : Boolean(
+            response.status === 429 ||
+              /RESOURCE_EXHAUSTED|quota|rate limit/i.test(combinedText)
+          );
+    const isInvalidKey =
+      typeof payload.isInvalidKey === 'boolean'
+        ? payload.isInvalidKey
+        : Boolean(
+            response.status === 401 ||
+              response.status === 403 ||
+              (response.status === 400 && /API_KEY_INVALID|không hợp lệ/i.test(combinedText))
+          );
     const isTransientOverload =
-      !isRateLimit &&
-      !isInvalidKey &&
-      response.status !== 404 &&
-      Boolean(
-        payload.isTransientOverload ||
-          isTransientUnavailableError({ status: response.status, message: combinedText })
-      );
+      typeof payload.isTransientOverload === 'boolean'
+        ? payload.isTransientOverload
+        : !isRateLimit &&
+          !isInvalidKey &&
+          response.status !== 404 &&
+          Boolean(isTransientUnavailableError({ status: response.status, message: combinedText }));
     const retryAfterSec =
       typeof payload.retryAfterSec === 'number'
         ? payload.retryAfterSec
@@ -471,7 +475,7 @@ function buildModelQueueForTask(
     modelFailover.kind === 'tts'
       ? buildInitialTtsModelQueue(
           modelFailover.initialModel,
-          modelFailover.fallbackModel || 'gemini-2.5-flash-preview-tts'
+          modelFailover.fallbackModel || 'gemini-2.5-pro-preview-tts'
         )
       : ctx?.getAnalysisModelQueue
         ? ctx.getAnalysisModelQueue(modelFailover.initialModel)
@@ -492,9 +496,9 @@ function buildModelQueueForTask(
  *
  * Behavior:
  * 1. Selects the active key (or automatically skips to the next READY key if active is cooling/invalid).
- * 2. Executes `apiTask(candidate, modelOverride)`:
- *    - When `candidate.apiKey` is present, executes 100% directly in the browser via `@google/genai` (zero `/api/*` dependency on Vercel).
- *    - When `candidate.apiKey` is null (`SYSTEM_KEY_ID`) and server has no system key, throws 401 `isInvalidKey` so pool auto-rotates to any personal key or prompts to add one.
+ * 2. Executes `apiTask(candidate, modelOverride)` strictly via the Express server `/api/*` routes:
+ *    - When `candidate.apiKey` is present (BYOK), the server uses that key via `X-Gemini-Api-Key`.
+ *    - When `candidate.apiKey` is null (`SYSTEM_KEY_ID`), the server uses `process.env.GEMINI_API_KEY`.
  * 3. On 503 (UNAVAILABLE / high demand) or transient 500 / 504:
  *    - NEVER marks the API Key as invalid or cooldown.
  *    - Waits 2 seconds and retries 1 time on the current model, then switches to next model in queue.
@@ -847,51 +851,548 @@ export async function executeWithKeyFailover<T>(
   });
 }
 
-async function runClientDirectOrSystemFallback<T>(params: {
-  operation: string;
-  candidate: KeyCandidate;
-  model?: string;
-  runDirectClient: (apiKey: string) => Promise<T>;
-  runSystemServerProxy: () => Promise<T>;
-}): Promise<T> {
-  const personalKey = params.candidate.apiKey?.trim() || '';
-  if (personalKey) {
-    try {
-      return await params.runDirectClient(personalKey);
-    } catch (err) {
-      throw toStudioApiError(err, params.operation, params.model);
+function buildOrderedPoolCandidates(
+  state: ApiKeyState,
+  options?: KeyFailoverExecutionOptions
+): KeyCandidate[] {
+  const personalCandidates: KeyCandidate[] = state.keys.map((k) => ({
+    id: k.id,
+    label: k.label,
+    apiKey: k.key,
+    status: k.status,
+  }));
+
+  const systemCandidate: KeyCandidate = {
+    id: SYSTEM_KEY_ID,
+    label: 'Key mặc định hệ thống',
+    apiKey: null,
+    status: state.systemKeyMeta?.status ?? 'ready',
+  };
+
+  let allCandidates: KeyCandidate[];
+  if (personalCandidates.length === 0) {
+    allCandidates = [systemCandidate];
+  } else if (serverHasSystemApiKey) {
+    allCandidates = [...personalCandidates, systemCandidate];
+  } else {
+    allCandidates = [...personalCandidates];
+  }
+
+  if (allCandidates.length <= 1) {
+    return allCandidates;
+  }
+
+  if (!state.autoRotateOn429) {
+    const active =
+      allCandidates.find((c) => c.id === state.activeKeyId) ?? allCandidates[0];
+    return [active];
+  }
+
+  let startIdx = 0;
+  if (options?.loadBalance === 'round_robin') {
+    startIdx = roundRobinKeyCursor % allCandidates.length;
+    roundRobinKeyCursor = (roundRobinKeyCursor + 1) % 1_000_000;
+  } else {
+    const activeIdx = allCandidates.findIndex((c) => c.id === state.activeKeyId);
+    if (activeIdx >= 0) {
+      startIdx = activeIdx;
     }
   }
 
-  // No personal key on candidate (`SYSTEM_KEY_ID`):
-  // On static deploys (Vercel) or when server has no GEMINI_API_KEY, never hit `/api/*` (which causes HTTP 404).
-  if (!serverHasSystemApiKey) {
-    throw createMissingClientKeyError(params.operation, params.model);
+  return [...allCandidates.slice(startIdx), ...allCandidates.slice(0, startIdx)];
+}
+
+function isKeyGloballyInvalid(state: ApiKeyState, keyId: string): boolean {
+  if (keyId === SYSTEM_KEY_ID) {
+    return state.systemKeyMeta.status === 'invalid';
+  }
+  const found = state.keys.find((k) => k.id === keyId);
+  return found?.status === 'invalid';
+}
+
+export interface ProPriorityExecutionConfig {
+  kind: ModelTaskKind;
+  preferredModel?: string;
+  excludeModels?: string[];
+  modeOverride?: ModelPriorityMode;
+}
+
+/**
+ * Outer-Tier / Inner-Key Pro-Priority Failover Orchestrator:
+ * - Outer loop: Model Tiers (Tier 1 Pro -> Tier 2 Flash -> Tier 3 Compat)
+ * - Inner loop: ALL enabled API Keys (Key 1 -> Key 2 -> ... -> Key N)
+ * - Tracks 429 cooldowns & 404/403 model unavailability per composite `${keyId}::${model}`
+ *   so exhausting Pro on Key 1 rotates to Key 2 on Pro FIRST, while Key 1's Flash stays Ready!
+ */
+export async function executeWithProPriorityAcrossKeys<T>(
+  apiTask: (
+    candidate: KeyCandidate,
+    modelId: string,
+    execMeta: { tier: ModelTier; pureTextOnly?: boolean }
+  ) => Promise<T>,
+  config: ProPriorityExecutionConfig,
+  overrideCtx?: ApiKeyExecutionContext,
+  options?: KeyFailoverExecutionOptions
+): Promise<T> {
+  const ctx = overrideCtx ?? keyExecutionContext;
+  const getNow = ctx?.now ?? (() => Date.now());
+  const sleepFn = ctx?.sleep ?? defaultSleep;
+
+  let workingState: ApiKeyState | null = ctx ? ctx.getKeyState() : null;
+  const mode: ModelPriorityMode =
+    config.modeOverride ?? ctx?.getModelPriorityMode?.() ?? 'pro_first';
+
+  const orderedCandidates: KeyCandidate[] = workingState
+    ? buildOrderedPoolCandidates(workingState, options)
+    : [{ id: SYSTEM_KEY_ID, label: 'Key mặc định hệ thống', apiKey: null, status: 'ready' }];
+
+  // Auto-discover available models per key via the Express server (cached 15 minutes) for Group A analysis
+  const mergedDiscoveredAnalysis: string[] = [...(ctx?.getDiscoveredModels?.() ?? [])];
+  if (config.kind === 'analysis') {
+    const nowInit = getNow();
+    for (const candidate of orderedCandidates) {
+      if (workingState && isKeyGloballyInvalid(workingState, candidate.id)) continue;
+      const cached = getCachedDiscoveredModelsForKey(candidate.id, nowInit);
+      if (cached) {
+        mergedDiscoveredAnalysis.push(...cached.analysisModels);
+      } else {
+        const discovered = await discoverProPriorityModelsForKey(
+          candidate.id,
+          () => discoverRawModelsFromServer(candidate.apiKey),
+          nowInit
+        );
+        mergedDiscoveredAnalysis.push(...discovered.analysisModels);
+      }
+    }
   }
 
-  return params.runSystemServerProxy();
+  const tierPlan = buildTieredModelPlan(config.kind, mode, {
+    preferredModel: config.preferredModel,
+    discoveredAnalysisModels: mergedDiscoveredAnalysis,
+    excludeModels: config.excludeModels,
+  });
+
+  if (tierPlan.length === 0) {
+    throw new StudioApiError({
+      message: 'Không tìm thấy cấu hình Model Gemini phù hợp cho tác vụ này.',
+      status: 400,
+    });
+  }
+
+  const triedKeyIds = new Set<string>();
+  const triedModels: string[] = [];
+  let lastExecutedCandidate: KeyCandidate | null = null;
+  let pendingRotation: {
+    fromCandidate: KeyCandidate;
+    reason: KeyRotationEvent['reason'];
+    cooldownSec?: number;
+  } | null = null;
+  let lastError: StudioApiError | null = null;
+  let sawRateLimit = false;
+  let sawTransientOverload = false;
+  let sawInvalidKey = false;
+  let sawModelUnavailable = false;
+  let pureTextOnly = false;
+  let lastTierName: ModelTier | null = null;
+  const orchestratorStartedAt = getNow();
+  const maxTotalAttempts = Math.max(
+    12,
+    tierPlan.reduce((sum, g) => sum + g.models.length, 0) * Math.max(1, orderedCandidates.length) * 2 + 4
+  );
+  let totalAttempts = 0;
+
+  tierLoop: for (let tierIdx = 0; tierIdx < tierPlan.length; tierIdx++) {
+    const tierGroup = tierPlan[tierIdx];
+    let announcedDowngradeForThisTier = false;
+
+    for (const candidateModel of tierGroup.models) {
+      if (!triedModels.includes(candidateModel)) {
+        triedModels.push(candidateModel);
+      }
+
+      for (const candidate of orderedCandidates) {
+        if (totalAttempts >= maxTotalAttempts) {
+          break tierLoop;
+        }
+        const nowMs = getNow();
+        if (ctx) {
+          workingState = ctx.getKeyState();
+        }
+        if (workingState && isKeyGloballyInvalid(workingState, candidate.id)) {
+          continue;
+        }
+        if (!isKeyModelAvailable(candidate.id, candidateModel, nowMs)) {
+          sawRateLimit = true;
+          continue;
+        }
+
+        // Emit Pro -> Flash tier downgrade notification exactly once when stepping down a tier
+        if (
+          tierIdx > 0 &&
+          !announcedDowngradeForThisTier &&
+          lastTierName &&
+          lastTierName !== tierGroup.tier
+        ) {
+          announcedDowngradeForThisTier = true;
+          const tierLabel = tierGroup.tier === 'flash' ? 'Flash' : 'tương thích (2.0)';
+          const fromLabel = lastTierName === 'pro' ? 'Pro' : 'Flash';
+          const downgradeMsg = `Toàn bộ ${orderedCandidates.length} API Key đã hết tầng ${fromLabel} -> Tự động chuyển sang tầng ${tierLabel} (${candidate.label} · ${candidateModel})`;
+          addDiagnosticLog({
+            level: 'warn',
+            category: 'rotation',
+            message: `Hạ tầng im lặng (${config.kind}): ${fromLabel} → ${tierLabel} (${candidateModel})`,
+            detail: downgradeMsg,
+          });
+          ctx?.onTierDowngrade?.({
+            kind: config.kind,
+            fromTier: lastTierName,
+            toTier: tierGroup.tier,
+            toModel: candidateModel,
+            toKeyId: candidate.id,
+            toKeyLabel: candidate.label,
+            exhaustedKeyCount: orderedCandidates.length,
+            message: downgradeMsg,
+          });
+          ctx?.onModelFailover?.({
+            kind: config.kind,
+            fromModel: tierPlan[tierIdx - 1].models[0] || fromLabel,
+            toModel: candidateModel,
+            status: 503,
+            message: downgradeMsg,
+          });
+          pendingRotation = null;
+        }
+
+        // Emit key rotation notification when moving from a failed key to a fresh key
+        if (
+          pendingRotation &&
+          pendingRotation.fromCandidate.id !== candidate.id
+        ) {
+          if (workingState) {
+            workingState = { ...workingState, activeKeyId: candidate.id };
+          }
+          addDiagnosticLog({
+            level: 'info',
+            category: 'rotation',
+            message: `Xoay Key im lặng: ${pendingRotation.fromCandidate.label} → ${candidate.label} (${candidateModel})`,
+            detail: `reason=${pendingRotation.reason}${pendingRotation.cooldownSec ? `, cooldown=${pendingRotation.cooldownSec}s` : ''}, tier=${tierGroup.tier}`,
+          });
+          ctx?.onRotateKey?.({
+            fromKeyId: pendingRotation.fromCandidate.id,
+            fromLabel: pendingRotation.fromCandidate.label,
+            toKeyId: candidate.id,
+            toLabel: candidate.label,
+            reason: pendingRotation.reason,
+            cooldownSec: pendingRotation.cooldownSec,
+            model: candidateModel,
+            tier: tierGroup.tier,
+          });
+          pendingRotation = null;
+        }
+
+        lastTierName = tierGroup.tier;
+        lastExecutedCandidate = candidate;
+        triedKeyIds.add(candidate.id);
+
+        ctx?.onActiveExecution?.({
+          keyId: candidate.id,
+          keyLabel: candidate.label,
+          model: candidateModel,
+          tier: tierGroup.tier,
+          kind: config.kind,
+        });
+
+        let retriedTransientOnPair = false;
+
+        while (totalAttempts < maxTotalAttempts) {
+          totalAttempts += 1;
+          const attemptStartMs = getNow();
+          try {
+            const result = await apiTask(candidate, candidateModel, {
+              tier: tierGroup.tier,
+              pureTextOnly,
+            });
+
+            markKeyModelReady(candidate.id, candidateModel);
+            if (workingState) {
+              const updated = updatePoolKeyStatus(workingState, candidate.id, 'ready');
+              if (updated !== workingState) {
+                ctx?.onMarkKeyStatus?.(candidate.id, 'ready');
+              }
+            }
+
+            addDiagnosticLog({
+              level: 'success',
+              category: config.kind === 'tts' ? 'tts' : 'model',
+              message: `${config.kind === 'tts' ? 'TTS' : 'AI'} hoàn tất với ${candidateModel} [${tierGroup.tier.toUpperCase()}] · ${candidate.label}`,
+              durationMs: Math.max(0, getNow() - attemptStartMs),
+            });
+
+            // Annotate autoFallbackUsed if we had to step down from Tier 0 (Pro)
+            if (tierIdx > 0 && result && typeof result === 'object' && !Array.isArray(result)) {
+              const rec = result as Record<string, unknown>;
+              if (rec.autoFallbackUsed === undefined || rec.autoFallbackUsed === false) {
+                rec.autoFallbackUsed = true;
+              }
+            }
+
+            return result;
+          } catch (err) {
+            const apiErr = toStudioApiError(err, config.kind, candidateModel);
+            lastError = apiErr;
+            const errNowMs = getNow();
+
+            addDiagnosticLog({
+              level: apiErr.isRateLimit || apiErr.isTransientOverload ? 'warn' : 'error',
+              category: config.kind === 'tts' ? 'tts' : 'model',
+              message: `Lỗi HTTP ${apiErr.status} trên ${candidateModel} (${candidate.label})`,
+              durationMs: Math.max(0, errNowMs - attemptStartMs),
+              detail: apiErr.rawError || apiErr.detail || apiErr.message,
+            });
+
+            // 1. Account-level invalid / revoked key (401 or API_KEY_INVALID / blocked) -> globally invalidate
+            if (isAccountInvalidKeyError(apiErr)) {
+              sawInvalidKey = true;
+              if (workingState) {
+                workingState = updatePoolKeyStatus(workingState, candidate.id, 'invalid', {
+                  lastError: apiErr.message,
+                });
+                ctx?.onMarkKeyStatus?.(candidate.id, 'invalid', {
+                  lastError: apiErr.message,
+                });
+              }
+              pendingRotation = {
+                fromCandidate: candidate,
+                reason: 'invalid_key',
+              };
+              break;
+            }
+
+            // 2. 429 Rate Limit -> cooldown ONLY for `${keyId}::${candidateModel}` (NEVER lock Flash!)
+            if (apiErr.isRateLimit || apiErr.status === 429) {
+              sawRateLimit = true;
+              const cooldownSec = classifyCooldownSeconds(
+                `${apiErr.message} ${apiErr.detail} ${apiErr.rawError ?? ''}`,
+                apiErr.retryAfterSec
+              );
+              markKeyModelCooldown(
+                candidate.id,
+                candidateModel,
+                cooldownSec,
+                errNowMs,
+                apiErr.message
+              );
+              pendingRotation = {
+                fromCandidate: candidate,
+                reason: 'rate_limit',
+                cooldownSec,
+              };
+              break;
+            }
+
+            // 3. 404 or model-scoped 403 -> unavailable ONLY for `${keyId}::${candidateModel}` (Key stays valid!)
+            if (isModelSpecificUnavailableError(apiErr)) {
+              sawModelUnavailable = true;
+              markKeyModelUnavailable(candidate.id, candidateModel, errNowMs, apiErr.message);
+              pendingRotation = {
+                fromCandidate: candidate,
+                reason: 'skip_unavailable',
+              };
+              break;
+            }
+
+            // 4. Transient 503/500/504 -> retry ONCE on same (Key, Model), then rotate to next Key in same tier
+            const isTransient =
+              apiErr.isTransientOverload || isTransientUnavailableError(apiErr);
+            if (isTransient) {
+              sawTransientOverload = true;
+              const transientCode = extractTransientStatusCode(apiErr);
+              if (!retriedTransientOnPair) {
+                retriedTransientOnPair = true;
+                ctx?.onTransientStatus?.({
+                  kind: config.kind,
+                  model: candidateModel,
+                  status: transientCode,
+                  message: `${candidate.label} · ${candidateModel} đang quá tải (${transientCode}), đang thử lại...`,
+                });
+                await sleepFn(TRANSIENT_RETRY_DELAY_MS);
+                continue;
+              }
+              pendingRotation = {
+                fromCandidate: candidate,
+                reason: 'overload',
+              };
+              break;
+            }
+
+            // 5. TTS Empty Audio / finishReason OTHER -> retry with pure Khmer on next Key (Pro first, then Flash)
+            if (config.kind === 'tts' && apiErr.isTtsEmptyAudio) {
+              pureTextOnly = true;
+              pendingRotation = {
+                fromCandidate: candidate,
+                reason: 'tts_fallback',
+              };
+              break;
+            }
+
+            // 6. Non-retryable error (e.g. 400 validation error) -> throw immediately
+            throw apiErr;
+          }
+        }
+      }
+    }
+  }
+
+  // All planned tiers & keys have been exhausted!
+  const endNowMs = getNow();
+  addDiagnosticLog({
+    level: 'error',
+    category: 'rotation',
+    message: `Đã thử hết ${triedKeyIds.size || orderedCandidates.length} Key & ${triedModels.length} Model (${config.kind})`,
+    durationMs: Math.max(0, endNowMs - orchestratorStartedAt),
+    detail: lastError?.rawError || lastError?.message,
+  });
+  const validCandidateIds = orderedCandidates
+    .filter((c) => !workingState || !isKeyGloballyInvalid(workingState, c.id))
+    .map((c) => c.id);
+  const allPlannedModels = tierPlan.flatMap((g) => g.models);
+
+  // Special Mode 2 (`pro_only`) exhausted message with shortest Pro recovery countdown
+  if (mode === 'pro_only') {
+    const proModels = tierPlan[0]?.models ?? allPlannedModels;
+    const shortestRemainingMs = getEarliestTierRecoveryMs(
+      validCandidateIds.length > 0 ? validCandidateIds : orderedCandidates.map((c) => c.id),
+      proModels,
+      endNowMs
+    );
+    const waitSec =
+      shortestRemainingMs && shortestRemainingMs > 0
+        ? Math.max(1, Math.ceil(shortestRemainingMs / 1000))
+        : RPM_COOLDOWN_SEC;
+    const keyCount = Math.max(1, orderedCandidates.length);
+
+    if (sawInvalidKey && validCandidateIds.length === 0 && lastError) {
+      throw lastError;
+    }
+
+    throw new StudioApiError({
+      message: `Tất cả ${keyCount} API Key đã hết hạn mức Pro. Tự động thử lại sau ${waitSec} giây hoặc thêm Key mới.`,
+      status: 429,
+      detail:
+        'Bạn đang bật chế độ "Khóa cứng dòng Pro (Chất lượng tối đa)". Có thể đợi hết thời gian chờ, thêm API Key mới vào Kho hoặc chuyển sang "Ưu tiên Model cao nhất (Pro → Flash)".',
+      rawError: lastError?.rawError,
+      isRateLimit: true,
+      retryAfterSec: waitSec,
+      exhaustedPool: true,
+      triedKeyCount: keyCount,
+      earliestRecoveryMs: endNowMs + waitSec * 1000,
+      triedModels,
+      modelAttempted: proModels[0],
+    });
+  }
+
+  if (sawRateLimit) {
+    const shortestRemainingMs = getEarliestTierRecoveryMs(
+      validCandidateIds.length > 0 ? validCandidateIds : orderedCandidates.map((c) => c.id),
+      allPlannedModels,
+      endNowMs
+    );
+    const waitSec =
+      shortestRemainingMs && shortestRemainingMs > 0
+        ? Math.max(1, Math.ceil(shortestRemainingMs / 1000))
+        : RPM_COOLDOWN_SEC;
+    const keyCount = Math.max(1, triedKeyIds.size || orderedCandidates.length);
+    const waitLabel = formatCountdownMs(waitSec * 1000);
+
+    throw new StudioApiError({
+      message:
+        keyCount > 1
+          ? `Tất cả ${keyCount} API Key đã hết hạn mức trên mọi tầng Model (${triedModels.join(' → ')}).`
+          : `${lastExecutedCandidate?.label || 'API Key'} đã hết hạn mức (429) trên các tầng Model khả dụng.`,
+      status: 429,
+      detail: `Key sớm nhất sẽ hồi lại sau ${waitLabel}. Bạn có thể thêm API Key mới vào Kho để tiếp tục ngay.`,
+      rawError: lastError?.rawError,
+      isRateLimit: true,
+      retryAfterSec: waitSec,
+      exhaustedPool: true,
+      triedKeyCount: keyCount,
+      earliestRecoveryMs: endNowMs + waitSec * 1000,
+      triedModels,
+      modelAttempted: lastError?.modelAttempted || allPlannedModels[0],
+    });
+  }
+
+  if (sawTransientOverload && lastError) {
+    const code = extractTransientStatusCode(lastError);
+    throw new StudioApiError({
+      message: buildAllModelsOverloadedMessage(code),
+      status: code,
+      detail: `Đã tự thử lại trên toàn bộ API Key và các tầng model (${triedModels.join(' → ')}) nhưng máy chủ vẫn quá tải.`,
+      rawError: lastError.rawError,
+      isTransientOverload: true,
+      exhaustedModels: true,
+      triedModels,
+      modelAttempted: lastError.modelAttempted,
+    });
+  }
+
+  if (sawInvalidKey && lastError) {
+    throw new StudioApiError({
+      message:
+        triedKeyIds.size > 1
+          ? `Đã thử ${triedKeyIds.size} API Key nhưng đều bị lỗi hoặc không hợp lệ.`
+          : lastError.message,
+      status: lastError.status,
+      detail:
+        lastError.detail ||
+        'Vui lòng mở Kho API Key để kiểm tra hoặc thêm Gemini API Key hợp lệ.',
+      rawError: lastError.rawError,
+      isInvalidKey: true,
+      exhaustedPool: triedKeyIds.size > 1,
+      triedKeyCount: triedKeyIds.size,
+      triedModels,
+    });
+  }
+
+  if (sawModelUnavailable && lastError) {
+    throw lastError;
+  }
+
+  throw (
+    lastError ??
+    new StudioApiError({
+      message: 'Không còn API Key hợp lệ để thực hiện yêu cầu.',
+      status: 429,
+      isRateLimit: true,
+      exhaustedPool: true,
+      triedKeyCount: triedKeyIds.size,
+    })
+  );
+}
+
+async function discoverRawModelsFromServer(
+  customApiKey: string | null
+): Promise<RawGeminiModelInfo[]> {
+  const cleanKey = customApiKey?.trim() || null;
+  const data = await rawPostJson<AvailableModelsApiResponse>('/api/models/list', {}, cleanKey);
+  if (Array.isArray(data.rawModels) && data.rawModels.length > 0) {
+    return data.rawModels;
+  }
+  if (Array.isArray(data.models)) {
+    return data.models.map((id) => ({
+      name: id.startsWith('models/') ? id : `models/${id}`,
+      supportedActions: ['generateContent'],
+    }));
+  }
+  return [];
 }
 
 export async function testGeminiApiKey(
   customApiKey: string | null
 ): Promise<TestKeyApiResponse> {
-  const cleanKey = customApiKey?.trim() || '';
-  if (cleanKey) {
-    return clientTestGeminiApiKey(cleanKey);
-  }
-
-  if (!serverHasSystemApiKey) {
-    return {
-      ok: false,
-      error: 'Chưa có API Key mặc định trên máy chủ — vui lòng thêm Gemini API Key cá nhân trong Kho API Key.',
-      detail: 'Ứng dụng gọi trực tiếp Google Gemini từ trình duyệt bằng API Key trong Kho API Key.',
-      rawError: '[401] (testGeminiApiKey) Server system key is not configured on this host',
-      isInvalidKey: true,
-    };
-  }
-
+  const cleanKey = customApiKey?.trim() || null;
   try {
-    return await rawPostJson<TestKeyApiResponse>('/api/test-key', {}, null);
+    return await rawPostJson<TestKeyApiResponse>('/api/test-key', {}, cleanKey);
   } catch (err) {
     if (err instanceof StudioApiError) {
       return {
@@ -914,13 +1415,11 @@ export async function testGeminiApiKey(
 
 export function fetchAvailableAnalysisModels(): Promise<AvailableModelsApiResponse> {
   return executeWithKeyFailover<AvailableModelsApiResponse>((candidate) =>
-    runClientDirectOrSystemFallback({
-      operation: 'fetchAvailableAnalysisModels',
-      candidate,
-      runDirectClient: (apiKey) => clientListAvailableAnalysisModels(apiKey),
-      runSystemServerProxy: () =>
-        rawPostJson<AvailableModelsApiResponse>('/api/models/list', {}, null),
-    })
+    rawPostJson<AvailableModelsApiResponse>(
+      '/api/models/list',
+      {},
+      candidate.apiKey?.trim() || null
+    )
   );
 }
 
@@ -930,32 +1429,16 @@ export function translateVietnameseToKhmer(
   voiceMode: 'single' | 'dual',
   analysisModel?: string
 ): Promise<TranslateApiResponse> {
-  return executeWithKeyFailover<TranslateApiResponse>(
-    (candidate, modelOverride) => {
-      const effectiveModel = modelOverride || analysisModel;
-      return runClientDirectOrSystemFallback({
-        operation: 'translateVietnameseToKhmer',
-        candidate,
-        model: effectiveModel,
-        runDirectClient: (apiKey) =>
-          clientTranslateVietnameseToKhmer(apiKey, {
-            inputText,
-            context,
-            voiceMode,
-            analysisModel: effectiveModel,
-          }) as Promise<TranslateApiResponse>,
-        runSystemServerProxy: () =>
-          rawPostJson<TranslateApiResponse>(
-            '/api/translate',
-            { inputText, context, voiceMode, analysisModel: effectiveModel },
-            null,
-            { 'X-Client-Managed-Overload': '1' },
-            effectiveModel
-          ),
-      });
-    },
-    undefined,
-    { kind: 'analysis', initialModel: analysisModel }
+  return executeWithProPriorityAcrossKeys<TranslateApiResponse>(
+    (candidate, selectedModel) =>
+      rawPostJson<TranslateApiResponse>(
+        '/api/translate',
+        { inputText, context, voiceMode, analysisModel: selectedModel, strictModel: true },
+        candidate.apiKey?.trim() || null,
+        { 'X-Client-Managed-Overload': '1', 'X-Strict-Model': '1' },
+        selectedModel
+      ),
+    { kind: 'analysis', preferredModel: analysisModel }
   );
 }
 
@@ -973,39 +1456,23 @@ export function autoCastCharacters(
     emotion: l.emotion,
   }));
 
-  return executeWithKeyFailover<AutoCastApiResponse>(
-    (candidate, modelOverride) => {
-      const effectiveModel = modelOverride || analysisModel;
-      return runClientDirectOrSystemFallback({
-        operation: 'autoCastCharacters',
-        candidate,
-        model: effectiveModel,
-        runDirectClient: (apiKey) =>
-          clientAutoCastCharacters(apiKey, {
-            lines: mappedLines,
-            context,
-            voiceMode,
-            characterNames,
-            analysisModel: effectiveModel,
-          }) as Promise<AutoCastApiResponse>,
-        runSystemServerProxy: () =>
-          rawPostJson<AutoCastApiResponse>(
-            '/api/auto-cast',
-            {
-              context,
-              voiceMode,
-              characterNames,
-              analysisModel: effectiveModel,
-              lines: mappedLines,
-            },
-            null,
-            { 'X-Client-Managed-Overload': '1' },
-            effectiveModel
-          ),
-      });
-    },
-    undefined,
-    { kind: 'analysis', initialModel: analysisModel }
+  return executeWithProPriorityAcrossKeys<AutoCastApiResponse>(
+    (candidate, selectedModel) =>
+      rawPostJson<AutoCastApiResponse>(
+        '/api/auto-cast',
+        {
+          context,
+          voiceMode,
+          characterNames,
+          analysisModel: selectedModel,
+          lines: mappedLines,
+          strictModel: true,
+        },
+        candidate.apiKey?.trim() || null,
+        { 'X-Client-Managed-Overload': '1', 'X-Strict-Model': '1' },
+        selectedModel
+      ),
+    { kind: 'analysis', preferredModel: analysisModel }
   );
 }
 
@@ -1019,36 +1486,22 @@ export function synthesizeSingleLineTts(params: {
   loadBalance?: 'round_robin';
 }): Promise<TtsApiResponse> {
   const { loadBalance, ...payload } = params;
-  const fallbackModel = 'gemini-2.5-flash-preview-tts';
-  return executeWithKeyFailover<TtsApiResponse>(
-    (candidate, modelOverride, execMeta) => {
-      const effectiveModel = (modelOverride || payload.ttsModel) as TtsModelId | undefined;
-      return runClientDirectOrSystemFallback({
-        operation: 'synthesizeSingleLineTts',
-        candidate,
-        model: effectiveModel || fallbackModel,
-        runDirectClient: (apiKey) =>
-          clientSynthesizeSingleLineTts(apiKey, {
-            ...payload,
-            ttsModel: effectiveModel,
-            pureTextOnly: execMeta?.pureTextOnly,
-          }),
-        runSystemServerProxy: () =>
-          rawPostJson<TtsApiResponse>(
-            '/api/tts/line',
-            { ...payload, ttsModel: effectiveModel, pureTextOnly: execMeta?.pureTextOnly },
-            null,
-            { 'X-Client-Managed-Overload': '1' },
-            effectiveModel || fallbackModel
-          ),
-      });
-    },
+  return executeWithProPriorityAcrossKeys<TtsApiResponse>(
+    (candidate, selectedModel, execMeta) =>
+      rawPostJson<TtsApiResponse>(
+        '/api/tts/line',
+        {
+          ...payload,
+          ttsModel: selectedModel,
+          pureTextOnly: execMeta.pureTextOnly,
+          strictModel: true,
+        },
+        candidate.apiKey?.trim() || null,
+        { 'X-Client-Managed-Overload': '1', 'X-Strict-Model': '1' },
+        selectedModel || TTS_PRO_MODEL
+      ),
+    { kind: 'tts', preferredModel: payload.ttsModel },
     undefined,
-    {
-      kind: 'tts',
-      initialModel: payload.ttsModel,
-      fallbackModel,
-    },
     loadBalance ? { loadBalance } : undefined
   );
 }
@@ -1058,36 +1511,21 @@ export function synthesizeMultiSpeakerTts(params: {
   speakers: Array<{ speaker: string; voiceName: string; gender?: string }>;
   ttsModel?: TtsModelId;
 }): Promise<TtsApiResponse> {
-  const fallbackModel = 'gemini-2.5-flash-preview-tts';
-  return executeWithKeyFailover<TtsApiResponse>(
-    (candidate, modelOverride, execMeta) => {
-      const effectiveModel = (modelOverride || params.ttsModel) as TtsModelId | undefined;
-      return runClientDirectOrSystemFallback({
-        operation: 'synthesizeMultiSpeakerTts',
-        candidate,
-        model: effectiveModel || fallbackModel,
-        runDirectClient: (apiKey) =>
-          clientSynthesizeMultiSpeakerTts(apiKey, {
-            ...params,
-            ttsModel: effectiveModel,
-            pureTextOnly: execMeta?.pureTextOnly,
-          }),
-        runSystemServerProxy: () =>
-          rawPostJson<TtsApiResponse>(
-            '/api/tts/multispeaker',
-            { ...params, ttsModel: effectiveModel, pureTextOnly: execMeta?.pureTextOnly },
-            null,
-            { 'X-Client-Managed-Overload': '1' },
-            effectiveModel || fallbackModel
-          ),
-      });
-    },
-    undefined,
-    {
-      kind: 'tts',
-      initialModel: params.ttsModel,
-      fallbackModel,
-    }
+  return executeWithProPriorityAcrossKeys<TtsApiResponse>(
+    (candidate, selectedModel, execMeta) =>
+      rawPostJson<TtsApiResponse>(
+        '/api/tts/multispeaker',
+        {
+          ...params,
+          ttsModel: selectedModel,
+          pureTextOnly: execMeta.pureTextOnly,
+          strictModel: true,
+        },
+        candidate.apiKey?.trim() || null,
+        { 'X-Client-Managed-Overload': '1', 'X-Strict-Model': '1' },
+        selectedModel || TTS_PRO_MODEL
+      ),
+    { kind: 'tts', preferredModel: params.ttsModel }
   );
 }
 
@@ -1104,30 +1542,20 @@ export function analyzeMediaInline(params: {
   excludeModels?: string[];
   preferStableFallbackModel?: boolean;
 }): Promise<MediaAnalysisApiResponse> {
-  return executeWithKeyFailover<MediaAnalysisApiResponse>(
-    (candidate, modelOverride) => {
-      const effectiveModel = modelOverride || params.analysisModel;
-      return runClientDirectOrSystemFallback({
-        operation: 'analyzeMediaInline',
-        candidate,
-        model: effectiveModel,
-        runDirectClient: (apiKey) =>
-          clientAnalyzeMediaInline(apiKey, {
-            ...params,
-            analysisModel: effectiveModel,
-          }),
-        runSystemServerProxy: () =>
-          rawPostJson<MediaAnalysisApiResponse>(
-            '/api/analyze-media',
-            { ...params, analysisModel: effectiveModel },
-            null,
-            { 'X-Client-Managed-Overload': '1' },
-            effectiveModel
-          ),
-      });
-    },
-    undefined,
-    { kind: 'analysis', initialModel: params.analysisModel }
+  return executeWithProPriorityAcrossKeys<MediaAnalysisApiResponse>(
+    (candidate, selectedModel) =>
+      rawPostJson<MediaAnalysisApiResponse>(
+        '/api/analyze-media',
+        { ...params, analysisModel: selectedModel, strictModel: true },
+        candidate.apiKey?.trim() || null,
+        { 'X-Client-Managed-Overload': '1', 'X-Strict-Model': '1' },
+        selectedModel
+      ),
+    {
+      kind: 'analysis',
+      preferredModel: params.analysisModel,
+      excludeModels: params.excludeModels,
+    }
   );
 }
 
@@ -1145,56 +1573,47 @@ export function analyzeMediaFileUpload(params: {
   excludeModels?: string[];
   preferStableFallbackModel?: boolean;
 }): Promise<MediaAnalysisApiResponse> {
-  return executeWithKeyFailover<MediaAnalysisApiResponse>(
-    (candidate, modelOverride) => {
-      const effectiveModel = modelOverride || params.analysisModel;
-      return runClientDirectOrSystemFallback({
-        operation: 'analyzeMediaFileUpload',
-        candidate,
-        model: effectiveModel,
-        runDirectClient: (apiKey) =>
-          clientAnalyzeMediaFileUpload(apiKey, {
-            ...params,
-            analysisModel: effectiveModel,
-          }),
-        runSystemServerProxy: () => {
-          const extraHeaders: Record<string, string> = {
-            'X-Media-Mime-Type': params.mimeType,
-            'X-Media-Context': params.context,
-            'X-Media-Filename': encodeURIComponent(params.fileName),
-            'X-Client-Managed-Overload': '1',
-            'X-Used-Audio-Extraction': params.usedAudioExtraction ? '1' : '0',
-            'X-Response-Format':
-              params.responseFormat === 'plain_text' ? 'plain_text' : 'json_markdown',
-            'X-Client-Managed-Rescue': params.clientManagedRescue ? '1' : '0',
-          };
-          if (params.preferStableFallbackModel) {
-            extraHeaders['X-Prefer-Stable-Model'] = '1';
-          }
-          if (Array.isArray(params.excludeModels) && params.excludeModels.length > 0) {
-            extraHeaders['X-Exclude-Models'] = params.excludeModels.join(',');
-          }
-          if (typeof params.originalFileSizeBytes === 'number') {
-            extraHeaders['X-Original-File-Size'] = String(params.originalFileSizeBytes);
-          }
-          if (effectiveModel) {
-            extraHeaders['X-Analysis-Model'] = effectiveModel;
-          }
-          if (params.forcedSpeakerMode) {
-            extraHeaders['X-Forced-Speaker-Mode'] = params.forcedSpeakerMode;
-          }
-          return rawPostBinary<MediaAnalysisApiResponse>(
-            '/api/analyze-media/upload',
-            params.blob,
-            extraHeaders,
-            null,
-            effectiveModel
-          );
-        },
-      });
+  return executeWithProPriorityAcrossKeys<MediaAnalysisApiResponse>(
+    (candidate, selectedModel) => {
+      const extraHeaders: Record<string, string> = {
+        'X-Media-Mime-Type': params.mimeType,
+        'X-Media-Context': params.context,
+        'X-Media-Filename': encodeURIComponent(params.fileName),
+        'X-Client-Managed-Overload': '1',
+        'X-Strict-Model': '1',
+        'X-Used-Audio-Extraction': params.usedAudioExtraction ? '1' : '0',
+        'X-Response-Format':
+          params.responseFormat === 'plain_text' ? 'plain_text' : 'json_markdown',
+        'X-Client-Managed-Rescue': params.clientManagedRescue ? '1' : '0',
+      };
+      if (params.preferStableFallbackModel) {
+        extraHeaders['X-Prefer-Stable-Model'] = '1';
+      }
+      if (Array.isArray(params.excludeModels) && params.excludeModels.length > 0) {
+        extraHeaders['X-Exclude-Models'] = params.excludeModels.join(',');
+      }
+      if (typeof params.originalFileSizeBytes === 'number') {
+        extraHeaders['X-Original-File-Size'] = String(params.originalFileSizeBytes);
+      }
+      if (selectedModel) {
+        extraHeaders['X-Analysis-Model'] = selectedModel;
+      }
+      if (params.forcedSpeakerMode) {
+        extraHeaders['X-Forced-Speaker-Mode'] = params.forcedSpeakerMode;
+      }
+      return rawPostBinary<MediaAnalysisApiResponse>(
+        '/api/analyze-media/upload',
+        params.blob,
+        extraHeaders,
+        candidate.apiKey?.trim() || null,
+        selectedModel
+      );
     },
-    undefined,
-    { kind: 'analysis', initialModel: params.analysisModel }
+    {
+      kind: 'analysis',
+      preferredModel: params.analysisModel,
+      excludeModels: params.excludeModels,
+    }
   );
 }
 
@@ -1203,30 +1622,16 @@ export function detectMediaSpeakersInline(params: {
   mimeType: string;
   analysisModel?: string;
 }): Promise<SpeakerDetectionApiResponse> {
-  return executeWithKeyFailover<SpeakerDetectionApiResponse>(
-    (candidate, modelOverride) => {
-      const effectiveModel = modelOverride || params.analysisModel;
-      return runClientDirectOrSystemFallback({
-        operation: 'detectMediaSpeakersInline',
-        candidate,
-        model: effectiveModel,
-        runDirectClient: (apiKey) =>
-          clientDetectMediaSpeakersInline(apiKey, {
-            ...params,
-            analysisModel: effectiveModel,
-          }),
-        runSystemServerProxy: () =>
-          rawPostJson<SpeakerDetectionApiResponse>(
-            '/api/detect-speakers',
-            { ...params, analysisModel: effectiveModel },
-            null,
-            { 'X-Client-Managed-Overload': '1' },
-            effectiveModel
-          ),
-      });
-    },
-    undefined,
-    { kind: 'analysis', initialModel: params.analysisModel }
+  return executeWithProPriorityAcrossKeys<SpeakerDetectionApiResponse>(
+    (candidate, selectedModel) =>
+      rawPostJson<SpeakerDetectionApiResponse>(
+        '/api/detect-speakers',
+        { ...params, analysisModel: selectedModel, strictModel: true },
+        candidate.apiKey?.trim() || null,
+        { 'X-Client-Managed-Overload': '1', 'X-Strict-Model': '1' },
+        selectedModel
+      ),
+    { kind: 'analysis', preferredModel: params.analysisModel }
   );
 }
 
@@ -1236,38 +1641,25 @@ export function detectMediaSpeakersFileUpload(params: {
   fileName: string;
   analysisModel?: string;
 }): Promise<SpeakerDetectionApiResponse> {
-  return executeWithKeyFailover<SpeakerDetectionApiResponse>(
-    (candidate, modelOverride) => {
-      const effectiveModel = modelOverride || params.analysisModel;
-      return runClientDirectOrSystemFallback({
-        operation: 'detectMediaSpeakersFileUpload',
-        candidate,
-        model: effectiveModel,
-        runDirectClient: (apiKey) =>
-          clientDetectMediaSpeakersFileUpload(apiKey, {
-            ...params,
-            analysisModel: effectiveModel,
-          }),
-        runSystemServerProxy: () => {
-          const extraHeaders: Record<string, string> = {
-            'X-Media-Mime-Type': params.mimeType,
-            'X-Media-Filename': encodeURIComponent(params.fileName),
-            'X-Client-Managed-Overload': '1',
-          };
-          if (effectiveModel) {
-            extraHeaders['X-Analysis-Model'] = effectiveModel;
-          }
-          return rawPostBinary<SpeakerDetectionApiResponse>(
-            '/api/detect-speakers/upload',
-            params.blob,
-            extraHeaders,
-            null,
-            effectiveModel
-          );
-        },
-      });
+  return executeWithProPriorityAcrossKeys<SpeakerDetectionApiResponse>(
+    (candidate, selectedModel) => {
+      const extraHeaders: Record<string, string> = {
+        'X-Media-Mime-Type': params.mimeType,
+        'X-Media-Filename': encodeURIComponent(params.fileName),
+        'X-Client-Managed-Overload': '1',
+        'X-Strict-Model': '1',
+      };
+      if (selectedModel) {
+        extraHeaders['X-Analysis-Model'] = selectedModel;
+      }
+      return rawPostBinary<SpeakerDetectionApiResponse>(
+        '/api/detect-speakers/upload',
+        params.blob,
+        extraHeaders,
+        candidate.apiKey?.trim() || null,
+        selectedModel
+      );
     },
-    undefined,
-    { kind: 'analysis', initialModel: params.analysisModel }
+    { kind: 'analysis', preferredModel: params.analysisModel }
   );
 }

@@ -48,7 +48,8 @@ export function encodeWav16BitPcm(
     if (numChannels === 1) {
       const ch0 = channels[0];
       for (let i = 0; i < numFrames; i++) {
-        const s = ch0[i];
+        const raw = ch0[i];
+        const s = Number.isFinite(raw) ? raw : 0;
         const clamped = s <= -1 ? -1 : s >= 1 ? 1 : s;
         pcmOut[i] = clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
       }
@@ -57,11 +58,13 @@ export function encodeWav16BitPcm(
       const ch1 = channels[1];
       let outIdx = 0;
       for (let i = 0; i < numFrames; i++) {
-        const s0 = ch0[i];
+        const raw0 = ch0[i];
+        const s0 = Number.isFinite(raw0) ? raw0 : 0;
         const c0 = s0 <= -1 ? -1 : s0 >= 1 ? 1 : s0;
         pcmOut[outIdx++] = c0 < 0 ? Math.round(c0 * 0x8000) : Math.round(c0 * 0x7fff);
 
-        const s1 = ch1[i];
+        const raw1 = ch1[i];
+        const s1 = Number.isFinite(raw1) ? raw1 : 0;
         const c1 = s1 <= -1 ? -1 : s1 >= 1 ? 1 : s1;
         pcmOut[outIdx++] = c1 < 0 ? Math.round(c1 * 0x8000) : Math.round(c1 * 0x7fff);
       }
@@ -69,7 +72,8 @@ export function encodeWav16BitPcm(
       let outIdx = 0;
       for (let i = 0; i < numFrames; i++) {
         for (let ch = 0; ch < numChannels; ch++) {
-          const s = channels[ch][i] ?? 0;
+          const raw = channels[ch][i] ?? 0;
+          const s = Number.isFinite(raw) ? raw : 0;
           const clamped = s <= -1 ? -1 : s >= 1 ? 1 : s;
           pcmOut[outIdx++] =
             clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
@@ -82,7 +86,8 @@ export function encodeWav16BitPcm(
   let offset = 44;
   for (let i = 0; i < numFrames; i++) {
     for (let ch = 0; ch < numChannels; ch++) {
-      const sample = channels[ch][i] ?? 0;
+      const raw = channels[ch][i] ?? 0;
+      const sample = Number.isFinite(raw) ? raw : 0;
       const clamped = Math.max(-1, Math.min(1, sample));
       const int16 = clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
       view.setInt16(offset, int16, true);

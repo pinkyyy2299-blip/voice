@@ -1,11 +1,15 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import crypto from 'crypto';
+import fs from 'fs/promises';
+import os from 'os';
+import path from 'path';
+import { GoogleGenAI } from '@google/genai';
 import type {
   MediaAnalysisApiResponse,
   ScriptContextId,
   SpeakerDetectionApiResponse,
   SpeakerDetectionMode,
   TtsModelId,
-} from '../types';
+} from '../src/types.ts';
 import {
   buildInitialModelQueue,
   buildInitialTtsModelQueue,
@@ -19,25 +23,36 @@ import {
   selectRankedTtsModels,
   selectStableRescueModels,
   type RawGeminiModelInfo,
-} from '../utils/modelSelector';
-import { sanitizeServerSpeakerDetectionJson } from '../utils/speakerDetection';
+} from '../src/utils/modelSelector.ts';
+import { rankProPriorityAnalysisModels } from '../src/utils/geminiModelSelector.ts';
+import { sanitizeServerSpeakerDetectionJson } from '../src/utils/speakerDetection.ts';
 import {
   formatMediaDiagnosticsRawError,
   normalizeMediaAnalysisPayload,
   parsePlainTextDialogueFallback,
   type MediaAnalysisAttemptDiagnostic,
   type MediaDiagnosticPayload,
-} from '../utils/mediaResponseParser';
+} from '../src/utils/mediaResponseParser.ts';
 import {
   createSilentWavBase64,
+  ensureWavBytes,
   hasPronounceableContent,
   resolveSafeTtsVoice,
   sanitizeTtsText,
-} from '../utils/ttsHelpers';
+  uint8ArrayToBase64,
+} from '../src/utils/ttsHelpers.ts';
+
+export const SERVER_MAX_INLINE_BYTES = Math.floor(1.5 * 1024 * 1024); // 1.5 MB strict ceiling for inlineData base64
 
 type GenerateContentFn = GoogleGenAI['models']['generateContent'];
 
-export interface FormattedClientGeminiError {
+export const AISTUDIO_BUILD_HTTP_OPTIONS = {
+  headers: {
+    'User-Agent': 'aistudio-build',
+  },
+} as const;
+
+export interface FormattedServerGeminiError {
   status: number;
   message: string;
   detail: string;
@@ -53,7 +68,7 @@ export interface FormattedClientGeminiError {
   attempts?: MediaAnalysisAttemptDiagnostic[];
 }
 
-export class ClientGeminiEngineError extends Error {
+export class ServerGeminiEngineError extends Error {
   status: number;
   detail: string;
   rawError: string;
@@ -67,9 +82,9 @@ export class ClientGeminiEngineError extends Error {
   blockReason?: string | null;
   attempts?: MediaAnalysisAttemptDiagnostic[];
 
-  constructor(params: FormattedClientGeminiError) {
+  constructor(params: FormattedServerGeminiError) {
     super(params.message);
-    this.name = 'ClientGeminiEngineError';
+    this.name = 'ServerGeminiEngineError';
     this.status = params.status;
     this.detail = params.detail;
     this.rawError = params.rawError;
@@ -85,33 +100,99 @@ export class ClientGeminiEngineError extends Error {
   }
 }
 
-export type GeminiClientFactory = (apiKey: string, mode: 'text' | 'tts') => GoogleGenAI;
+export type ServerGeminiClientFactory = (
+  apiKey: string,
+  mode: 'text' | 'tts',
+  httpOptions: typeof AISTUDIO_BUILD_HTTP_OPTIONS
+) => GoogleGenAI;
 
-const defaultClientFactory: GeminiClientFactory = (apiKey, mode) => {
+// Lazy-initialized caches for the server's default GEMINI_API_KEY so startup never warns when unset.
+let cachedDefaultTextKey: string | null = null;
+let cachedDefaultTextAi: GoogleGenAI | null = null;
+let cachedDefaultTtsKey: string | null = null;
+let cachedDefaultTtsAi: GoogleGenAI | null = null;
+
+const defaultServerClientFactory: ServerGeminiClientFactory = (apiKey, mode, httpOptions) => {
   const cleanKey = apiKey.trim();
   if (mode === 'tts') {
     return new GoogleGenAI({
       apiKey: cleanKey,
       apiVersion: 'v1beta',
+      httpOptions: {
+        headers: { ...httpOptions.headers },
+      },
     });
   }
   return new GoogleGenAI({
     apiKey: cleanKey,
+    httpOptions: {
+      headers: { ...httpOptions.headers },
+    },
   });
 };
 
-let activeClientFactory: GeminiClientFactory = defaultClientFactory;
+let activeClientFactory: ServerGeminiClientFactory = defaultServerClientFactory;
 
-export function setGeminiClientFactoryForTesting(factory: GeminiClientFactory | null): void {
-  activeClientFactory = factory ?? defaultClientFactory;
+export function setServerGeminiClientFactoryForTesting(
+  factory: ServerGeminiClientFactory | null
+): void {
+  activeClientFactory = factory ?? defaultServerClientFactory;
+  cachedDefaultTextKey = null;
+  cachedDefaultTextAi = null;
+  cachedDefaultTtsKey = null;
+  cachedDefaultTtsAi = null;
 }
 
-function createTextClient(apiKey: string): GoogleGenAI {
-  return activeClientFactory(apiKey, 'text');
+function createMissingServerApiKeyError(operation: string): ServerGeminiEngineError {
+  return new ServerGeminiEngineError({
+    status: 401,
+    message: 'Thiếu khóa API Gemini trên máy chủ.',
+    detail:
+      'Vui lòng kiểm tra GEMINI_API_KEY trong Settings > Secrets hoặc thêm API Key cá nhân trong Kho API Key.',
+    rawError: `[401] (${operation}) Missing server GEMINI_API_KEY and custom key header`,
+    isRateLimit: false,
+    isInvalidKey: true,
+    isTransientOverload: false,
+  });
 }
 
-function createTtsClient(apiKey: string): GoogleGenAI {
-  return activeClientFactory(apiKey, 'tts');
+function resolveEffectiveApiKey(customApiKey: string | null, operation: string): {
+  apiKey: string;
+  usedCustomKey: boolean;
+} {
+  const trimmedCustom = customApiKey?.trim() || '';
+  if (trimmedCustom) {
+    return { apiKey: trimmedCustom, usedCustomKey: true };
+  }
+  const envKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!envKey) {
+    throw createMissingServerApiKeyError(operation);
+  }
+  return { apiKey: envKey, usedCustomKey: false };
+}
+
+function getTextClient(customApiKey: string | null, operation: string): GoogleGenAI {
+  const { apiKey, usedCustomKey } = resolveEffectiveApiKey(customApiKey, operation);
+  if (usedCustomKey || activeClientFactory !== defaultServerClientFactory) {
+    return activeClientFactory(apiKey, 'text', AISTUDIO_BUILD_HTTP_OPTIONS);
+  }
+  if (!cachedDefaultTextAi || cachedDefaultTextKey !== apiKey) {
+    cachedDefaultTextKey = apiKey;
+    cachedDefaultTextAi = activeClientFactory(apiKey, 'text', AISTUDIO_BUILD_HTTP_OPTIONS);
+  }
+  return cachedDefaultTextAi;
+}
+
+function getTtsClient(customApiKey: string | null, operation: string): GoogleGenAI {
+  const { apiKey, usedCustomKey } = resolveEffectiveApiKey(customApiKey, operation);
+  if (usedCustomKey || activeClientFactory !== defaultServerClientFactory) {
+    return activeClientFactory(apiKey, 'tts', AISTUDIO_BUILD_HTTP_OPTIONS);
+  }
+  if (!cachedDefaultTtsAi || cachedDefaultTtsKey !== apiKey) {
+    cachedDefaultTtsKey = apiKey;
+    cachedDefaultTtsAi = activeClientFactory(apiKey, 'tts', AISTUDIO_BUILD_HTTP_OPTIONS);
+  }
+  return cachedDefaultTtsAi;
 }
 
 const TTS_MODEL_ALLOWLIST = new Set([
@@ -119,17 +200,6 @@ const TTS_MODEL_ALLOWLIST = new Set([
   'gemini-2.5-pro-preview-tts',
   'gemini-3.8-flash-lite-tts',
   'gemini-3.8-flash-tts',
-]);
-
-const VALID_VOICES = new Set([
-  'Puck',
-  'Charon',
-  'Kore',
-  'Fenrir',
-  'Aoede',
-  'Zephyr',
-  'Leda',
-  'Orus',
 ]);
 
 const CONTEXT_DESCRIPTIONS: Record<string, string> = {
@@ -176,7 +246,9 @@ const FILENAME_EXT_TO_MIME: Record<string, string> = {
   '.ogg': 'audio/ogg',
 };
 
-function normalizeAllowedMediaMime(raw: string | undefined): { mimeType: string; ext: string } | null {
+export function normalizeAllowedMediaMime(
+  raw: string | undefined
+): { mimeType: string; ext: string } | null {
   const clean = (raw || '').split(';')[0].trim().toLowerCase();
   const ext = MEDIA_MIME_ALLOWLIST.get(clean);
   if (!ext) return null;
@@ -186,24 +258,30 @@ function normalizeAllowedMediaMime(raw: string | undefined): { mimeType: string;
   return { mimeType: clean, ext };
 }
 
-function resolveClientUploadMediaMime(
+export function resolveServerUploadMediaMime(
   explicitMime: string | undefined,
-  blobType: string | undefined,
-  fileName: string | undefined
-): { mimeType: string; ext: string } {
-  for (const candidate of [explicitMime, blobType]) {
+  contentType: string | undefined,
+  rawFileName: string | undefined
+): { mimeType: string; ext: string } | null {
+  for (const candidate of [explicitMime, contentType]) {
     const clean = (candidate || '').split(';')[0].trim().toLowerCase();
     if (clean && clean !== 'application/octet-stream') {
       const normalized = normalizeAllowedMediaMime(clean);
       if (normalized) return normalized;
     }
   }
-  const extMatch = (fileName || '').toLowerCase().match(/\.[a-z0-9]{2,5}$/);
+  let decodedName = rawFileName || '';
+  try {
+    decodedName = decodeURIComponent(decodedName);
+  } catch {
+    decodedName = rawFileName || '';
+  }
+  const extMatch = decodedName.toLowerCase().match(/\.[a-z0-9]{2,5}$/);
   if (extMatch && FILENAME_EXT_TO_MIME[extMatch[0]]) {
     const inferred = normalizeAllowedMediaMime(FILENAME_EXT_TO_MIME[extMatch[0]]);
     if (inferred) return inferred;
   }
-  return { mimeType: 'video/mp4', ext: '.mp4' };
+  return normalizeAllowedMediaMime('video/mp4');
 }
 
 function sanitizeBase64Payload(raw: string): string {
@@ -268,15 +346,70 @@ function extractRetryAfterSec(rawMessage: string): number | undefined {
   return undefined;
 }
 
-export function formatClientGeminiError(
+function extractFullRawApiError(err: unknown): string {
+  if (err === null || err === undefined) return 'Unknown Gemini SDK error';
+  const parts: string[] = [];
+  const baseMessage =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'string'
+        ? err
+        : (() => {
+            try {
+              return JSON.stringify(err);
+            } catch {
+              return String(err);
+            }
+          })();
+  if (baseMessage && baseMessage.trim()) {
+    parts.push(baseMessage.trim());
+  }
+
+  if (typeof err === 'object') {
+    const rec = err as Record<string, unknown>;
+    const extraObj: Record<string, unknown> = {};
+    for (const key of ['status', 'code', 'statusText', 'error', 'errorDetails', 'details', 'body', 'response']) {
+      if (rec[key] !== undefined && rec[key] !== null) {
+        if (key === 'response' && typeof rec[key] === 'object') {
+          const resp = rec[key] as Record<string, unknown>;
+          extraObj.response = {
+            status: resp.status,
+            statusText: resp.statusText,
+            body: resp.body ?? resp.data ?? resp.error,
+          };
+        } else {
+          extraObj[key] = rec[key];
+        }
+      }
+    }
+    if (rec.cause !== undefined && rec.cause !== null) {
+      extraObj.cause = rec.cause instanceof Error ? rec.cause.message : rec.cause;
+    }
+    if (Object.keys(extraObj).length > 0) {
+      try {
+        const serialized = JSON.stringify(extraObj);
+        if (serialized && serialized !== '{}' && !baseMessage.includes(serialized)) {
+          parts.push(`apiPayload=${serialized}`);
+        }
+      } catch {
+        // Ignore non-serializable circular fields
+      }
+    }
+  }
+
+  return sanitizeRawApiError(parts.join(' | ') || 'Unknown Gemini SDK error');
+}
+
+export function formatServerGeminiError(
   err: unknown,
   options: {
     operation: string;
     modelAttempted?: string;
     contextKind?: 'analysis' | 'tts';
+    usedCustomKey?: boolean;
   }
-): FormattedClientGeminiError {
-  if (err instanceof ClientGeminiEngineError) {
+): FormattedServerGeminiError {
+  if (err instanceof ServerGeminiEngineError) {
     return {
       status: err.status,
       message: err.message,
@@ -296,13 +429,14 @@ export function formatClientGeminiError(
 
   const contextKind = options.contextKind ?? 'analysis';
   const rawMessage = err instanceof Error ? err.message : String(err ?? 'Unknown Gemini SDK error');
-  const rawStatus = extractNumericStatusFromError(err, rawMessage);
+  const fullRawApiMessage = extractFullRawApiError(err);
+  const rawStatus = extractNumericStatusFromError(err, fullRawApiMessage);
   const modelAttempted =
     (typeof (err as { modelAttempted?: unknown })?.modelAttempted === 'string'
       ? (err as { modelAttempted: string }).modelAttempted
       : undefined) || options.modelAttempted;
-  const retryAfterSec = extractRetryAfterSec(rawMessage);
-  const cleanOriginalMsg = sanitizeRawApiError(rawMessage);
+  const retryAfterSec = extractRetryAfterSec(fullRawApiMessage);
+  const cleanOriginalMsg = fullRawApiMessage;
 
   const inferredStatus =
     rawStatus ??
@@ -322,6 +456,20 @@ export function formatClientGeminiError(
   const rawError = sanitizeRawApiError(
     `[${inferredStatus}${modelTag}] (${options.operation}) ${cleanOriginalMsg}`
   );
+
+  if (options.usedCustomKey === false && !process.env.GEMINI_API_KEY?.trim()) {
+    return {
+      status: 401,
+      message: 'Thiếu khóa API Gemini mặc định trên máy chủ.',
+      detail:
+        'Vui lòng kiểm tra GEMINI_API_KEY trong Settings > Secrets hoặc thêm Key cá nhân trong Kho API Key.',
+      rawError,
+      isRateLimit: false,
+      isInvalidKey: true,
+      isTransientOverload: false,
+      modelAttempted,
+    };
+  }
 
   if (
     inferredStatus === 401 ||
@@ -345,13 +493,27 @@ export function formatClientGeminiError(
       rawMessage
     )
   ) {
+    const isAccountLevelRevoked =
+      /API_KEY_INVALID|API key not valid|CONSUMER_INVALID|API_KEY_SERVICE_BLOCKED|revoked|deleted/i.test(
+        rawMessage
+      );
+    const isModelLevelDenied =
+      inferredStatus === 403 &&
+      !isAccountLevelRevoked &&
+      /model|gemini-|pro-preview|billing|tier|allowlist|access to|not supported|not available/i.test(
+        rawMessage
+      );
     return {
       status: 403,
-      message: 'API Key bị từ chối hoặc chưa bật quyền truy cập Gemini API (403).',
-      detail: 'Hãy kiểm tra lại quyền truy cập trên Google AI Studio hoặc chuyển sang Key khác.',
+      message: isModelLevelDenied
+        ? `API Key chưa có quyền truy cập model ${modelAttempted || 'Pro'} (403).`
+        : 'API Key bị từ chối hoặc chưa bật quyền truy cập Gemini API (403).',
+      detail: isModelLevelDenied
+        ? 'Hệ thống sẽ tự chuyển sang Key khác hoặc tầng Model tương thích mà không khóa Key này.'
+        : 'Hãy kiểm tra lại quyền truy cập trên Google AI Studio hoặc chuyển sang Key khác.',
       rawError,
       isRateLimit: false,
-      isInvalidKey: true,
+      isInvalidKey: !isModelLevelDenied,
       isTransientOverload: false,
       modelAttempted,
     };
@@ -400,19 +562,6 @@ export function formatClientGeminiError(
       detail: modelAttempted
         ? `Model ${modelAttempted} hiện đang quá tải tạm thời từ máy chủ Google Gemini.`
         : 'Máy chủ Google Gemini đang có lưu lượng truy cập cao tạm thời.',
-      rawError,
-      isRateLimit: false,
-      isInvalidKey: false,
-      isTransientOverload: true,
-      modelAttempted,
-    };
-  }
-
-  if (/Failed to fetch|NetworkError|Load failed|CORS/i.test(rawMessage)) {
-    return {
-      status: 503,
-      message: 'Không thể kết nối trực tiếp tới máy chủ Google Gemini từ trình duyệt.',
-      detail: 'Vui lòng kiểm tra kết nối mạng, VPN/tường lửa hoặc thử lại sau vài giây.',
       rawError,
       isRateLimit: false,
       isInvalidKey: false,
@@ -477,7 +626,7 @@ function safeParseGeminiJson<T>(
       try {
         return JSON.parse(cleaned.slice(startIdx, endIdx + 1)) as T;
       } catch {
-        // Fall through to clean 502 error
+        // Fall through to 502 error
       }
     }
     const err = new Error(
@@ -542,9 +691,30 @@ function extractResponseMeta(
   return { rawModelText, apiFinishReason, blockReason };
 }
 
+async function withServerRetry<T>(fn: () => Promise<T>, maxAttempts = 2, delayMs = 2000): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (err: unknown) {
+      lastError = err;
+      // Do NOT retry 429 locally in server loop so client-side BYOK key auto-rotation triggers immediately!
+      const isTransientServer = isTransientUnavailableError(err);
+      if (!isTransientServer || attempt === maxAttempts) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  throw lastError;
+}
+
 async function discoverAvailableModelsForClient(
   client: GoogleGenAI
 ): Promise<RawGeminiModelInfo[]> {
+  if (!client?.models || typeof client.models.list !== 'function') {
+    return [];
+  }
   const collected: RawGeminiModelInfo[] = [];
   const pager = await client.models.list({ config: { pageSize: 100 } });
   for await (const item of pager) {
@@ -594,24 +764,31 @@ async function generateWithModelFallback(
   params: Omit<Parameters<GenerateContentFn>[0], 'model'>,
   preferredModel?: string,
   clientManagedOverload = true,
-  excludeModels: string[] = []
+  excludeModels: string[] = [],
+  strictModel = false
 ): Promise<ModelFallbackResult> {
+  const normalizedStrict =
+    strictModel && preferredModel && preferredModel !== 'auto'
+      ? normalizeModelId(preferredModel)
+      : '';
   const excludedSet = new Set(
     excludeModels.map((m) => normalizeModelId(m).toLowerCase()).filter(Boolean)
   );
-  const queue = buildInitialModelQueue(preferredModel).filter(
-    (m) => !excludedSet.has(m.toLowerCase())
-  );
+  const queue = normalizedStrict
+    ? [normalizedStrict]
+    : buildInitialModelQueue(preferredModel).filter((m) => !excludedSet.has(m.toLowerCase()));
   if (queue.length === 0) {
     queue.push(...buildInitialModelQueue(preferredModel));
   }
   const initialModel = queue[0];
-  const tried = new Set<string>(excludeModels.map((m) => normalizeModelId(m)).filter(Boolean));
-  let discoveredOnce = false;
+  const tried = new Set<string>(
+    normalizedStrict ? [] : excludeModels.map((m) => normalizeModelId(m)).filter(Boolean)
+  );
+  let discoveredOnce = normalizedStrict ? true : false;
   let sawNotFound = false;
   let sawOverload = false;
   let attempts = 0;
-  const MAX_MODEL_ATTEMPTS = 6;
+  const MAX_MODEL_ATTEMPTS = normalizedStrict ? 1 : 6;
   let lastError: unknown;
 
   while (queue.length > 0 && attempts < MAX_MODEL_ATTEMPTS) {
@@ -625,11 +802,16 @@ async function generateWithModelFallback(
         candidateModel,
         params.config as Record<string, unknown> | undefined
       );
-      const response = await client.models.generateContent({
-        ...params,
-        ...(safeConfig ? { config: safeConfig } : { config: undefined }),
-        model: candidateModel,
-      });
+      const response = await withServerRetry(
+        () =>
+          client.models.generateContent({
+            ...params,
+            ...(safeConfig ? { config: safeConfig } : { config: undefined }),
+            model: candidateModel,
+          }),
+        clientManagedOverload || Boolean(normalizedStrict) ? 1 : 2,
+        2000
+      );
       const switched = candidateModel !== initialModel;
       return {
         response,
@@ -659,7 +841,7 @@ async function generateWithModelFallback(
               queue.push(...ranked, ...remainingStatic);
             }
           } catch {
-            // Continue with remaining static fallbacks (gemini-2.5-pro, gemini-2.0-flash)
+            // Continue with remaining static fallbacks
           }
         }
         if (queue.length > 0 && attempts < MAX_MODEL_ATTEMPTS) {
@@ -690,20 +872,27 @@ async function generateTtsWithModelFallback(
   buildRequestForModel: (
     modelId: string
   ) => Omit<Parameters<GenerateContentFn>[0], 'model'>,
-  clientManagedOverload = true
+  clientManagedOverload = true,
+  strictModel = false
 ): Promise<ModelFallbackResult> {
   const safeRequested =
     requestedModel && requestedModel !== 'auto' && TTS_MODEL_ALLOWLIST.has(requestedModel)
       ? requestedModel
       : undefined;
-  const queue = buildInitialTtsModelQueue(safeRequested, fallbackModel);
+  const normalizedStrict =
+    strictModel && requestedModel && requestedModel !== 'auto'
+      ? normalizeModelId(requestedModel)
+      : '';
+  const queue = normalizedStrict
+    ? [normalizedStrict]
+    : buildInitialTtsModelQueue(safeRequested, fallbackModel);
   const initialModel = queue[0];
   const tried = new Set<string>();
-  let discoveredOnce = false;
+  let discoveredOnce = normalizedStrict ? true : false;
   let sawNotFound = false;
   let sawOverload = false;
   let attempts = 0;
-  const MAX_MODEL_ATTEMPTS = 6;
+  const MAX_MODEL_ATTEMPTS = normalizedStrict ? 1 : 6;
   let lastError: unknown;
 
   while (queue.length > 0 && attempts < MAX_MODEL_ATTEMPTS) {
@@ -714,10 +903,15 @@ async function generateTtsWithModelFallback(
 
     try {
       const requestPayload = buildRequestForModel(candidateModel);
-      const response = await client.models.generateContent({
-        ...requestPayload,
-        model: candidateModel,
-      });
+      const response = await withServerRetry(
+        () =>
+          client.models.generateContent({
+            ...requestPayload,
+            model: candidateModel,
+          }),
+        clientManagedOverload || Boolean(normalizedStrict) ? 1 : 2,
+        2000
+      );
       const switched = candidateModel !== initialModel;
       return {
         response,
@@ -848,6 +1042,7 @@ Lưu ý: gender chỉ dùng "male" hoặc "female"; ageGroup chỉ dùng "child"
     promptText,
     config: {
       systemInstruction,
+      responseMimeType: 'application/json',
       temperature: 0.2,
     },
   };
@@ -959,6 +1154,7 @@ TRẢ VỀ ĐÚNG 1 KHỐI JSON TRONG \`\`\`json ... \`\`\` THEO ĐÚNG MẪU SA
     promptText,
     config: {
       systemInstruction,
+      responseMimeType: 'application/json',
       temperature: 0.2,
     },
   };
@@ -970,7 +1166,9 @@ async function runPlainTextMediaRescueFallback(
   context: string | undefined,
   preferredModel?: string,
   forcedSpeakerMode?: 'single' | 'duo',
-  excludeModels: string[] = []
+  clientManagedOverload = true,
+  excludeModels: string[] = [],
+  strictModel = false
 ): Promise<ModelFallbackResult> {
   const contextDesc =
     CONTEXT_DESCRIPTIONS[context || 'daily_family'] || CONTEXT_DESCRIPTIONS.daily_family;
@@ -1016,8 +1214,9 @@ Hãy liệt kê ĐẦY ĐỦ mọi câu thoại từ đầu đến cuối file, 
       },
     },
     preferredModel,
-    true,
-    excludeModels
+    clientManagedOverload,
+    excludeModels,
+    strictModel
   );
 }
 
@@ -1040,100 +1239,153 @@ async function resolveStableRescueModelCandidate(
   return stableCandidates[0];
 }
 
-async function uploadBlobToGeminiFilesApi(
+export function computeFilesApiPollDelayMs(pollAttemptIndex: number): number {
+  const safeAttempt =
+    Number.isFinite(pollAttemptIndex) && pollAttemptIndex >= 0
+      ? Math.floor(pollAttemptIndex)
+      : 0;
+  return safeAttempt < 4 ? 500 : 1200;
+}
+
+async function uploadBufferToGeminiFilesApi(
   client: GoogleGenAI,
-  blob: Blob,
-  mimeType: string,
+  buffer: Buffer,
+  mimeInfo: { mimeType: string; ext: string },
+  prefix: string,
   operation: string,
   sentPayloadMeta?: MediaDiagnosticPayload['sentPayload'],
   preferredModel?: string
-): Promise<{ fileName: string; fileUri: string; resolvedMimeType: string }> {
-  const uploaded = await client.files.upload({
-    file: blob,
-    config: { mimeType },
-  });
+): Promise<{
+  fileName: string;
+  fileUri: string;
+  resolvedMimeType: string;
+  tempFilePath: string;
+}> {
+  // Strictly confine temporary file inside os.tmpdir() with random filename (never user-supplied path segments)
+  const tmpRoot = path.resolve(os.tmpdir());
+  const uniqueName = `${prefix}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${mimeInfo.ext}`;
+  const tempFilePath = path.resolve(tmpRoot, uniqueName);
+  if (!tempFilePath.startsWith(tmpRoot + path.sep)) {
+    throw new ServerGeminiEngineError({
+      status: 400,
+      message: 'Đường dẫn tạm không hợp lệ.',
+      detail: 'Temporary path boundary check failed.',
+      rawError: `[400] (${operation}) Invalid temporary path`,
+      isRateLimit: false,
+      isInvalidKey: false,
+      isTransientOverload: false,
+    });
+  }
 
-  const uploadedFileName = uploaded.name || '';
-  let fileMeta = uploaded;
+  await fs.writeFile(tempFilePath, buffer);
+  let uploadedFileName = '';
+  let alreadyDeletedRemote = false;
 
-  const pollDeadline = Date.now() + 60_000;
-  while (fileMeta.state === 'PROCESSING') {
-    if (Date.now() > pollDeadline) {
-      if (uploadedFileName) {
-        await client.files.delete({ name: uploadedFileName }).catch(() => {});
+  try {
+    const uploaded = await client.files.upload({
+      file: tempFilePath,
+      config: { mimeType: mimeInfo.mimeType },
+    });
+
+    uploadedFileName = uploaded.name || '';
+    let fileMeta = uploaded;
+
+    const pollDeadline = Date.now() + 60_000;
+    let pollAttempt = 0;
+    while (fileMeta.state && fileMeta.state !== 'ACTIVE' && fileMeta.state !== 'FAILED') {
+      if (Date.now() > pollDeadline) {
+        if (uploadedFileName) {
+          alreadyDeletedRemote = true;
+          void client.files.delete({ name: uploadedFileName }).catch(() => {});
+        }
+        const timeoutRaw = `[504 - ${preferredModel || 'auto'}] (${operation}) File ${uploadedFileName} still ${fileMeta.state} after 60s`;
+        throw new ServerGeminiEngineError({
+          status: 504,
+          message: 'Gemini xử lý file video/âm thanh quá lâu. Vui lòng thử cắt ngắn file hơn.',
+          detail: `File ${uploadedFileName || 'upload'} vẫn ở trạng thái ${fileMeta.state} quá 60 giây.`,
+          rawError: sentPayloadMeta
+            ? formatMediaDiagnosticsRawError({
+                model: preferredModel || 'auto',
+                sentPayload: sentPayloadMeta,
+                finishReason: 'FILES_API_PROCESSING_TIMEOUT',
+                rawApiError: timeoutRaw,
+                sdkError: timeoutRaw,
+              })
+            : timeoutRaw,
+          isRateLimit: false,
+          isInvalidKey: false,
+          isTransientOverload: true,
+          modelAttempted: preferredModel,
+        });
       }
-      throw new ClientGeminiEngineError({
-        status: 504,
-        message: 'Gemini xử lý file video/âm thanh quá lâu. Vui lòng thử cắt ngắn file hơn.',
-        detail: `File ${uploadedFileName || 'upload'} vẫn ở trạng thái PROCESSING quá 60 giây.`,
+      const delayMs = computeFilesApiPollDelayMs(pollAttempt++);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      if (!uploadedFileName) break;
+      fileMeta = await client.files.get({ name: uploadedFileName });
+    }
+
+    if (fileMeta.state === 'FAILED' || !fileMeta.uri) {
+      if (uploadedFileName) {
+        alreadyDeletedRemote = true;
+        void client.files.delete({ name: uploadedFileName }).catch(() => {});
+      }
+      const failedRaw = `[502 - ${preferredModel || 'auto'}] (${operation}) Files API state=${fileMeta.state}, uri=${fileMeta.uri || 'missing'}`;
+      throw new ServerGeminiEngineError({
+        status: 502,
+        message:
+          'Gemini không thể giải mã file media này. Hãy thử chuyển sang MP4 (H.264/AAC) hoặc MP3/WAV.',
+        detail: `Trạng thái Files API: ${fileMeta.state || 'FAILED'}.`,
         rawError: sentPayloadMeta
           ? formatMediaDiagnosticsRawError({
               model: preferredModel || 'auto',
               sentPayload: sentPayloadMeta,
-              finishReason: 'FILES_API_PROCESSING_TIMEOUT',
-              sdkError: `[504 - ${preferredModel || 'auto'}] (${operation}) File ${uploadedFileName} still PROCESSING after 60s`,
+              finishReason: `FILES_API_${fileMeta.state || 'FAILED'}`,
+              rawApiError: failedRaw,
+              sdkError: failedRaw,
             })
-          : `[504 - ${preferredModel || 'auto'}] (${operation}) File ${uploadedFileName} still PROCESSING after 60s`,
+          : failedRaw,
         isRateLimit: false,
         isInvalidKey: false,
-        isTransientOverload: true,
+        isTransientOverload: false,
         modelAttempted: preferredModel,
       });
     }
-    await new Promise((resolve) => setTimeout(resolve, 1500));
-    if (!uploadedFileName) break;
-    fileMeta = await client.files.get({ name: uploadedFileName });
-  }
 
-  if (fileMeta.state === 'FAILED' || !fileMeta.uri) {
-    if (uploadedFileName) {
-      await client.files.delete({ name: uploadedFileName }).catch(() => {});
+    return {
+      fileName: uploadedFileName,
+      fileUri: fileMeta.uri,
+      resolvedMimeType: fileMeta.mimeType || mimeInfo.mimeType,
+      tempFilePath,
+    };
+  } catch (err) {
+    await fs.unlink(tempFilePath).catch(() => {});
+    if (uploadedFileName && !alreadyDeletedRemote) {
+      void client.files.delete({ name: uploadedFileName }).catch(() => {});
     }
-    throw new ClientGeminiEngineError({
-      status: 502,
-      message:
-        'Gemini không thể giải mã file media này. Hãy thử chuyển sang MP4 (H.264/AAC) hoặc MP3/WAV.',
-      detail: `Trạng thái Files API: ${fileMeta.state || 'FAILED'}.`,
-      rawError: sentPayloadMeta
-        ? formatMediaDiagnosticsRawError({
-            model: preferredModel || 'auto',
-            sentPayload: sentPayloadMeta,
-            finishReason: `FILES_API_${fileMeta.state || 'FAILED'}`,
-            sdkError: `[502 - ${preferredModel || 'auto'}] (${operation}) Files API state=${fileMeta.state}, uri=${fileMeta.uri || 'missing'}`,
-          })
-        : `[502 - ${preferredModel || 'auto'}] (${operation}) Files API state=${fileMeta.state}, uri=${fileMeta.uri || 'missing'}`,
-      isRateLimit: false,
-      isInvalidKey: false,
-      isTransientOverload: false,
-      modelAttempted: preferredModel,
-    });
+    throw err;
   }
-
-  return {
-    fileName: uploadedFileName,
-    fileUri: fileMeta.uri,
-    resolvedMimeType: fileMeta.mimeType || mimeType,
-  };
 }
 
-async function executeClientMediaAnalysisPipeline(params: {
+async function executeServerMediaAnalysisPipeline(params: {
   client: GoogleGenAI;
   mediaPart: Record<string, unknown>;
   context: string | undefined;
   preferredModel?: string;
   forcedSpeakerMode?: 'single' | 'duo';
+  clientManagedOverload: boolean;
   sentPayload: MediaDiagnosticPayload['sentPayload'];
   responseFormat?: 'json_markdown' | 'plain_text';
   clientManagedRescue?: boolean;
   excludeModels?: string[];
   preferStableFallbackModel?: boolean;
+  strictModel?: boolean;
 }): Promise<MediaAnalysisApiResponse> {
   const attempts: MediaAnalysisAttemptDiagnostic[] = [];
   const excludedModels = [...(params.excludeModels ?? [])];
   const responseFormat = params.responseFormat === 'plain_text' ? 'plain_text' : 'json_markdown';
 
   let effectivePreferredModel = params.preferredModel;
-  if (params.preferStableFallbackModel) {
+  if (params.preferStableFallbackModel && !params.strictModel) {
     const stablePick = await resolveStableRescueModelCandidate(
       params.client,
       params.preferredModel,
@@ -1155,7 +1407,9 @@ async function executeClientMediaAnalysisPipeline(params: {
       params.context,
       effectivePreferredModel,
       params.forcedSpeakerMode,
-      excludedModels
+      params.clientManagedOverload,
+      excludedModels,
+      Boolean(params.strictModel)
     );
     const meta = extractResponseMeta(plainRun.response);
     const parsedFromPlain = parsePlainTextDialogueFallback(meta.rawModelText);
@@ -1216,7 +1470,7 @@ async function executeClientMediaAnalysisPipeline(params: {
       attempts,
     });
 
-    throw new ClientGeminiEngineError({
+    throw new ServerGeminiEngineError({
       status: 502,
       message:
         'AI không tách được câu thoại nào ở bước phục hồi văn bản thuần. Vui lòng kiểm tra chi tiết lỗi gốc.',
@@ -1249,8 +1503,9 @@ async function executeClientMediaAnalysisPipeline(params: {
       config,
     },
     effectivePreferredModel,
-    true,
-    excludedModels
+    params.clientManagedOverload,
+    excludedModels,
+    Boolean(params.strictModel)
   );
 
   const primaryMeta = extractResponseMeta(primary.response);
@@ -1300,7 +1555,7 @@ async function executeClientMediaAnalysisPipeline(params: {
       rawModelText: primaryMeta.rawModelText,
       attempts,
     });
-    throw new ClientGeminiEngineError({
+    throw new ServerGeminiEngineError({
       status: 502,
       message:
         'Lần 1 không tách được câu thoại nào từ file này — hệ thống sẽ tự động kích hoạt các bước phục hồi.',
@@ -1316,14 +1571,17 @@ async function executeClientMediaAnalysisPipeline(params: {
     });
   }
 
-  // Standalone fallback rescue when called without clientManagedRescue
+  // Standalone server-side rescue fallback when called without clientManagedRescue
   try {
     const rescue1 = await runPlainTextMediaRescueFallback(
       params.client,
       params.mediaPart,
       params.context,
       primary.modelUsed || params.preferredModel,
-      params.forcedSpeakerMode
+      params.forcedSpeakerMode,
+      params.clientManagedOverload,
+      [],
+      Boolean(params.strictModel)
     );
     const meta1 = extractResponseMeta(rescue1.response);
     const rescued1 = parsePlainTextDialogueFallback(meta1.rawModelText);
@@ -1365,56 +1623,64 @@ async function executeClientMediaAnalysisPipeline(params: {
     });
   }
 
-  const triedSoFar = Array.from(new Set([...excludedModels, primary.modelUsed]));
-  const altStableModel = await resolveStableRescueModelCandidate(params.client, undefined, triedSoFar);
-  if (altStableModel) {
-    try {
-      const rescue2 = await runPlainTextMediaRescueFallback(
-        params.client,
-        params.mediaPart,
-        params.context,
-        altStableModel,
-        params.forcedSpeakerMode,
-        triedSoFar
-      );
-      const meta2 = extractResponseMeta(rescue2.response);
-      const rescued2 = parsePlainTextDialogueFallback(meta2.rawModelText);
-      attempts.push({
-        step: 'Bước cứu 2: Đổi Model Flash ổn định khác (Plain-Text)',
-        model: rescue2.modelUsed,
-        transport: params.sentPayload.transport,
-        mimeType: params.sentPayload.mimeType,
-        usedAudioExtraction: params.sentPayload.usedAudioExtraction,
-        apiFinishReason: meta2.apiFinishReason,
-        blockReason: meta2.blockReason,
-        parsedSegmentCount: rescued2?.segments.length ?? 0,
-        rawModelText: meta2.rawModelText,
-      });
-      if (rescued2 && rescued2.segments.length > 0) {
-        const sanitizedHeader = sanitizeServerSpeakerDetectionJson(
-          rescued2 as unknown as Record<string, unknown>
+  if (!params.strictModel) {
+    const triedSoFar = Array.from(new Set([...excludedModels, primary.modelUsed]));
+    const altStableModel = await resolveStableRescueModelCandidate(
+      params.client,
+      undefined,
+      triedSoFar
+    );
+    if (altStableModel) {
+      try {
+        const rescue2 = await runPlainTextMediaRescueFallback(
+          params.client,
+          params.mediaPart,
+          params.context,
+          altStableModel,
+          params.forcedSpeakerMode,
+          params.clientManagedOverload,
+          triedSoFar,
+          false
         );
-        return {
-          ...rescued2,
-          ...sanitizedHeader,
-          characters: rescued2.characters,
-          segments: rescued2.segments,
-          lines: rescued2.lines,
-          usedPlainTextFallback: true,
-          rescueStepUsed: 'Bước cứu 2 (Đổi Model ổn định)',
-          modelUsed: rescue2.modelUsed,
-          autoFallbackUsed: true,
-          fallbackReason: rescue2.fallbackReason || primary.fallbackReason,
+        const meta2 = extractResponseMeta(rescue2.response);
+        const rescued2 = parsePlainTextDialogueFallback(meta2.rawModelText);
+        attempts.push({
+          step: 'Bước cứu 2: Đổi Model Flash ổn định khác (Plain-Text)',
+          model: rescue2.modelUsed,
+          transport: params.sentPayload.transport,
+          mimeType: params.sentPayload.mimeType,
+          usedAudioExtraction: params.sentPayload.usedAudioExtraction,
           apiFinishReason: meta2.apiFinishReason,
           blockReason: meta2.blockReason,
-        } as unknown as MediaAnalysisApiResponse;
+          parsedSegmentCount: rescued2?.segments.length ?? 0,
+          rawModelText: meta2.rawModelText,
+        });
+        if (rescued2 && rescued2.segments.length > 0) {
+          const sanitizedHeader = sanitizeServerSpeakerDetectionJson(
+            rescued2 as unknown as Record<string, unknown>
+          );
+          return {
+            ...rescued2,
+            ...sanitizedHeader,
+            characters: rescued2.characters,
+            segments: rescued2.segments,
+            lines: rescued2.lines,
+            usedPlainTextFallback: true,
+            rescueStepUsed: 'Bước cứu 2 (Đổi Model ổn định)',
+            modelUsed: rescue2.modelUsed,
+            autoFallbackUsed: true,
+            fallbackReason: rescue2.fallbackReason || primary.fallbackReason,
+            apiFinishReason: meta2.apiFinishReason,
+            blockReason: meta2.blockReason,
+          } as unknown as MediaAnalysisApiResponse;
+        }
+      } catch (rescue2Err) {
+        attempts.push({
+          step: 'Bước cứu 2: Đổi Model Flash ổn định khác (Plain-Text)',
+          model: altStableModel,
+          error: rescue2Err instanceof Error ? rescue2Err.message : String(rescue2Err),
+        });
       }
-    } catch (rescue2Err) {
-      attempts.push({
-        step: 'Bước cứu 2: Đổi Model Flash ổn định khác (Plain-Text)',
-        model: altStableModel,
-        error: rescue2Err instanceof Error ? rescue2Err.message : String(rescue2Err),
-      });
     }
   }
 
@@ -1428,7 +1694,7 @@ async function executeClientMediaAnalysisPipeline(params: {
     attempts,
   });
 
-  throw new ClientGeminiEngineError({
+  throw new ServerGeminiEngineError({
     status: 502,
     message:
       'AI không tách được câu thoại nào từ file này sau toàn bộ các bước tự phục hồi. Vui lòng bấm "Xem chi tiết lỗi gốc" để kiểm tra chi tiết từng bước.',
@@ -1445,11 +1711,12 @@ async function executeClientMediaAnalysisPipeline(params: {
 }
 
 // ============================================================================
-// PUBLIC CLIENT-SIDE GEMINI SDK OPERATIONS (100% Browser-Direct, Zero /api/*)
+// PUBLIC SERVER-SIDE GEMINI SDK OPERATIONS (100% Server-Only Execution)
 // ============================================================================
 
-export async function clientTestGeminiApiKey(apiKey: string): Promise<{
+export async function serverTestGeminiApiKey(customApiKey: string | null): Promise<{
   ok: boolean;
+  status: number;
   message?: string;
   error?: string;
   detail?: string;
@@ -1457,11 +1724,13 @@ export async function clientTestGeminiApiKey(apiKey: string): Promise<{
   isRateLimit?: boolean;
   isInvalidKey?: boolean;
   isTransientOverload?: boolean;
+  modelAttempted?: string;
   retryAfterSec?: number;
 }> {
   const probeModel = 'gemini-2.5-flash';
+  const usedCustomKey = Boolean(customApiKey?.trim());
   try {
-    const client = createTextClient(apiKey);
+    const client = getTextClient(customApiKey, 'testGeminiApiKey');
     try {
       await client.models.get({ model: probeModel });
     } catch (getErr) {
@@ -1476,61 +1745,75 @@ export async function clientTestGeminiApiKey(apiKey: string): Promise<{
     }
     return {
       ok: true,
-      message: 'API Key hợp lệ và kết nối trực tiếp thành công tới Google Gemini.',
+      status: 200,
+      message: usedCustomKey
+        ? 'API Key hợp lệ và kết nối thành công tới Google Gemini.'
+        : 'Key mặc định của hệ thống đang hoạt động bình thường.',
     };
   } catch (err) {
-    const formatted = formatClientGeminiError(err, {
+    const formatted = formatServerGeminiError(err, {
       operation: 'testGeminiApiKey',
       modelAttempted: probeModel,
       contextKind: 'analysis',
+      usedCustomKey,
     });
     return {
       ok: false,
+      status: formatted.status,
       error: formatted.message,
       detail: formatted.detail,
       rawError: formatted.rawError,
       isRateLimit: formatted.isRateLimit,
       isInvalidKey: formatted.isInvalidKey,
       isTransientOverload: formatted.isTransientOverload,
+      modelAttempted: formatted.modelAttempted,
       retryAfterSec: formatted.retryAfterSec,
     };
   }
 }
 
-export async function clientListAvailableAnalysisModels(
-  apiKey: string
-): Promise<{ models: string[] }> {
+export async function serverListAvailableAnalysisModels(
+  customApiKey: string | null
+): Promise<{ models: string[]; rawModels: RawGeminiModelInfo[] }> {
+  const usedCustomKey = Boolean(customApiKey?.trim());
   try {
-    const client = createTextClient(apiKey);
+    const client = getTextClient(customApiKey, 'listAvailableModels');
     const rawModels = await discoverAvailableModelsForClient(client);
-    const ranked = selectRankedGenerateContentModels(rawModels);
-    return { models: ranked };
+    const ranked = rankProPriorityAnalysisModels(rawModels);
+    return {
+      models: ranked.length > 0 ? ranked : selectRankedGenerateContentModels(rawModels),
+      rawModels,
+    };
   } catch (err) {
-    throw new ClientGeminiEngineError(
-      formatClientGeminiError(err, {
+    throw new ServerGeminiEngineError(
+      formatServerGeminiError(err, {
         operation: 'listAvailableModels',
         contextKind: 'analysis',
+        usedCustomKey,
       })
     );
   }
 }
 
-export async function clientTranslateVietnameseToKhmer(
-  apiKey: string,
+export async function serverTranslateVietnameseToKhmer(
+  customApiKey: string | null,
   params: {
     inputText: string;
-    context: ScriptContextId;
-    voiceMode: 'single' | 'dual';
+    context?: ScriptContextId | string;
+    voiceMode?: 'single' | 'dual';
     analysisModel?: string;
+    strictModel?: boolean;
+    clientManagedOverload?: boolean;
   }
 ) {
+  const usedCustomKey = Boolean(customApiKey?.trim());
   const preferredTranslateModel =
     params.analysisModel === 'auto' ? 'auto' : normalizeModelId(params.analysisModel) || undefined;
   try {
-    if (!params.inputText || !params.inputText.trim()) {
-      throw new ClientGeminiEngineError({
+    if (typeof params.inputText !== 'string' || !params.inputText.trim()) {
+      throw new ServerGeminiEngineError({
         status: 400,
-        message: 'Vui lòng nhập nội dung tiếng Việt trước khi dịch.',
+        message: 'Vui lòng nhập ý tưởng hoặc đoạn hội thoại tiếng Việt trước khi dịch.',
         detail: 'Ô nội dung tiếng Việt đang trống.',
         rawError: '[400] (translateVietnameseToKhmer) Empty inputText',
         isRateLimit: false,
@@ -1539,15 +1822,17 @@ export async function clientTranslateVietnameseToKhmer(
       });
     }
 
-    const client = createTextClient(apiKey);
+    const client = getTextClient(customApiKey, 'translateVietnameseToKhmer');
     const mode = params.voiceMode === 'single' ? 'single' : 'dual';
     const contextDesc =
       CONTEXT_DESCRIPTIONS[params.context || 'daily_family'] || CONTEXT_DESCRIPTIONS.daily_family;
+    const clientManagedOverload = params.clientManagedOverload ?? true;
 
     const modeRule =
       mode === 'single'
         ? `4. CHẾ ĐỘ 1 NGƯỜI NÓI (ĐỘC THOẠI / KỂ CHUYỆN / REVIEW):
-   - Chuyển thể thành các đoạn độc thoại/kể chuyện mượt mà (chia 3–6 đoạn tự nhiên dễ điều chỉnh cảm xúc từng đoạn).
+   - Chuyển thể thành bài nói ĐỘC THOẠI tự nhiên của DUY NHẤT 1 NGƯỜI NÓI (tuyệt đối KHÔNG tạo hội thoại đối đáp 2 người).
+   - Chia nội dung thành 3–6 đoạn ngắn gọn theo mạch cảm xúc/ý chính để người dùng dễ chỉnh sắc thái và chèn SFX giữa các đoạn.
    - Mọi đoạn trong mảng "lines" BẮT BUỘC dùng CÙNG MỘT tên nhân vật duy nhất (ví dụ: "Người dẫn chuyện", "Reviewer", hoặc tên nhân vật chính).`
         : `4. CHẾ ĐỘ 2 NGƯỜI NÓI (HỘI THOẠI / ĐỐI ĐÁP):
    - Chuyển thể thành kịch bản đối đáp tự nhiên giữa ĐÚNG 2 NHÂN VẬT (tuyệt đối không thêm nhân vật thứ 3).
@@ -1567,122 +1852,60 @@ NGUYÊN TẮC BẮT BUỘC:
 ${modeRule}
 5. Cảm xúc (emotion) phải chọn đúng một trong các giá trị: "Tự nhiên", "Vui vẻ", "Thân thiện", "Ngạc nhiên", "Trầm lắng", "Cười nhẹ", "Hào hứng", "Ấm áp", "Hài hước".`;
 
-    const translatePayload = {
-      contents: `Chế độ giọng đọc: ${
-        mode === 'single' ? '1 người nói (Độc thoại / Kể chuyện / Review)' : '2 người nói (Hội thoại đối đáp)'
-      }\nBối cảnh: ${contextDesc}\n\nNội dung gốc tiếng Việt:\n${params.inputText.trim()}`,
-      config: {
-        systemInstruction,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            title: { type: Type.STRING, description: 'Tiêu đề ngắn gọn tiếng Việt cho kịch bản' },
-            contextSummary: {
-              type: Type.STRING,
-              description: 'Tóm tắt 1 câu về sắc thái và cách xưng hô tiếng Khmer đã chọn',
-            },
-            relationship: {
-              type: Type.STRING,
-              description:
-                'Mô tả mối quan hệ vai vế giữa 2 nhân vật (hoặc vai trò của nhân vật chính nếu 1 người nói)',
-            },
-            characters: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  name: { type: Type.STRING, description: 'Tên nhân vật khớp với characterName trong lines' },
-                  gender: { type: Type.STRING, description: 'male hoặc female' },
-                  ageGroup: { type: Type.STRING, description: 'child, young, middle hoặc elder' },
-                  ageRange: { type: Type.STRING, description: 'Khoảng tuổi ước lượng, VD: 22–28 tuổi, 55–65 tuổi' },
-                  socialRole: { type: Type.STRING, description: 'Vai vế / vị trí trong bối cảnh' },
-                  relationship: { type: Type.STRING, description: 'Mối quan hệ vai vế giữa các nhân vật' },
-                  toneStyle: { type: Type.STRING, description: 'Tông giọng & nhịp điệu đặc trưng' },
-                  analysisReason: { type: Type.STRING, description: '1 câu giải thích ngắn lý do nhận diện' },
-                  voiceId: {
-                    type: Type.STRING,
-                    description: 'Nam: Puck/Fenrir/Charon/Orus; Nữ: Leda/Zephyr/Kore/Aoede',
-                  },
-                  previewGreetingKhmer: { type: Type.STRING, description: 'Câu chào tiếng Khmer ngắn đúng vai vế' },
-                  previewGreetingVi: { type: Type.STRING, description: 'Nghĩa tiếng Việt của câu chào' },
-                },
-                required: [
-                  'name',
-                  'gender',
-                  'ageGroup',
-                  'ageRange',
-                  'socialRole',
-                  'toneStyle',
-                  'analysisReason',
-                  'voiceId',
-                ],
-              },
-            },
-            lines: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  characterName: { type: Type.STRING, description: 'Tên nhân vật nói đoạn này' },
-                  khmerText: {
-                    type: Type.STRING,
-                    description: 'Lời thoại bằng chữ Khmer khẩu ngữ tự nhiên đúng vai vế & đuôi បាទ/ចាស៎',
-                  },
-                  vietnameseMeaning: {
-                    type: Type.STRING,
-                    description: 'Nghĩa tiếng Việt sát ngữ cảnh khẩu ngữ',
-                  },
-                  emotion: {
-                    type: Type.STRING,
-                    description:
-                      'Một trong: Tự nhiên, Vui vẻ, Thân thiện, Ngạc nhiên, Trầm lắng, Cười nhẹ, Hào hứng, Ấm áp, Hài hước',
-                  },
-                  actingNote: {
-                    type: Type.STRING,
-                    description: 'Ghi chú sắc thái/cách nhấn giọng ngắn gọn bằng tiếng Việt',
-                  },
-                },
-                required: ['characterName', 'khmerText', 'vietnameseMeaning', 'emotion', 'actingNote'],
-              },
-            },
-          },
-          required: ['title', 'contextSummary', 'relationship', 'characters', 'lines'],
+    const translatePrompt = `Chế độ giọng đọc: ${
+      mode === 'single' ? '1 người nói (Độc thoại / Kể chuyện / Review)' : '2 người nói (Hội thoại đối đáp)'
+    }
+Bối cảnh: ${contextDesc}
+
+Nội dung gốc tiếng Việt:
+${params.inputText.trim()}
+
+CHỈ TRẢ VỀ 1 OBJECT JSON HỢP LỆ (không kèm lời giải thích ngoài JSON) gồm đúng các trường:
+{
+  "title": "Tiêu đề ngắn gọn tiếng Việt",
+  "contextSummary": "Tóm tắt 1 câu về sắc thái & cách xưng hô tiếng Khmer đã chọn",
+  "relationship": "Mô tả mối quan hệ vai vế giữa các nhân vật",
+  "characters": [
+    {
+      "name": "Tên nhân vật khớp với characterName trong lines",
+      "gender": "male hoặc female",
+      "ageGroup": "child | young | middle | elder",
+      "ageRange": "VD: 22–28 tuổi",
+      "socialRole": "Vai vế cụ thể trong bối cảnh",
+      "relationship": "Mối quan hệ vai vế",
+      "toneStyle": "Tông giọng & nhịp điệu đặc trưng",
+      "analysisReason": "1 câu giải thích ngắn",
+      "voiceId": "Nam: Puck/Fenrir/Charon/Orus; Nữ: Leda/Zephyr/Kore/Aoede",
+      "previewGreetingKhmer": "Câu chào tiếng Khmer ngắn đúng vai vế",
+      "previewGreetingVi": "Nghĩa tiếng Việt của câu chào"
+    }
+  ],
+  "lines": [
+    {
+      "characterName": "Tên nhân vật nói đoạn này",
+      "khmerText": "Lời thoại chữ Khmer khẩu ngữ tự nhiên đúng vai vế & đuôi បាទ/ចាស៎",
+      "vietnameseMeaning": "Nghĩa tiếng Việt sát ngữ cảnh khẩu ngữ",
+      "emotion": "Một trong: Tự nhiên, Vui vẻ, Thân thiện, Ngạc nhiên, Trầm lắng, Cười nhẹ, Hào hứng, Ấm áp, Hài hước",
+      "actingNote": "Ghi chú sắc thái ngắn gọn bằng tiếng Việt"
+    }
+  ]
+}`;
+
+    const translateResult = await generateWithModelFallback(
+      client,
+      {
+        contents: translatePrompt,
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+          temperature: 0.2,
         },
       },
-    };
-
-    let translateResult: ModelFallbackResult;
-    try {
-      translateResult = await generateWithModelFallback(
-        client,
-        {
-          ...translatePayload,
-          config: {
-            ...translatePayload.config,
-            thinkingConfig: { thinkingBudget: 0 },
-          },
-        },
-        preferredTranslateModel,
-        true
-      );
-    } catch (thinkErr) {
-      const thinkMsg = thinkErr instanceof Error ? thinkErr.message : String(thinkErr);
-      const thinkStatus = extractNumericStatusFromError(thinkErr, thinkMsg);
-      if (
-        thinkStatus === 400 ||
-        /thinking|thinkingConfig|thinkingBudget|INVALID_ARGUMENT/i.test(thinkMsg)
-      ) {
-        translateResult = await generateWithModelFallback(
-          client,
-          translatePayload,
-          preferredTranslateModel,
-          true
-        );
-      } else {
-        throw thinkErr;
-      }
-    }
+      preferredTranslateModel,
+      clientManagedOverload,
+      [],
+      Boolean(params.strictModel)
+    );
 
     const { response, modelUsed, autoFallbackUsed, fallbackReason } = translateResult;
     const translateMeta = extractResponseMeta(response);
@@ -1697,7 +1920,7 @@ ${modeRule}
     );
 
     if (!Array.isArray(parsed.lines) || parsed.lines.length === 0) {
-      throw new ClientGeminiEngineError({
+      throw new ServerGeminiEngineError({
         status: 502,
         message: 'Gemini trả về dữ liệu kịch bản rỗng. Vui lòng thử lại.',
         detail: `Model ${modelUsed} trả về mảng lines rỗng.`,
@@ -1722,18 +1945,19 @@ ${modeRule}
       fallbackReason,
     };
   } catch (err) {
-    throw new ClientGeminiEngineError(
-      formatClientGeminiError(err, {
+    throw new ServerGeminiEngineError(
+      formatServerGeminiError(err, {
         operation: 'translateVietnameseToKhmer',
         modelAttempted: preferredTranslateModel,
         contextKind: 'analysis',
+        usedCustomKey,
       })
     );
   }
 }
 
-export async function clientAutoCastCharacters(
-  apiKey: string,
+export async function serverAutoCastCharacters(
+  customApiKey: string | null,
   params: {
     lines: Array<{
       characterName: string;
@@ -1741,17 +1965,20 @@ export async function clientAutoCastCharacters(
       vietnameseMeaning: string;
       emotion?: string;
     }>;
-    context: ScriptContextId;
-    voiceMode: 'single' | 'dual';
-    characterNames: string[];
+    context?: ScriptContextId | string;
+    voiceMode?: 'single' | 'dual';
+    characterNames?: string[];
     analysisModel?: string;
+    strictModel?: boolean;
+    clientManagedOverload?: boolean;
   }
 ) {
+  const usedCustomKey = Boolean(customApiKey?.trim());
   const preferredModel =
     params.analysisModel === 'auto' ? 'auto' : normalizeModelId(params.analysisModel) || undefined;
   try {
     if (!Array.isArray(params.lines) || params.lines.length === 0) {
-      throw new ClientGeminiEngineError({
+      throw new ServerGeminiEngineError({
         status: 400,
         message: 'Cần có ít nhất 1 đoạn thoại trong kịch bản để AI phân vai giọng đọc.',
         detail: 'Danh sách câu thoại đang trống.',
@@ -1762,10 +1989,11 @@ export async function clientAutoCastCharacters(
       });
     }
 
-    const client = createTextClient(apiKey);
+    const client = getTextClient(customApiKey, 'autoCastCharacters');
     const mode = params.voiceMode === 'single' ? 'single' : 'dual';
     const contextDesc =
       CONTEXT_DESCRIPTIONS[params.context || 'daily_family'] || CONTEXT_DESCRIPTIONS.daily_family;
+    const clientManagedOverload = params.clientManagedOverload ?? true;
 
     const scriptDump = params.lines
       .map((l, i) => {
@@ -1794,84 +2022,48 @@ ${MULTI_SIGNAL_CHARACTER_ANALYSIS_RULES}
 
 Tạo thêm 1 câu chào tiếng Khmer khẩu ngữ ngắn (previewGreetingKhmer, tối đa 10-14 từ) đúng tính cách, giới tính (បាទ cho Nam / ចាស៎ cho Nữ) và vai vế nhân vật đó cùng nghĩa tiếng Việt (previewGreetingVi) để người dùng bấm nghe thử giọng.`;
 
+    const autoCastPrompt = `Bối cảnh: ${contextDesc}
+
+Kịch bản hội thoại:
+${scriptDump}
+
+CHỈ TRẢ VỀ 1 OBJECT JSON HỢP LỆ gồm đúng các trường:
+{
+  "castingRationale": "Giải thích ngắn 1 câu bằng tiếng Việt về cách phối giọng",
+  "relationship": "Mô tả mối quan hệ vai vế giữa 2 nhân vật (nếu 2 người nói)",
+  "characters": [
+    {
+      "name": "Đúng tên nhân vật trong kịch bản",
+      "voiceId": "Nam: Puck/Fenrir/Charon/Orus; Nữ: Leda/Zephyr/Kore/Aoede",
+      "gender": "male hoặc female",
+      "ageGroup": "child | young | middle | elder",
+      "ageRange": "VD: 22–28 tuổi",
+      "socialRole": "Vai vế / vị trí trong bối cảnh",
+      "relationship": "Mối quan hệ vai vế giữa các nhân vật",
+      "toneStyle": "Tông giọng & nhịp điệu đặc trưng",
+      "analysisReason": "1 câu giải thích ngắn lý do nhận diện",
+      "defaultTone": "Tông giọng mặc định ngắn gọn",
+      "actingDirection": "Hướng dẫn diễn xuất ngắn gọn bằng tiếng Việt",
+      "previewGreetingKhmer": "Câu chào tiếng Khmer khẩu ngữ ngắn đúng vai vế",
+      "previewGreetingVi": "Nghĩa tiếng Việt của câu chào nghe thử"
+    }
+  ]
+}`;
+
     const { response, modelUsed, autoFallbackUsed, fallbackReason } = await generateWithModelFallback(
       client,
       {
-        contents: `Bối cảnh: ${contextDesc}\n\nKịch bản hội thoại:\n${scriptDump}`,
+        contents: autoCastPrompt,
         config: {
           systemInstruction,
           responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              castingRationale: {
-                type: Type.STRING,
-                description: 'Giải thích ngắn 1 câu bằng tiếng Việt về cách phối giọng các nhân vật',
-              },
-              relationship: {
-                type: Type.STRING,
-                description: 'Mô tả mối quan hệ vai vế giữa 2 nhân vật (nếu 2 người nói)',
-              },
-              characters: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    name: { type: Type.STRING, description: 'Đúng tên nhân vật trong kịch bản' },
-                    voiceId: {
-                      type: Type.STRING,
-                      description: 'Nam: Puck/Fenrir/Charon/Orus; Nữ: Leda/Zephyr/Kore/Aoede',
-                    },
-                    gender: { type: Type.STRING, description: 'male hoặc female' },
-                    ageGroup: {
-                      type: Type.STRING,
-                      description: 'Một trong: child, young, middle, elder',
-                    },
-                    ageRange: {
-                      type: Type.STRING,
-                      description: 'Khoảng độ tuổi ước lượng gọn, VD: 22–28 tuổi, 55–65 tuổi',
-                    },
-                    socialRole: { type: Type.STRING, description: 'Vai vế / vị trí trong bối cảnh' },
-                    relationship: { type: Type.STRING, description: 'Mối quan hệ vai vế giữa các nhân vật' },
-                    toneStyle: { type: Type.STRING, description: 'Tông giọng & nhịp điệu đặc trưng' },
-                    analysisReason: { type: Type.STRING, description: '1 câu giải thích ngắn lý do nhận diện' },
-                    defaultTone: { type: Type.STRING, description: 'Tông giọng mặc định ngắn gọn' },
-                    actingDirection: {
-                      type: Type.STRING,
-                      description: 'Hướng dẫn diễn xuất ngắn gọn bằng tiếng Việt cho nhân vật này',
-                    },
-                    previewGreetingKhmer: {
-                      type: Type.STRING,
-                      description: 'Câu chào tiếng Khmer khẩu ngữ ngắn đúng vai vế để nghe thử giọng',
-                    },
-                    previewGreetingVi: {
-                      type: Type.STRING,
-                      description: 'Nghĩa tiếng Việt của câu chào nghe thử',
-                    },
-                  },
-                  required: [
-                    'name',
-                    'voiceId',
-                    'gender',
-                    'ageGroup',
-                    'ageRange',
-                    'socialRole',
-                    'toneStyle',
-                    'analysisReason',
-                    'defaultTone',
-                    'actingDirection',
-                    'previewGreetingKhmer',
-                    'previewGreetingVi',
-                  ],
-                },
-              },
-            },
-            required: ['castingRationale', 'characters'],
-          },
+          temperature: 0.2,
         },
       },
       preferredModel,
-      true
+      clientManagedOverload,
+      [],
+      Boolean(params.strictModel)
     );
 
     const parsed = safeParseGeminiJson<Record<string, unknown>>(response.text, 'phân vai tự động', {
@@ -1884,30 +2076,34 @@ Tạo thêm 1 câu chào tiếng Khmer khẩu ngữ ngắn (previewGreetingKhmer
       fallbackReason,
     };
   } catch (err) {
-    throw new ClientGeminiEngineError(
-      formatClientGeminiError(err, {
+    throw new ServerGeminiEngineError(
+      formatServerGeminiError(err, {
         operation: 'autoCastCharacters',
         modelAttempted: preferredModel,
         contextKind: 'analysis',
+        usedCustomKey,
       })
     );
   }
 }
 
-export async function clientDetectMediaSpeakersInline(
-  apiKey: string,
+export async function serverDetectMediaSpeakersInline(
+  customApiKey: string | null,
   params: {
     mediaBase64: string;
-    mimeType: string;
+    mimeType?: string;
     analysisModel?: string;
+    strictModel?: boolean;
+    clientManagedOverload?: boolean;
   }
 ): Promise<SpeakerDetectionApiResponse> {
+  const usedCustomKey = Boolean(customApiKey?.trim());
   const preferredModel =
     params.analysisModel === 'auto' ? 'auto' : normalizeModelId(params.analysisModel) || undefined;
   try {
-    const cleanBase64 = sanitizeBase64Payload(params.mediaBase64 || '');
+    const cleanBase64 = typeof params.mediaBase64 === 'string' ? sanitizeBase64Payload(params.mediaBase64) : '';
     if (!cleanBase64 || cleanBase64.length < 16) {
-      throw new ClientGeminiEngineError({
+      throw new ServerGeminiEngineError({
         status: 400,
         message: 'Thiếu dữ liệu video/âm thanh để quét số người nói.',
         detail: 'Payload media rỗng.',
@@ -1918,11 +2114,32 @@ export async function clientDetectMediaSpeakersInline(
       });
     }
 
-    const mimeInfo = normalizeAllowedMediaMime(params.mimeType || 'video/mp4') ?? {
-      mimeType: 'video/mp4',
-      ext: '.mp4',
-    };
-    const client = createTextClient(apiKey);
+    const mimeInfo = normalizeAllowedMediaMime(params.mimeType || 'video/mp4');
+    if (!mimeInfo) {
+      throw new ServerGeminiEngineError({
+        status: 400,
+        message: 'Định dạng file video/âm thanh không được hỗ trợ.',
+        detail: `Unsupported MIME type: ${params.mimeType || 'unknown'}`,
+        rawError: '[400] (detectMediaSpeakersInline) Unsupported MIME type',
+        isRateLimit: false,
+        isInvalidKey: false,
+        isTransientOverload: false,
+      });
+    }
+
+    // Mandatory Files API enforcement: any decoded payload > 1.5MB MUST use ai.files.upload
+    const decodedBuffer = Buffer.from(cleanBase64, 'base64');
+    if (decodedBuffer.length > SERVER_MAX_INLINE_BYTES) {
+      return await serverDetectMediaSpeakersFileUpload(customApiKey, {
+        buffer: decodedBuffer,
+        mimeInfo,
+        analysisModel: params.analysisModel,
+        strictModel: params.strictModel,
+        clientManagedOverload: params.clientManagedOverload,
+      });
+    }
+
+    const client = getTextClient(customApiKey, 'detectMediaSpeakersInline');
     const { promptText, config } = buildSpeakerDetectionPromptAndConfig();
     const { response, modelUsed, autoFallbackUsed, fallbackReason } = await generateWithModelFallback(
       client,
@@ -1944,7 +2161,9 @@ export async function clientDetectMediaSpeakersInline(
         config,
       },
       preferredModel,
-      true
+      params.clientManagedOverload ?? true,
+      [],
+      Boolean(params.strictModel)
     );
 
     const detectMeta = extractResponseMeta(response);
@@ -1965,55 +2184,60 @@ export async function clientDetectMediaSpeakersInline(
       fallbackReason,
     } as SpeakerDetectionApiResponse;
   } catch (err) {
-    throw new ClientGeminiEngineError(
-      formatClientGeminiError(err, {
+    throw new ServerGeminiEngineError(
+      formatServerGeminiError(err, {
         operation: 'detectMediaSpeakersInline',
         modelAttempted: preferredModel,
         contextKind: 'analysis',
+        usedCustomKey,
       })
     );
   }
 }
 
-export async function clientDetectMediaSpeakersFileUpload(
-  apiKey: string,
+export async function serverDetectMediaSpeakersFileUpload(
+  customApiKey: string | null,
   params: {
-    blob: Blob;
-    mimeType: string;
-    fileName: string;
+    buffer: Buffer;
+    mimeInfo: { mimeType: string; ext: string };
     analysisModel?: string;
+    strictModel?: boolean;
+    clientManagedOverload?: boolean;
   }
 ): Promise<SpeakerDetectionApiResponse> {
+  const usedCustomKey = Boolean(customApiKey?.trim());
   const preferredModel =
     params.analysisModel === 'auto' ? 'auto' : normalizeModelId(params.analysisModel) || undefined;
   let uploadedFileName: string | null = null;
+  let tempFilePath: string | null = null;
   let client: GoogleGenAI | null = null;
+  let hadError = false;
 
   try {
-    if (!params.blob || params.blob.size === 0) {
-      throw new ClientGeminiEngineError({
+    if (!Buffer.isBuffer(params.buffer) || params.buffer.length === 0) {
+      throw new ServerGeminiEngineError({
         status: 400,
         message: 'Không nhận được dữ liệu file video/âm thanh.',
-        detail: 'File blob rỗng.',
-        rawError: '[400] (detectMediaSpeakersFileUpload) Empty blob',
+        detail: 'File buffer rỗng.',
+        rawError: '[400] (detectMediaSpeakersFileUpload) Empty buffer',
         isRateLimit: false,
         isInvalidKey: false,
         isTransientOverload: false,
       });
     }
 
-    const mimeInfo = resolveClientUploadMediaMime(params.mimeType, params.blob.type, params.fileName);
-    client = createTextClient(apiKey);
-
-    const uploaded = await uploadBlobToGeminiFilesApi(
+    client = getTextClient(customApiKey, 'detectMediaSpeakersFileUpload');
+    const uploaded = await uploadBufferToGeminiFilesApi(
       client,
-      params.blob,
-      mimeInfo.mimeType,
+      params.buffer,
+      params.mimeInfo,
+      'khmer-studio-scan',
       'detectMediaSpeakersFileUpload',
       undefined,
       preferredModel
     );
     uploadedFileName = uploaded.fileName;
+    tempFilePath = uploaded.tempFilePath;
 
     const { promptText, config } = buildSpeakerDetectionPromptAndConfig();
     const { response, modelUsed, autoFallbackUsed, fallbackReason } = await generateWithModelFallback(
@@ -2036,7 +2260,9 @@ export async function clientDetectMediaSpeakersFileUpload(
         config,
       },
       preferredModel,
-      true
+      params.clientManagedOverload ?? true,
+      [],
+      Boolean(params.strictModel)
     );
 
     const detectMeta = extractResponseMeta(response);
@@ -2057,28 +2283,37 @@ export async function clientDetectMediaSpeakersFileUpload(
       fallbackReason,
     } as SpeakerDetectionApiResponse;
   } catch (err) {
-    throw new ClientGeminiEngineError(
-      formatClientGeminiError(err, {
+    hadError = true;
+    throw new ServerGeminiEngineError(
+      formatServerGeminiError(err, {
         operation: 'detectMediaSpeakersFileUpload',
         modelAttempted: preferredModel,
         contextKind: 'analysis',
+        usedCustomKey,
       })
     );
   } finally {
+    if (tempFilePath) {
+      await fs.unlink(tempFilePath).catch(() => {});
+    }
     if (client && uploadedFileName) {
-      await client.files.delete({ name: uploadedFileName }).catch(() => {
-        // Ignore remote file cleanup errors
-      });
+      const cleanupPromise = client.files.delete({ name: uploadedFileName }).catch(() => {});
+      if (hadError) {
+        // Non-blocking background delete so Key #2 can immediately upload its own file.uri
+        void cleanupPromise;
+      } else {
+        await cleanupPromise;
+      }
     }
   }
 }
 
-export async function clientAnalyzeMediaInline(
-  apiKey: string,
+export async function serverAnalyzeMediaInline(
+  customApiKey: string | null,
   params: {
     mediaBase64: string;
-    mimeType: string;
-    context: ScriptContextId;
+    mimeType?: string;
+    context?: ScriptContextId | string;
     analysisModel?: string;
     forcedSpeakerMode?: SpeakerDetectionMode;
     usedAudioExtraction?: boolean;
@@ -2087,8 +2322,11 @@ export async function clientAnalyzeMediaInline(
     clientManagedRescue?: boolean;
     excludeModels?: string[];
     preferStableFallbackModel?: boolean;
+    strictModel?: boolean;
+    clientManagedOverload?: boolean;
   }
 ): Promise<MediaAnalysisApiResponse> {
+  const usedCustomKey = Boolean(customApiKey?.trim());
   const preferredModel =
     params.analysisModel === 'auto' ? 'auto' : normalizeModelId(params.analysisModel) || undefined;
   let sentPayloadMeta: MediaDiagnosticPayload['sentPayload'] = {
@@ -2100,9 +2338,9 @@ export async function clientAnalyzeMediaInline(
   };
 
   try {
-    const cleanBase64 = sanitizeBase64Payload(params.mediaBase64 || '');
+    const cleanBase64 = typeof params.mediaBase64 === 'string' ? sanitizeBase64Payload(params.mediaBase64) : '';
     if (!cleanBase64 || cleanBase64.length < 16) {
-      throw new ClientGeminiEngineError({
+      throw new ServerGeminiEngineError({
         status: 400,
         message: 'Thiếu dữ liệu âm thanh/video để phân tích.',
         detail: 'Payload mediaBase64 quá ngắn hoặc trống.',
@@ -2113,15 +2351,43 @@ export async function clientAnalyzeMediaInline(
       });
     }
 
-    const mimeInfo = normalizeAllowedMediaMime(params.mimeType || 'video/mp4') ?? {
-      mimeType: 'video/mp4',
-      ext: '.mp4',
-    };
-    const approxPayloadBytes = Math.floor((cleanBase64.length * 3) / 4);
+    const mimeInfo = normalizeAllowedMediaMime(params.mimeType || 'video/mp4');
+    if (!mimeInfo) {
+      throw new ServerGeminiEngineError({
+        status: 400,
+        message: 'Định dạng file video/âm thanh không được hỗ trợ.',
+        detail: `Unsupported MIME type: ${params.mimeType || 'unknown'}`,
+        rawError: '[400] (analyzeMediaInline) Unsupported MIME type',
+        isRateLimit: false,
+        isInvalidKey: false,
+        isTransientOverload: false,
+      });
+    }
+
+    const decodedBuffer = Buffer.from(cleanBase64, 'base64');
+    // Mandatory Files API enforcement: any decoded payload > 1.5MB MUST use ai.files.upload (never inlineData)
+    if (decodedBuffer.length > SERVER_MAX_INLINE_BYTES) {
+      return await serverAnalyzeMediaFileUpload(customApiKey, {
+        buffer: decodedBuffer,
+        mimeInfo,
+        context: params.context,
+        analysisModel: params.analysisModel,
+        forcedSpeakerMode: params.forcedSpeakerMode,
+        usedAudioExtraction: params.usedAudioExtraction,
+        originalFileSizeBytes: params.originalFileSizeBytes ?? decodedBuffer.length,
+        responseFormat: params.responseFormat,
+        clientManagedRescue: params.clientManagedRescue,
+        excludeModels: params.excludeModels,
+        preferStableFallbackModel: params.preferStableFallbackModel,
+        strictModel: params.strictModel,
+        clientManagedOverload: params.clientManagedOverload,
+      });
+    }
+
     const effectiveBytes =
       typeof params.originalFileSizeBytes === 'number' && params.originalFileSizeBytes > 0
         ? params.originalFileSizeBytes
-        : approxPayloadBytes;
+        : decodedBuffer.length;
     sentPayloadMeta = {
       mimeType: mimeInfo.mimeType,
       fileSizeMB: effectiveBytes / (1024 * 1024),
@@ -2130,8 +2396,8 @@ export async function clientAnalyzeMediaInline(
       transport: 'inline',
     };
 
-    const client = createTextClient(apiKey);
-    return await executeClientMediaAnalysisPipeline({
+    const client = getTextClient(customApiKey, 'analyzeMediaInline');
+    return await executeServerMediaAnalysisPipeline({
       client,
       mediaPart: {
         inlineData: {
@@ -2145,41 +2411,45 @@ export async function clientAnalyzeMediaInline(
         params.forcedSpeakerMode === 'single' || params.forcedSpeakerMode === 'duo'
           ? params.forcedSpeakerMode
           : undefined,
+      clientManagedOverload: params.clientManagedOverload ?? true,
       sentPayload: sentPayloadMeta,
       responseFormat: params.responseFormat === 'plain_text' ? 'plain_text' : 'json_markdown',
       clientManagedRescue: Boolean(params.clientManagedRescue),
       excludeModels: params.excludeModels,
       preferStableFallbackModel: Boolean(params.preferStableFallbackModel),
+      strictModel: Boolean(params.strictModel),
     });
   } catch (err) {
-    if (err instanceof ClientGeminiEngineError) {
+    if (err instanceof ServerGeminiEngineError) {
       throw err;
     }
-    const formatted = formatClientGeminiError(err, {
+    const formatted = formatServerGeminiError(err, {
       operation: 'analyzeMediaInline',
       modelAttempted: preferredModel,
       contextKind: 'analysis',
+      usedCustomKey,
     });
+    const fullRawApi = extractFullRawApiError(err);
     const enrichedRawError = formatMediaDiagnosticsRawError({
       model: formatted.modelAttempted || preferredModel || 'auto',
       sentPayload: sentPayloadMeta,
       finishReason: `HTTP_${formatted.status}`,
+      rawApiError: fullRawApi,
       sdkError: formatted.rawError,
     });
-    throw new ClientGeminiEngineError({
+    throw new ServerGeminiEngineError({
       ...formatted,
       rawError: enrichedRawError,
     });
   }
 }
 
-export async function clientAnalyzeMediaFileUpload(
-  apiKey: string,
+export async function serverAnalyzeMediaFileUpload(
+  customApiKey: string | null,
   params: {
-    blob: Blob;
-    mimeType: string;
-    fileName: string;
-    context: ScriptContextId;
+    buffer: Buffer;
+    mimeInfo: { mimeType: string; ext: string };
+    context?: ScriptContextId | string;
     analysisModel?: string;
     forcedSpeakerMode?: SpeakerDetectionMode;
     usedAudioExtraction?: boolean;
@@ -2188,56 +2458,62 @@ export async function clientAnalyzeMediaFileUpload(
     clientManagedRescue?: boolean;
     excludeModels?: string[];
     preferStableFallbackModel?: boolean;
+    strictModel?: boolean;
+    clientManagedOverload?: boolean;
   }
 ): Promise<MediaAnalysisApiResponse> {
+  const usedCustomKey = Boolean(customApiKey?.trim());
   const preferredModel =
     params.analysisModel === 'auto' ? 'auto' : normalizeModelId(params.analysisModel) || undefined;
   let uploadedFileName: string | null = null;
+  let tempFilePath: string | null = null;
   let client: GoogleGenAI | null = null;
+  let hadError = false;
   let sentPayloadMeta: MediaDiagnosticPayload['sentPayload'] = {
-    mimeType: params.mimeType || 'unknown',
-    fileSizeMB: (params.originalFileSizeBytes || params.blob?.size || 0) / (1024 * 1024),
+    mimeType: params.mimeInfo.mimeType || 'unknown',
+    fileSizeMB: (params.originalFileSizeBytes || params.buffer?.length || 0) / (1024 * 1024),
     usedAudioExtraction: Boolean(params.usedAudioExtraction),
     transport: 'files_api',
   };
 
   try {
-    if (!params.blob || params.blob.size === 0) {
-      throw new ClientGeminiEngineError({
+    if (!Buffer.isBuffer(params.buffer) || params.buffer.length === 0) {
+      throw new ServerGeminiEngineError({
         status: 400,
         message: 'Không nhận được dữ liệu file video/âm thanh.',
         detail: 'File tải lên đang rỗng.',
-        rawError: '[400] (analyzeMediaFileUpload) Empty blob',
+        rawError: '[400] (analyzeMediaFileUpload) Empty buffer',
         isRateLimit: false,
         isInvalidKey: false,
         isTransientOverload: false,
       });
     }
 
-    const mimeInfo = resolveClientUploadMediaMime(params.mimeType, params.blob.type, params.fileName);
     const effectiveBytes =
       typeof params.originalFileSizeBytes === 'number' && params.originalFileSizeBytes > 0
         ? params.originalFileSizeBytes
-        : params.blob.size;
+        : params.buffer.length;
     sentPayloadMeta = {
-      mimeType: mimeInfo.mimeType,
+      mimeType: params.mimeInfo.mimeType,
       fileSizeMB: effectiveBytes / (1024 * 1024),
       usedAudioExtraction: Boolean(params.usedAudioExtraction),
       transport: 'files_api',
     };
 
-    client = createTextClient(apiKey);
-    const uploaded = await uploadBlobToGeminiFilesApi(
+    client = getTextClient(customApiKey, 'analyzeMediaFileUpload');
+    const uploaded = await uploadBufferToGeminiFilesApi(
       client,
-      params.blob,
-      mimeInfo.mimeType,
+      params.buffer,
+      params.mimeInfo,
+      'khmer-studio-media',
       'analyzeMediaFileUpload',
       sentPayloadMeta,
       preferredModel
     );
     uploadedFileName = uploaded.fileName;
+    tempFilePath = uploaded.tempFilePath;
 
-    return await executeClientMediaAnalysisPipeline({
+    return await executeServerMediaAnalysisPipeline({
       client,
       mediaPart: {
         fileData: {
@@ -2251,50 +2527,65 @@ export async function clientAnalyzeMediaFileUpload(
         params.forcedSpeakerMode === 'single' || params.forcedSpeakerMode === 'duo'
           ? params.forcedSpeakerMode
           : undefined,
+      clientManagedOverload: params.clientManagedOverload ?? true,
       sentPayload: sentPayloadMeta,
       responseFormat: params.responseFormat === 'plain_text' ? 'plain_text' : 'json_markdown',
       clientManagedRescue: Boolean(params.clientManagedRescue),
       excludeModels: params.excludeModels,
       preferStableFallbackModel: Boolean(params.preferStableFallbackModel),
+      strictModel: Boolean(params.strictModel),
     });
   } catch (err) {
-    if (err instanceof ClientGeminiEngineError) {
+    hadError = true;
+    if (err instanceof ServerGeminiEngineError) {
       throw err;
     }
-    const formatted = formatClientGeminiError(err, {
+    const formatted = formatServerGeminiError(err, {
       operation: 'analyzeMediaFileUpload',
       modelAttempted: preferredModel,
       contextKind: 'analysis',
+      usedCustomKey,
     });
+    const fullRawApi = extractFullRawApiError(err);
     const enrichedRawError = formatMediaDiagnosticsRawError({
       model: formatted.modelAttempted || preferredModel || 'auto',
       sentPayload: sentPayloadMeta,
       finishReason: `HTTP_${formatted.status}`,
+      rawApiError: fullRawApi,
       sdkError: formatted.rawError,
     });
-    throw new ClientGeminiEngineError({
+    throw new ServerGeminiEngineError({
       ...formatted,
       rawError: enrichedRawError,
     });
   } finally {
+    if (tempFilePath) {
+      await fs.unlink(tempFilePath).catch(() => {});
+    }
     if (client && uploadedFileName) {
-      await client.files.delete({ name: uploadedFileName }).catch(() => {
-        // Ignore remote file cleanup errors
-      });
+      const cleanupPromise = client.files.delete({ name: uploadedFileName }).catch(() => {});
+      if (hadError) {
+        // Non-blocking background delete so Key #2 can immediately upload its own file.uri
+        void cleanupPromise;
+      } else {
+        await cleanupPromise;
+      }
     }
   }
 }
 
-export async function clientSynthesizeSingleLineTts(
-  apiKey: string,
+export async function serverSynthesizeSingleLineTts(
+  customApiKey: string | null,
   params: {
     text: string;
-    voiceName: string;
+    voiceName?: string;
     gender?: string;
     style?: string;
     expressive?: boolean;
-    ttsModel?: TtsModelId;
+    ttsModel?: TtsModelId | string;
     pureTextOnly?: boolean;
+    strictModel?: boolean;
+    clientManagedOverload?: boolean;
   }
 ): Promise<{
   audioBase64: string;
@@ -2304,11 +2595,12 @@ export async function clientSynthesizeSingleLineTts(
   autoFallbackUsed?: boolean;
   fallbackReason?: 'not_found' | 'overload';
 }> {
-  const fallbackModel = 'gemini-2.5-flash-preview-tts';
+  const usedCustomKey = Boolean(customApiKey?.trim());
+  const fallbackModel = 'gemini-2.5-pro-preview-tts';
   const requestedModel = params.ttsModel;
   try {
     if (typeof params.text !== 'string' || !params.text.trim()) {
-      throw new ClientGeminiEngineError({
+      throw new ServerGeminiEngineError({
         status: 400,
         message: 'Thiếu nội dung chữ Khmer cần đọc.',
         detail: 'Ô nội dung thoại đang trống.',
@@ -2329,7 +2621,7 @@ export async function clientSynthesizeSingleLineTts(
       };
     }
 
-    const client = createTtsClient(apiKey);
+    const client = getTtsClient(customApiKey, 'synthesizeSingleLineTts');
     const safeVoice = resolveSafeTtsVoice(params.voiceName, params.gender);
 
     // Strict TTS config: ONLY responseModalities: ["AUDIO"] + speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName.
@@ -2366,19 +2658,17 @@ export async function clientSynthesizeSingleLineTts(
       };
     };
 
-    // Tier 1: Call requested/default TTS model with clean sanitized Khmer text only
     const firstResult = await generateTtsWithModelFallback(
       client,
       requestedModel,
       fallbackModel,
       (candidateModel) => buildSingleTtsRequest(candidateModel, cleanedText),
-      true
+      params.clientManagedOverload ?? true,
+      Boolean(params.strictModel)
     );
 
     let activeResponse = firstResult.response;
-    const modelUsed = firstResult.modelUsed;
-    const autoFallbackUsed = firstResult.autoFallbackUsed;
-    const fallbackReason = firstResult.fallbackReason;
+    const { modelUsed, autoFallbackUsed, fallbackReason } = firstResult;
 
     let part = activeResponse.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
     let base64Audio = part?.inlineData?.data;
@@ -2392,7 +2682,7 @@ export async function clientSynthesizeSingleLineTts(
           .replace(/\s+/g, ' ')
           .trim() || cleanedText;
 
-      const retryResp = await client.models.generateContent({
+      activeResponse = await client.models.generateContent({
         model: modelUsed,
         contents: [{ role: 'user', parts: [{ text: ultraPureText }] }],
         config: {
@@ -2407,7 +2697,6 @@ export async function clientSynthesizeSingleLineTts(
         },
       } as Parameters<GenerateContentFn>[0]);
 
-      activeResponse = retryResp;
       part = activeResponse.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
       base64Audio = part?.inlineData?.data;
     }
@@ -2417,7 +2706,7 @@ export async function clientSynthesizeSingleLineTts(
 
     if (!base64Audio) {
       const ttsMeta = extractResponseMeta(activeResponse);
-      throw new ClientGeminiEngineError({
+      throw new ServerGeminiEngineError({
         status: 502,
         message: 'Gemini TTS không trả về dữ liệu âm thanh cho câu thoại này.',
         detail: `Model ${modelUsed} trả về phản hồi không chứa audio inlineData.`,
@@ -2438,32 +2727,42 @@ export async function clientSynthesizeSingleLineTts(
       });
     }
 
+    // Wrap raw PCM (`audio/L16` / `audio/pcm` / headerless audio) with a valid 44-byte RIFF/WAVE header (24kHz, 16-bit mono)
+    const rawAudioBytes = new Uint8Array(Buffer.from(base64Audio, 'base64'));
+    const wrappedAudio = ensureWavBytes(rawAudioBytes, mimeType, sampleRate || 24000);
+    const finalAudioBase64 = wrappedAudio.wasRawPcm
+      ? uint8ArrayToBase64(wrappedAudio.wavBytes)
+      : base64Audio;
+
     return {
-      audioBase64: base64Audio,
-      mimeType,
-      sampleRate,
+      audioBase64: finalAudioBase64,
+      mimeType: wrappedAudio.mimeType,
+      sampleRate: wrappedAudio.sampleRate,
       modelUsed,
       autoFallbackUsed,
       fallbackReason,
     };
   } catch (err) {
-    throw new ClientGeminiEngineError(
-      formatClientGeminiError(err, {
+    throw new ServerGeminiEngineError(
+      formatServerGeminiError(err, {
         operation: 'synthesizeSingleLineTts',
         modelAttempted: requestedModel && requestedModel !== 'auto' ? requestedModel : fallbackModel,
         contextKind: 'tts',
+        usedCustomKey,
       })
     );
   }
 }
 
-export async function clientSynthesizeMultiSpeakerTts(
-  apiKey: string,
+export async function serverSynthesizeMultiSpeakerTts(
+  customApiKey: string | null,
   params: {
     lines: Array<{ speaker: string; text: string; style?: string }>;
     speakers: Array<{ speaker: string; voiceName: string; gender?: string }>;
-    ttsModel?: TtsModelId;
+    ttsModel?: TtsModelId | string;
     pureTextOnly?: boolean;
+    strictModel?: boolean;
+    clientManagedOverload?: boolean;
   }
 ): Promise<{
   audioBase64: string;
@@ -2473,11 +2772,12 @@ export async function clientSynthesizeMultiSpeakerTts(
   autoFallbackUsed?: boolean;
   fallbackReason?: 'not_found' | 'overload';
 }> {
-  const fallbackModel = 'gemini-2.5-flash-preview-tts';
+  const usedCustomKey = Boolean(customApiKey?.trim());
+  const fallbackModel = 'gemini-2.5-pro-preview-tts';
   const requestedModel = params.ttsModel;
   try {
     if (!Array.isArray(params.lines) || params.lines.length === 0) {
-      throw new ClientGeminiEngineError({
+      throw new ServerGeminiEngineError({
         status: 400,
         message: 'Kịch bản trống, không thể tạo giọng đọc liền mạch.',
         detail: 'Danh sách câu thoại đang trống.',
@@ -2488,7 +2788,7 @@ export async function clientSynthesizeMultiSpeakerTts(
       });
     }
     if (!Array.isArray(params.speakers) || params.speakers.length !== 2) {
-      throw new ClientGeminiEngineError({
+      throw new ServerGeminiEngineError({
         status: 400,
         message: 'Chế độ đọc liền mạch đa vai yêu cầu đúng 2 nhân vật.',
         detail: 'Số lượng nhân vật không hợp lệ.',
@@ -2499,7 +2799,7 @@ export async function clientSynthesizeMultiSpeakerTts(
       });
     }
 
-    const client = createTtsClient(apiKey);
+    const client = getTtsClient(customApiKey, 'synthesizeMultiSpeakerTts');
 
     const sp1Name =
       (typeof params.speakers[0]?.speaker === 'string' ? params.speakers[0].speaker : '').trim() ||
@@ -2548,7 +2848,7 @@ export async function clientSynthesizeMultiSpeakerTts(
       .filter((line) => hasPronounceableContent(line.text));
 
     if (normalizedLines.length === 0) {
-      throw new ClientGeminiEngineError({
+      throw new ServerGeminiEngineError({
         status: 400,
         message: 'Tất cả dòng thoại đều đang trống. Vui lòng nhập chữ Khmer trước khi tạo giọng.',
         detail: 'Không có câu thoại nào có nội dung.',
@@ -2614,13 +2914,12 @@ export async function clientSynthesizeMultiSpeakerTts(
           },
         };
       },
-      true
+      params.clientManagedOverload ?? true,
+      Boolean(params.strictModel)
     );
 
     let activeResponse = firstResult.response;
-    const modelUsed = firstResult.modelUsed;
-    const autoFallbackUsed = firstResult.autoFallbackUsed;
-    const fallbackReason = firstResult.fallbackReason;
+    const { modelUsed, autoFallbackUsed, fallbackReason } = firstResult;
 
     let part = activeResponse.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
     let base64Audio = part?.inlineData?.data;
@@ -2636,7 +2935,7 @@ export async function clientSynthesizeMultiSpeakerTts(
         )
         .join('\n');
 
-      const retryResp = await client.models.generateContent({
+      activeResponse = await client.models.generateContent({
         model: modelUsed,
         contents: [{ role: 'user', parts: [{ text: strippedScript }] }],
         config: {
@@ -2649,7 +2948,6 @@ export async function clientSynthesizeMultiSpeakerTts(
         },
       } as Parameters<GenerateContentFn>[0]);
 
-      activeResponse = retryResp;
       part = activeResponse.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
       base64Audio = part?.inlineData?.data;
     }
@@ -2659,7 +2957,7 @@ export async function clientSynthesizeMultiSpeakerTts(
 
     if (!base64Audio) {
       const ttsMeta = extractResponseMeta(activeResponse);
-      throw new ClientGeminiEngineError({
+      throw new ServerGeminiEngineError({
         status: 502,
         message: 'Gemini TTS không trả về dữ liệu âm thanh cho hội thoại đa vai này.',
         detail: `Model ${modelUsed} trả về phản hồi không chứa audio inlineData.`,
@@ -2680,20 +2978,27 @@ export async function clientSynthesizeMultiSpeakerTts(
       });
     }
 
+    const rawAudioBytes = new Uint8Array(Buffer.from(base64Audio, 'base64'));
+    const wrappedAudio = ensureWavBytes(rawAudioBytes, mimeType, sampleRate || 24000);
+    const finalAudioBase64 = wrappedAudio.wasRawPcm
+      ? uint8ArrayToBase64(wrappedAudio.wavBytes)
+      : base64Audio;
+
     return {
-      audioBase64: base64Audio,
-      mimeType,
-      sampleRate,
+      audioBase64: finalAudioBase64,
+      mimeType: wrappedAudio.mimeType,
+      sampleRate: wrappedAudio.sampleRate,
       modelUsed,
       autoFallbackUsed,
       fallbackReason,
     };
   } catch (err) {
-    throw new ClientGeminiEngineError(
-      formatClientGeminiError(err, {
+    throw new ServerGeminiEngineError(
+      formatServerGeminiError(err, {
         operation: 'synthesizeMultiSpeakerTts',
         modelAttempted: requestedModel && requestedModel !== 'auto' ? requestedModel : fallbackModel,
         contextKind: 'tts',
+        usedCustomKey,
       })
     );
   }

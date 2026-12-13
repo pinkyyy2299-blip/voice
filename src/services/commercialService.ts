@@ -555,21 +555,37 @@ export async function fetchActiveAnnouncement(
     const supabase = getSupabaseClient();
     if (!supabase) return getDefaultAnnouncement();
     try {
-      const { data, error } = await supabase
+      let row: Record<string, unknown> | null = null;
+      const primary = await supabase
         .from('system_announcements')
-        .select('id, message, tone, is_active, updated_at, updated_by')
+        .select('*')
         .eq('id', 'global_banner')
         .maybeSingle();
-      if (error || !data) return getDefaultAnnouncement();
+
+      if (!primary.error && primary.data) {
+        row = primary.data as Record<string, unknown>;
+      } else if (primary.error) {
+        // Fallback when deployed table uses numeric/uuid id or lacks 'global_banner' literal id
+        const fallback = await supabase
+          .from('system_announcements')
+          .select('*')
+          .limit(1)
+          .maybeSingle();
+        if (!fallback.error && fallback.data) {
+          row = fallback.data as Record<string, unknown>;
+        }
+      }
+
+      if (!row) return getDefaultAnnouncement();
       const tone: AnnouncementTone =
-        data.tone === 'warning' || data.tone === 'success' ? data.tone : 'info';
+        row.tone === 'warning' || row.tone === 'success' ? row.tone : 'info';
       return {
-        id: String(data.id ?? 'global_banner'),
-        message: typeof data.message === 'string' ? data.message : '',
+        id: String(row.id ?? 'global_banner'),
+        message: typeof row.message === 'string' ? row.message : '',
         tone,
-        isActive: Boolean(data.is_active),
-        updatedAt: typeof data.updated_at === 'string' ? data.updated_at : new Date().toISOString(),
-        updatedBy: typeof data.updated_by === 'string' ? data.updated_by : null,
+        isActive: Boolean(row.is_active),
+        updatedAt: typeof row.updated_at === 'string' ? row.updated_at : new Date().toISOString(),
+        updatedBy: typeof row.updated_by === 'string' ? row.updated_by : null,
       };
     } catch {
       return getDefaultAnnouncement();
@@ -606,17 +622,31 @@ export async function saveSystemAnnouncement(
   if (mode === 'supabase') {
     const supabase = getSupabaseClient();
     if (!supabase) return { ok: false, error: 'Chưa kết nối được Supabase.' };
-    const { error } = await supabase.from('system_announcements').upsert(
+    const basePayload = {
+      id: 'global_banner',
+      message: nextAnnouncement.message,
+      tone: nextAnnouncement.tone,
+      is_active: nextAnnouncement.isActive,
+      updated_at: nowIso,
+    };
+    let { error } = await supabase.from('system_announcements').upsert(
       {
-        id: 'global_banner',
-        message: nextAnnouncement.message,
-        tone: nextAnnouncement.tone,
-        is_active: nextAnnouncement.isActive,
+        ...basePayload,
         updated_by: adminUser.email,
-        updated_at: nowIso,
       },
       { onConflict: 'id' }
     );
+    if (
+      error &&
+      (error.code === 'PGRST204' ||
+        error.code === '42703' ||
+        /updated_by/i.test(error.message || ''))
+    ) {
+      const retry = await supabase
+        .from('system_announcements')
+        .upsert(basePayload, { onConflict: 'id' });
+      error = retry.error;
+    }
     if (error) {
       return { ok: false, error: error.message || 'Không thể lưu thông báo hệ thống.' };
     }

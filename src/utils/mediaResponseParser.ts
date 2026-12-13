@@ -1,4 +1,4 @@
-import { sanitizeRawApiError } from './modelSelector';
+import { sanitizeRawApiError } from './modelSelector.ts';
 
 export interface AudioAmplitudeMetrics {
   peak: number;
@@ -99,6 +99,100 @@ function formatFallbackSecToTimecode(sec: number): string {
   const mins = Math.floor(safe / 60);
   const rem = safe - mins * 60;
   return `${String(mins).padStart(2, '0')}:${rem.toFixed(1).padStart(4, '0')}`;
+}
+
+function parseLooseTimecodeToSec(raw?: string): number | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const cleaned = raw.trim().replace(',', '.').replace(/[^0-9:.]/g, '');
+  if (!cleaned) return null;
+  const parts = cleaned.split(':');
+  if (parts.length === 1) {
+    const val = Number(parts[0]);
+    return Number.isFinite(val) && val >= 0 ? val : null;
+  }
+  if (parts.length === 2) {
+    const mins = Number(parts[0]);
+    const secs = Number(parts[1]);
+    if (!Number.isFinite(mins) || !Number.isFinite(secs) || mins < 0 || secs < 0) return null;
+    return mins * 60 + secs;
+  }
+  if (parts.length === 3) {
+    const hrs = Number(parts[0]);
+    const mins = Number(parts[1]);
+    const secs = Number(parts[2]);
+    if (
+      !Number.isFinite(hrs) ||
+      !Number.isFinite(mins) ||
+      !Number.isFinite(secs) ||
+      hrs < 0 ||
+      mins < 0 ||
+      secs < 0
+    ) {
+      return null;
+    }
+    return hrs * 3600 + mins * 60 + secs;
+  }
+  return null;
+}
+
+/**
+ * Guarantees strictly valid `startTime < endTime` for every parsed segment:
+ * - Missing timestamps fall back to deterministic `fallbackStartSec` -> `fallbackStartSec + 3.2s`.
+ * - Reversed timestamps (`endSec < startSec`) are swapped cleanly.
+ * - Equal timestamps (`endSec === startSec`) are extended by `+2.5s` so slot math never divides by zero.
+ */
+export function normalizeSegmentTimeRange(
+  rawStart: string | undefined,
+  rawEnd: string | undefined,
+  fallbackStartSec: number
+): { startTime: string; endTime: string } {
+  const parsedStart = parseLooseTimecodeToSec(rawStart);
+  const parsedEnd = parseLooseTimecodeToSec(rawEnd);
+
+  if (parsedStart === null && parsedEnd === null) {
+    return {
+      startTime: formatFallbackSecToTimecode(fallbackStartSec),
+      endTime: formatFallbackSecToTimecode(fallbackStartSec + 3.2),
+    };
+  }
+  if (parsedStart !== null && parsedEnd === null) {
+    return {
+      startTime: rawStart!.trim(),
+      endTime: formatFallbackSecToTimecode(parsedStart + 3.2),
+    };
+  }
+  if (parsedStart === null && parsedEnd !== null) {
+    const startSec = Math.max(0, parsedEnd - 3.2);
+    const endSec = parsedEnd <= startSec ? startSec + 2.5 : parsedEnd;
+    return {
+      startTime: formatFallbackSecToTimecode(startSec),
+      endTime: formatFallbackSecToTimecode(endSec),
+    };
+  }
+
+  let startSec = parsedStart!;
+  let endSec = parsedEnd!;
+  if (endSec < startSec) {
+    // Reversed timestamps: swap cleanly
+    const tmp = startSec;
+    startSec = endSec;
+    endSec = tmp;
+    return {
+      startTime: formatFallbackSecToTimecode(startSec),
+      endTime: formatFallbackSecToTimecode(endSec),
+    };
+  }
+  if (endSec <= startSec + 0.05) {
+    // Identical or near-zero window: extend end time cleanly
+    return {
+      startTime: rawStart!.trim(),
+      endTime: formatFallbackSecToTimecode(startSec + 2.5),
+    };
+  }
+  return {
+    startTime: rawStart!.trim(),
+    endTime: rawEnd!.trim(),
+  };
 }
 
 /**
@@ -305,12 +399,13 @@ export function normalizeMediaAnalysisPayload(
     }
 
     const fallbackStartSec = segments.length * 3.5;
-    const startTime =
-      readFirstNonEmptyString(item, ['startTime', 'start', 'from', 'timestampStart']) ||
-      formatFallbackSecToTimecode(fallbackStartSec);
-    const endTime =
-      readFirstNonEmptyString(item, ['endTime', 'end', 'to', 'timestampEnd']) ||
-      formatFallbackSecToTimecode(fallbackStartSec + 3.2);
+    const rawStartTime = readFirstNonEmptyString(item, ['startTime', 'start', 'from', 'timestampStart']);
+    const rawEndTime = readFirstNonEmptyString(item, ['endTime', 'end', 'to', 'timestampEnd']);
+    const { startTime, endTime } = normalizeSegmentTimeRange(
+      rawStartTime || undefined,
+      rawEndTime || undefined,
+      fallbackStartSec
+    );
     const emotion =
       readFirstNonEmptyString(item, ['emotion', 'tone', 'mood']) || 'Tự nhiên';
     const actingNote = readFirstNonEmptyString(item, ['actingNote', 'note', 'style']);
@@ -506,8 +601,11 @@ export function parsePlainTextDialogueFallback(
 
     let m = line.match(pipeRegex);
     if (m) {
-      const startTime = m[1].trim();
-      const endTime = m[2].trim();
+      const { startTime, endTime } = normalizeSegmentTimeRange(
+        m[1].trim(),
+        m[2].trim(),
+        segments.length * 3.5
+      );
       const spk = registerSpeaker(m[3]);
       const khmerText = m[4].trim();
       const vietnameseText = (m[5] || '').trim();
@@ -530,7 +628,11 @@ export function parsePlainTextDialogueFallback(
 
     m = line.match(singleTimePipeRegex);
     if (m) {
-      const startTime = m[1].trim();
+      const { startTime, endTime } = normalizeSegmentTimeRange(
+        m[1].trim(),
+        undefined,
+        segments.length * 3.5
+      );
       const spk = registerSpeaker(m[2]);
       const khmerText = m[3].trim();
       const vietnameseText = (m[4] || '').trim();
@@ -540,7 +642,7 @@ export function parsePlainTextDialogueFallback(
           speakerId: spk.id,
           characterName: spk.name,
           startTime,
-          endTime: formatFallbackSecToTimecode(segments.length * 3.5 + 3.2),
+          endTime,
           khmerText: finalText,
           vietnameseText,
           vietnameseMeaning: vietnameseText,
@@ -553,8 +655,11 @@ export function parsePlainTextDialogueFallback(
 
     m = line.match(colonRegex);
     if (m) {
-      const startTime = m[1].trim();
-      const endTime = m[2].trim();
+      const { startTime, endTime } = normalizeSegmentTimeRange(
+        m[1].trim(),
+        m[2].trim(),
+        segments.length * 3.5
+      );
       const spk = registerSpeaker(m[3]);
       const body = m[4].trim();
       const parts = body.split(/\s*\|\s*/);
@@ -579,8 +684,11 @@ export function parsePlainTextDialogueFallback(
 
     m = line.match(timeRangeOnlyRegex);
     if (m) {
-      const startTime = m[1].trim();
-      const endTime = m[2].trim();
+      const { startTime, endTime } = normalizeSegmentTimeRange(
+        m[1].trim(),
+        m[2].trim(),
+        segments.length * 3.5
+      );
       const bodyParts = m[3].split(/\s*\|\s*/).map((p) => p.trim()).filter(Boolean);
       const spk = registerSpeaker('Nhân vật 1');
       const khmerText = bodyParts[0] || '';
@@ -700,6 +808,7 @@ export interface MediaAnalysisAttemptDiagnostic {
   blockReason?: string | null;
   parsedSegmentCount?: number;
   rawModelText?: string;
+  rawApiError?: string;
   error?: string;
 }
 
@@ -716,6 +825,7 @@ export interface MediaDiagnosticPayload {
   finishReason?: string | null;
   blockReason?: string | null;
   rawModelText?: string;
+  rawApiError?: string;
   fallbackFinishReason?: string;
   fallbackRawModelText?: string;
   attempts?: MediaAnalysisAttemptDiagnostic[];
@@ -726,7 +836,7 @@ export interface MediaDiagnosticPayload {
  * Formats genuine technical diagnostics for "Xem chi tiết lỗi gốc" — NEVER echoes Vietnamese UI banners
  * and NEVER overwrites real `apiFinishReason` with synthetic client labels.
  * Includes exact `model`, `apiFinishReason`, `blockReason` (if present), `sentPayload`, `rawModelText`,
- * and full `attempts[]` array covering every recovery step attempted.
+ * full verbatim `rawApiError` from Google API, and full `attempts[]` array covering every recovery step attempted.
  */
 export function formatMediaDiagnosticsRawError(
   diag: MediaDiagnosticPayload
@@ -737,6 +847,8 @@ export function formatMediaDiagnosticsRawError(
       : diag.finishReason !== undefined
         ? diag.finishReason
         : null;
+
+  const verbatimRawApiError = (diag.rawApiError || diag.sdkError || '').trim();
 
   const payloadObj: Record<string, unknown> = {
     model: diag.model || 'unknown',
@@ -752,6 +864,7 @@ export function formatMediaDiagnosticsRawError(
       usedAudioExtraction: Boolean(diag.sentPayload.usedAudioExtraction),
       ...(diag.sentPayload.transport ? { transport: diag.sentPayload.transport } : {}),
     },
+    ...(verbatimRawApiError ? { rawApiError: verbatimRawApiError.slice(0, 2000) } : {}),
     rawModelText:
       typeof diag.rawModelText === 'string' && diag.rawModelText.length > 0
         ? diag.rawModelText.slice(0, 1000)
@@ -776,11 +889,12 @@ export function formatMediaDiagnosticsRawError(
       ...(typeof a.parsedSegmentCount === 'number'
         ? { parsedSegmentCount: a.parsedSegmentCount }
         : {}),
+      ...(a.rawApiError ? { rawApiError: a.rawApiError.slice(0, 1200) } : {}),
       rawModelText:
         typeof a.rawModelText === 'string' && a.rawModelText.length > 0
           ? a.rawModelText.slice(0, 600)
           : '(empty response.text)',
-      ...(a.error ? { error: a.error.slice(0, 400) } : {}),
+      ...(a.error ? { error: a.error.slice(0, 600) } : {}),
     }));
   }
 
@@ -795,7 +909,7 @@ export function formatMediaDiagnosticsRawError(
   }
 
   if (diag.sdkError) {
-    payloadObj.sdkError = diag.sdkError.slice(0, 600);
+    payloadObj.sdkError = diag.sdkError.slice(0, 1200);
   }
 
   return sanitizeRawApiError(JSON.stringify(payloadObj, null, 2));

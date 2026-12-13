@@ -4,6 +4,7 @@ import {
   computeAudioAmplitudeMetrics,
   formatMediaDiagnosticsRawError,
   normalizeMediaAnalysisPayload,
+  normalizeSegmentTimeRange,
   parsePlainTextDialogueFallback,
 } from './mediaResponseParser';
 import { buildCastAndLinesFromMediaAnalysis } from './scriptHelpers';
@@ -226,4 +227,66 @@ test('formatMediaDiagnosticsRawError outputs real apiFinishReason, blockReason, 
   assert.equal(raw.includes('AI không tách được câu thoại nào'), false);
   assert.equal(raw.includes('CLIENT_ZERO_SEGMENTS_AFTER_NORMALIZATION'), false);
 });
+
+test('formatMediaDiagnosticsRawError preserves verbatim Google rawApiError while scrubbing secrets', () => {
+  const raw = formatMediaDiagnosticsRawError({
+    model: 'gemini-2.5-pro',
+    apiFinishReason: 'HTTP_400',
+    sentPayload: {
+      mimeType: 'audio/wav',
+      fileSizeMB: 6.664,
+      usedAudioExtraction: true,
+      transport: 'files_api',
+    },
+    rawApiError:
+      'INVALID_ARGUMENT: Request payload size exceeds the limit (key AIzaSySecretGoogleKey1234567890) {"error":{"code":400,"status":"INVALID_ARGUMENT"}}',
+    attempts: [
+      {
+        step: 'Lần 1',
+        model: 'gemini-2.5-pro',
+        transport: 'files_api',
+        apiFinishReason: 'HTTP_400',
+        rawApiError: 'Google 400 INVALID_ARGUMENT detail',
+      },
+    ],
+  });
+
+  const parsed = JSON.parse(raw) as Record<string, unknown>;
+  assert.equal(typeof parsed.rawApiError, 'string');
+  assert.ok(String(parsed.rawApiError).includes('INVALID_ARGUMENT'));
+  assert.ok(String(parsed.rawApiError).includes('"code":400'));
+  assert.equal(String(parsed.rawApiError).includes('AIzaSySecretGoogleKey'), false);
+  assert.ok(String(parsed.rawApiError).includes('REDACTED'));
+  const attempts = parsed.attempts as Array<Record<string, unknown>>;
+  assert.equal(attempts[0].rawApiError, 'Google 400 INVALID_ARGUMENT detail');
+});
+
+test('normalizeSegmentTimeRange repairs reversed, zero-length, and missing timestamps deterministically', () => {
+  const reversed = normalizeSegmentTimeRange('00:10.0', '00:05.0', 0);
+  assert.equal(reversed.startTime, '00:05.0');
+  assert.equal(reversed.endTime, '00:10.0');
+
+  const zeroLength = normalizeSegmentTimeRange('00:05.0', '00:05.0', 0);
+  assert.equal(zeroLength.startTime, '00:05.0');
+  assert.equal(zeroLength.endTime, '00:07.5');
+
+  const missingBoth = normalizeSegmentTimeRange(undefined, undefined, 7);
+  assert.equal(missingBoth.startTime, '00:07.0');
+  assert.equal(missingBoth.endTime, '00:10.2');
+
+  const normalizedPayload = normalizeMediaAnalysisPayload({
+    segments: [
+      {
+        speakerId: 'spk_1',
+        startTime: '00:12.0',
+        endTime: '00:08.0',
+        khmerText: 'សួស្តីបង!',
+      },
+    ],
+  });
+  assert.equal(normalizedPayload.segments[0].startTime, '00:08.0');
+  assert.equal(normalizedPayload.segments[0].endTime, '00:12.0');
+});
+
+
 

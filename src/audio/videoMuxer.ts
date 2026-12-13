@@ -2,12 +2,14 @@ import type { FFmpeg } from '@ffmpeg/ffmpeg';
 import { detectVideoExportMimeSupport } from '../utils/autoSaveFolder';
 import {
   buildFfmpegRemuxArgs,
+  buildFfmpegUltrafastTranscodeArgs,
   clampOriginalVolumeRatio,
   inferVideoInputExtension,
   isMissingAudioStreamFfmpegLog,
 } from './ffmpegCommandBuilder';
 
 export type VideoMuxEngine = 'ffmpeg' | 'browser_fallback';
+export type VideoMuxMode = 'stream_copy' | 'ultrafast_transcode' | 'browser_recorder';
 
 export interface MuxVideoOptions {
   videoUrl: string;
@@ -26,6 +28,7 @@ export interface MuxVideoResult {
   mimeType: string;
   extension: 'mp4' | 'webm';
   engine: VideoMuxEngine;
+  muxMode?: VideoMuxMode;
   durationSec: number;
   width: number;
   height: number;
@@ -115,10 +118,15 @@ async function getSingleThreadedFfmpeg(
           const coreBlobUrl = URL.createObjectURL(
             new Blob([jsBytes], { type: 'text/javascript' })
           );
-          const wasmBlobUrl = await toBlobURL(wasmUrl, 'application/wasm');
-          loadedCore = coreBlobUrl;
-          loadedWasm = wasmBlobUrl;
-          break;
+          try {
+            const wasmBlobUrl = await toBlobURL(wasmUrl, 'application/wasm');
+            loadedCore = coreBlobUrl;
+            loadedWasm = wasmBlobUrl;
+            break;
+          } catch (wasmErr) {
+            URL.revokeObjectURL(coreBlobUrl);
+            throw wasmErr;
+          }
         } catch (candidateErr) {
           lastCoreErr = candidateErr;
         }
@@ -147,9 +155,32 @@ async function getSingleThreadedFfmpeg(
   try {
     return await cachedFfmpegLoadPromise;
   } catch (err) {
+    if (cachedCoreBlobUrl) {
+      URL.revokeObjectURL(cachedCoreBlobUrl);
+      cachedCoreBlobUrl = null;
+    }
+    if (cachedWasmBlobUrl) {
+      URL.revokeObjectURL(cachedWasmBlobUrl);
+      cachedWasmBlobUrl = null;
+    }
     cachedFfmpegLoadPromise = null;
     cachedFfmpeg = null;
     throw err;
+  }
+}
+
+/**
+ * Quietly pre-loads single-threaded FFmpeg WASM in the background during idle frames
+ * so Step 4 MP4 export starts immediately with zero cold-load wait.
+ */
+export async function prewarmFfmpegWasm(): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+  if (cachedFfmpeg && cachedFfmpeg.loaded) return true;
+  try {
+    await getSingleThreadedFfmpeg(undefined);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -249,14 +280,17 @@ async function muxVideoViaFfmpegWasm(options: MuxVideoOptions): Promise<MuxVideo
 
     onProgress?.(20, 'FFmpeg đang ghép âm thanh Khmer (giữ nguyên hình gốc)...');
 
-    // Attempt 1: If originalVolume > 0, try mixing original audio track + Khmer dub; else direct replace
+    let usedMuxMode: VideoMuxMode = 'stream_copy';
+    let effectiveHasOrigAudio = origVolClamped > 0.001;
+
+    // Attempt 1: Ultra-fast lossless stream copy (-c:v copy -c:a aac -b:a 192k -map 0:v:0 -map 1:a:0 -shortest)
     let args = buildFfmpegRemuxArgs({
       videoInputPath,
       audioInputPath,
       outputPath,
       originalVolume: origVolClamped,
       dubbedVolume,
-      hasOriginalAudioTrack: origVolClamped > 0.001,
+      hasOriginalAudioTrack: effectiveHasOrigAudio,
     });
 
     logBuffer = '';
@@ -266,12 +300,13 @@ async function muxVideoViaFfmpegWasm(options: MuxVideoOptions): Promise<MuxVideo
       throw new DOMException('Đã hủy quá trình ghép video.', 'AbortError');
     }
 
-    // Silent-video safety guard: if user requested 1%–30% original audio on a video WITHOUT an audio track,
-    // FFmpeg's filter_complex exits non-zero. Retry cleanly with direct audio replacement (`-map 0:v:0 -map 1:a:0`).
+    // Attempt 2 (Silent-video safety guard): if user requested 1%–30% original audio on a video WITHOUT an audio track,
+    // retry cleanly with direct stream-copy audio replacement.
     if (exitCode !== 0 && origVolClamped > 0.001) {
       const noOrigAudio = isMissingAudioStreamFfmpegLog(logBuffer);
       if (noOrigAudio || exitCode !== 0) {
-        onProgress?.(35, 'Video gốc không có track âm thanh — đang ghép thẳng giọng Khmer...');
+        effectiveHasOrigAudio = false;
+        onProgress?.(35, 'Video gốc không có track âm thanh — đang ghép thẳng giọng Khmer (-c:v copy)...');
         args = buildFfmpegRemuxArgs({
           videoInputPath,
           audioInputPath,
@@ -289,9 +324,32 @@ async function muxVideoViaFfmpegWasm(options: MuxVideoOptions): Promise<MuxVideo
       throw new DOMException('Đã hủy quá trình ghép video.', 'AbortError');
     }
 
+    // Attempt 3: Only re-encode via `libx264 -preset ultrafast` if input codec cannot stream-copy into MP4 (e.g., WebM VP8/VP9)
+    if (exitCode !== 0) {
+      onProgress?.(
+        40,
+        'Định dạng hình gốc cần tương thích MP4 — tự chuyển mã siêu tốc (libx264 ultrafast)...'
+      );
+      usedMuxMode = 'ultrafast_transcode';
+      args = buildFfmpegUltrafastTranscodeArgs({
+        videoInputPath,
+        audioInputPath,
+        outputPath,
+        originalVolume: effectiveHasOrigAudio ? origVolClamped : 0,
+        dubbedVolume,
+        hasOriginalAudioTrack: effectiveHasOrigAudio,
+      });
+      logBuffer = '';
+      exitCode = await ffmpeg.exec(args);
+    }
+
+    if (signal?.aborted) {
+      throw new DOMException('Đã hủy quá trình ghép video.', 'AbortError');
+    }
+
     if (exitCode !== 0) {
       throw new Error(
-        `FFmpeg remux không tương thích luồng video này (exit=${exitCode}).`
+        `FFmpeg không xuất được luồng video này (exit=${exitCode}).`
       );
     }
 
@@ -311,13 +369,19 @@ async function muxVideoViaFfmpegWasm(options: MuxVideoOptions): Promise<MuxVideo
     }
 
     const outBlob = new Blob([copyBytes.buffer], { type: 'video/mp4' });
-    onProgress?.(98, 'Hoàn tất ghép MP4 chất lượng gốc bằng FFmpeg!');
+    onProgress?.(
+      98,
+      usedMuxMode === 'stream_copy'
+        ? 'Hoàn tất ghép MP4 siêu tốc (-c:v copy, giữ 100% độ nét gốc)!'
+        : 'Hoàn tất xuất MP4 (libx264 ultrafast)!'
+    );
 
     return {
       blob: outBlob,
       mimeType: 'video/mp4',
       extension: 'mp4',
       engine: 'ffmpeg',
+      muxMode: usedMuxMode,
       durationSec: videoDurationSec && videoDurationSec > 0 ? videoDurationSec : 0,
       width: 0,
       height: 0,
@@ -676,6 +740,7 @@ export async function muxVideoViaBrowserRecorder(
       mimeType: actualMime,
       extension: actualExt,
       engine: 'browser_fallback',
+      muxMode: 'browser_recorder',
       durationSec: targetDuration,
       width,
       height,
@@ -686,11 +751,23 @@ export async function muxVideoViaBrowserRecorder(
       cancelAnimationFrame(rafId);
     }
     try {
+      if (recorder && recorder.state !== 'inactive') {
+        recorder.stop();
+      }
+    } catch {
+      // Ignore recorder stop errors during cleanup
+    }
+    try {
       video.pause();
       video.removeAttribute('src');
       video.load();
     } catch {
       // Ignore cleanup errors
+    }
+    try {
+      dubSource?.stop();
+    } catch {
+      // Ignore already stopped source
     }
     try {
       dubSource?.disconnect();
