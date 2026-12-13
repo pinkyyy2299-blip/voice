@@ -24,22 +24,28 @@ test('buildInitialModelQueue shares working Tab 1 default model and deduplicates
     FALLBACK_ANALYSIS_MODEL,
     SECONDARY_FALLBACK_ANALYSIS_MODEL,
   ]);
-
-  assert.deepEqual(buildInitialModelQueue('gemini-2.5-flash'), [
+  assert.deepEqual(buildInitialModelQueue('auto'), [
     'gemini-2.5-flash',
-    DEFAULT_ANALYSIS_MODEL,
-    FALLBACK_ANALYSIS_MODEL,
+    'gemini-2.5-pro',
+    'gemini-2.0-flash',
   ]);
 
-  assert.deepEqual(buildInitialModelQueue('models/gemini-4-hydrogen', ['gemini-2.5-pro']), [
+  assert.deepEqual(buildInitialModelQueue('gemini-2.5-flash-lite'), [
+    'gemini-2.5-flash-lite',
     DEFAULT_ANALYSIS_MODEL,
     FALLBACK_ANALYSIS_MODEL,
     SECONDARY_FALLBACK_ANALYSIS_MODEL,
-    'gemini-2.5-pro',
+  ]);
+
+  assert.deepEqual(buildInitialModelQueue('models/gemini-2.5-flash', ['gemini-2.5-flash-lite']), [
+    DEFAULT_ANALYSIS_MODEL,
+    FALLBACK_ANALYSIS_MODEL,
+    SECONDARY_FALLBACK_ANALYSIS_MODEL,
+    'gemini-2.5-flash-lite',
   ]);
 });
 
-test('selectRankedGenerateContentModels excludes TTS/Embedding/Imagen and prioritizes newest Flash', () => {
+test('selectRankedGenerateContentModels excludes TTS/Embedding/Imagen and prioritizes reliable active Flash models', () => {
   const ranked = selectRankedGenerateContentModels([
     { name: 'models/text-embedding-004', supportedActions: ['embedContent'] },
     { name: 'models/gemini-2.5-flash-preview-tts', supportedActions: ['generateContent'] },
@@ -48,13 +54,12 @@ test('selectRankedGenerateContentModels excludes TTS/Embedding/Imagen and priori
     { name: 'models/gemini-2.0-flash', supportedActions: ['generateContent'] },
     { name: 'models/gemini-2.5-pro', supportedActions: ['generateContent'] },
     { name: 'models/gemini-2.5-flash', supportedActions: ['generateContent'] },
-    { name: 'models/gemini-3.5-flash-lite', supportedActions: ['generateContent'] },
-    { name: 'models/gemini-4-hydrogen', supportedActions: ['generateContent'] },
+    { name: 'models/gemini-2.5-flash-lite', supportedActions: ['generateContent'] },
   ]);
 
-  assert.equal(ranked[0], 'gemini-4-hydrogen');
-  assert.equal(ranked[1], 'gemini-3.5-flash-lite');
-  assert.equal(ranked[2], 'gemini-2.5-flash');
+  assert.equal(ranked[0], 'gemini-2.5-flash');
+  assert.equal(ranked.includes('gemini-2.5-pro'), true);
+  assert.equal(ranked.includes('gemini-2.0-flash'), true);
   assert.equal(ranked.includes('gemini-2.5-flash-preview-tts'), false);
   assert.equal(ranked.includes('gemini-3.8-flash-tts'), false);
   assert.equal(ranked.includes('text-embedding-004'), false);
@@ -106,7 +111,7 @@ test('error classifiers and raw error sanitizer behave safely', () => {
 test('selectRankedTtsModels strictly keeps only Gemini TTS models and ranks newest first', () => {
   const ranked = selectRankedTtsModels(
     [
-      { name: 'models/gemini-4-hydrogen', supportedActions: ['generateContent'] },
+      { name: 'models/gemini-2.5-pro', supportedActions: ['generateContent'] },
       { name: 'models/gemini-2.5-flash', supportedActions: ['generateContent'] },
       { name: 'models/text-embedding-004', supportedActions: ['embedContent'] },
       { name: 'models/gemini-2.5-pro-preview-tts', supportedActions: ['generateContent'] },
@@ -122,25 +127,25 @@ test('selectRankedTtsModels strictly keeps only Gemini TTS models and ranks newe
     'gemini-2.5-flash-preview-tts',
     'gemini-2.5-pro-preview-tts',
   ]);
-  assert.equal(ranked.includes('gemini-4-hydrogen'), false);
+  assert.equal(ranked.includes('gemini-2.5-pro'), false);
   assert.equal(ranked.includes('gemini-2.5-flash'), false);
 });
 
 test('buildInitialTtsModelQueue orders requested -> fallback -> remaining known TTS models without duplicates', () => {
-  assert.deepEqual(buildInitialTtsModelQueue('auto', 'gemini-3.8-flash-tts'), [
-    'gemini-3.8-flash-tts',
-    'gemini-3.8-flash-lite-tts',
+  assert.deepEqual(buildInitialTtsModelQueue('auto', 'gemini-2.5-flash-preview-tts'), [
     'gemini-2.5-flash-preview-tts',
     'gemini-2.5-pro-preview-tts',
+    'gemini-3.8-flash-lite-tts',
+    'gemini-3.8-flash-tts',
   ]);
 
   assert.deepEqual(
-    buildInitialTtsModelQueue('gemini-2.5-flash-preview-tts', 'gemini-3.8-flash-lite-tts'),
+    buildInitialTtsModelQueue('gemini-2.5-pro-preview-tts', 'gemini-2.5-flash-preview-tts'),
     [
+      'gemini-2.5-pro-preview-tts',
       'gemini-2.5-flash-preview-tts',
       'gemini-3.8-flash-lite-tts',
       'gemini-3.8-flash-tts',
-      'gemini-2.5-pro-preview-tts',
     ]
   );
 });

@@ -7,15 +7,23 @@ import {
   updatePoolKeyStatus,
 } from '../utils/apiKeyManager';
 import {
+  analyzeMediaFileUpload,
   buildAllModelsOverloadedMessage,
   executeWithKeyFailover,
+  registerApiKeyExecutionContext,
   resetRoundRobinKeyCursor,
+  setServerHasSystemApiKey,
   StudioApiError,
+  synthesizeSingleLineTts,
   TRANSIENT_RETRY_DELAY_MS,
   type KeyRotationEvent,
   type ModelFailoverEvent,
   type TransientStatusEvent,
 } from './studioApi';
+import {
+  formatClientGeminiError,
+  setGeminiClientFactoryForTesting,
+} from './geminiClientEngine';
 
 const T0 = 1_700_000_000_000;
 
@@ -208,14 +216,14 @@ test('503 transient overload waits 2s, retries once on current model, emits live
       onTransientStatus: (ev) => statusEvents.push(ev),
       onModelFailover: (ev) => failoverEvents.push(ev),
     },
-    { kind: 'analysis', initialModel: 'gemini-4-hydrogen' }
+    { kind: 'analysis', initialModel: 'gemini-2.5-flash' }
   );
 
-  assert.equal(result, 'ok-gemini-4-hydrogen');
+  assert.equal(result, 'ok-gemini-2.5-flash');
   assert.deepEqual(sleepCalls, [TRANSIENT_RETRY_DELAY_MS]);
   assert.equal(calls.length, 2);
-  assert.equal(calls[0].model, 'gemini-4-hydrogen');
-  assert.equal(calls[1].model, 'gemini-4-hydrogen');
+  assert.equal(calls[0].model, 'gemini-2.5-flash');
+  assert.equal(calls[1].model, 'gemini-2.5-flash');
   assert.equal(statusEvents.length, 1);
   assert.equal(statusEvents[0].message, 'Model đang quá tải (503), đang thử lại...');
   assert.equal(failoverEvents.length, 0);
@@ -233,7 +241,7 @@ test('503 persistent overload jumps from Model A to next same-kind Model B (anal
   const analysisResult = await executeWithKeyFailover(
     async (_candidate, modelOverride) => {
       seenModels.push(modelOverride || '');
-      if (modelOverride === 'gemini-4-hydrogen') {
+      if (modelOverride === 'gemini-2.5-flash') {
         throw new StudioApiError({
           message: '503 UNAVAILABLE',
           status: 503,
@@ -255,20 +263,20 @@ test('503 persistent overload jumps from Model A to next same-kind Model B (anal
       },
       onModelFailover: (ev) => failoverEvents.push(ev),
     },
-    { kind: 'analysis', initialModel: 'gemini-4-hydrogen' }
+    { kind: 'analysis', initialModel: 'gemini-2.5-flash' }
   );
 
-  assert.equal(analysisResult, 'translated-by-gemini-3.5-flash-lite');
+  assert.equal(analysisResult, 'translated-by-gemini-2.5-pro');
   assert.deepEqual(seenModels, [
-    'gemini-4-hydrogen',
-    'gemini-4-hydrogen',
-    'gemini-3.5-flash-lite',
+    'gemini-2.5-flash',
+    'gemini-2.5-flash',
+    'gemini-2.5-pro',
   ]);
   assert.deepEqual(sleepCalls, [2000]);
   assert.equal(failoverEvents.length, 1);
   assert.equal(
     failoverEvents[0].message,
-    'Model gemini-4-hydrogen đang quá tải (503) -> Đã tự chuyển sang gemini-3.5-flash-lite và tiếp tục chạy'
+    'Model gemini-2.5-flash đang quá tải (503) -> Đã tự chuyển sang gemini-2.5-pro và tiếp tục chạy'
   );
   assert.equal(rotations.length, 0);
   assert.equal(state.keys.find((k) => k.id === 'k1')?.status, 'ready');
@@ -279,7 +287,7 @@ test('503 persistent overload jumps from Model A to next same-kind Model B (anal
   const ttsResult = await executeWithKeyFailover(
     async (_candidate, modelOverride) => {
       ttsSeen.push(modelOverride || '');
-      if (modelOverride === 'gemini-3.8-flash-lite-tts') {
+      if (modelOverride === 'gemini-2.5-flash-preview-tts') {
         throw new StudioApiError({
           message: '503 UNAVAILABLE',
           status: 503,
@@ -295,18 +303,18 @@ test('503 persistent overload jumps from Model A to next same-kind Model B (anal
       sleep: async () => {},
       onModelFailover: (ev) => ttsFailovers.push(ev),
     },
-    { kind: 'tts', initialModel: 'auto', fallbackModel: 'gemini-3.8-flash-lite-tts' }
+    { kind: 'tts', initialModel: 'auto', fallbackModel: 'gemini-2.5-flash-preview-tts' }
   );
 
-  assert.equal(ttsResult, 'tts-by-gemini-3.8-flash-tts');
+  assert.equal(ttsResult, 'tts-by-gemini-2.5-pro-preview-tts');
   assert.deepEqual(ttsSeen, [
-    'gemini-3.8-flash-lite-tts',
-    'gemini-3.8-flash-lite-tts',
-    'gemini-3.8-flash-tts',
+    'gemini-2.5-flash-preview-tts',
+    'gemini-2.5-flash-preview-tts',
+    'gemini-2.5-pro-preview-tts',
   ]);
   assert.equal(
     ttsFailovers[0].message,
-    'Model gemini-3.8-flash-lite-tts đang quá tải (503) -> Đã tự chuyển sang gemini-3.8-flash-tts và tiếp tục chạy'
+    'Model gemini-2.5-flash-preview-tts đang quá tải (503) -> Đã tự chuyển sang gemini-2.5-pro-preview-tts và tiếp tục chạy'
   );
 });
 
@@ -317,7 +325,7 @@ test('500 and 504 transient errors trigger 2s retry and automatic next-model swi
 
   const result = await executeWithKeyFailover(
     async (_candidate, modelOverride) => {
-      if (modelOverride === 'gemini-4-hydrogen') {
+      if (modelOverride === 'gemini-2.5-flash') {
         throw new StudioApiError({
           message: '504 DEADLINE_EXCEEDED',
           status: 504,
@@ -325,7 +333,7 @@ test('500 and 504 transient errors trigger 2s retry and automatic next-model swi
           modelAttempted: modelOverride,
         });
       }
-      if (modelOverride === 'gemini-3.5-flash-lite') {
+      if (modelOverride === 'gemini-2.5-pro') {
         throw new StudioApiError({
           message: '500 INTERNAL',
           status: 500,
@@ -349,7 +357,7 @@ test('500 and 504 transient errors trigger 2s retry and automatic next-model swi
     { kind: 'analysis', initialModel: 'auto' }
   );
 
-  assert.equal(result, 'ok-gemini-2.5-flash');
+  assert.equal(result, 'ok-gemini-2.0-flash');
   assert.deepEqual(sleepCalls, [2000, 2000]);
   assert.equal(failovers.length, 2);
   assert.equal(failovers[0].status, 504);
@@ -370,7 +378,7 @@ test('all models returning 503 halts safely with friendly Vietnamese message, tr
           throw new StudioApiError({
             message: 'UNAVAILABLE',
             status: 503,
-            rawError: `[HTTP 503] [${modelOverride}] The model is overloaded due to high demand`,
+            rawError: `[503 - ${modelOverride}] (translateVietnameseToKhmer) The model is overloaded due to high demand`,
             isTransientOverload: true,
             modelAttempted: modelOverride,
           });
@@ -396,11 +404,11 @@ test('all models returning 503 halts safely with friendly Vietnamese message, tr
       assert.equal(err.isInvalidKey, false);
       assert.equal(err.message, buildAllModelsOverloadedMessage(503));
       assert.deepEqual(err.triedModels, [
-        'gemini-4-hydrogen',
-        'gemini-3.5-flash-lite',
         'gemini-2.5-flash',
+        'gemini-2.5-pro',
+        'gemini-2.0-flash',
       ]);
-      assert.ok(err.rawError?.includes('HTTP 503'));
+      assert.ok(err.rawError?.includes('503'));
       // 3 models x 2 tries each = 6 attempts (no infinite loop!)
       assert.equal(attempts, 6);
       return true;
@@ -481,6 +489,269 @@ test('concurrent workers see sibling 429 cooldown updates before rotating keys',
   // Worker must skip k2 (marked cooldown by sibling) and jump straight to k3!
   assert.equal(result, 'ok-via-k3');
   assert.deepEqual(triedOrder, ['k1', 'k3']);
+});
+
+test('formatClientGeminiError includes exact status, model, operation, and redacts API keys', () => {
+  const err = Object.assign(
+    new Error('models/gemini-2.5-flash is not found for API version v1beta using AIzaSySecretKey1234567890'),
+    { status: 404, modelAttempted: 'gemini-2.5-flash' }
+  );
+  const formatted = formatClientGeminiError(err, {
+    operation: 'analyzeMediaFileUpload',
+    modelAttempted: 'gemini-2.5-flash',
+    contextKind: 'analysis',
+  });
+
+  assert.equal(formatted.status, 404);
+  assert.equal(formatted.modelAttempted, 'gemini-2.5-flash');
+  assert.ok(formatted.rawError.includes('[404 - gemini-2.5-flash]'));
+  assert.ok(formatted.rawError.includes('(analyzeMediaFileUpload)'));
+  assert.equal(formatted.rawError.includes('AIzaSySecretKey'), false);
+  assert.ok(formatted.rawError.includes('REDACTED'));
+});
+
+test('analyzeMediaFileUpload executes directly via client Gemini File API (upload -> generateContent with 404 fallback -> delete) with ZERO /api/* calls', async () => {
+  const originalFetch = globalThis.fetch;
+  let fetchCalled = false;
+  globalThis.fetch = (async () => {
+    fetchCalled = true;
+    throw new Error('Should NEVER call /api/* when personal API key is active');
+  }) as typeof fetch;
+
+  const events: string[] = [];
+  const modelsAttempted: string[] = [];
+  let deletedFileName: string | null = null;
+
+  let state: ApiKeyState = {
+    activeKeyId: 'system', // Even if activeKeyId starts as system on Vercel static deploy, must auto-rotate to k1!
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [
+      {
+        id: 'k1',
+        label: 'Key cá nhân #1',
+        key: 'AIzaSyClientDirectTestKey123456',
+        addedAt: '2026-01-01T00:00:00Z',
+        status: 'ready',
+      },
+    ],
+  };
+
+  setServerHasSystemApiKey(false);
+  registerApiKeyExecutionContext({
+    getKeyState: () => state,
+    now: () => T0,
+    onMarkKeyStatus: (keyId, status, opts) => {
+      state = updatePoolKeyStatus(state, keyId, status, opts);
+    },
+    onRotateKey: (ev) => {
+      state = { ...state, activeKeyId: ev.toKeyId };
+    },
+  });
+
+  setGeminiClientFactoryForTesting((apiKey, mode) => {
+    events.push(`client:${mode}:${apiKey.slice(0, 10)}`);
+    return {
+      files: {
+        upload: async ({ config }: { file: Blob; config: { mimeType: string } }) => {
+          events.push(`upload:${config.mimeType}`);
+          return {
+            name: 'files/browser-upload-123',
+            uri: 'https://generativelanguage.googleapis.com/v1beta/files/browser-upload-123',
+            mimeType: config.mimeType,
+            state: 'ACTIVE',
+          };
+        },
+        get: async () => ({
+          name: 'files/browser-upload-123',
+          uri: 'https://generativelanguage.googleapis.com/v1beta/files/browser-upload-123',
+          mimeType: 'video/mp4',
+          state: 'ACTIVE',
+        }),
+        delete: async ({ name }: { name: string }) => {
+          deletedFileName = name;
+          events.push(`delete:${name}`);
+        },
+      },
+      models: {
+        list: async () => ({
+          async *[Symbol.asyncIterator]() {
+            yield { name: 'models/gemini-2.5-pro', supportedActions: ['generateContent'] };
+          },
+        }),
+        generateContent: async ({ model }: { model: string }) => {
+          modelsAttempted.push(model);
+          if (model === 'gemini-2.5-flash') {
+            throw Object.assign(new Error('models/gemini-2.5-flash is not found'), { status: 404 });
+          }
+          return {
+            text: JSON.stringify({
+              detectedMode: 'single',
+              speakerCount: 1,
+              speakersSummary: 'Nam 25–35 tuổi',
+              title: 'Video test trực tiếp',
+              detectedLanguage: 'Tiếng Việt',
+              contextSummary: 'Thân thiện',
+              characters: [
+                {
+                  id: 'spk_1',
+                  name: 'Người nói 1',
+                  gender: 'male',
+                  ageGroup: 'young',
+                  voiceId: 'Fenrir',
+                },
+              ],
+              segments: [
+                {
+                  speakerId: 'spk_1',
+                  startTime: '00:00.0',
+                  endTime: '00:03.0',
+                  khmerText: 'សួស្តីបងប្អូន!',
+                  vietnameseText: 'Xin chào mọi người!',
+                  emotion: 'Vui vẻ',
+                  actingNote: 'Tươi sáng',
+                },
+              ],
+            }),
+            candidates: [{ finishReason: 'STOP' }],
+          };
+        },
+      },
+    } as never;
+  });
+
+  try {
+    const fakeBlob = new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'video/mp4' });
+    const res = await analyzeMediaFileUpload({
+      blob: fakeBlob,
+      mimeType: 'video/mp4',
+      fileName: 'clip.mp4',
+      context: 'daily_family',
+      analysisModel: 'auto',
+    });
+
+    assert.equal(fetchCalled, false);
+    assert.equal(res.modelUsed, 'gemini-2.5-pro');
+    assert.equal(res.autoFallbackUsed, true);
+    assert.equal(res.segments?.length, 1);
+    assert.equal(deletedFileName, 'files/browser-upload-123');
+    assert.deepEqual(modelsAttempted, ['gemini-2.5-flash', 'gemini-2.5-pro']);
+    assert.ok(events.includes('upload:video/mp4'));
+    assert.ok(events.includes('delete:files/browser-upload-123'));
+  } finally {
+    setGeminiClientFactoryForTesting(null);
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('synthesizeSingleLineTts calls client Gemini TTS SDK directly using gemini-2.5-flash-preview-tts without /api/*', async () => {
+  const originalFetch = globalThis.fetch;
+  let fetchCalled = false;
+  globalThis.fetch = (async () => {
+    fetchCalled = true;
+    throw new Error('Should NEVER call /api/tts/line when personal API key is active');
+  }) as typeof fetch;
+
+  const usedModes: string[] = [];
+  const usedModels: string[] = [];
+
+  const state: ApiKeyState = {
+    activeKeyId: 'k1',
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [
+      {
+        id: 'k1',
+        label: 'Key cá nhân #1',
+        key: 'AIzaSyClientTtsTestKey1234567',
+        addedAt: '2026-01-01T00:00:00Z',
+        status: 'ready',
+      },
+    ],
+  };
+
+  setServerHasSystemApiKey(false);
+  registerApiKeyExecutionContext({
+    getKeyState: () => state,
+    now: () => T0,
+  });
+
+  setGeminiClientFactoryForTesting((_apiKey, mode) => {
+    usedModes.push(mode);
+    return {
+      models: {
+        generateContent: async ({ model }: { model: string }) => {
+          usedModels.push(model);
+          return {
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      inlineData: {
+                        data: 'UklGRiQAAABXQVZFZm10IBAAAAABAAEA',
+                        mimeType: 'audio/L16;codec=pcm;rate=24000',
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          };
+        },
+      },
+    } as never;
+  });
+
+  try {
+    const out = await synthesizeSingleLineTts({
+      text: 'សួស្តីបងប្អូន!',
+      voiceName: 'Zephyr',
+      ttsModel: 'auto',
+    });
+
+    assert.equal(fetchCalled, false);
+    assert.deepEqual(usedModes, ['tts']);
+    assert.deepEqual(usedModels, ['gemini-2.5-flash-preview-tts']);
+    assert.equal(out.modelUsed, 'gemini-2.5-flash-preview-tts');
+    assert.equal(out.sampleRate, 24000);
+  } finally {
+    setGeminiClientFactoryForTesting(null);
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('missing API key on static deploy throws clear 401 StudioApiError with rich rawError instead of HTTP 404', async () => {
+  const emptyState: ApiKeyState = {
+    activeKeyId: 'system',
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [],
+  };
+
+  setServerHasSystemApiKey(false);
+  registerApiKeyExecutionContext({
+    getKeyState: () => emptyState,
+    now: () => T0,
+  });
+
+  await assert.rejects(
+    async () => {
+      await synthesizeSingleLineTts({
+        text: 'សួស្តី',
+        voiceName: 'Kore',
+        ttsModel: 'auto',
+      });
+    },
+    (err: unknown) => {
+      assert.ok(err instanceof StudioApiError);
+      assert.equal(err.status, 401);
+      assert.equal(err.isInvalidKey, true);
+      assert.ok(err.rawError?.includes('[401'));
+      assert.ok(err.rawError?.includes('(synthesizeSingleLineTts)'));
+      return true;
+    }
+  );
 });
 
 

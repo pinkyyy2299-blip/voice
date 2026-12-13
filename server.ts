@@ -54,10 +54,10 @@ function createMissingApiKeyError(): Error & { status?: number } {
 }
 
 const TTS_MODEL_ALLOWLIST = new Set([
-  'gemini-3.8-flash-lite-tts',
-  'gemini-3.8-flash-tts',
   'gemini-2.5-flash-preview-tts',
   'gemini-2.5-pro-preview-tts',
+  'gemini-3.8-flash-lite-tts',
+  'gemini-3.8-flash-tts',
 ]);
 
 function extractRequestApiKey(req: Request): string | null {
@@ -557,7 +557,7 @@ function formatGeminiError(
           : 'Model Gemini phân tích/dịch được chọn hiện không khả dụng với API Key này (404).',
       detail:
         contextKind === 'tts'
-          ? 'Vui lòng chọn Model TTS khác ở cột phải (ví dụ: Tự động Gemini 3.8 TTS hoặc gemini-2.5-flash-preview-tts).'
+          ? 'Vui lòng chọn Model TTS khác ở cột phải (ví dụ: gemini-2.5-flash-preview-tts hoặc gemini-2.5-pro-preview-tts).'
           : 'Hệ thống đã tự dò danh sách Model của API Key này nhưng không tìm thấy model phù hợp. Hãy bấm làm mới Model ở Bước 1 hoặc đổi API Key khác.',
       rawError,
       isRateLimit: false,
@@ -1511,7 +1511,7 @@ app.post('/api/test-key', async (req: Request, res: Response) => {
     const client = getTextClient(customApiKey);
     // Lightweight metadata check verifies key validity without burning generation tokens
     try {
-      await client.models.get({ model: 'gemini-3.5-flash-lite' });
+      await client.models.get({ model: 'gemini-2.5-flash' });
     } catch (getErr) {
       if (isModelNotFoundError(getErr)) {
         // Key may have access to different model versions — verify via models.list(pageSize=1)
@@ -2512,7 +2512,7 @@ app.post('/api/tts/line', async (req: Request, res: Response) => {
 
     const client = getTtsClient(customApiKey);
     const safeVoice = voiceName && VALID_VOICES.has(voiceName) ? voiceName : 'Kore';
-    const fallbackModel = expressive ? 'gemini-3.8-flash-tts' : 'gemini-3.8-flash-lite-tts';
+    const fallbackModel = 'gemini-2.5-flash-preview-tts';
     const cleanedText = text.trim();
 
     const { response, modelUsed, autoFallbackUsed, fallbackReason } = await generateTtsWithModelFallback(
@@ -2697,7 +2697,7 @@ app.post('/api/tts/multispeaker', async (req: Request, res: Response) => {
     const { response, modelUsed, autoFallbackUsed, fallbackReason } = await generateTtsWithModelFallback(
       client,
       ttsModel,
-      'gemini-3.8-flash-tts',
+      'gemini-2.5-flash-preview-tts',
       (candidateModel) => {
         const isGemini38 = candidateModel.startsWith('gemini-3.8-');
         const contents = isGemini38

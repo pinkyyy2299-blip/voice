@@ -1,5 +1,5 @@
-export const DEFAULT_ANALYSIS_MODEL = 'gemini-4-hydrogen';
-export const FALLBACK_ANALYSIS_MODEL = 'gemini-3.5-flash-lite';
+export const DEFAULT_ANALYSIS_MODEL = 'gemini-2.5-flash';
+export const FALLBACK_ANALYSIS_MODEL = 'gemini-2.5-pro';
 
 export interface AnalysisModelOption {
   id: string;
@@ -11,22 +11,27 @@ export const DEFAULT_ANALYSIS_MODEL_OPTIONS: AnalysisModelOption[] = [
   {
     id: 'auto',
     label: `Tự động (${DEFAULT_ANALYSIS_MODEL})`,
-    hint: 'Dùng chung model đang chạy tốt & tự dò model khả dụng nếu gặp 404',
-  },
-  {
-    id: 'gemini-4-hydrogen',
-    label: 'gemini-4-hydrogen',
-    hint: 'Mặc định đa phương thức (văn bản, video, âm thanh)',
-  },
-  {
-    id: 'gemini-3.5-flash-lite',
-    label: 'gemini-3.5-flash-lite',
-    hint: 'Nhanh, tiết kiệm hạn mức cho dịch & tách thoại',
+    hint: 'Ưu tiên gemini-2.5-flash, tự động chuyển sang gemini-2.5-pro / gemini-2.0-flash khi gặp 404 hoặc quá tải',
   },
   {
     id: 'gemini-2.5-flash',
     label: 'gemini-2.5-flash',
-    hint: 'Dự phòng tương thích các API Key chỉ bật dòng 2.5 Flash',
+    hint: 'Mặc định đa phương thức ổn định (video, âm thanh, dịch & bóc băng nhanh)',
+  },
+  {
+    id: 'gemini-2.5-pro',
+    label: 'gemini-2.5-pro',
+    hint: 'Phân tích sâu ngữ cảnh & hội thoại khó, dự phòng chất lượng cao',
+  },
+  {
+    id: 'gemini-2.5-flash-lite',
+    label: 'gemini-2.5-flash-lite',
+    hint: 'Nhẹ, nhanh, tiết kiệm hạn mức cho dịch & tách thoại cơ bản',
+  },
+  {
+    id: 'gemini-2.0-flash',
+    label: 'gemini-2.0-flash',
+    hint: 'Dự phòng tương thích rộng cho mọi Gemini API Key',
   },
 ];
 
@@ -48,7 +53,7 @@ export function isModelNotFoundError(err: unknown): boolean {
   );
 }
 
-export const SECONDARY_FALLBACK_ANALYSIS_MODEL = 'gemini-2.5-flash';
+export const SECONDARY_FALLBACK_ANALYSIS_MODEL = 'gemini-2.0-flash';
 
 export function isTransientUnavailableError(err: unknown): boolean {
   const status = (err as { status?: number })?.status;
@@ -191,11 +196,13 @@ function scoreGenerateContentModel(modelId: string): number {
     score += major * 100 + minor * 10;
   }
 
-  // Strongly prioritize Flash & Hydrogen general multimodal models for fast/reliable media + JSON
-  if (id === 'gemini-4-hydrogen') score += 95;
+  // Strongly prioritize reliable Flash multimodal models for fast/accurate media + JSON
+  if (id === 'gemini-2.5-flash') score += 95;
+  if (id === 'gemini-2.5-pro') score += 75;
+  if (id === 'gemini-2.0-flash') score += 65;
   if (id.includes('flash')) score += 60;
-  if (id.includes('flash-lite')) score += 45;
-  if (id.includes('pro')) score += 20;
+  if (id.includes('flash-lite')) score += 40;
+  if (id.includes('pro')) score += 25;
 
   // Prefer stable aliases over dated/experimental snapshots
   if (id.includes('-exp') || id.includes('experimental')) score -= 35;
@@ -314,10 +321,10 @@ export function buildInitialModelQueue(
 }
 
 export const DEFAULT_TTS_FALLBACK_ORDER = [
-  'gemini-3.8-flash-lite-tts',
-  'gemini-3.8-flash-tts',
   'gemini-2.5-flash-preview-tts',
   'gemini-2.5-pro-preview-tts',
+  'gemini-3.8-flash-lite-tts',
+  'gemini-3.8-flash-tts',
 ] as const;
 
 function scoreTtsModel(modelId: string): number {

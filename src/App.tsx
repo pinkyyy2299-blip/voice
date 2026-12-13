@@ -154,6 +154,7 @@ import {
   detectMediaSpeakersInline,
   fetchAvailableAnalysisModels,
   registerApiKeyExecutionContext,
+  setServerHasSystemApiKey,
   StudioApiError,
   synthesizeMultiSpeakerTts,
   synthesizeSingleLineTts,
@@ -315,7 +316,7 @@ export default function App() {
   const [isApiKeyModalOpen, setIsApiKeyModalOpen] = useState(false);
   const [apiKeyModalInitialTab, setApiKeyModalInitialTab] =
     useState<ApiKeyModalTab>('single');
-  const [hasSystemEnvKey, setHasSystemEnvKey] = useState(true);
+  const [hasSystemEnvKey, setHasSystemEnvKey] = useState(false);
 
   const openApiKeyModal = useCallback((tab: ApiKeyModalTab = 'single') => {
     setApiKeyModalInitialTab(tab);
@@ -686,17 +687,21 @@ export default function App() {
     }
   }, [autoAnalyzeOnDrop]);
 
-  // Check server health for system default key status
+  // Check server health for optional system default key (on static Vercel builds, /api/health returns 404 -> false)
   useEffect(() => {
     fetch('/api/health')
-      .then((res) => res.json())
-      .then((data: { hasApiKey?: boolean }) => {
-        if (typeof data.hasApiKey === 'boolean') {
-          setHasSystemEnvKey(data.hasApiKey);
-        }
+      .then(async (res) => {
+        if (!res.ok) return { hasApiKey: false };
+        const data = (await res.json().catch(() => ({}))) as { hasApiKey?: boolean };
+        return { hasApiKey: data.hasApiKey === true };
+      })
+      .then(({ hasApiKey }) => {
+        setHasSystemEnvKey(hasApiKey);
+        setServerHasSystemApiKey(hasApiKey);
       })
       .catch(() => {
-        // Ignore transient health errors
+        setHasSystemEnvKey(false);
+        setServerHasSystemApiKey(false);
       });
   }, []);
 

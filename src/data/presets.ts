@@ -20,28 +20,28 @@ export interface TtsModelOption {
 export const TTS_MODEL_OPTIONS: TtsModelOption[] = [
   {
     id: 'auto',
-    label: 'Mặc định (Gemini 3.8 TTS tự động)',
-    hint: 'Tự chọn Flash Lite (1 vai) / Flash (2 vai đối đáp)',
-  },
-  {
-    id: 'gemini-3.8-flash-lite-tts',
-    label: 'gemini-3.8-flash-lite-tts',
-    hint: 'Nhanh, nhẹ, tiết kiệm hạn mức cho đọc đơn thoại',
-  },
-  {
-    id: 'gemini-3.8-flash-tts',
-    label: 'gemini-3.8-flash-tts',
-    hint: 'Biểu cảm giàu sắc thái, tối ưu hội thoại 2 vai',
+    label: 'Mặc định (Gemini 2.5 TTS tự động)',
+    hint: 'Ưu tiên gemini-2.5-flash-preview-tts, tự chuyển sang gemini-2.5-pro-preview-tts khi cần',
   },
   {
     id: 'gemini-2.5-flash-preview-tts',
     label: 'gemini-2.5-flash-preview-tts',
-    hint: 'Dự phòng Free Tier khi model 3.8 chạm giới hạn ngày',
+    hint: 'Nhanh, ổn định, hỗ trợ đa số API Key Google AI Studio (1 & 2 vai)',
   },
   {
     id: 'gemini-2.5-pro-preview-tts',
     label: 'gemini-2.5-pro-preview-tts',
-    hint: 'Chất lượng cao dự phòng khi model Flash chạm hạn mức',
+    hint: 'Biểu cảm giàu sắc thái, chất lượng cao cho hội thoại 2 vai & dự phòng',
+  },
+  {
+    id: 'gemini-3.8-flash-lite-tts',
+    label: 'gemini-3.8-flash-lite-tts',
+    hint: 'Dòng 3.8 Flash Lite (nếu API Key được cấp quyền)',
+  },
+  {
+    id: 'gemini-3.8-flash-tts',
+    label: 'gemini-3.8-flash-tts',
+    hint: 'Dòng 3.8 Flash (nếu API Key được cấp quyền)',
   },
 ];
 
