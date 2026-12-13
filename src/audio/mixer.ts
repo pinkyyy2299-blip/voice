@@ -110,6 +110,24 @@ export function clearDecodedAudioCache(): void {
 }
 
 /**
+ * Stores an already-decoded AudioBuffer (e.g. from Step 1 Audio-First extraction)
+ * into the session RAM cache so subsequent previews/mixes reuse it in 0ms.
+ */
+export function seedDecodedAudioCache(
+  file: Pick<File, 'name' | 'size' | 'lastModified'>,
+  buffer: AudioBuffer
+): void {
+  const cacheKey = buildAudioFileCacheKey(file);
+  if (decodedAudioFileCache.has(cacheKey)) {
+    decodedAudioFileCache.delete(cacheKey);
+  } else if (decodedAudioFileCache.size >= MAX_DECODED_AUDIO_CACHE) {
+    const oldest = decodedAudioFileCache.keys().next().value;
+    if (oldest) decodedAudioFileCache.delete(oldest);
+  }
+  decodedAudioFileCache.set(cacheKey, buffer);
+}
+
+/**
  * Decodes a user-uploaded MP3/WAV/Video file into an AudioBuffer with in-session RAM caching
  * so subsequent previews, re-mixes, and exports reuse the decoded buffer in 0ms.
  */

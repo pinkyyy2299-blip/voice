@@ -1,5 +1,5 @@
 import { addDiagnosticLog } from '../utils/diagnosticsLog';
-import { getBuiltinBgmBuffer } from './synthLibrary';
+import { getBuiltinBgmBuffer, getBuiltinSfxBuffer } from './synthLibrary';
 import { prewarmFfmpegWasm } from './videoMuxer';
 
 let audioContextWarmed = false;
@@ -27,7 +27,7 @@ export function prewarmWebAudioContext(): void {
 }
 
 /**
- * Pre-warms heavy background resources (AudioContext, default BGM synth cache, FFmpeg WASM core,
+ * Pre-warms heavy background resources (AudioContext, default BGM/SFX synth cache, FFmpeg WASM core,
  * and optional model discovery callback) during idle browser frames so Steps 1–4 feel instantaneous.
  */
 export function prewarmStudioBackgroundResources(options?: {
@@ -52,7 +52,8 @@ export function prewarmStudioBackgroundResources(options?: {
 
     if (!bgmPrewarmStarted) {
       bgmPrewarmStarted = true;
-      void getBuiltinBgmBuffer('khmer_lofi').catch(() => {});
+      void getBuiltinBgmBuffer('bgm_khmer_lofi').catch(() => {});
+      void getBuiltinSfxBuffer('sfx_ting').catch(() => {});
     }
 
     if (options?.onWarmModels) {

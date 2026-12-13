@@ -1,5 +1,6 @@
 import { encodeWav16BitPcm } from './wavEncoder';
 import { computeAudioAmplitudeMetrics } from '../utils/mediaResponseParser';
+import { seedDecodedAudioCache } from './mixer';
 
 export const SUPPORTED_MEDIA_EXTENSIONS = [
   '.mp4',
@@ -252,6 +253,9 @@ export async function extractMono16kWavFromFile(file: File): Promise<ExtractedAu
   if (!decoded || decoded.duration <= 0 || decoded.length === 0) {
     throw new SilentMediaError('Video không có âm thanh để tách thoại.');
   }
+
+  // Cache original decoded AudioBuffer in session RAM so Step 3/preview never decodes the file twice
+  seedDecodedAudioCache(file, decoded);
 
   const targetFrames = Math.max(1, Math.ceil(decoded.duration * EXTRACT_TARGET_SAMPLE_RATE));
   const offlineCtx = new OfflineAudioContext(1, targetFrames, EXTRACT_TARGET_SAMPLE_RATE);

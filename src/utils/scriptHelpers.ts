@@ -15,6 +15,7 @@ import type {
 import { GEMINI_VOICES, LINE_EMOTIONS } from '../data/presets';
 import { normalizeSpeakerDetectionResult } from './speakerDetection';
 import { normalizeMediaAnalysisPayload } from './mediaResponseParser';
+import { buildTtsSegmentCacheKey } from './ttsSegmentCache';
 import {
   ageGroupCodeToVietnamese,
   buildTtsActingPrompt,
@@ -572,6 +573,7 @@ export function estimateTtsApiCalls(params: {
   videoTimeSync?: boolean;
   cachedKeys?: Set<string>;
   ttsModel?: string;
+  speakingRate?: number;
 }): TtsApiCallEstimate {
   const {
     voiceMode,
@@ -581,6 +583,7 @@ export function estimateTtsApiCalls(params: {
     videoTimeSync,
     cachedKeys,
     ttsModel,
+    speakingRate,
   } = params;
   const strategy = selectTtsDispatchStrategy({
     voiceMode,
@@ -605,15 +608,25 @@ export function estimateTtsApiCalls(params: {
   if (strategy === 'segmented' && cachedKeys && cachedKeys.size > 0) {
     for (const line of validLines) {
       const resolved = resolveLineEffectiveVoice(line, voiceMode, visibleCharacters);
-      const key = buildLineAudioCacheKey({
+      const voiceProfileStyle = resolveCharacterLiveActingPrompt(resolved.character);
+      const segmentKey = buildTtsSegmentCacheKey({
+        khmerText: line.khmerText,
+        voiceName: resolved.voiceId,
+        speakingRate,
+        ttsModel,
+        emotion: line.emotion,
+        actingNote: line.actingNote,
+        voiceProfileStyle,
+      });
+      const legacyKey = buildLineAudioCacheKey({
         khmerText: line.khmerText,
         voiceId: resolved.voiceId,
         emotion: line.emotion,
         actingNote: line.actingNote,
         ttsModel,
-        voiceProfileStyle: resolveCharacterLiveActingPrompt(resolved.character),
+        voiceProfileStyle,
       });
-      if (cachedKeys.has(key)) {
+      if (cachedKeys.has(segmentKey) || cachedKeys.has(legacyKey)) {
         cachedLineCount++;
       }
     }
