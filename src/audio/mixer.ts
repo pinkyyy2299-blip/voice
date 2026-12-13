@@ -5,6 +5,7 @@ import {
   computeWaveformPeaks,
   parseGeminiAudioBytes,
 } from './wavEncoder';
+import { ensureWavBytes } from '../utils/ttsHelpers';
 import { getBuiltinBgmBuffer, getBuiltinSfxBuffer } from './synthLibrary';
 import {
   computeMixTimeline,
@@ -16,6 +17,56 @@ import {
 import { trimAudioBufferSilence } from './silenceTrimmer';
 
 const MIX_SAMPLE_RATE = 44100;
+
+function allocateAudioBuffer(
+  numChannels: number,
+  frameCount: number,
+  sampleRate: number
+): AudioBuffer {
+  if (typeof AudioBuffer === 'function') {
+    try {
+      return new AudioBuffer({
+        numberOfChannels: numChannels,
+        length: frameCount,
+        sampleRate,
+      });
+    } catch {
+      const ctx = new OfflineAudioContext(numChannels, frameCount, sampleRate);
+      return ctx.createBuffer(numChannels, frameCount, sampleRate);
+    }
+  }
+  const ctx = new OfflineAudioContext(numChannels, frameCount, sampleRate);
+  return ctx.createBuffer(numChannels, frameCount, sampleRate);
+}
+
+/**
+ * Generates a clean silent AudioBuffer of the requested duration (clamped 0.25s..12s).
+ * Used when a line has no pronounceable text or as a non-fatal per-line batch fallback.
+ */
+export function createSilentAudioBuffer(
+  durationSec = 1.0,
+  sampleRate = 24000
+): AudioBuffer {
+  const safeDuration = Math.max(0.25, Math.min(12, Number.isFinite(durationSec) ? durationSec : 1.0));
+  const frameCount = Math.max(1, Math.round(safeDuration * sampleRate));
+  return allocateAudioBuffer(1, frameCount, sampleRate);
+}
+
+/**
+ * Converts Gemini TTS Base64 output (either RIFF WAV or raw 16-bit L16 PCM)
+ * into a guaranteed-playable WAV Blob (wrapping a 44-byte RIFF header when raw PCM).
+ */
+export function base64GeminiAudioToWavBlob(
+  base64: string,
+  mimeType?: string,
+  defaultSampleRate = 24000
+): Blob {
+  const bytes = base64ToUint8Array(base64);
+  const ensured = ensureWavBytes(bytes, mimeType, defaultSampleRate);
+  const copy = new Uint8Array(ensured.wavBytes.byteLength);
+  copy.set(ensured.wavBytes);
+  return new Blob([copy.buffer], { type: ensured.mimeType });
+}
 
 /**
  * Decodes Gemini TTS Base64 output (either RIFF WAV or raw 16-bit L16 PCM)
@@ -36,22 +87,7 @@ export function decodeBase64GeminiAudio(
     throw new Error('Không thể giải mã khung âm thanh PCM từ dữ liệu Gemini.');
   }
 
-  let audioBuffer: AudioBuffer;
-  if (typeof AudioBuffer === 'function') {
-    try {
-      audioBuffer = new AudioBuffer({
-        numberOfChannels: numChannels,
-        length: frameCount,
-        sampleRate: parsed.sampleRate,
-      });
-    } catch {
-      const ctx = new OfflineAudioContext(numChannels, frameCount, parsed.sampleRate);
-      audioBuffer = ctx.createBuffer(numChannels, frameCount, parsed.sampleRate);
-    }
-  } else {
-    const ctx = new OfflineAudioContext(numChannels, frameCount, parsed.sampleRate);
-    audioBuffer = ctx.createBuffer(numChannels, frameCount, parsed.sampleRate);
-  }
+  const audioBuffer = allocateAudioBuffer(numChannels, frameCount, parsed.sampleRate);
   for (let ch = 0; ch < numChannels; ch++) {
     audioBuffer.getChannelData(ch).set(parsed.channels[ch]);
   }

@@ -112,6 +112,7 @@ export class StudioApiError extends Error {
   isRateLimit: boolean;
   isInvalidKey: boolean;
   isTransientOverload: boolean;
+  isTtsEmptyAudio: boolean;
   retryAfterSec?: number;
   exhaustedPool?: boolean;
   triedKeyCount?: number;
@@ -131,6 +132,7 @@ export class StudioApiError extends Error {
     isRateLimit?: boolean;
     isInvalidKey?: boolean;
     isTransientOverload?: boolean;
+    isTtsEmptyAudio?: boolean;
     retryAfterSec?: number;
     exhaustedPool?: boolean;
     triedKeyCount?: number;
@@ -150,6 +152,7 @@ export class StudioApiError extends Error {
     this.isRateLimit = Boolean(params.isRateLimit);
     this.isInvalidKey = Boolean(params.isInvalidKey);
     this.isTransientOverload = Boolean(params.isTransientOverload);
+    this.isTtsEmptyAudio = Boolean(params.isTtsEmptyAudio);
     this.retryAfterSec = params.retryAfterSec;
     this.exhaustedPool = params.exhaustedPool;
     this.triedKeyCount = params.triedKeyCount;
@@ -168,14 +171,14 @@ export interface KeyRotationEvent {
   fromLabel: string;
   toKeyId: string;
   toLabel: string;
-  reason: 'rate_limit' | 'invalid_key' | 'skip_unavailable';
+  reason: 'rate_limit' | 'invalid_key' | 'skip_unavailable' | 'overload' | 'tts_fallback';
   cooldownSec?: number;
 }
 
 export interface TransientStatusEvent {
   kind: 'analysis' | 'tts';
   model: string;
-  status: 503 | 500 | 504;
+  status: 503 | 500 | 504 | 502;
   message: string;
 }
 
@@ -183,7 +186,7 @@ export interface ModelFailoverEvent {
   kind: 'analysis' | 'tts';
   fromModel: string;
   toModel: string;
-  status: 503 | 500 | 504;
+  status: 503 | 500 | 504 | 502;
   message: string;
 }
 
@@ -253,6 +256,7 @@ function toStudioApiError(err: unknown, operation: string, modelAttempted?: stri
       isRateLimit: err.isRateLimit,
       isInvalidKey: err.isInvalidKey,
       isTransientOverload: err.isTransientOverload,
+      isTtsEmptyAudio: err.isTtsEmptyAudio,
       retryAfterSec: err.retryAfterSec,
       modelAttempted: err.modelAttempted || modelAttempted,
       apiFinishReason: err.apiFinishReason,
@@ -385,6 +389,12 @@ async function parseApiResponseOrThrow<T>(
       ? (payload.attempts as MediaAnalysisAttemptDiagnostic[])
       : undefined;
 
+    const isTtsEmptyAudio = Boolean(
+      payload.isTtsEmptyAudio ||
+        (response.status === 502 &&
+          /không trả về dữ liệu âm thanh|inlineData|apiFinishReason.*OTHER/i.test(combinedText))
+    );
+
     throw new StudioApiError({
       message: errMsg,
       status: response.status,
@@ -393,6 +403,7 @@ async function parseApiResponseOrThrow<T>(
       isRateLimit,
       isInvalidKey,
       isTransientOverload,
+      isTtsEmptyAudio,
       retryAfterSec,
       modelAttempted,
       apiFinishReason,
@@ -493,7 +504,11 @@ function buildModelQueueForTask(
  *    - Marks current key `invalid` and rotates to next READY key.
  */
 export async function executeWithKeyFailover<T>(
-  apiTask: (candidate: KeyCandidate, modelOverride?: string) => Promise<T>,
+  apiTask: (
+    candidate: KeyCandidate,
+    modelOverride?: string,
+    execMeta?: { pureTextOnly?: boolean }
+  ) => Promise<T>,
   ctxOverride?: ApiKeyExecutionContext | null,
   modelFailover?: ModelFailoverConfig,
   execOptions?: KeyFailoverExecutionOptions
@@ -535,11 +550,12 @@ export async function executeWithKeyFailover<T>(
   const modelQueue = buildModelQueueForTask(modelFailover, ctx);
   let activeModel: string | undefined = modelQueue[0];
   let retriedCurrentModel = false;
+  let pureTextOnly = false;
   const triedModels: string[] = [];
 
   const triedIds = new Set<string>();
   const keyCap = workingState ? workingState.keys.length + 2 : 1;
-  const modelCap = Math.max(1, modelQueue.length * 2 + 2);
+  const modelCap = Math.max(1, modelQueue.length * 2 + 3);
   const maxAttempts = keyCap * modelCap + 4;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -549,12 +565,79 @@ export async function executeWithKeyFailover<T>(
     }
 
     try {
-      const result = await apiTask(currentCandidate, activeModel);
+      const result = await apiTask(currentCandidate, activeModel, { pureTextOnly });
       ctx?.onMarkKeyStatus?.(currentCandidate.id, 'ready');
       return result;
     } catch (err) {
       const nowMs = getNow();
       const apiErr = toStudioApiError(err, 'geminiApiTask', activeModel);
+
+      // Tier 3 TTS Recovery: If Tier 1 & Tier 2 returned finishReason: "OTHER" / empty audio inlineData,
+      // automatically switch to `gemini-2.5-pro-preview-tts` (pure Khmer text) and rotate to the next ready API key if available.
+      if (modelFailover?.kind === 'tts' && apiErr.isTtsEmptyAudio) {
+        const failedModel: string =
+          apiErr.modelAttempted || activeModel || modelQueue[0] || 'gemini-2.5-flash-preview-tts';
+        if (failedModel && !triedModels.includes(failedModel)) {
+          triedModels.push(failedModel);
+        }
+
+        const tier3Candidates = [
+          'gemini-2.5-pro-preview-tts',
+          ...modelQueue,
+        ];
+        const nextTtsModel = tier3Candidates.find(
+          (candidateModel) =>
+            candidateModel !== failedModel && !triedModels.includes(candidateModel)
+        );
+
+        const nextReadyKey = workingState
+          ? findNextAvailableKey(workingState, triedIds, nowMs)
+          : null;
+
+        if (nextTtsModel) {
+          activeModel = nextTtsModel;
+          pureTextOnly = true;
+          retriedCurrentModel = false;
+          triedModels.push(nextTtsModel);
+
+          if (nextReadyKey && workingState) {
+            workingState = { ...workingState, activeKeyId: nextReadyKey.id };
+            ctx?.onRotateKey?.({
+              fromKeyId: currentCandidate.id,
+              fromLabel: currentCandidate.label,
+              toKeyId: nextReadyKey.id,
+              toLabel: nextReadyKey.label,
+              reason: 'tts_fallback',
+            });
+            currentCandidate = nextReadyKey;
+          }
+
+          ctx?.onModelFailover?.({
+            kind: 'tts',
+            fromModel: failedModel,
+            toModel: nextTtsModel,
+            status: 502,
+            message: `TTS ${failedModel} trả về trống (OTHER) -> Đã tự động chuyển sang ${nextTtsModel} với văn bản Khmer thuần.`,
+          });
+          continue;
+        }
+
+        if (nextReadyKey && workingState) {
+          workingState = { ...workingState, activeKeyId: nextReadyKey.id };
+          ctx?.onRotateKey?.({
+            fromKeyId: currentCandidate.id,
+            fromLabel: currentCandidate.label,
+            toKeyId: nextReadyKey.id,
+            toLabel: nextReadyKey.label,
+            reason: 'tts_fallback',
+          });
+          currentCandidate = nextReadyKey;
+          activeModel = 'gemini-2.5-pro-preview-tts';
+          pureTextOnly = true;
+          retriedCurrentModel = false;
+          continue;
+        }
+      }
 
       const isTransient =
         !apiErr.isRateLimit &&
@@ -610,6 +693,27 @@ export async function executeWithKeyFailover<T>(
             message: `Model ${failedModel} đang quá tải (${transientCode}) -> Đang tiếp tục với ${nextModel}...`,
           });
           continue;
+        }
+
+        // For TTS tasks, before giving up on 503/500/504 overload, rotate to another ready API key in the vault if available
+        // (without marking the previous key invalid or cooldown).
+        if (workingState && taskKind === 'tts') {
+          const nextReadyKey = findNextAvailableKey(workingState, triedIds, nowMs);
+          if (nextReadyKey) {
+            workingState = { ...workingState, activeKeyId: nextReadyKey.id };
+            ctx?.onRotateKey?.({
+              fromKeyId: currentCandidate.id,
+              fromLabel: currentCandidate.label,
+              toKeyId: nextReadyKey.id,
+              toLabel: nextReadyKey.label,
+              reason: 'overload',
+            });
+            currentCandidate = nextReadyKey;
+            activeModel = modelQueue[0];
+            retriedCurrentModel = false;
+            triedModels.length = 0;
+            continue;
+          }
         }
 
         const friendlyMessage = buildAllModelsOverloadedMessage(transientCode);
@@ -908,6 +1012,7 @@ export function autoCastCharacters(
 export function synthesizeSingleLineTts(params: {
   text: string;
   voiceName: string;
+  gender?: string;
   style?: string;
   expressive?: boolean;
   ttsModel?: TtsModelId;
@@ -916,7 +1021,7 @@ export function synthesizeSingleLineTts(params: {
   const { loadBalance, ...payload } = params;
   const fallbackModel = 'gemini-2.5-flash-preview-tts';
   return executeWithKeyFailover<TtsApiResponse>(
-    (candidate, modelOverride) => {
+    (candidate, modelOverride, execMeta) => {
       const effectiveModel = (modelOverride || payload.ttsModel) as TtsModelId | undefined;
       return runClientDirectOrSystemFallback({
         operation: 'synthesizeSingleLineTts',
@@ -926,11 +1031,12 @@ export function synthesizeSingleLineTts(params: {
           clientSynthesizeSingleLineTts(apiKey, {
             ...payload,
             ttsModel: effectiveModel,
+            pureTextOnly: execMeta?.pureTextOnly,
           }),
         runSystemServerProxy: () =>
           rawPostJson<TtsApiResponse>(
             '/api/tts/line',
-            { ...payload, ttsModel: effectiveModel },
+            { ...payload, ttsModel: effectiveModel, pureTextOnly: execMeta?.pureTextOnly },
             null,
             { 'X-Client-Managed-Overload': '1' },
             effectiveModel || fallbackModel
@@ -949,12 +1055,12 @@ export function synthesizeSingleLineTts(params: {
 
 export function synthesizeMultiSpeakerTts(params: {
   lines: Array<{ speaker: string; text: string; style?: string }>;
-  speakers: Array<{ speaker: string; voiceName: string }>;
+  speakers: Array<{ speaker: string; voiceName: string; gender?: string }>;
   ttsModel?: TtsModelId;
 }): Promise<TtsApiResponse> {
   const fallbackModel = 'gemini-2.5-flash-preview-tts';
   return executeWithKeyFailover<TtsApiResponse>(
-    (candidate, modelOverride) => {
+    (candidate, modelOverride, execMeta) => {
       const effectiveModel = (modelOverride || params.ttsModel) as TtsModelId | undefined;
       return runClientDirectOrSystemFallback({
         operation: 'synthesizeMultiSpeakerTts',
@@ -964,11 +1070,12 @@ export function synthesizeMultiSpeakerTts(params: {
           clientSynthesizeMultiSpeakerTts(apiKey, {
             ...params,
             ttsModel: effectiveModel,
+            pureTextOnly: execMeta?.pureTextOnly,
           }),
         runSystemServerProxy: () =>
           rawPostJson<TtsApiResponse>(
             '/api/tts/multispeaker',
-            { ...params, ttsModel: effectiveModel },
+            { ...params, ttsModel: effectiveModel, pureTextOnly: execMeta?.pureTextOnly },
             null,
             { 'X-Client-Managed-Overload': '1' },
             effectiveModel || fallbackModel

@@ -82,12 +82,56 @@ async function getSingleThreadedFfmpeg(
         ? window.location.origin
         : '';
 
-    // Load single-threaded @ffmpeg/core from same-origin Express route first (zero external CDN dependency)
+    // Load single-threaded @ffmpeg/core from same-origin static `/ffmpeg-core/` first (copied into dist/ for Vercel & served by Express),
+    // with automatic single-threaded CDN fallback if same-origin returns 404 or SPA HTML.
     if (!cachedCoreBlobUrl || !cachedWasmBlobUrl) {
-      const localCoreUrl = `${baseOrigin}/ffmpeg-core/ffmpeg-core.js`;
-      const localWasmUrl = `${baseOrigin}/ffmpeg-core/ffmpeg-core.wasm`;
-      cachedCoreBlobUrl = await toBlobURL(localCoreUrl, 'text/javascript');
-      cachedWasmBlobUrl = await toBlobURL(localWasmUrl, 'application/wasm');
+      const candidateBases = [
+        baseOrigin ? `${baseOrigin}/ffmpeg-core` : '',
+        'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm',
+        'https://unpkg.com/@ffmpeg/core@0.12.10/dist/esm',
+      ].filter(Boolean);
+
+      let loadedCore: string | null = null;
+      let loadedWasm: string | null = null;
+      let lastCoreErr: unknown = null;
+
+      for (const base of candidateBases) {
+        try {
+          const coreUrl = `${base}/ffmpeg-core.js`;
+          const wasmUrl = `${base}/ffmpeg-core.wasm`;
+          // Quick content-type verification to avoid passing Vercel SPA index.html to Worker
+          const probe = await fetch(coreUrl, { method: 'GET', signal });
+          if (!probe.ok) {
+            throw new Error(`HTTP ${probe.status} for ${coreUrl}`);
+          }
+          const ct = (probe.headers.get('content-type') || '').toLowerCase();
+          if (ct.includes('text/html')) {
+            throw new Error(`Received HTML instead of JS for ${coreUrl}`);
+          }
+          const jsBytes = await probe.arrayBuffer();
+          if (jsBytes.byteLength < 1024) {
+            throw new Error(`Invalid ffmpeg-core.js payload (${jsBytes.byteLength} bytes)`);
+          }
+          const coreBlobUrl = URL.createObjectURL(
+            new Blob([jsBytes], { type: 'text/javascript' })
+          );
+          const wasmBlobUrl = await toBlobURL(wasmUrl, 'application/wasm');
+          loadedCore = coreBlobUrl;
+          loadedWasm = wasmBlobUrl;
+          break;
+        } catch (candidateErr) {
+          lastCoreErr = candidateErr;
+        }
+      }
+
+      if (!loadedCore || !loadedWasm) {
+        throw lastCoreErr instanceof Error
+          ? lastCoreErr
+          : new Error('Không thể tải lõi FFmpeg đơn luồng.');
+      }
+
+      cachedCoreBlobUrl = loadedCore;
+      cachedWasmBlobUrl = loadedWasm;
     }
 
     const ffmpeg = new FFmpegCtor();

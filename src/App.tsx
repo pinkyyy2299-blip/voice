@@ -184,11 +184,17 @@ import {
   previewPlayer,
 } from './audio/synthLibrary';
 import {
+  base64GeminiAudioToWavBlob,
+  createSilentAudioBuffer,
   decodeBase64GeminiAudio,
   decodeUploadedAudioFile,
   renderStudioMix,
   type MixVoiceSegment,
 } from './audio/mixer';
+import {
+  hasPronounceableContent,
+  sanitizeTtsText,
+} from './utils/ttsHelpers';
 import {
   blobToBase64,
   extractMono16kWavFromFile,
@@ -200,7 +206,6 @@ import {
   validateMediaFile,
   type PreparedMediaPayload,
 } from './audio/mediaExtractor';
-import { base64ToUint8Array } from './audio/wavEncoder';
 import { muxVideoWithDubbedAudio } from './audio/videoMuxer';
 import { ScriptTranslatorSection } from './components/ScriptTranslatorSection';
 import { CharacterCastSection } from './components/CharacterCastSection';
@@ -223,6 +228,47 @@ import { LicenseActivationModal } from './components/LicenseActivationModal';
 import { AdminDashboardModal } from './components/AdminDashboardModal';
 
 const THEME_STORAGE_KEY = 'khmer_studio_theme_v1';
+
+/**
+ * Fast client-side duration probe for dropped <=10MB videos/audio so the Free 60s
+ * ceiling is checked accurately before any Gemini API call even when Auto-Analyze is ON.
+ */
+function probeMediaFileDurationSec(file: File): Promise<number | null> {
+  if (typeof document === 'undefined' || typeof URL === 'undefined') {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    const isAudioOnly =
+      file.type.startsWith('audio/') ||
+      /\.(mp3|wav|m4a|ogg|aac|flac)$/i.test(file.name);
+    const el = document.createElement(isAudioOnly ? 'audio' : 'video');
+    el.preload = 'metadata';
+    const objUrl = URL.createObjectURL(file);
+    let settled = false;
+    const finish = (val: number | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      el.onloadedmetadata = null;
+      el.onerror = null;
+      try {
+        el.removeAttribute('src');
+        el.load();
+      } catch {
+        // Ignore cleanup errors
+      }
+      URL.revokeObjectURL(objUrl);
+      resolve(val);
+    };
+    const timer = window.setTimeout(() => finish(null), 1500);
+    el.onloadedmetadata = () => {
+      const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : null;
+      finish(dur);
+    };
+    el.onerror = () => finish(null);
+    el.src = objUrl;
+  });
+}
 const ANALYSIS_MODEL_STORAGE_KEY = 'khmer_studio_analysis_model_v1';
 const AUTO_ANALYZE_MEDIA_STORAGE_KEY = 'khmer_studio_auto_analyze_media_v1';
 const AUTO_SAVE_VIDEO_STORAGE_KEY = 'khmer_studio_auto_save_video_v1';
@@ -267,13 +313,6 @@ function loadInitialAutoSaveVideo(): boolean {
   } catch {
     return true;
   }
-}
-
-function base64ToBlob(base64: string, mimeType: string): Blob {
-  const bytes = base64ToUint8Array(base64);
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  return new Blob([copy], { type: mimeType || 'audio/wav' });
 }
 
 export default function App() {
@@ -761,6 +800,18 @@ export default function App() {
             'warning',
             `${fromLabel} bị lỗi (400/403) -> Đã tự chuyển sang ${toLabel}`,
             'Key lỗi đã được tự động bỏ qua khỏi vòng xoay.'
+          );
+        } else if (reason === 'overload') {
+          pushToast(
+            'info',
+            `Máy chủ quá tải (503) -> Đã xoay sang ${toLabel}`,
+            'Hệ thống tự động thử tiếp trên API Key dự phòng mà không đánh lỗi Key cũ.'
+          );
+        } else if (reason === 'tts_fallback') {
+          pushToast(
+            'info',
+            `Đã chuyển sang ${toLabel} & model TTS dự phòng`,
+            'Tự động khôi phục câu thoại vừa bị Gemini TTS trả về trống.'
           );
         } else {
           pushToast(
@@ -2519,8 +2570,18 @@ export default function App() {
       const prepared = await getOrPrepareMediaPayload(targetFile);
       activePayloadUsed = prepared;
 
-      // Enforce Free Trial 60s ceiling using extracted/detected media duration before calling Gemini
-      const detectedSec = prepared.durationSec ?? mediaDurationSec;
+      // Enforce Free Trial 60s ceiling using extracted/detected/probed media duration before calling Gemini
+      let detectedSec = prepared.durationSec ?? (fileOverride ? null : mediaDurationSec);
+      if (
+        (!detectedSec || detectedSec <= 0) &&
+        currentUserRef.current &&
+        evaluateCommercialAccess(currentUserRef.current).maxVideoDurationSec !== null
+      ) {
+        detectedSec = await probeMediaFileDurationSec(targetFile);
+        if (detectedSec && detectedSec > 0) {
+          setMediaDurationSec(detectedSec);
+        }
+      }
       if (detectedSec && detectedSec > 0 && currentUserRef.current) {
         const durCheck = checkVideoDurationAllowance(
           detectedSec,
@@ -3227,12 +3288,13 @@ export default function App() {
       const res = await synthesizeSingleLineTts({
         text: greeting,
         voiceName: char.voiceId,
+        gender: char.gender,
         style,
         ttsModel: mixerSettings.ttsModel,
       });
       recordUsedTtsModel(res.modelUsed, res.autoFallbackUsed, res.fallbackReason);
 
-      const blob = base64ToBlob(res.audioBase64, res.mimeType);
+      const blob = base64GeminiAudioToWavBlob(res.audioBase64, res.mimeType, res.sampleRate);
       const buffer = decodeBase64GeminiAudio(res.audioBase64, res.sampleRate);
       const entry = voicePreviewCache.set(char.voiceId, greeting, blob, buffer);
       setCachedPreviewKeys((prev) => {
@@ -3482,6 +3544,7 @@ export default function App() {
           const res = await synthesizeSingleLineTts({
             text: combinedText,
             voiceName: firstResolved.voiceId,
+            gender: firstResolved.character.gender,
             style,
             ttsModel: mixerSettings.ttsModel,
           });
@@ -3581,8 +3644,8 @@ export default function App() {
           const res = await synthesizeMultiSpeakerTts({
             lines: payloadLines,
             speakers: [
-              { speaker: speaker1Label, voiceName: char1.voiceId },
-              { speaker: speaker2Label, voiceName: char2.voiceId },
+              { speaker: speaker1Label, voiceName: char1.voiceId, gender: char1.gender },
+              { speaker: speaker2Label, voiceName: char2.voiceId, gender: char2.gender },
             ],
             ttsModel: mixerSettings.ttsModel,
           });
@@ -3636,6 +3699,7 @@ export default function App() {
           lineIndex: number;
           line: DialogueLine;
           voiceId: CharacterProfile['voiceId'];
+          gender: string;
           characterName: string;
           voiceProfileStyle: string;
           style: string;
@@ -3645,7 +3709,22 @@ export default function App() {
         }
 
         const pendingTasks: PendingTtsTask[] = [];
+        const skippedSilentLineNumbers: number[] = [];
         let reusedFromCache = 0;
+
+        const computeFallbackSilenceSec = (
+          startSec?: number | null,
+          endSec?: number | null
+        ): number => {
+          if (
+            typeof startSec === 'number' &&
+            typeof endSec === 'number' &&
+            endSec > startSec
+          ) {
+            return Math.max(0.4, Math.min(8, endSec - startSec));
+          }
+          return 1.2;
+        };
 
         for (let i = 0; i < totalLines; i++) {
           const line = validLines[i];
@@ -3661,6 +3740,26 @@ export default function App() {
           });
           const targetStartSec = parseTimestampToSeconds(line.startTime);
           const targetEndSec = parseTimestampToSeconds(line.endTime);
+
+          // Skip unpronounceable lines (only punctuation, stage notes, whitespace) without wasting API calls
+          const sanitizedLineText = sanitizeTtsText(line.khmerText);
+          if (!hasPronounceableContent(sanitizedLineText)) {
+            reusedFromCache++;
+            orderedSegments[i] = {
+              id: line.id,
+              buffer: createSilentAudioBuffer(
+                computeFallbackSilenceSec(targetStartSec, targetEndSec),
+                24000
+              ),
+              sfxBefore: line.sfxBefore,
+              sfxAfter: line.sfxAfter,
+              targetStartSec,
+              targetEndSec,
+              alreadyTrimmed: true,
+            };
+            continue;
+          }
+
           const cachedSegment = synthesizedLineCacheRef.current.get(segCacheKey);
 
           if (cachedSegment) {
@@ -3679,6 +3778,7 @@ export default function App() {
               lineIndex: i,
               line,
               voiceId: resolved.voiceId,
+              gender: resolved.character.gender,
               characterName: resolved.character.name,
               voiceProfileStyle,
               style: buildSpeechStylePrompt(
@@ -3722,50 +3822,78 @@ export default function App() {
           const poolOutcome = await runAdaptiveParallelPool(
             pendingTasks,
             async (task) => {
-              const res = await synthesizeSingleLineTts({
-                text: task.line.khmerText.trim(),
-                voiceName: task.voiceId,
-                style: task.style,
-                ttsModel: activeTtsModel,
-                loadBalance: 'round_robin',
-              });
-              recordUsedTtsModel(res.modelUsed, res.autoFallbackUsed, res.fallbackReason);
-              const buffer = decodeBase64GeminiAudio(res.audioBase64, res.sampleRate);
+              try {
+                const res = await synthesizeSingleLineTts({
+                  text: task.line.khmerText.trim(),
+                  voiceName: task.voiceId,
+                  gender: task.gender,
+                  style: task.style,
+                  ttsModel: activeTtsModel,
+                  loadBalance: 'round_robin',
+                });
+                recordUsedTtsModel(res.modelUsed, res.autoFallbackUsed, res.fallbackReason);
+                const buffer = decodeBase64GeminiAudio(res.audioBase64, res.sampleRate);
 
-              const resolvedCacheKey = buildLineAudioCacheKey({
-                khmerText: task.line.khmerText,
-                voiceId: task.voiceId,
-                emotion: task.line.emotion,
-                actingNote: task.line.actingNote,
-                ttsModel:
-                  res.modelUsed &&
-                  TTS_MODEL_OPTIONS.some((opt) => opt.id === res.modelUsed)
-                    ? (res.modelUsed as TtsModelId)
-                    : activeTtsModel,
-                voiceProfileStyle: task.voiceProfileStyle,
-              });
-              const keysToStore =
-                resolvedCacheKey === task.segCacheKey
-                  ? [task.segCacheKey]
-                  : [task.segCacheKey, resolvedCacheKey];
+                const resolvedCacheKey = buildLineAudioCacheKey({
+                  khmerText: task.line.khmerText,
+                  voiceId: task.voiceId,
+                  emotion: task.line.emotion,
+                  actingNote: task.line.actingNote,
+                  ttsModel:
+                    res.modelUsed &&
+                    TTS_MODEL_OPTIONS.some((opt) => opt.id === res.modelUsed)
+                      ? (res.modelUsed as TtsModelId)
+                      : activeTtsModel,
+                  voiceProfileStyle: task.voiceProfileStyle,
+                });
+                const keysToStore =
+                  resolvedCacheKey === task.segCacheKey
+                    ? [task.segCacheKey]
+                    : [task.segCacheKey, resolvedCacheKey];
 
-              for (const k of keysToStore) {
-                if (synthesizedLineCacheRef.current.size >= 150) {
-                  const oldestKey = synthesizedLineCacheRef.current.keys().next().value;
-                  if (oldestKey) synthesizedLineCacheRef.current.delete(oldestKey);
+                for (const k of keysToStore) {
+                  if (synthesizedLineCacheRef.current.size >= 150) {
+                    const oldestKey = synthesizedLineCacheRef.current.keys().next().value;
+                    if (oldestKey) synthesizedLineCacheRef.current.delete(oldestKey);
+                  }
+                  synthesizedLineCacheRef.current.set(k, {
+                    buffer,
+                    modelUsed: res.modelUsed,
+                  });
+                  newlyCachedKeys.push(k);
                 }
-                synthesizedLineCacheRef.current.set(k, {
+
+                return {
+                  task,
                   buffer,
                   modelUsed: res.modelUsed,
-                });
-                newlyCachedKeys.push(k);
-              }
+                  alreadyTrimmed: false,
+                };
+              } catch (lineErr) {
+                // Non-fatal per-line batch safety guard: if a single line still returns empty audio/OTHER
+                // after all 3 retry tiers (NOT invalid key / quota / 503 overload), insert clean silence
+                // matching the timestamp slot so the rest of the video dub never crashes midway.
+                const isNonFatalEmptyTts =
+                  lineErr instanceof StudioApiError &&
+                  !lineErr.isRateLimit &&
+                  !lineErr.isInvalidKey &&
+                  !lineErr.isTransientOverload &&
+                  (lineErr.isTtsEmptyAudio || lineErr.status === 502);
 
-              return {
-                task,
-                buffer,
-                modelUsed: res.modelUsed,
-              };
+                if (isNonFatalEmptyTts && totalLines > 1) {
+                  skippedSilentLineNumbers.push(task.lineIndex + 1);
+                  return {
+                    task,
+                    buffer: createSilentAudioBuffer(
+                      computeFallbackSilenceSec(task.targetStartSec, task.targetEndSec),
+                      24000
+                    ),
+                    modelUsed: modelUsed || activeTtsModel,
+                    alreadyTrimmed: true,
+                  };
+                }
+                throw lineErr;
+              }
             },
             {
               initialConcurrency: concurrency,
@@ -3798,6 +3926,7 @@ export default function App() {
               sfxAfter: item.task.line.sfxAfter,
               targetStartSec: item.task.targetStartSec,
               targetEndSec: item.task.targetEndSec,
+              alreadyTrimmed: item.alreadyTrimmed,
             };
           }
 
@@ -3808,6 +3937,15 @@ export default function App() {
               for (const k of newlyCachedKeys) next.add(k);
               return next;
             });
+          }
+
+          if (skippedSilentLineNumbers.length > 0) {
+            skippedSilentLineNumbers.sort((a, b) => a - b);
+            pushToast(
+              'warning',
+              `Đã chèn khoảng lặng cho ${skippedSilentLineNumbers.length} câu thoại bị Gemini từ chối đọc`,
+              `Câu số ${skippedSilentLineNumbers.join(', ')} trả về trống sau 3 tầng thử lại nên được giữ nhịp bằng khoảng lặng để không gián đoạn toàn bộ video.`
+            );
           }
         }
 

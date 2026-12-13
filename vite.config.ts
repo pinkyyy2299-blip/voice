@@ -36,6 +36,20 @@ export default defineConfig(({mode}) => {
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
           }
+
+          // Copy single-threaded @ffmpeg/core WASM assets so Vercel static builds serve `/ffmpeg-core/*` same-origin
+          const ffmpegCoreSrcDir = path.resolve(__dirname, 'node_modules/@ffmpeg/core/dist/esm');
+          const ffmpegCoreDistDir = path.resolve(distDir, 'ffmpeg-core');
+          if (fs.existsSync(distDir) && fs.existsSync(ffmpegCoreSrcDir)) {
+            fs.mkdirSync(ffmpegCoreDistDir, {recursive: true});
+            for (const fileName of ['ffmpeg-core.js', 'ffmpeg-core.wasm']) {
+              const srcFile = path.join(ffmpegCoreSrcDir, fileName);
+              const dstFile = path.join(ffmpegCoreDistDir, fileName);
+              if (fs.existsSync(srcFile)) {
+                fs.copyFileSync(srcFile, dstFile);
+              }
+            }
+          }
         },
       },
     ],

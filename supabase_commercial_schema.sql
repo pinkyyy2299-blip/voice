@@ -56,9 +56,13 @@ create trigger on_auth_user_created
 create table if not exists public.user_api_vault (
   user_id uuid primary key references auth.users(id) on delete cascade,
   encrypted_keys text not null,
+  key_count integer not null default 0,
   settings jsonb not null default '{}'::jsonb,
   updated_at timestamptz not null default now()
 );
+
+alter table public.user_api_vault
+  add column if not exists key_count integer not null default 0;
 
 -- 3. License Keys Table (supports up to 36,500 days for Lifetime Keys)
 create table if not exists public.license_keys (

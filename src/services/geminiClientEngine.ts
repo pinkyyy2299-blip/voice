@@ -28,6 +28,12 @@ import {
   type MediaAnalysisAttemptDiagnostic,
   type MediaDiagnosticPayload,
 } from '../utils/mediaResponseParser';
+import {
+  createSilentWavBase64,
+  hasPronounceableContent,
+  resolveSafeTtsVoice,
+  sanitizeTtsText,
+} from '../utils/ttsHelpers';
 
 type GenerateContentFn = GoogleGenAI['models']['generateContent'];
 
@@ -39,6 +45,7 @@ export interface FormattedClientGeminiError {
   isRateLimit: boolean;
   isInvalidKey: boolean;
   isTransientOverload: boolean;
+  isTtsEmptyAudio?: boolean;
   modelAttempted?: string;
   retryAfterSec?: number;
   apiFinishReason?: string | null;
@@ -53,6 +60,7 @@ export class ClientGeminiEngineError extends Error {
   isRateLimit: boolean;
   isInvalidKey: boolean;
   isTransientOverload: boolean;
+  isTtsEmptyAudio: boolean;
   modelAttempted?: string;
   retryAfterSec?: number;
   apiFinishReason?: string | null;
@@ -68,6 +76,7 @@ export class ClientGeminiEngineError extends Error {
     this.isRateLimit = params.isRateLimit;
     this.isInvalidKey = params.isInvalidKey;
     this.isTransientOverload = params.isTransientOverload;
+    this.isTtsEmptyAudio = Boolean(params.isTtsEmptyAudio);
     this.modelAttempted = params.modelAttempted;
     this.retryAfterSec = params.retryAfterSec;
     this.apiFinishReason = params.apiFinishReason;
@@ -276,6 +285,7 @@ export function formatClientGeminiError(
       isRateLimit: err.isRateLimit,
       isInvalidKey: err.isInvalidKey,
       isTransientOverload: err.isTransientOverload,
+      isTtsEmptyAudio: err.isTtsEmptyAudio,
       modelAttempted: err.modelAttempted || options.modelAttempted,
       retryAfterSec: err.retryAfterSec,
       apiFinishReason: err.apiFinishReason,
@@ -2280,9 +2290,11 @@ export async function clientSynthesizeSingleLineTts(
   params: {
     text: string;
     voiceName: string;
+    gender?: string;
     style?: string;
     expressive?: boolean;
     ttsModel?: TtsModelId;
+    pureTextOnly?: boolean;
   }
 ): Promise<{
   audioBase64: string;
@@ -2307,66 +2319,104 @@ export async function clientSynthesizeSingleLineTts(
       });
     }
 
+    const cleanedText = sanitizeTtsText(params.text);
+    if (!hasPronounceableContent(cleanedText)) {
+      return {
+        audioBase64: createSilentWavBase64(1.0, 24000),
+        mimeType: 'audio/wav',
+        sampleRate: 24000,
+        modelUsed: 'silence_skip',
+      };
+    }
+
     const client = createTtsClient(apiKey);
-    const safeVoice = params.voiceName && VALID_VOICES.has(params.voiceName) ? params.voiceName : 'Kore';
-    const cleanedText = params.text.trim();
-    const style = params.style;
+    const safeVoice = resolveSafeTtsVoice(params.voiceName, params.gender);
 
-    const { response, modelUsed, autoFallbackUsed, fallbackReason } = await generateTtsWithModelFallback(
-      client,
-      requestedModel,
-      fallbackModel,
-      (candidateModel) => {
-        const isGemini38 = candidateModel.startsWith('gemini-3.8-');
-        const contents = isGemini38
-          ? [
-              {
-                role: 'user',
-                parts: [
-                  {
-                    text: cleanedText,
-                    ...(style ? { speechMetadata: { style } } : {}),
-                  },
-                ],
-              },
-            ]
-          : [
-              {
-                role: 'user',
-                parts: [
-                  {
-                    text: style
-                      ? `Read aloud naturally in Cambodian Khmer following this direction (${style}):\n${cleanedText}`
-                      : cleanedText,
-                  },
-                ],
-              },
-            ];
+    // Strict TTS config: ONLY responseModalities: ["AUDIO"] + speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName.
+    // NEVER send systemInstruction, responseMimeType: "application/json", schema, or long acting paragraphs
+    // to gemini-2.5-*-preview-tts (those trigger finishReason: "OTHER" with empty inlineData).
+    const buildSingleTtsRequest = (candidateModel: string, textToSpeak: string) => {
+      const isGemini38 = candidateModel.startsWith('gemini-3.8-');
+      const contents = [
+        {
+          role: 'user',
+          parts: [
+            {
+              text: textToSpeak,
+              ...(isGemini38 && params.style && !params.pureTextOnly
+                ? { speechMetadata: { style: params.style } }
+                : {}),
+            },
+          ],
+        },
+      ];
 
-        return {
-          contents,
-          config: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: {
-                  voiceName: safeVoice,
-                },
+      return {
+        contents,
+        config: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: {
+                voiceName: safeVoice,
               },
             },
           },
-        };
-      },
+        },
+      };
+    };
+
+    // Tier 1: Call requested/default TTS model with clean sanitized Khmer text only
+    const firstResult = await generateTtsWithModelFallback(
+      client,
+      requestedModel,
+      fallbackModel,
+      (candidateModel) => buildSingleTtsRequest(candidateModel, cleanedText),
       true
     );
 
-    const part = response.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
-    const base64Audio = part?.inlineData?.data;
+    let activeResponse = firstResult.response;
+    const modelUsed = firstResult.modelUsed;
+    const autoFallbackUsed = firstResult.autoFallbackUsed;
+    const fallbackReason = firstResult.fallbackReason;
+
+    let part = activeResponse.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+    let base64Audio = part?.inlineData?.data;
+
+    // Tier 2: If Gemini TTS returns empty audio / finishReason: "OTHER", immediately retry ONCE
+    // on the same model with ultra-pure Khmer text (all quotes/symbols stripped, zero metadata).
+    if (!base64Audio) {
+      const ultraPureText =
+        cleanedText
+          .replace(/["""''«»`~—–\-:;!?()[\]{}]+/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim() || cleanedText;
+
+      const retryResp = await client.models.generateContent({
+        model: modelUsed,
+        contents: [{ role: 'user', parts: [{ text: ultraPureText }] }],
+        config: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: {
+                voiceName: safeVoice,
+              },
+            },
+          },
+        },
+      } as Parameters<GenerateContentFn>[0]);
+
+      activeResponse = retryResp;
+      part = activeResponse.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+      base64Audio = part?.inlineData?.data;
+    }
+
     const mimeType = part?.inlineData?.mimeType || 'audio/wav';
     const sampleRate = parsePcmSampleRateFromMime(mimeType, 24000);
 
     if (!base64Audio) {
-      const ttsMeta = extractResponseMeta(response);
+      const ttsMeta = extractResponseMeta(activeResponse);
       throw new ClientGeminiEngineError({
         status: 502,
         message: 'Gemini TTS không trả về dữ liệu âm thanh cho câu thoại này.',
@@ -2381,7 +2431,10 @@ export async function clientSynthesizeSingleLineTts(
         isRateLimit: false,
         isInvalidKey: false,
         isTransientOverload: false,
+        isTtsEmptyAudio: true,
         modelAttempted: modelUsed,
+        apiFinishReason: ttsMeta.apiFinishReason,
+        blockReason: ttsMeta.blockReason,
       });
     }
 
@@ -2408,8 +2461,9 @@ export async function clientSynthesizeMultiSpeakerTts(
   apiKey: string,
   params: {
     lines: Array<{ speaker: string; text: string; style?: string }>;
-    speakers: Array<{ speaker: string; voiceName: string }>;
+    speakers: Array<{ speaker: string; voiceName: string; gender?: string }>;
     ttsModel?: TtsModelId;
+    pureTextOnly?: boolean;
   }
 ): Promise<{
   audioBase64: string;
@@ -2461,19 +2515,17 @@ export async function clientSynthesizeMultiSpeakerTts(
     const normalizedSpeakers = [
       {
         speaker: sp1Name,
-        voiceName:
-          typeof params.speakers[0]?.voiceName === 'string' &&
-          VALID_VOICES.has(params.speakers[0].voiceName)
-            ? params.speakers[0].voiceName
-            : 'Orus',
+        voiceName: resolveSafeTtsVoice(
+          params.speakers[0]?.voiceName,
+          params.speakers[0]?.gender ?? 'male'
+        ),
       },
       {
         speaker: sp2Name,
-        voiceName:
-          typeof params.speakers[1]?.voiceName === 'string' &&
-          VALID_VOICES.has(params.speakers[1].voiceName)
-            ? params.speakers[1].voiceName
-            : 'Kore',
+        voiceName: resolveSafeTtsVoice(
+          params.speakers[1]?.voiceName,
+          params.speakers[1]?.gender ?? 'female'
+        ),
       },
     ];
 
@@ -2489,11 +2541,11 @@ export async function clientSynthesizeMultiSpeakerTts(
             : sp1Name;
         return {
           speaker: matchedSpeaker,
-          text: (typeof line?.text === 'string' ? line.text : '').trim(),
+          text: sanitizeTtsText(typeof line?.text === 'string' ? line.text : ''),
           style: typeof line?.style === 'string' ? line.style : undefined,
         };
       })
-      .filter((line) => line.text.length > 0);
+      .filter((line) => hasPronounceableContent(line.text));
 
     if (normalizedLines.length === 0) {
       throw new ClientGeminiEngineError({
@@ -2516,7 +2568,11 @@ export async function clientSynthesizeMultiSpeakerTts(
       },
     }));
 
-    const { response, modelUsed, autoFallbackUsed, fallbackReason } = await generateTtsWithModelFallback(
+    const pureDialogueScript = normalizedLines
+      .map((line) => `${line.speaker}: ${line.text}`)
+      .join('\n');
+
+    const firstResult = await generateTtsWithModelFallback(
       client,
       requestedModel,
       fallbackModel,
@@ -2530,39 +2586,21 @@ export async function clientSynthesizeMultiSpeakerTts(
                   text: `${line.speaker}: ${line.text}`,
                   speechMetadata: {
                     speaker: line.speaker,
-                    ...(line.style ? { style: line.style } : {}),
+                    ...(line.style && !params.pureTextOnly ? { style: line.style } : {}),
                   },
                 })),
               },
             ]
-          : (() => {
-              const speakerStyles = new Map<string, string>();
-              for (const line of normalizedLines) {
-                if (line.style && !speakerStyles.has(line.speaker)) {
-                  speakerStyles.set(line.speaker, line.style);
-                }
-              }
-              const stylePreamble =
-                speakerStyles.size > 0
-                  ? `Voice acting profile (do not speak these instructions aloud):\n${Array.from(
-                      speakerStyles.entries()
-                    )
-                      .map(([spk, st]) => `- ${spk}: ${st}`)
-                      .join('\n')}\n\n`
-                  : '';
-              return [
-                {
-                  role: 'user',
-                  parts: [
-                    {
-                      text: `${stylePreamble}Perform the following natural colloquial Cambodian Khmer dialogue between ${sp1Name} and ${sp2Name}:\n\n${normalizedLines
-                        .map((line) => `${line.speaker}: ${line.text}`)
-                        .join('\n')}`,
-                    },
-                  ],
-                },
-              ];
-            })();
+          : [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    text: pureDialogueScript,
+                  },
+                ],
+              },
+            ];
 
         return {
           contents,
@@ -2579,13 +2617,48 @@ export async function clientSynthesizeMultiSpeakerTts(
       true
     );
 
-    const part = response.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
-    const base64Audio = part?.inlineData?.data;
+    let activeResponse = firstResult.response;
+    const modelUsed = firstResult.modelUsed;
+    const autoFallbackUsed = firstResult.autoFallbackUsed;
+    const fallbackReason = firstResult.fallbackReason;
+
+    let part = activeResponse.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+    let base64Audio = part?.inlineData?.data;
+
+    // Tier 2 retry with cleaned speaker lines if Tier 1 returned finishReason: "OTHER" / empty audio
+    if (!base64Audio) {
+      const strippedScript = normalizedLines
+        .map(
+          (line) =>
+            `${line.speaker}: ${
+              line.text.replace(/["""''«»`~—–\-]+/g, ' ').replace(/\s+/g, ' ').trim() || line.text
+            }`
+        )
+        .join('\n');
+
+      const retryResp = await client.models.generateContent({
+        model: modelUsed,
+        contents: [{ role: 'user', parts: [{ text: strippedScript }] }],
+        config: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            multiSpeakerVoiceConfig: {
+              speakerVoiceConfigs,
+            },
+          },
+        },
+      } as Parameters<GenerateContentFn>[0]);
+
+      activeResponse = retryResp;
+      part = activeResponse.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+      base64Audio = part?.inlineData?.data;
+    }
+
     const mimeType = part?.inlineData?.mimeType || 'audio/wav';
     const sampleRate = parsePcmSampleRateFromMime(mimeType, 24000);
 
     if (!base64Audio) {
-      const ttsMeta = extractResponseMeta(response);
+      const ttsMeta = extractResponseMeta(activeResponse);
       throw new ClientGeminiEngineError({
         status: 502,
         message: 'Gemini TTS không trả về dữ liệu âm thanh cho hội thoại đa vai này.',
@@ -2600,7 +2673,10 @@ export async function clientSynthesizeMultiSpeakerTts(
         isRateLimit: false,
         isInvalidKey: false,
         isTransientOverload: false,
+        isTtsEmptyAudio: true,
         modelAttempted: modelUsed,
+        apiFinishReason: ttsMeta.apiFinishReason,
+        blockReason: ttsMeta.blockReason,
       });
     }
 

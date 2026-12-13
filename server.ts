@@ -29,6 +29,12 @@ import {
   type MediaDiagnosticPayload,
 } from './src/utils/mediaResponseParser.ts';
 import { resolveSupabasePublicEnv } from './src/utils/supabaseEnv.ts';
+import {
+  createSilentWavBase64,
+  hasPronounceableContent,
+  resolveSafeTtsVoice,
+  sanitizeTtsText,
+} from './src/utils/ttsHelpers.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2497,12 +2503,14 @@ Tạo thêm 1 câu chào tiếng Khmer khẩu ngữ ngắn (previewGreetingKhmer
 app.post('/api/tts/line', async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
   try {
-    const { text, voiceName, style, expressive, ttsModel } = req.body as {
+    const { text, voiceName, gender, style, ttsModel, pureTextOnly } = req.body as {
       text?: string;
       voiceName?: string;
+      gender?: string;
       style?: string;
       expressive?: boolean;
       ttsModel?: string;
+      pureTextOnly?: boolean;
     };
 
     if (typeof text !== 'string' || !text.trim()) {
@@ -2510,47 +2518,44 @@ app.post('/api/tts/line', async (req: Request, res: Response) => {
       return;
     }
 
-    const client = getTtsClient(customApiKey);
-    const safeVoice = voiceName && VALID_VOICES.has(voiceName) ? voiceName : 'Kore';
-    const fallbackModel = 'gemini-2.5-flash-preview-tts';
-    const cleanedText = text.trim();
+    const cleanedText = sanitizeTtsText(text);
+    if (!hasPronounceableContent(cleanedText)) {
+      res.json({
+        audioBase64: createSilentWavBase64(1.0, 24000),
+        mimeType: 'audio/wav',
+        sampleRate: 24000,
+        modelUsed: 'silence_skip',
+      });
+      return;
+    }
 
-    const { response, modelUsed, autoFallbackUsed, fallbackReason } = await generateTtsWithModelFallback(
+    const client = getTtsClient(customApiKey);
+    const safeVoice = resolveSafeTtsVoice(voiceName, gender);
+    const fallbackModel = 'gemini-2.5-flash-preview-tts';
+
+    const firstResult = await generateTtsWithModelFallback(
       client,
       ttsModel,
       fallbackModel,
       (candidateModel) => {
         const isGemini38 = candidateModel.startsWith('gemini-3.8-');
-        const contents = isGemini38
-          ? [
+        const contents = [
+          {
+            role: 'user',
+            parts: [
               {
-                role: 'user',
-                parts: [
-                  {
-                    text: cleanedText,
-                    ...(style
-                      ? {
-                          speechMetadata: {
-                            style,
-                          },
-                        }
-                      : {}),
-                  },
-                ],
+                text: cleanedText,
+                ...(isGemini38 && style && !pureTextOnly
+                  ? {
+                      speechMetadata: {
+                        style,
+                      },
+                    }
+                  : {}),
               },
-            ]
-          : [
-              {
-                role: 'user',
-                parts: [
-                  {
-                    text: style
-                      ? `Read aloud naturally in Cambodian Khmer following this direction (${style}):\n${cleanedText}`
-                      : cleanedText,
-                  },
-                ],
-              },
-            ];
+            ],
+          },
+        ];
 
         return {
           contents,
@@ -2569,15 +2574,48 @@ app.post('/api/tts/line', async (req: Request, res: Response) => {
       isClientManagedOverloadRequest(req)
     );
 
-    const part = response.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
-    const base64Audio = part?.inlineData?.data;
+    let activeResponse = firstResult.response;
+    const { modelUsed, autoFallbackUsed, fallbackReason } = firstResult;
+    let part = activeResponse.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+    let base64Audio = part?.inlineData?.data;
+
+    // Tier 2 retry with ultra-pure Khmer text if Tier 1 returned finishReason: "OTHER" / empty audio
+    if (!base64Audio) {
+      const ultraPureText =
+        cleanedText
+          .replace(/["""''«»`~—–\-:;!?()[\]{}]+/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim() || cleanedText;
+
+      activeResponse = await client.models.generateContent({
+        model: modelUsed,
+        contents: [{ role: 'user', parts: [{ text: ultraPureText }] }],
+        config: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: {
+                voiceName: safeVoice,
+              },
+            },
+          },
+        },
+      } as Parameters<GenerateContentFn>[0]);
+      part = activeResponse.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+      base64Audio = part?.inlineData?.data;
+    }
+
     const mimeType = part?.inlineData?.mimeType || 'audio/wav';
     const sampleRate = parsePcmSampleRateFromMime(mimeType, 24000);
 
     if (!base64Audio) {
-      const ttsMeta = extractResponseMeta(response);
+      const ttsMeta = extractResponseMeta(activeResponse);
       res.status(502).json({
         error: 'Gemini TTS không trả về dữ liệu âm thanh cho câu thoại này.',
+        isTtsEmptyAudio: true,
+        modelAttempted: modelUsed,
+        apiFinishReason: ttsMeta.apiFinishReason,
+        blockReason: ttsMeta.blockReason,
         rawError: JSON.stringify({
           endpoint: '/api/tts/line',
           modelUsed,
@@ -2616,10 +2654,11 @@ app.post('/api/tts/line', async (req: Request, res: Response) => {
 app.post('/api/tts/multispeaker', async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
   try {
-    const { lines, speakers, ttsModel } = req.body as {
+    const { lines, speakers, ttsModel, pureTextOnly } = req.body as {
       lines?: Array<{ speaker: string; text: string; style?: string }>;
-      speakers?: Array<{ speaker: string; voiceName: string }>;
+      speakers?: Array<{ speaker: string; voiceName: string; gender?: string }>;
       ttsModel?: string;
+      pureTextOnly?: boolean;
     };
 
     if (!Array.isArray(lines) || lines.length === 0) {
@@ -2646,17 +2685,11 @@ app.post('/api/tts/multispeaker', async (req: Request, res: Response) => {
     const normalizedSpeakers = [
       {
         speaker: sp1Name,
-        voiceName:
-          typeof speakers[0]?.voiceName === 'string' && VALID_VOICES.has(speakers[0].voiceName)
-            ? speakers[0].voiceName
-            : 'Orus',
+        voiceName: resolveSafeTtsVoice(speakers[0]?.voiceName, speakers[0]?.gender ?? 'male'),
       },
       {
         speaker: sp2Name,
-        voiceName:
-          typeof speakers[1]?.voiceName === 'string' && VALID_VOICES.has(speakers[1].voiceName)
-            ? speakers[1].voiceName
-            : 'Kore',
+        voiceName: resolveSafeTtsVoice(speakers[1]?.voiceName, speakers[1]?.gender ?? 'female'),
       },
     ];
 
@@ -2672,11 +2705,11 @@ app.post('/api/tts/multispeaker', async (req: Request, res: Response) => {
             : sp1Name;
         return {
           speaker: matchedSpeaker,
-          text: (typeof line?.text === 'string' ? line.text : '').trim(),
+          text: sanitizeTtsText(typeof line?.text === 'string' ? line.text : ''),
           style: typeof line?.style === 'string' ? line.style : undefined,
         };
       })
-      .filter((line) => line.text.length > 0);
+      .filter((line) => hasPronounceableContent(line.text));
 
     if (normalizedLines.length === 0) {
       res.status(400).json({
@@ -2694,7 +2727,11 @@ app.post('/api/tts/multispeaker', async (req: Request, res: Response) => {
       },
     }));
 
-    const { response, modelUsed, autoFallbackUsed, fallbackReason } = await generateTtsWithModelFallback(
+    const pureDialogueScript = normalizedLines
+      .map((line) => `${line.speaker}: ${line.text}`)
+      .join('\n');
+
+    const firstResult = await generateTtsWithModelFallback(
       client,
       ttsModel,
       'gemini-2.5-flash-preview-tts',
@@ -2708,39 +2745,21 @@ app.post('/api/tts/multispeaker', async (req: Request, res: Response) => {
                   text: `${line.speaker}: ${line.text}`,
                   speechMetadata: {
                     speaker: line.speaker,
-                    ...(line.style ? { style: line.style } : {}),
+                    ...(line.style && !pureTextOnly ? { style: line.style } : {}),
                   },
                 })),
               },
             ]
-          : (() => {
-              const speakerStyles = new Map<string, string>();
-              for (const line of normalizedLines) {
-                if (line.style && !speakerStyles.has(line.speaker)) {
-                  speakerStyles.set(line.speaker, line.style);
-                }
-              }
-              const stylePreamble =
-                speakerStyles.size > 0
-                  ? `Voice acting profile (do not speak these instructions aloud):\n${Array.from(
-                      speakerStyles.entries()
-                    )
-                      .map(([spk, st]) => `- ${spk}: ${st}`)
-                      .join('\n')}\n\n`
-                  : '';
-              return [
-                {
-                  role: 'user',
-                  parts: [
-                    {
-                      text: `${stylePreamble}Perform the following natural colloquial Cambodian Khmer dialogue between ${sp1Name} and ${sp2Name}:\n\n${normalizedLines
-                        .map((line) => `${line.speaker}: ${line.text}`)
-                        .join('\n')}`,
-                    },
-                  ],
-                },
-              ];
-            })();
+          : [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    text: pureDialogueScript,
+                  },
+                ],
+              },
+            ];
 
         return {
           contents,
@@ -2757,15 +2776,48 @@ app.post('/api/tts/multispeaker', async (req: Request, res: Response) => {
       isClientManagedOverloadRequest(req)
     );
 
-    const part = response.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
-    const base64Audio = part?.inlineData?.data;
+    let activeResponse = firstResult.response;
+    const { modelUsed, autoFallbackUsed, fallbackReason } = firstResult;
+    let part = activeResponse.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+    let base64Audio = part?.inlineData?.data;
+
+    if (!base64Audio) {
+      const strippedScript = normalizedLines
+        .map(
+          (line) =>
+            `${line.speaker}: ${
+              line.text.replace(/["""''«»`~—–\-]+/g, ' ').replace(/\s+/g, ' ').trim() || line.text
+            }`
+        )
+        .join('\n');
+
+      activeResponse = await client.models.generateContent({
+        model: modelUsed,
+        contents: [{ role: 'user', parts: [{ text: strippedScript }] }],
+        config: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            multiSpeakerVoiceConfig: {
+              speakerVoiceConfigs,
+            },
+          },
+        },
+      } as Parameters<GenerateContentFn>[0]);
+      part = activeResponse.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+      base64Audio = part?.inlineData?.data;
+    }
+
     const mimeType = part?.inlineData?.mimeType || 'audio/wav';
     const sampleRate = parsePcmSampleRateFromMime(mimeType, 24000);
 
     if (!base64Audio) {
-      const multiMeta = extractResponseMeta(response);
+      const multiMeta = extractResponseMeta(activeResponse);
       res.status(502).json({
         error: 'Gemini Multi-Speaker TTS không trả về dữ liệu âm thanh.',
+        isTtsEmptyAudio: true,
+        modelAttempted: modelUsed,
+        apiFinishReason: multiMeta.apiFinishReason,
+        blockReason: multiMeta.blockReason,
         rawError: JSON.stringify({
           endpoint: '/api/tts/multispeaker',
           modelUsed,

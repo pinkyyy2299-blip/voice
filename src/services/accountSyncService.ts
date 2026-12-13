@@ -343,15 +343,30 @@ export async function syncAccountVault(
         };
       }
       const encryptedKeys = await encryptVaultPayload(userId, cleanKeys);
-      const { error } = await supabase.from('user_api_vault').upsert(
+      const basePayload = {
+        user_id: userId,
+        encrypted_keys: encryptedKeys,
+        settings: cleanSettings,
+        updated_at: nowIso,
+      };
+      let { error } = await supabase.from('user_api_vault').upsert(
         {
-          user_id: userId,
-          encrypted_keys: encryptedKeys,
-          settings: cleanSettings,
-          updated_at: nowIso,
+          ...basePayload,
+          key_count: cleanKeys.keys.length,
         },
         { onConflict: 'user_id' }
       );
+      if (
+        error &&
+        (error.code === 'PGRST204' ||
+          error.code === '42703' ||
+          /key_count/i.test(error.message || ''))
+      ) {
+        const retry = await supabase
+          .from('user_api_vault')
+          .upsert(basePayload, { onConflict: 'user_id' });
+        error = retry.error;
+      }
       if (error) {
         return {
           ok: false,

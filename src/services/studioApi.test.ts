@@ -754,4 +754,292 @@ test('missing API key on static deploy throws clear 401 StudioApiError with rich
   );
 });
 
+test('synthesizeSingleLineTts enforces strict TTS config (no systemInstruction/long style prompt) and recovers via Tier 2 on finishReason OTHER', async () => {
+  const capturedCalls: Array<{ model: string; text: string; configKeys: string[]; voiceName: string }> = [];
+  const state: ApiKeyState = {
+    activeKeyId: 'k1',
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [
+      {
+        id: 'k1',
+        label: 'Key #1',
+        key: 'AIzaSyTtsTier2RecoveryTestKey1',
+        addedAt: '2026-01-01T00:00:00Z',
+        status: 'ready',
+      },
+    ],
+  };
+
+  setServerHasSystemApiKey(false);
+  registerApiKeyExecutionContext({
+    getKeyState: () => state,
+    now: () => T0,
+    sleep: async () => {},
+  });
+
+  let callNum = 0;
+  setGeminiClientFactoryForTesting(() => ({
+    models: {
+      generateContent: async (req: {
+        model: string;
+        contents: Array<{ parts: Array<{ text: string }> }>;
+        config: Record<string, unknown>;
+      }) => {
+        callNum += 1;
+        const text = req.contents?.[0]?.parts?.[0]?.text ?? '';
+        const speechCfg = req.config?.speechConfig as {
+          voiceConfig?: { prebuiltVoiceConfig?: { voiceName?: string } };
+        };
+        capturedCalls.push({
+          model: req.model,
+          text,
+          configKeys: Object.keys(req.config || {}),
+          voiceName: speechCfg?.voiceConfig?.prebuiltVoiceConfig?.voiceName || '',
+        });
+
+        // Tier 1 returns finishReason: OTHER with empty parts (reproducing production 502 error)
+        if (callNum === 1) {
+          return {
+            candidates: [
+              {
+                finishReason: 'OTHER',
+                content: { parts: [] },
+              },
+            ],
+          };
+        }
+
+        // Tier 2 succeeds on same flash model with ultra-pure Khmer text
+        return {
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      data: 'UklGRiQAAABXQVZFZm10IBAAAAABAAEA',
+                      mimeType: 'audio/L16;codec=pcm;rate=24000',
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      },
+    },
+  }) as never);
+
+  try {
+    const out = await synthesizeSingleLineTts({
+      text: '**សួស្តី** [nhạc] "បងប្អូន"!',
+      voiceName: 'BadVoiceName',
+      gender: 'male',
+      style: 'Long verbose English/Vietnamese acting paragraph that must NOT be injected into gemini-2.5-flash-preview-tts',
+      ttsModel: 'gemini-2.5-flash-preview-tts',
+    });
+
+    assert.equal(callNum, 2);
+    assert.equal(out.modelUsed, 'gemini-2.5-flash-preview-tts');
+    // Strict config check: ONLY responseModalities + speechConfig (no systemInstruction, no responseMimeType)
+    assert.deepEqual(capturedCalls[0].configKeys.sort(), ['responseModalities', 'speechConfig']);
+    // Male gender fallback voice -> Puck
+    assert.equal(capturedCalls[0].voiceName, 'Puck');
+    // No verbose acting prompt leaked into text
+    assert.equal(capturedCalls[0].text, 'សួស្តី "បងប្អូន"!');
+    // Tier 2 strips quotes & punctuation noise
+    assert.equal(capturedCalls[1].text, 'សួស្តី បងប្អូន');
+  } finally {
+    setGeminiClientFactoryForTesting(null);
+  }
+});
+
+test('synthesizeSingleLineTts Tier 3 rotates API Key and switches to gemini-2.5-pro-preview-tts when flash fails Tier 1 & 2 with OTHER', async () => {
+  const attempts: Array<{ apiKey: string; model: string }> = [];
+  const rotatedEvents: string[] = [];
+
+  const state: ApiKeyState = {
+    activeKeyId: 'k1',
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [
+      {
+        id: 'k1',
+        label: 'Key #1',
+        key: 'AIzaSyTtsTier3KeyOne000000001',
+        addedAt: '2026-01-01T00:00:00Z',
+        status: 'ready',
+      },
+      {
+        id: 'k2',
+        label: 'Key #2',
+        key: 'AIzaSyTtsTier3KeyTwo000000002',
+        addedAt: '2026-01-01T00:00:01Z',
+        status: 'ready',
+      },
+    ],
+  };
+
+  setServerHasSystemApiKey(false);
+  registerApiKeyExecutionContext({
+    getKeyState: () => state,
+    onRotateKey: (ev) => rotatedEvents.push(`${ev.fromKeyId}->${ev.toKeyId}:${ev.reason}`),
+    now: () => T0,
+    sleep: async () => {},
+  });
+
+  setGeminiClientFactoryForTesting((apiKey) => ({
+    models: {
+      generateContent: async ({ model }: { model: string }) => {
+        attempts.push({ apiKey, model });
+        if (model === 'gemini-2.5-flash-preview-tts') {
+          return {
+            candidates: [{ finishReason: 'OTHER', content: { parts: [] } }],
+          };
+        }
+        return {
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      data: 'UklGRiQAAABXQVZFZm10IBAAAAABAAEA',
+                      mimeType: 'audio/wav',
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      },
+    },
+  }) as never);
+
+  try {
+    const out = await synthesizeSingleLineTts({
+      text: 'អរគុណច្រើនណាស់',
+      voiceName: 'Kore',
+      ttsModel: 'gemini-2.5-flash-preview-tts',
+    });
+
+    // Tier 1 + Tier 2 on flash with Key #1, then Tier 3 rotates to Key #2 + gemini-2.5-pro-preview-tts
+    assert.equal(out.modelUsed, 'gemini-2.5-pro-preview-tts');
+    assert.deepEqual(attempts, [
+      { apiKey: 'AIzaSyTtsTier3KeyOne000000001', model: 'gemini-2.5-flash-preview-tts' },
+      { apiKey: 'AIzaSyTtsTier3KeyOne000000001', model: 'gemini-2.5-flash-preview-tts' },
+      { apiKey: 'AIzaSyTtsTier3KeyTwo000000002', model: 'gemini-2.5-pro-preview-tts' },
+    ]);
+    assert.deepEqual(rotatedEvents, ['k1->k2:tts_fallback']);
+  } finally {
+    setGeminiClientFactoryForTesting(null);
+  }
+});
+
+test('synthesizeSingleLineTts skips API call and returns valid silent WAV for unpronounceable lines', async () => {
+  let apiCalled = false;
+  const state: ApiKeyState = {
+    activeKeyId: 'k1',
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [
+      {
+        id: 'k1',
+        label: 'Key #1',
+        key: 'AIzaSyTtsSilenceSkipTestKey01',
+        addedAt: '2026-01-01T00:00:00Z',
+        status: 'ready',
+      },
+    ],
+  };
+
+  setServerHasSystemApiKey(false);
+  registerApiKeyExecutionContext({
+    getKeyState: () => state,
+    now: () => T0,
+  });
+  setGeminiClientFactoryForTesting(() => ({
+    models: {
+      generateContent: async () => {
+        apiCalled = true;
+        throw new Error('Should not call API for unpronounceable text');
+      },
+    },
+  }) as never);
+
+  try {
+    const out = await synthesizeSingleLineTts({
+      text: '[nhạc nền] (cười) *** ...',
+      voiceName: 'Kore',
+    });
+    assert.equal(apiCalled, false);
+    assert.equal(out.modelUsed, 'silence_skip');
+    assert.equal(out.mimeType, 'audio/wav');
+    const wavBytes = Buffer.from(out.audioBase64, 'base64');
+    assert.equal(wavBytes.subarray(0, 4).toString('ascii'), 'RIFF');
+  } finally {
+    setGeminiClientFactoryForTesting(null);
+  }
+});
+
+test('executeWithKeyFailover rotates to next ready API key when 503 overload exhausts TTS model queue without marking old key invalid', async () => {
+  const markedStatuses: Array<{ keyId: string; status: string }> = [];
+  const rotatedReasons: string[] = [];
+  const state: ApiKeyState = {
+    activeKeyId: 'k1',
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [
+      {
+        id: 'k1',
+        label: 'Key #1',
+        key: 'AIzaSyOverloadKeyOne000000001',
+        addedAt: '2026-01-01T00:00:00Z',
+        status: 'ready',
+      },
+      {
+        id: 'k2',
+        label: 'Key #2',
+        key: 'AIzaSyOverloadKeyTwo000000002',
+        addedAt: '2026-01-01T00:00:01Z',
+        status: 'ready',
+      },
+    ],
+  };
+
+  const out = await executeWithKeyFailover(
+    async (candidate, model) => {
+      if (candidate.id === 'k1') {
+        throw new StudioApiError({
+          message: 'Service Unavailable',
+          status: 503,
+          isTransientOverload: true,
+          modelAttempted: model,
+        });
+      }
+      return { ok: true, keyId: candidate.id, model };
+    },
+    {
+      getKeyState: () => state,
+      onMarkKeyStatus: (keyId, status) => markedStatuses.push({ keyId, status }),
+      onRotateKey: (ev) => rotatedReasons.push(`${ev.fromKeyId}->${ev.toKeyId}:${ev.reason}`),
+      now: () => T0,
+      sleep: async () => {},
+    },
+    { kind: 'tts', initialModel: 'gemini-2.5-flash-preview-tts' }
+  );
+
+  assert.equal(out.keyId, 'k2');
+  assert.deepEqual(rotatedReasons, ['k1->k2:overload']);
+  assert.equal(
+    markedStatuses.some((m) => m.keyId === 'k1' && (m.status === 'invalid' || m.status === 'cooldown')),
+    false
+  );
+});
+
+
 
