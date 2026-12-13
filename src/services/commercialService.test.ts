@@ -1,6 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { signInAccount, signOutAccount, signUpAccount, type StorageLike } from './authService';
+import {
+  mapLocalAccountToProfile,
+  readLocalAccounts,
+  signInAccount,
+  signOutAccount,
+  signUpAccount,
+  writeLocalAccounts,
+  type StorageLike,
+} from './authService';
+import type { UserProfile } from '../types';
 import {
   adminChangeUserPlan,
   adminDeleteUnusedLicenseKey,
@@ -29,24 +38,38 @@ function createMemoryStorage(): StorageLike {
   };
 }
 
-test('commercialService Local Mode: 1st account is auto-Admin, 2nd is 3-day Free Trial, License Key generation & atomic redemption', async () => {
+function promoteLocalAdminFixture(local: StorageLike, userId: string): UserProfile {
+  const accounts = readLocalAccounts(local);
+  const updated = accounts.map((a) =>
+    a.id === userId ? { ...a, role: 'admin' as const, plan: 'pro' as const, expiresAt: null } : a
+  );
+  writeLocalAccounts(local, updated);
+  const found = updated.find((a) => a.id === userId)!;
+  return mapLocalAccountToProfile(found);
+}
+
+test('commercialService Local Mode: new accounts default to 3-day Free Trial user, Admin License Key generation & atomic redemption', async () => {
   const local = createMemoryStorage();
   const sessionAdmin = createMemoryStorage();
   const adminAdapters = { local, session: sessionAdmin, forceMode: 'local' as const };
 
-  // 1st account gets Admin automatically in Local Preview Mode
+  // Newly registered account in Local Mode must NOT auto-promote to Admin
   const adminReg = await signUpAccount(
     { email: 'owner@studio.vn', password: 'Password123', confirmPassword: 'Password123' },
     adminAdapters
   );
   assert.equal(adminReg.ok, true);
-  assert.equal(adminReg.data?.role, 'admin');
-  assert.equal(adminReg.data?.plan, 'pro');
-  assert.equal(adminReg.data?.expiresAt, null);
+  assert.equal(adminReg.data?.role, 'user');
+  assert.equal(adminReg.data?.plan, 'free');
+  assert.ok(adminReg.data?.expiresAt);
+
+  // Explicitly promote fixture account to Admin for testing Admin-only RPCs
+  const adminProfile = promoteLocalAdminFixture(local, adminReg.data!.id);
+  assert.equal(adminProfile.role, 'admin');
 
   // Admin generates 3 Pro 30-day license keys
   const genRes = await adminGenerateLicenseKeys(
-    adminReg.data!,
+    adminProfile,
     { plan: 'pro', durationDays: 30, quantity: 3, note: 'Đợt test tháng 12' },
     adminAdapters
   );
@@ -56,7 +79,7 @@ test('commercialService Local Mode: 1st account is auto-Admin, 2nd is 3-day Free
   const secondKeyId = genRes.data![1].id;
 
   // Admin deletes 2nd unused key
-  const delRes = await adminDeleteUnusedLicenseKey(adminReg.data!, secondKeyId, adminAdapters);
+  const delRes = await adminDeleteUnusedLicenseKey(adminProfile, secondKeyId, adminAdapters);
   assert.equal(delRes.ok, true);
 
   // 2nd account gets Free 3-day trial
@@ -86,7 +109,7 @@ test('commercialService Local Mode: 1st account is auto-Admin, 2nd is 3-day Free
   assert.equal(dupRedeem.ok, false);
 
   // Cannot delete an already-used key
-  const delUsed = await adminDeleteUnusedLicenseKey(adminReg.data!, genRes.data![0].id, adminAdapters);
+  const delUsed = await adminDeleteUnusedLicenseKey(adminProfile, genRes.data![0].id, adminAdapters);
   assert.equal(delUsed.ok, false);
 });
 
@@ -100,7 +123,7 @@ test('commercialService Single Active Session: kicks Device A on Device B login 
     { email: 'admin@studio.vn', password: 'Password123', confirmPassword: 'Password123' },
     { local, session: sessionAdmin, forceMode: 'local' }
   );
-  const adminUser = adminReg.data!;
+  const adminUser = promoteLocalAdminFixture(local, adminReg.data!.id);
 
   // Device A registers customer (Free plan -> Single Active Session enforced)
   const userRegA = await signUpAccount(
@@ -202,7 +225,7 @@ test('commercialService: Admin extend plan, system announcement broadcast, and 5
     { email: 'boss@studio.vn', password: 'Password123', confirmPassword: 'Password123' },
     adapters
   );
-  const admin = adminReg.data!;
+  const admin = promoteLocalAdminFixture(local, adminReg.data!.id);
   const custReg = await signUpAccount(
     { email: 'client@studio.vn', password: 'Password123', confirmPassword: 'Password123' },
     adapters

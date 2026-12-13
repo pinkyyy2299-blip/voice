@@ -445,7 +445,6 @@ export async function signUpAccount(
     };
   }
 
-  const isFirstLocalAccount = accounts.length === 0;
   const sessionToken = generateSessionTokenUuid();
   const passwordHash = await hashPasswordSha256(params.password);
   const newAccount: LocalStoredAccount = {
@@ -453,10 +452,10 @@ export async function signUpAccount(
     email: emailCheck.normalized,
     fullName: derivedDisplayName,
     passwordHash,
-    // First local preview account automatically gets Admin role to test all 4 Admin tabs & license generation
-    role: isFirstLocalAccount ? 'admin' : 'user',
-    plan: isFirstLocalAccount ? 'pro' : 'free',
-    expiresAt: isFirstLocalAccount ? null : defaultTrialExpiresAt,
+    // Strictly assign standard user + 3-day free trial for all newly registered accounts (never auto-promote Admin)
+    role: 'user',
+    plan: 'free',
+    expiresAt: defaultTrialExpiresAt,
     status: 'active',
     createdAt: new Date().toISOString(),
     activeSessionToken: sessionToken,

@@ -28,6 +28,7 @@ import {
   type MediaAnalysisAttemptDiagnostic,
   type MediaDiagnosticPayload,
 } from './src/utils/mediaResponseParser.ts';
+import { resolveSupabasePublicEnv } from './src/utils/supabaseEnv.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1480,6 +1481,18 @@ app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
     ok: true,
     hasApiKey: Boolean(process.env.GEMINI_API_KEY?.trim()),
+  });
+});
+
+// Public runtime config for browser Supabase initialization (only public URL + Anon/Publishable Key; never private secrets)
+app.get('/api/public-config', (_req: Request, res: Response) => {
+  const { supabaseUrl, supabaseAnonKey } = resolveSupabasePublicEnv(
+    process.env as Record<string, unknown>
+  );
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    supabaseUrl,
+    supabaseAnonKey,
   });
 });
 

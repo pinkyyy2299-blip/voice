@@ -50,9 +50,10 @@ test('authService Local Mode: register -> never stores plaintext password -> rej
   assert.equal(reg.ok, true);
   assert.equal(reg.data?.email, 'minh.studio@studio.vn');
   assert.equal(reg.data?.fullName, 'minh.studio');
-  // First account in Local Preview Mode receives Admin role for immediate testing
-  assert.equal(reg.data?.role, 'admin');
-  assert.equal(reg.data?.plan, 'pro');
+  // Never auto-promote Admin in Local Mode: every newly registered account is a standard 3-day Free Trial user
+  assert.equal(reg.data?.role, 'user');
+  assert.equal(reg.data?.plan, 'free');
+  assert.ok(reg.data?.expiresAt);
   assert.equal(reg.data?.status, 'active');
 
   // Second account receives standard 3-day Free Trial

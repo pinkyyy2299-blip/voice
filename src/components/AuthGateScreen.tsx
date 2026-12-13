@@ -21,6 +21,11 @@ import {
   updateAccountPassword,
   verifyLocalOtpAndResetPassword,
 } from '../services/authService';
+import {
+  formatSupabaseDiagnosticLine,
+  getSupabaseConnectionDiagnostics,
+  type SupabaseConnectionDiagnostics,
+} from '../services/supabaseClient';
 
 export type AuthTab = 'login' | 'register' | 'forgot';
 
@@ -28,6 +33,7 @@ interface AuthGateScreenProps {
   theme: ThemeMode;
   onToggleTheme: () => void;
   authMode: AuthBackendMode;
+  supabaseDiagnostics?: SupabaseConnectionDiagnostics;
   isPasswordRecoveryMode: boolean;
   onCompleteRecovery: () => void;
   onAuthenticated: (profile: UserProfile) => void;
@@ -39,12 +45,18 @@ export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
   theme,
   onToggleTheme,
   authMode,
+  supabaseDiagnostics,
   isPasswordRecoveryMode,
   onCompleteRecovery,
   onAuthenticated,
   sessionNotice,
   onDismissSessionNotice,
 }) => {
+  const effectiveDiagnostics =
+    supabaseDiagnostics ?? getSupabaseConnectionDiagnostics();
+  const isCloudConnected =
+    effectiveDiagnostics.connected && authMode === 'supabase';
+  const diagnosticText = formatSupabaseDiagnosticLine(effectiveDiagnostics);
   const [activeTab, setActiveTab] = useState<AuthTab>('login');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -865,6 +877,21 @@ export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
             </>
           )}
         </section>
+
+        <div
+          data-testid="supabase-connection-status"
+          className="mt-4 flex items-center justify-center gap-2 text-[11px] font-medium text-slate-500 dark:text-slate-400 select-none"
+        >
+          <span
+            aria-hidden="true"
+            className={`w-2 h-2 rounded-full shrink-0 ${
+              isCloudConnected
+                ? 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.65)]'
+                : 'bg-amber-500 shadow-[0_0_8px_rgba(245,158,11,0.55)]'
+            }`}
+          />
+          <span className="truncate">{diagnosticText}</span>
+        </div>
       </main>
     </div>
   );

@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { signUpAccount, type AuthStorageAdapters, type StorageLike } from './authService';
+import {
+  mapLocalAccountToProfile,
+  readLocalAccounts,
+  signUpAccount,
+  writeLocalAccounts,
+  type AuthStorageAdapters,
+  type StorageLike,
+} from './authService';
 import {
   adminApprovePaymentOrder,
   createPaymentOrder,
@@ -61,13 +68,18 @@ test('paymentService: auto-migrates old local pricing seed to official 5-plan v2
 test('paymentService: end-to-end Admin bank config -> Customer VietQR Lifetime order -> Demo payment auto-unlock -> Admin manual approval', async () => {
   const adapters = makeAdapters();
 
-  // 1. Register first account (Demo Admin) and second account (Customer)
+  // 1. Register two accounts (both default to standard 'user') and explicitly promote admin test fixture
   const adminSignUp = await signUpAccount(
     { email: 'admin@khmer.vn', password: 'password123', confirmPassword: 'password123' },
     adapters
   );
   assert.equal(adminSignUp.ok, true);
-  const adminUser = adminSignUp.data!;
+  assert.equal(adminSignUp.data?.role, 'user');
+  const promoted = readLocalAccounts(adapters.local!).map((a) =>
+    a.id === adminSignUp.data!.id ? { ...a, role: 'admin' as const, plan: 'pro' as const, expiresAt: null } : a
+  );
+  writeLocalAccounts(adapters.local!, promoted);
+  const adminUser = mapLocalAccountToProfile(promoted.find((a) => a.id === adminSignUp.data!.id)!);
   assert.equal(adminUser.role, 'admin');
 
   const customerSignUp = await signUpAccount(

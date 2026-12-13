@@ -13,6 +13,7 @@ import type {
   AccountSyncState,
   AiSpeakerDetectionBadge,
   ApiKeyState,
+  AuthBackendMode,
   BuiltinBgmId,
   BuiltinSfxId,
   CharacterProfile,
@@ -129,6 +130,11 @@ import {
   signOutAccount,
   subscribeSupabaseAuthChanges,
 } from './services/authService';
+import {
+  getSupabaseConnectionDiagnostics,
+  initializeSupabaseRuntimeConfig,
+  type SupabaseConnectionDiagnostics,
+} from './services/supabaseClient';
 import {
   loadAccountVault,
   purgeLegacyUnscopedStorage,
@@ -274,7 +280,11 @@ export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
 
   // Auth & Account Sync State (2-mode: Supabase Cloud or Local Mode)
-  const authBackendMode = useMemo(() => resolveActiveAuthMode(), []);
+  const [authBackendMode, setAuthBackendMode] = useState<AuthBackendMode>(() =>
+    resolveActiveAuthMode()
+  );
+  const [supabaseDiagnostics, setSupabaseDiagnostics] =
+    useState<SupabaseConnectionDiagnostics>(() => getSupabaseConnectionDiagnostics());
   const [authLoading, setAuthLoading] = useState<boolean>(true);
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
   const currentUserRef = useRef<UserProfile | null>(currentUser);
@@ -502,11 +512,13 @@ export default function App() {
     }
   }, [theme]);
 
-  // Bootstrap Auth Session + Subscribe to Supabase Password Recovery / Auth Events
+  // Bootstrap Runtime Public Config -> Auth Session -> Subscribe to Supabase Auth Events
   // Includes a hard 5s anti-hang timeout + finally guarantee so the app never stalls on a dark loading screen.
   useEffect(() => {
     let active = true;
     let finished = false;
+    let unsubscribe: () => void = () => {};
+
     const finishBootstrap = () => {
       if (!active || finished) return;
       finished = true;
@@ -517,40 +529,44 @@ export default function App() {
       finishBootstrap();
     }, 5000);
 
-    getCurrentUserProfile()
-      .then((profile) => {
+    (async () => {
+      try {
+        const diag = await initializeSupabaseRuntimeConfig();
+        if (!active) return;
+        setSupabaseDiagnostics(diag);
+        setAuthBackendMode(resolveActiveAuthMode());
+
+        try {
+          unsubscribe = subscribeSupabaseAuthChanges({
+            onPasswordRecovery: () => {
+              if (!active) return;
+              setIsPasswordRecoveryMode(true);
+            },
+            onSignedOut: () => {
+              if (!active) return;
+              hydratedUserIdRef.current = null;
+              setCurrentUser(null);
+            },
+            onUserUpdated: (profile) => {
+              if (!active) return;
+              setCurrentUser(profile);
+            },
+          });
+        } catch {
+          unsubscribe = () => {};
+        }
+
+        const profile = await getCurrentUserProfile();
         if (!active) return;
         setCurrentUser(profile);
-      })
-      .catch(() => {
+      } catch {
         if (!active) return;
         setCurrentUser(null);
-      })
-      .finally(() => {
+      } finally {
         window.clearTimeout(safetyTimer);
         finishBootstrap();
-      });
-
-    let unsubscribe: () => void = () => {};
-    try {
-      unsubscribe = subscribeSupabaseAuthChanges({
-        onPasswordRecovery: () => {
-          if (!active) return;
-          setIsPasswordRecoveryMode(true);
-        },
-        onSignedOut: () => {
-          if (!active) return;
-          hydratedUserIdRef.current = null;
-          setCurrentUser(null);
-        },
-        onUserUpdated: (profile) => {
-          if (!active) return;
-          setCurrentUser(profile);
-        },
-      });
-    } catch {
-      unsubscribe = () => {};
-    }
+      }
+    })();
 
     return () => {
       active = false;
@@ -4110,6 +4126,7 @@ export default function App() {
         theme={theme}
         onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
         authMode={authBackendMode}
+        supabaseDiagnostics={supabaseDiagnostics}
         isPasswordRecoveryMode={isPasswordRecoveryMode}
         sessionNotice={forcedLogoutNotice}
         onDismissSessionNotice={() => setForcedLogoutNotice(null)}
@@ -4125,11 +4142,9 @@ export default function App() {
           pushToast(
             'success',
             `Xin chào ${profile.fullName}!`,
-            profile.authMode === 'local' && profile.role === 'admin'
-              ? 'Chế độ Demo Cục bộ — Đã cấp quyền Admin để test đầy đủ bảng điều khiển.'
-              : profile.authMode === 'supabase'
-                ? 'Đang tự động đồng bộ Kho API Key mã hóa từ Cloud.'
-                : 'Đã nạp Kho API Key & lịch sử bản thu riêng của tài khoản.'
+            profile.authMode === 'supabase'
+              ? 'Đang tự động đồng bộ Kho API Key mã hóa từ Cloud.'
+              : 'Đã nạp Kho API Key & lịch sử bản thu riêng của tài khoản.'
           );
         }}
       />
