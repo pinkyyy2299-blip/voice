@@ -1,0 +1,553 @@
+-- ============================================================================
+-- Khmer AI Voice Studio Pro — Commercial Model A + Automated VietQR Checkout
+-- Run this script in Supabase SQL Editor when deploying to production.
+-- Safe to re-run (idempotent DDL, RLS policies, seed data & RPCs).
+-- ============================================================================
+
+-- 1. User Profiles Table (with Plan, Expiration, Lock Status & Single Active Session)
+create table if not exists public.profiles (
+  id uuid primary key references auth.users(id) on delete cascade,
+  email text not null unique,
+  full_name text not null default '',
+  role text not null default 'user' check (role in ('user', 'admin')),
+  plan text not null default 'free' check (plan in ('free', 'pro', 'agency')),
+  expires_at timestamptz default (now() + interval '3 days'),
+  status text not null default 'active' check (status in ('active', 'locked')),
+  active_session_token text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+-- Auto-create profile row with 3-day Free Trial on new auth signup
+create or replace function public.handle_new_auth_user()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_name text;
+begin
+  v_name := coalesce(
+    nullif(trim(new.raw_user_meta_data->>'full_name'), ''),
+    split_part(coalesce(new.email, 'user'), '@', 1)
+  );
+  insert into public.profiles (id, email, full_name, role, plan, expires_at, status)
+  values (
+    new.id,
+    lower(coalesce(new.email, '')),
+    v_name,
+    'user',
+    'free',
+    now() + interval '3 days',
+    'active'
+  )
+  on conflict (id) do nothing;
+  return new;
+end;
+$$;
+
+drop trigger if exists on_auth_user_created on auth.users;
+create trigger on_auth_user_created
+  after insert on auth.users
+  for each row execute procedure public.handle_new_auth_user();
+
+-- 2. Encrypted BYOK API Key Vault (AES-GCM ciphertext only)
+create table if not exists public.user_api_vault (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  encrypted_keys text not null,
+  settings jsonb not null default '{}'::jsonb,
+  updated_at timestamptz not null default now()
+);
+
+-- 3. License Keys Table (supports up to 36,500 days for Lifetime Keys)
+create table if not exists public.license_keys (
+  id uuid primary key default gen_random_uuid(),
+  code text not null unique,
+  plan text not null check (plan in ('pro', 'agency')),
+  duration_days integer not null check (duration_days > 0 and duration_days <= 36500),
+  note text not null default '',
+  is_used boolean not null default false,
+  used_by_user_id uuid references public.profiles(id) on delete set null,
+  used_by_email text,
+  used_at timestamptz,
+  created_by text,
+  created_at timestamptz not null default now()
+);
+
+-- Upgrade existing constraint cleanly if table was already created with 3650 cap
+do $$
+begin
+  alter table public.license_keys drop constraint if exists license_keys_duration_days_check;
+  alter table public.license_keys
+    add constraint license_keys_duration_days_check
+    check (duration_days > 0 and duration_days <= 36500);
+exception
+  when others then null;
+end $$;
+
+-- 4. System Announcements Banner Table
+create table if not exists public.system_announcements (
+  id text primary key default 'global_banner',
+  message text not null default '',
+  tone text not null default 'info' check (tone in ('info', 'warning', 'success')),
+  is_active boolean not null default false,
+  updated_by text,
+  updated_at timestamptz not null default now()
+);
+
+insert into public.system_announcements (id, message, tone, is_active)
+values ('global_banner', '', 'info', false)
+on conflict (id) do nothing;
+
+-- 5. Usage Activity Logs Table
+create table if not exists public.usage_logs (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  user_email text not null,
+  action text not null check (action in ('analyze_video', 'translate_script', 'generate_tts', 'export_video')),
+  video_duration_sec double precision,
+  detail text,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_usage_logs_created_at on public.usage_logs (created_at desc);
+
+-- 6. VietQR Payment Settings Table (Singleton 'default' row)
+create table if not exists public.payment_settings (
+  id text primary key default 'default',
+  bank_code text not null default 'MB' check (bank_code in ('MB', 'VCB', 'ACB', 'TCB', 'TPB', 'BIDV', 'ICB', 'VPB', 'VIB', 'OCB')),
+  account_number text not null default '',
+  account_name text not null default '',
+  is_enabled boolean not null default true,
+  updated_by text,
+  updated_at timestamptz not null default now()
+);
+
+insert into public.payment_settings (id, bank_code, account_number, account_name, is_enabled)
+values ('default', 'MB', '', '', true)
+on conflict (id) do nothing;
+
+-- 7. Official 5-Plan Pricing Table
+create table if not exists public.pricing_plans (
+  id text primary key,
+  name text not null,
+  plan text not null default 'pro' check (plan in ('free', 'pro', 'agency')),
+  duration_days integer not null check (duration_days > 0 and duration_days <= 36500),
+  price_vnd integer not null check (price_vnd >= 1000),
+  badge text not null default '',
+  description text not null default '',
+  is_active boolean not null default true,
+  sort_order integer not null default 0,
+  updated_at timestamptz not null default now()
+);
+
+-- Seed / synchronize official 5 plans (including Lifetime Key)
+insert into public.pricing_plans (id, name, plan, duration_days, price_vnd, badge, description, is_active, sort_order)
+values
+  ('pro_30', 'Pro 1 Tháng', 'pro', 30, 59000, '', 'Mở khóa toàn bộ tính năng, không giới hạn thời lượng video, xuất MP4 & đồng bộ API Key', true, 1),
+  ('pro_90', 'Pro 3 Tháng', 'pro', 90, 159000, 'Tiết kiệm 10%', 'Tối ưu cho người sản xuất nội dung đều đặn mỗi tuần, đầy đủ xuất MP4 & đồng bộ API Key', true, 2),
+  ('pro_180', 'Pro 6 Tháng', 'pro', 180, 299000, 'Phổ biến', 'Lựa chọn được ưa chuộng nhất: 6 tháng ổn định, không giới hạn video & tự động lưu thư mục', true, 3),
+  ('pro_365', 'Pro 1 Năm', 'pro', 365, 499000, 'Tiết kiệm 30%', 'Chi phí tối ưu cho cả năm làm việc liên tục, mở khóa trọn bộ công cụ lồng tiếng & ghép MP4', true, 4),
+  ('pro_lifetime', 'Key Vĩnh Viễn', 'pro', 36500, 1499000, 'Mua 1 lần', 'Thanh toán 1 lần duy nhất, sử dụng trọn đời không cần gia hạn — mở khóa toàn bộ tính năng Pro', true, 5)
+on conflict (id) do update set
+  name = excluded.name,
+  plan = excluded.plan,
+  duration_days = excluded.duration_days,
+  price_vnd = excluded.price_vnd,
+  badge = excluded.badge,
+  description = excluded.description,
+  sort_order = excluded.sort_order,
+  updated_at = now();
+
+-- 8. VietQR Payment Orders Table
+create table if not exists public.payment_orders (
+  id uuid primary key default gen_random_uuid(),
+  order_code text not null unique,
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  user_email text not null,
+  plan_id text not null references public.pricing_plans(id),
+  plan_name text not null,
+  plan text not null default 'pro' check (plan in ('free', 'pro', 'agency')),
+  duration_days integer not null check (duration_days > 0 and duration_days <= 36500),
+  amount_vnd integer not null check (amount_vnd >= 1000),
+  status text not null default 'pending' check (status in ('pending', 'paid', 'expired')),
+  created_at timestamptz not null default now(),
+  expires_at timestamptz not null default (now() + interval '15 minutes'),
+  paid_at timestamptz,
+  approved_by text
+);
+
+create index if not exists idx_payment_orders_user_created on public.payment_orders (user_id, created_at desc);
+create index if not exists idx_payment_orders_created_at on public.payment_orders (created_at desc);
+create index if not exists idx_payment_orders_code on public.payment_orders (order_code);
+
+-- Enable Supabase Realtime on payment_orders for instant auto-unlock upon webhook/admin approval
+do $$
+begin
+  alter publication supabase_realtime add table public.payment_orders;
+exception
+  when duplicate_object then null;
+  when undefined_object then null;
+end $$;
+
+-- ============================================================================
+-- Helper Function: Check if caller is an active Admin
+-- ============================================================================
+create or replace function public.is_admin_user()
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select exists (
+    select 1 from public.profiles
+    where id = auth.uid() and role = 'admin' and status = 'active'
+  );
+$$;
+
+-- ============================================================================
+-- Row Level Security (RLS) Policies
+-- ============================================================================
+alter table public.profiles enable row level security;
+alter table public.user_api_vault enable row level security;
+alter table public.license_keys enable row level security;
+alter table public.system_announcements enable row level security;
+alter table public.usage_logs enable row level security;
+alter table public.payment_settings enable row level security;
+alter table public.pricing_plans enable row level security;
+alter table public.payment_orders enable row level security;
+
+-- profiles: users read own row; admins read & update all rows
+drop policy if exists "Users read own profile" on public.profiles;
+create policy "Users read own profile"
+  on public.profiles for select
+  using (auth.uid() = id or public.is_admin_user());
+
+drop policy if exists "Admins update profiles" on public.profiles;
+create policy "Admins update profiles"
+  on public.profiles for update
+  using (public.is_admin_user())
+  with check (public.is_admin_user());
+
+-- user_api_vault: strictly private per-user
+drop policy if exists "Users manage own API vault" on public.user_api_vault;
+create policy "Users manage own API vault"
+  on public.user_api_vault for all
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+
+-- license_keys: admins manage directly; normal users redeem strictly via RPC
+drop policy if exists "Admins manage license keys" on public.license_keys;
+create policy "Admins manage license keys"
+  on public.license_keys for all
+  using (public.is_admin_user())
+  with check (public.is_admin_user());
+
+-- system_announcements: all authenticated users can read; admins can edit
+drop policy if exists "Authenticated read announcements" on public.system_announcements;
+create policy "Authenticated read announcements"
+  on public.system_announcements for select
+  using (auth.role() = 'authenticated');
+
+drop policy if exists "Admins manage announcements" on public.system_announcements;
+create policy "Admins manage announcements"
+  on public.system_announcements for all
+  using (public.is_admin_user())
+  with check (public.is_admin_user());
+
+-- usage_logs: users insert own logs; admins read all logs
+drop policy if exists "Users insert own usage logs" on public.usage_logs;
+create policy "Users insert own usage logs"
+  on public.usage_logs for insert
+  with check (auth.uid() = user_id);
+
+drop policy if exists "Admins read usage logs" on public.usage_logs;
+create policy "Admins read usage logs"
+  on public.usage_logs for select
+  using (public.is_admin_user());
+
+-- payment_settings: authenticated users read bank info to build QR; admins manage
+drop policy if exists "Authenticated read payment settings" on public.payment_settings;
+create policy "Authenticated read payment settings"
+  on public.payment_settings for select
+  using (auth.role() = 'authenticated');
+
+drop policy if exists "Admins manage payment settings" on public.payment_settings;
+create policy "Admins manage payment settings"
+  on public.payment_settings for all
+  using (public.is_admin_user())
+  with check (public.is_admin_user());
+
+-- pricing_plans: authenticated users read plans; admins manage
+drop policy if exists "Authenticated read pricing plans" on public.pricing_plans;
+create policy "Authenticated read pricing plans"
+  on public.pricing_plans for select
+  using (auth.role() = 'authenticated');
+
+drop policy if exists "Admins manage pricing plans" on public.pricing_plans;
+create policy "Admins manage pricing plans"
+  on public.pricing_plans for all
+  using (public.is_admin_user())
+  with check (public.is_admin_user());
+
+-- payment_orders: users read ONLY their own orders; admins read all; mutations strictly via RPC/webhook
+drop policy if exists "Users read own payment orders" on public.payment_orders;
+create policy "Users read own payment orders"
+  on public.payment_orders for select
+  using (auth.uid() = user_id or public.is_admin_user());
+
+-- ============================================================================
+-- RPC 1: Register Single Active Session Token
+-- ============================================================================
+create or replace function public.register_session_token(p_token text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_status text;
+begin
+  if v_uid is null then
+    return jsonb_build_object('ok', false, 'error', 'Chưa đăng nhập.');
+  end if;
+  if p_token is null or length(trim(p_token)) < 8 then
+    return jsonb_build_object('ok', false, 'error', 'Mã phiên không hợp lệ.');
+  end if;
+
+  select status into v_status from public.profiles where id = v_uid;
+  if v_status = 'locked' then
+    return jsonb_build_object('ok', false, 'error', 'Tài khoản đã bị khóa.');
+  end if;
+
+  update public.profiles
+  set active_session_token = trim(p_token),
+      updated_at = now()
+  where id = v_uid;
+
+  return jsonb_build_object('ok', true);
+end;
+$$;
+
+-- ============================================================================
+-- RPC 2: Atomic License Key Redemption (supports Lifetime 36,500 days)
+-- ============================================================================
+create or replace function public.redeem_license_key(p_code text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_code text := upper(regexp_replace(coalesce(p_code, ''), '\s+', '', 'g'));
+  v_key record;
+  v_profile record;
+  v_base_time timestamptz;
+  v_next_expiry timestamptz;
+begin
+  if v_uid is null then
+    return jsonb_build_object('ok', false, 'error', 'Vui lòng đăng nhập trước khi kích hoạt mã.');
+  end if;
+
+  select * into v_profile from public.profiles where id = v_uid for update;
+  if not found then
+    return jsonb_build_object('ok', false, 'error', 'Không tìm thấy hồ sơ tài khoản.');
+  end if;
+  if v_profile.status = 'locked' then
+    return jsonb_build_object('ok', false, 'error', 'Tài khoản đang bị tạm khóa.');
+  end if;
+
+  select * into v_key from public.license_keys where code = v_code for update;
+  if not found then
+    return jsonb_build_object('ok', false, 'error', 'Mã kích hoạt không tồn tại. Vui lòng kiểm tra lại.');
+  end if;
+  if v_key.is_used then
+    return jsonb_build_object('ok', false, 'error', 'Mã kích hoạt này đã được sử dụng trước đó.');
+  end if;
+
+  if v_key.duration_days >= 36500 or (v_profile.expires_at is not null and v_profile.expires_at > now() + interval '50 years') then
+    v_next_expiry := now() + interval '36500 days';
+  else
+    v_base_time := greatest(coalesce(v_profile.expires_at, now()), now());
+    v_next_expiry := v_base_time + make_interval(days => v_key.duration_days);
+  end if;
+
+  update public.license_keys
+  set is_used = true,
+      used_by_user_id = v_uid,
+      used_by_email = v_profile.email,
+      used_at = now()
+  where id = v_key.id;
+
+  update public.profiles
+  set plan = case
+        when v_key.plan = 'agency' then 'agency'
+        when v_profile.plan = 'agency' and v_profile.expires_at > now() then 'agency'
+        else v_key.plan
+      end,
+      expires_at = v_next_expiry,
+      updated_at = now()
+  where id = v_uid;
+
+  return jsonb_build_object(
+    'ok', true,
+    'plan', v_key.plan,
+    'duration_days', v_key.duration_days,
+    'expires_at', v_next_expiry
+  );
+end;
+$$;
+
+-- ============================================================================
+-- RPC 3: Create VietQR Payment Order (Authoritative server-side pricing)
+-- ============================================================================
+create or replace function public.create_payment_order(p_plan_id text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_profile record;
+  v_plan record;
+  v_settings record;
+  v_alphabet text := 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  v_code text;
+  v_attempts integer := 0;
+  v_order public.payment_orders%rowtype;
+begin
+  if v_uid is null then
+    return jsonb_build_object('ok', false, 'error', 'Vui lòng đăng nhập để tạo đơn thanh toán.');
+  end if;
+
+  select * into v_profile from public.profiles where id = v_uid;
+  if not found then
+    return jsonb_build_object('ok', false, 'error', 'Không tìm thấy hồ sơ tài khoản.');
+  end if;
+  if v_profile.status = 'locked' then
+    return jsonb_build_object('ok', false, 'error', 'Tài khoản đang bị tạm khóa.');
+  end if;
+
+  select * into v_settings from public.payment_settings where id = 'default';
+  if not found or not v_settings.is_enabled or length(trim(coalesce(v_settings.account_number, ''))) = 0 then
+    return jsonb_build_object('ok', false, 'error', 'Cổng thanh toán VietQR hiện chưa được cấu hình. Vui lòng liên hệ Admin.');
+  end if;
+
+  select * into v_plan from public.pricing_plans where id = p_plan_id and is_active = true;
+  if not found then
+    return jsonb_build_object('ok', false, 'error', 'Gói cước không tồn tại hoặc đang tạm ngưng.');
+  end if;
+
+  loop
+    v_attempts := v_attempts + 1;
+    v_code := 'KVS';
+    for i in 1..7 loop
+      v_code := v_code || substr(v_alphabet, 1 + floor(random() * length(v_alphabet))::int, 1);
+    end loop;
+
+    exit when not exists (select 1 from public.payment_orders where order_code = v_code);
+    if v_attempts >= 20 then
+      return jsonb_build_object('ok', false, 'error', 'Không thể tạo mã đơn duy nhất. Vui lòng thử lại.');
+    end if;
+  end loop;
+
+  insert into public.payment_orders (
+    order_code, user_id, user_email, plan_id, plan_name, plan, duration_days, amount_vnd, status, expires_at
+  )
+  values (
+    v_code,
+    v_uid,
+    v_profile.email,
+    v_plan.id,
+    v_plan.name,
+    v_plan.plan,
+    v_plan.duration_days,
+    v_plan.price_vnd,
+    'pending',
+    now() + interval '15 minutes'
+  )
+  returning * into v_order;
+
+  return jsonb_build_object(
+    'ok', true,
+    'order', to_jsonb(v_order)
+  );
+end;
+$$;
+
+-- ============================================================================
+-- RPC 4: Admin Manual Approval of VietQR Payment Order (Atomic + Idempotent)
+-- ============================================================================
+create or replace function public.admin_approve_order(p_order_id uuid)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_admin_email text;
+  v_order public.payment_orders%rowtype;
+  v_profile public.profiles%rowtype;
+  v_base_time timestamptz;
+  v_next_expiry timestamptz;
+  v_next_plan text;
+begin
+  if not public.is_admin_user() then
+    return jsonb_build_object('ok', false, 'error', 'Truy cập bị từ chối: yêu cầu quyền Quản trị viên.');
+  end if;
+
+  select email into v_admin_email from public.profiles where id = auth.uid();
+
+  select * into v_order from public.payment_orders where id = p_order_id for update;
+  if not found then
+    return jsonb_build_object('ok', false, 'error', 'Không tìm thấy đơn thanh toán.');
+  end if;
+
+  if v_order.status = 'paid' then
+    return jsonb_build_object('ok', false, 'error', 'Đơn hàng này đã được duyệt và thanh toán trước đó.');
+  end if;
+
+  select * into v_profile from public.profiles where id = v_order.user_id for update;
+  if not found then
+    return jsonb_build_object('ok', false, 'error', 'Không tìm thấy tài khoản khách hàng.');
+  end if;
+
+  if v_order.duration_days >= 36500 or (v_profile.expires_at is not null and v_profile.expires_at > now() + interval '50 years') then
+    v_next_expiry := now() + interval '36500 days';
+  else
+    v_base_time := greatest(coalesce(v_profile.expires_at, now()), now());
+    v_next_expiry := v_base_time + make_interval(days => v_order.duration_days);
+  end if;
+
+  v_next_plan := case
+    when v_order.plan = 'agency' then 'agency'
+    when v_profile.plan = 'agency' and v_profile.expires_at > now() then 'agency'
+    else v_order.plan
+  end;
+
+  update public.payment_orders
+  set status = 'paid',
+      paid_at = now(),
+      approved_by = v_admin_email
+  where id = v_order.id
+  returning * into v_order;
+
+  update public.profiles
+  set plan = v_next_plan,
+      expires_at = v_next_expiry,
+      updated_at = now()
+  where id = v_profile.id
+  returning * into v_profile;
+
+  return jsonb_build_object(
+    'ok', true,
+    'order', to_jsonb(v_order),
+    'profile', to_jsonb(v_profile)
+  );
+end;
+$$;

@@ -1,0 +1,127 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  getUserApiKeysStorageKey,
+  getUserSettingsStorageKey,
+  loadAccountVault,
+  syncAccountVault,
+} from './accountSyncService';
+import { DEFAULT_API_KEY_STATE, API_KEY_STORAGE_KEY } from '../utils/apiKeyManager';
+import type { StorageLike } from './authService';
+
+function createMemoryStorage(): StorageLike {
+  const map = new Map<string, string>();
+  return {
+    getItem: (k) => (map.has(k) ? map.get(k)! : null),
+    setItem: (k, v) => {
+      map.set(k, v);
+    },
+    removeItem: (k) => {
+      map.delete(k);
+    },
+  };
+}
+
+test('accountSyncService strictly isolates api_keys_<userId> & settings_<userId> between accounts and encrypts stored keys', async () => {
+  const local = createMemoryStorage();
+  const adapter = { local, forceMode: 'local' as const };
+
+  const secretKeyA = 'AIzaSyAccountAlphaSecretKey111111111111';
+  const secretKeyB = 'AIzaSyAccountBetaSecretKey2222222222222';
+
+  const syncA = await syncAccountVault(
+    'user_A',
+    {
+      ...DEFAULT_API_KEY_STATE,
+      activeKeyId: 'kA1',
+      keys: [
+        {
+          id: 'kA1',
+          label: 'Key Alpha',
+          key: secretKeyA,
+          addedAt: '2026-12-12T00:00:00.000Z',
+          status: 'ready',
+        },
+      ],
+    },
+    { analysisModel: 'gemini-4-hydrogen', autoAnalyzeOnDrop: true },
+    adapter
+  );
+  assert.equal(syncA.ok, true);
+
+  // Raw stored value MUST NOT contain plaintext API key
+  const rawStoredA = local.getItem(getUserApiKeysStorageKey('user_A')) || '';
+  assert.equal(rawStoredA.includes(secretKeyA), false);
+  assert.equal(rawStoredA.includes('AIzaSy'), false);
+  assert.ok(local.getItem(getUserSettingsStorageKey('user_A'))?.includes('gemini-4-hydrogen'));
+
+  // Account B starts completely empty — NEVER sees Account A's keys
+  const loadedBInitial = await loadAccountVault('user_B', adapter);
+  assert.equal(loadedBInitial.apiKeyState.keys.length, 0);
+
+  // Sync Account B with its own key
+  await syncAccountVault(
+    'user_B',
+    {
+      ...DEFAULT_API_KEY_STATE,
+      activeKeyId: 'kB1',
+      keys: [
+        {
+          id: 'kB1',
+          label: 'Key Beta',
+          key: secretKeyB,
+          addedAt: '2026-12-12T00:01:00.000Z',
+          status: 'ready',
+        },
+      ],
+    },
+    { analysisModel: 'auto', autoAnalyzeOnDrop: false },
+    adapter
+  );
+
+  // Reload Account A -> still only sees Key Alpha
+  const loadedA = await loadAccountVault('user_A', adapter);
+  assert.equal(loadedA.apiKeyState.keys.length, 1);
+  assert.equal(loadedA.apiKeyState.keys[0].key, secretKeyA);
+  assert.equal(loadedA.settings.analysisModel, 'gemini-4-hydrogen');
+
+  // Reload Account B -> still only sees Key Beta
+  const loadedB = await loadAccountVault('user_B', adapter);
+  assert.equal(loadedB.apiKeyState.keys.length, 1);
+  assert.equal(loadedB.apiKeyState.keys[0].key, secretKeyB);
+  assert.equal(loadedB.settings.autoAnalyzeOnDrop, false);
+});
+
+test('accountSyncService claims legacy unscoped keys once for first user and never leaks to second user', async () => {
+  const local = createMemoryStorage();
+  const adapter = { local, forceMode: 'local' as const };
+
+  const legacySecret = 'AIzaSyLegacyUnscopedKeyBeforeAuthUpgrade123';
+  local.setItem(
+    API_KEY_STORAGE_KEY,
+    JSON.stringify({
+      ...DEFAULT_API_KEY_STATE,
+      keys: [
+        {
+          id: 'legacy_1',
+          label: 'Legacy Key',
+          key: legacySecret,
+          addedAt: '2026-12-01T00:00:00.000Z',
+          status: 'ready',
+        },
+      ],
+      activeKeyId: 'legacy_1',
+    })
+  );
+
+  const firstUser = await loadAccountVault('first_user', adapter);
+  assert.equal(firstUser.apiKeyState.keys.length, 1);
+  assert.equal(firstUser.apiKeyState.keys[0].key, legacySecret);
+
+  // Legacy unscoped storage key was cleaned up after claiming
+  assert.equal(local.getItem(API_KEY_STORAGE_KEY), null);
+
+  // Second user gets empty vault — zero leak!
+  const secondUser = await loadAccountVault('second_user', adapter);
+  assert.equal(secondUser.apiKeyState.keys.length, 0);
+});

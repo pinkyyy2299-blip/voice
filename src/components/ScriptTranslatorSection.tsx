@@ -79,6 +79,10 @@ interface ScriptTranslatorSectionProps {
   onClearMediaFile: () => void;
   onAnalyzeMedia: () => void;
   onRetryMediaAction?: () => void;
+  // Commercial Plan Gating
+  isCreationLocked?: boolean;
+  maxVideoDurationSec?: number | null;
+  onOpenUpgradeModal?: () => void;
 }
 
 const MODE_CARDS: Array<{
@@ -150,6 +154,9 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
   onClearMediaFile,
   onAnalyzeMedia,
   onRetryMediaAction,
+  isCreationLocked = false,
+  maxVideoDurationSec = null,
+  onOpenUpgradeModal,
 }) => {
   const [isDragging, setIsDragging] = useState(false);
   const [showMediaRawError, setShowMediaRawError] = useState(false);
@@ -575,8 +582,9 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                 </p>
                 <button
                   type="button"
+                  data-testid="translate-script-button"
                   onClick={onTranslate}
-                  disabled={isBusy}
+                  disabled={isBusy || isCreationLocked}
                   className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-cyan-600 to-sky-600 hover:from-cyan-500 hover:to-sky-500 dark:from-amber-500 dark:to-orange-500 dark:hover:from-amber-400 dark:hover:to-orange-400 disabled:opacity-60 disabled:cursor-not-allowed text-white dark:text-slate-950 font-bold text-xs sm:text-sm shadow-sm transition-all whitespace-nowrap shrink-0"
                 >
                   {isTranslating ? (
@@ -587,7 +595,7 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                   ) : (
                     <>
                       <Languages className="w-4 h-4" aria-hidden="true" />
-                      Dịch &amp; Chuyển thể tiếng Khmer
+                      {isCreationLocked ? 'Gói đã hết hạn — Cần gia hạn' : 'Dịch & Chuyển thể tiếng Khmer'}
                     </>
                   )}
                 </button>
@@ -651,6 +659,28 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                   />
                 </button>
               </div>
+
+              {/* Free Trial 60s Video Limit Info Strip */}
+              {maxVideoDurationSec !== null && !isCreationLocked ? (
+                <div
+                  data-testid="free-trial-video-limit-note"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-amber-50/90 dark:bg-amber-500/10 border border-amber-300/80 dark:border-amber-500/35 px-3 py-2 text-[11px] text-amber-900 dark:text-amber-200"
+                >
+                  <span>
+                    Gói Dùng thử hỗ trợ phân tích Video / Âm thanh tối đa{' '}
+                    <strong className="font-mono tabular-nums">{maxVideoDurationSec} giây</strong>.
+                  </span>
+                  {onOpenUpgradeModal ? (
+                    <button
+                      type="button"
+                      onClick={onOpenUpgradeModal}
+                      className="font-bold underline underline-offset-2 text-amber-800 dark:text-amber-300 hover:text-amber-950 dark:hover:text-amber-100 whitespace-nowrap"
+                    >
+                      Nâng cấp Pro không giới hạn
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
 
               {!mediaFile ? (
                 /* Interactive Drag & Drop Dropzone */
@@ -754,7 +784,7 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                       <button
                         type="button"
                         onClick={onRescanSpeakers}
-                        disabled={isAnalyzingMedia || isDetectingSpeakers}
+                        disabled={isAnalyzingMedia || isDetectingSpeakers || isCreationLocked}
                         data-testid="rescan-speakers-button"
                         title="Chạy lại lệnh quét nhanh để nhận diện chính xác 1 người nói hay 2 người nói"
                         className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold disabled:opacity-50 transition-colors whitespace-nowrap"
@@ -930,7 +960,7 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                 <button
                   type="button"
                   onClick={onAnalyzeMedia}
-                  disabled={!mediaFile || isBusy}
+                  disabled={!mediaFile || isBusy || isCreationLocked}
                   data-testid="analyze-media-button"
                   className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-cyan-600 to-sky-600 hover:from-cyan-500 hover:to-sky-500 dark:from-amber-500 dark:to-orange-500 dark:hover:from-amber-400 dark:hover:to-orange-400 disabled:opacity-55 disabled:cursor-not-allowed text-white dark:text-slate-950 font-bold text-xs sm:text-sm shadow-sm transition-all whitespace-nowrap shrink-0"
                 >
@@ -942,7 +972,7 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                   ) : (
                     <>
                       <Sparkles className="w-4 h-4" aria-hidden="true" />
-                      AI Nghe &amp; Tạo thẻ thoại tiếng Khmer
+                      {isCreationLocked ? 'Gói đã hết hạn — Cần gia hạn' : 'AI Nghe & Tạo thẻ thoại tiếng Khmer'}
                     </>
                   )}
                 </button>

@@ -1,0 +1,248 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { signInAccount, signOutAccount, signUpAccount, type StorageLike } from './authService';
+import {
+  adminChangeUserPlan,
+  adminDeleteUnusedLicenseKey,
+  adminExtendUserPlan,
+  adminForceLogoutUser,
+  adminGenerateLicenseKeys,
+  adminToggleUserLock,
+  fetchActiveAnnouncement,
+  fetchAdminDashboardData,
+  logUsageEvent,
+  redeemLicenseKey,
+  saveSystemAnnouncement,
+  validateActiveSession,
+} from './commercialService';
+
+function createMemoryStorage(): StorageLike {
+  const map = new Map<string, string>();
+  return {
+    getItem: (k) => (map.has(k) ? map.get(k)! : null),
+    setItem: (k, v) => {
+      map.set(k, v);
+    },
+    removeItem: (k) => {
+      map.delete(k);
+    },
+  };
+}
+
+test('commercialService Local Mode: 1st account is auto-Admin, 2nd is 3-day Free Trial, License Key generation & atomic redemption', async () => {
+  const local = createMemoryStorage();
+  const sessionAdmin = createMemoryStorage();
+  const adminAdapters = { local, session: sessionAdmin, forceMode: 'local' as const };
+
+  // 1st account gets Admin automatically in Local Preview Mode
+  const adminReg = await signUpAccount(
+    { email: 'owner@studio.vn', password: 'Password123', confirmPassword: 'Password123' },
+    adminAdapters
+  );
+  assert.equal(adminReg.ok, true);
+  assert.equal(adminReg.data?.role, 'admin');
+  assert.equal(adminReg.data?.plan, 'pro');
+  assert.equal(adminReg.data?.expiresAt, null);
+
+  // Admin generates 3 Pro 30-day license keys
+  const genRes = await adminGenerateLicenseKeys(
+    adminReg.data!,
+    { plan: 'pro', durationDays: 30, quantity: 3, note: 'Đợt test tháng 12' },
+    adminAdapters
+  );
+  assert.equal(genRes.ok, true);
+  assert.equal(genRes.data?.length, 3);
+  const firstCode = genRes.data![0].code;
+  const secondKeyId = genRes.data![1].id;
+
+  // Admin deletes 2nd unused key
+  const delRes = await adminDeleteUnusedLicenseKey(adminReg.data!, secondKeyId, adminAdapters);
+  assert.equal(delRes.ok, true);
+
+  // 2nd account gets Free 3-day trial
+  const sessionUser = createMemoryStorage();
+  const userAdapters = { local, session: sessionUser, forceMode: 'local' as const };
+  const userReg = await signUpAccount(
+    { email: 'khach@studio.vn', password: 'Password123', confirmPassword: 'Password123' },
+    userAdapters
+  );
+  assert.equal(userReg.ok, true);
+  assert.equal(userReg.data?.role, 'user');
+  assert.equal(userReg.data?.plan, 'free');
+  assert.ok(userReg.data?.expiresAt);
+
+  // Non-admin cannot access Admin dashboard
+  const deniedAdmin = await fetchAdminDashboardData(userReg.data!, userAdapters);
+  assert.equal(deniedAdmin.ok, false);
+
+  // User redeems lowercase/spaced license key -> upgrades to Pro + extends 30 days
+  const redeemRes = await redeemLicenseKey(`  ${firstCode.toLowerCase()}  `, userReg.data!, userAdapters);
+  assert.equal(redeemRes.ok, true);
+  assert.equal(redeemRes.updatedProfile?.plan, 'pro');
+  assert.ok(redeemRes.updatedProfile?.expiresAt);
+
+  // Re-using the same key is strictly rejected
+  const dupRedeem = await redeemLicenseKey(firstCode, redeemRes.updatedProfile!, userAdapters);
+  assert.equal(dupRedeem.ok, false);
+
+  // Cannot delete an already-used key
+  const delUsed = await adminDeleteUnusedLicenseKey(adminReg.data!, genRes.data![0].id, adminAdapters);
+  assert.equal(delUsed.ok, false);
+});
+
+test('commercialService Single Active Session: kicks Device A on Device B login or Admin Force Logout, but allows multi-device for Agency & Admin', async () => {
+  const local = createMemoryStorage();
+  const sessionAdmin = createMemoryStorage();
+  const sessionDeviceA = createMemoryStorage();
+  const sessionDeviceB = createMemoryStorage();
+
+  const adminReg = await signUpAccount(
+    { email: 'admin@studio.vn', password: 'Password123', confirmPassword: 'Password123' },
+    { local, session: sessionAdmin, forceMode: 'local' }
+  );
+  const adminUser = adminReg.data!;
+
+  // Device A registers customer (Free plan -> Single Active Session enforced)
+  const userRegA = await signUpAccount(
+    { email: 'pro.customer@studio.vn', password: 'Password123', confirmPassword: 'Password123' },
+    { local, session: sessionDeviceA, forceMode: 'local' }
+  );
+  const customerA = userRegA.data!;
+
+  // Device A is initially valid
+  const checkA1 = await validateActiveSession(customerA, {
+    local,
+    session: sessionDeviceA,
+    forceMode: 'local',
+  });
+  assert.equal(checkA1.valid, true);
+
+  // Device B logs in to the same customer account -> registers new sessionToken
+  const loginB = await signInAccount(
+    { email: 'pro.customer@studio.vn', password: 'Password123', rememberMe: false },
+    { local, session: sessionDeviceB, forceMode: 'local' }
+  );
+  assert.equal(loginB.ok, true);
+
+  // Device A is now kicked immediately!
+  const checkA2 = await validateActiveSession(customerA, {
+    local,
+    session: sessionDeviceA,
+    forceMode: 'local',
+  });
+  assert.equal(checkA2.valid, false);
+  assert.equal(checkA2.reason, 'session_replaced');
+
+  // Device B is valid until Admin clicks "Ép đăng xuất"
+  const checkB1 = await validateActiveSession(loginB.data!, {
+    local,
+    session: sessionDeviceB,
+    forceMode: 'local',
+  });
+  assert.equal(checkB1.valid, true);
+
+  await adminForceLogoutUser(adminUser, customerA.id, {
+    local,
+    session: sessionAdmin,
+    forceMode: 'local',
+  });
+  const checkB2 = await validateActiveSession(loginB.data!, {
+    local,
+    session: sessionDeviceB,
+    forceMode: 'local',
+  });
+  assert.equal(checkB2.valid, false);
+  assert.equal(checkB2.reason, 'session_replaced');
+
+  // Upgrade customer to Agency -> multiple devices are allowed simultaneously!
+  await adminChangeUserPlan(adminUser, customerA.id, 'agency', {
+    local,
+    session: sessionAdmin,
+    forceMode: 'local',
+  });
+  await signInAccount(
+    { email: 'pro.customer@studio.vn', password: 'Password123', rememberMe: false },
+    { local, session: sessionDeviceA, forceMode: 'local' }
+  );
+  await signInAccount(
+    { email: 'pro.customer@studio.vn', password: 'Password123', rememberMe: false },
+    { local, session: sessionDeviceB, forceMode: 'local' }
+  );
+  const agencyCheckA = await validateActiveSession(customerA, {
+    local,
+    session: sessionDeviceA,
+    forceMode: 'local',
+  });
+  assert.equal(agencyCheckA.valid, true);
+  assert.equal(agencyCheckA.refreshedProfile?.plan, 'agency');
+
+  // Admin locking Agency account still kicks immediately!
+  await adminToggleUserLock(adminUser, customerA.id, 'locked', {
+    local,
+    session: sessionAdmin,
+    forceMode: 'local',
+  });
+  const lockedCheck = await validateActiveSession(customerA, {
+    local,
+    session: sessionDeviceA,
+    forceMode: 'local',
+  });
+  assert.equal(lockedCheck.valid, false);
+  assert.equal(lockedCheck.reason, 'locked');
+
+  await signOutAccount({ local, session: sessionAdmin, forceMode: 'local' });
+});
+
+test('commercialService: Admin extend plan, system announcement broadcast, and 50-item usage logs', async () => {
+  const local = createMemoryStorage();
+  const session = createMemoryStorage();
+  const adapters = { local, session, forceMode: 'local' as const };
+
+  const adminReg = await signUpAccount(
+    { email: 'boss@studio.vn', password: 'Password123', confirmPassword: 'Password123' },
+    adapters
+  );
+  const admin = adminReg.data!;
+  const custReg = await signUpAccount(
+    { email: 'client@studio.vn', password: 'Password123', confirmPassword: 'Password123' },
+    adapters
+  );
+  const client = custReg.data!;
+
+  // Extend +90 days
+  const extRes = await adminExtendUserPlan(admin, client, 90, adapters);
+  assert.equal(extRes.ok, true);
+  assert.equal(extRes.data?.plan, 'pro');
+
+  // Save system announcement
+  const annSave = await saveSystemAnnouncement(
+    { message: 'Cập nhật giọng Khmer mới tối nay', tone: 'warning', isActive: true },
+    admin,
+    adapters
+  );
+  assert.equal(annSave.ok, true);
+  const fetchedAnn = await fetchActiveAnnouncement(adapters);
+  assert.equal(fetchedAnn.isActive, true);
+  assert.equal(fetchedAnn.tone, 'warning');
+  assert.equal(fetchedAnn.message, 'Cập nhật giọng Khmer mới tối nay');
+
+  // Log usage events
+  await logUsageEvent(
+    {
+      userId: client.id,
+      userEmail: client.email,
+      action: 'analyze_video',
+      videoDurationSec: 42.5,
+      detail: 'clip_demo.mp4',
+      authMode: 'local',
+    },
+    adapters
+  );
+
+  const bundle = await fetchAdminDashboardData(admin, adapters);
+  assert.equal(bundle.ok, true);
+  assert.equal(bundle.data?.profiles.length, 2);
+  assert.equal(bundle.data?.usageLogs.length, 1);
+  assert.equal(bundle.data?.usageLogs[0].action, 'analyze_video');
+  assert.equal(bundle.data?.usageLogs[0].videoDurationSec, 42.5);
+});

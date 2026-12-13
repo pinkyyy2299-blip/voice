@@ -1,6 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AudioLines, KeyRound, Moon, Sun } from 'lucide-react';
+import {
+  AlertTriangle,
+  AudioLines,
+  Crown,
+  KeyRound,
+  Loader2,
+  Moon,
+  Shield,
+  Sun,
+} from 'lucide-react';
 import type {
+  AccountSyncState,
   AiSpeakerDetectionBadge,
   ApiKeyState,
   BuiltinBgmId,
@@ -18,10 +28,12 @@ import type {
   Step1InputTab,
   StoredApiKey,
   StoredRecordingRecord,
+  SystemAnnouncement,
   ThemeMode,
   ToastItem,
   ToastTone,
   TtsModelId,
+  UserProfile,
   VoiceMode,
 } from './types';
 import {
@@ -94,17 +106,39 @@ import {
   type FolderPermissionState,
 } from './utils/autoSaveFolder';
 import {
+  DEFAULT_API_KEY_STATE,
   DEFAULT_SYSTEM_KEY_META,
   formatCountdownMs,
   getActiveKeyCandidate,
   getEarliestCooldownRecoveryMs,
-  loadApiKeyState,
   resolvePoolStatus,
-  saveApiKeyState,
   summarizePoolHealth,
   SYSTEM_KEY_ID,
   updatePoolKeyStatus,
 } from './utils/apiKeyManager';
+import { evaluateAccountAccess } from './utils/authCrypto';
+import {
+  checkVideoDurationAllowance,
+  evaluateCommercialAccess,
+  FORCED_LOGOUT_MESSAGE,
+  SESSION_HEARTBEAT_INTERVAL_MS,
+} from './utils/commercialPlan';
+import {
+  getCurrentUserProfile,
+  resolveActiveAuthMode,
+  signOutAccount,
+  subscribeSupabaseAuthChanges,
+} from './services/authService';
+import {
+  loadAccountVault,
+  purgeLegacyUnscopedStorage,
+  syncAccountVault,
+} from './services/accountSyncService';
+import {
+  fetchActiveAnnouncement,
+  logUsageEvent,
+  validateActiveSession,
+} from './services/commercialService';
 import { voicePreviewCache } from './utils/voicePreviewCache';
 import {
   analyzeMediaFileUpload,
@@ -174,6 +208,12 @@ import {
 } from './components/ApiKeyManagerModal';
 import { SyncVideoPreviewModal } from './components/SyncVideoPreviewModal';
 import { ToastContainer } from './components/ToastContainer';
+import { AuthGateScreen } from './components/AuthGateScreen';
+import { AccountMenuHeader } from './components/AccountMenuHeader';
+import { AccountStatusGate } from './components/AccountStatusGate';
+import { SystemAnnouncementBanner } from './components/SystemAnnouncementBanner';
+import { LicenseActivationModal } from './components/LicenseActivationModal';
+import { AdminDashboardModal } from './components/AdminDashboardModal';
 
 const THEME_STORAGE_KEY = 'khmer_studio_theme_v1';
 const ANALYSIS_MODEL_STORAGE_KEY = 'khmer_studio_analysis_model_v1';
@@ -233,8 +273,35 @@ export default function App() {
   // Theme (Light / Dark Mode)
   const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
 
-  // BYOK API Key Pool State
-  const [apiKeyState, setApiKeyState] = useState<ApiKeyState>(loadApiKeyState);
+  // Auth & Account Sync State (2-mode: Supabase Cloud or Local Mode)
+  const authBackendMode = useMemo(() => resolveActiveAuthMode(), []);
+  const [authLoading, setAuthLoading] = useState<boolean>(true);
+  const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
+  const currentUserRef = useRef<UserProfile | null>(currentUser);
+  currentUserRef.current = currentUser;
+  const [isPasswordRecoveryMode, setIsPasswordRecoveryMode] = useState<boolean>(false);
+  const [forcedLogoutNotice, setForcedLogoutNotice] = useState<string | null>(null);
+  const [isLicenseModalOpen, setIsLicenseModalOpen] = useState<boolean>(false);
+  const [isAdminModalOpen, setIsAdminModalOpen] = useState<boolean>(false);
+  const [systemAnnouncement, setSystemAnnouncement] = useState<SystemAnnouncement | null>(null);
+  const [dismissedAnnouncementKey, setDismissedAnnouncementKey] = useState<string | null>(null);
+  const [accountSyncState, setAccountSyncState] = useState<AccountSyncState>('idle');
+  const [lastSyncedAtIso, setLastSyncedAtIso] = useState<string | null>(null);
+  const hydratedUserIdRef = useRef<string | null>(null);
+  const syncDebounceTimerRef = useRef<number | null>(null);
+  const ensureActionAllowedRef = useRef<
+    (options?: {
+      requiresProFeature?: boolean;
+      videoDurationSec?: number | null;
+    }) => Promise<boolean>
+  >(async () => true);
+
+  // BYOK API Key Pool State (always starts empty in RAM until authenticated account hydrates its vault)
+  const [apiKeyState, setApiKeyState] = useState<ApiKeyState>(() => ({
+    ...DEFAULT_API_KEY_STATE,
+    keys: [],
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+  }));
   const [isApiKeyModalOpen, setIsApiKeyModalOpen] = useState(false);
   const [apiKeyModalInitialTab, setApiKeyModalInitialTab] =
     useState<ApiKeyModalTab>('single');
@@ -269,7 +336,7 @@ export default function App() {
     return initial === 'auto' ? DEFAULT_ANALYSIS_MODEL : initial;
   });
   const [discoveredModels, setDiscoveredModels] = useState<string[]>(() =>
-    loadCachedModelsForKey(loadApiKeyState().activeKeyId)
+    loadCachedModelsForKey(SYSTEM_KEY_ID)
   );
   const discoveredModelsRef = useRef<string[]>(discoveredModels);
   discoveredModelsRef.current = discoveredModels;
@@ -435,10 +502,145 @@ export default function App() {
     }
   }, [theme]);
 
-  // Persist BYOK API key state & hydrate cached models for active key from sessionStorage
+  // Bootstrap Auth Session + Subscribe to Supabase Password Recovery / Auth Events
+  // Includes a hard 5s anti-hang timeout + finally guarantee so the app never stalls on a dark loading screen.
   useEffect(() => {
-    saveApiKeyState(apiKeyState);
-  }, [apiKeyState]);
+    let active = true;
+    let finished = false;
+    const finishBootstrap = () => {
+      if (!active || finished) return;
+      finished = true;
+      setAuthLoading(false);
+    };
+
+    const safetyTimer = window.setTimeout(() => {
+      finishBootstrap();
+    }, 5000);
+
+    getCurrentUserProfile()
+      .then((profile) => {
+        if (!active) return;
+        setCurrentUser(profile);
+      })
+      .catch(() => {
+        if (!active) return;
+        setCurrentUser(null);
+      })
+      .finally(() => {
+        window.clearTimeout(safetyTimer);
+        finishBootstrap();
+      });
+
+    let unsubscribe: () => void = () => {};
+    try {
+      unsubscribe = subscribeSupabaseAuthChanges({
+        onPasswordRecovery: () => {
+          if (!active) return;
+          setIsPasswordRecoveryMode(true);
+        },
+        onSignedOut: () => {
+          if (!active) return;
+          hydratedUserIdRef.current = null;
+          setCurrentUser(null);
+        },
+        onUserUpdated: (profile) => {
+          if (!active) return;
+          setCurrentUser(profile);
+        },
+      });
+    } catch {
+      unsubscribe = () => {};
+    }
+
+    return () => {
+      active = false;
+      window.clearTimeout(safetyTimer);
+      unsubscribe();
+    };
+  }, []);
+
+  // Hydrate isolated per-account API Key Vault & Settings upon sign-in
+  useEffect(() => {
+    if (!currentUser?.id) {
+      hydratedUserIdRef.current = null;
+      return;
+    }
+    let cancelled = false;
+    const targetUserId = currentUser.id;
+    hydratedUserIdRef.current = null;
+    setAccountSyncState('syncing');
+
+    loadAccountVault(targetUserId)
+      .then((vault) => {
+        if (cancelled) return;
+        apiKeyStateRef.current = vault.apiKeyState;
+        setApiKeyState(vault.apiKeyState);
+        if (vault.settings.analysisModel) {
+          setAnalysisModel(vault.settings.analysisModel);
+          if (vault.settings.analysisModel !== 'auto') {
+            setLastUsedAnalysisModel(vault.settings.analysisModel);
+          }
+        }
+        if (typeof vault.settings.autoAnalyzeOnDrop === 'boolean') {
+          setAutoAnalyzeOnDrop(vault.settings.autoAnalyzeOnDrop);
+        }
+        if (typeof vault.settings.autoSaveVideoEnabled === 'boolean') {
+          setAutoSaveVideoEnabled(vault.settings.autoSaveVideoEnabled);
+        }
+        hydratedUserIdRef.current = targetUserId;
+        setAccountSyncState('synced');
+        setLastSyncedAtIso(vault.syncedAtIso ?? new Date().toISOString());
+      })
+      .catch(() => {
+        if (cancelled) return;
+        hydratedUserIdRef.current = targetUserId;
+        setAccountSyncState('error');
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.id]);
+
+  // Auto-Sync API Key Pool & Settings with 800ms debounce whenever modified by the signed-in account
+  useEffect(() => {
+    const userId = currentUser?.id;
+    if (!userId || hydratedUserIdRef.current !== userId) {
+      return;
+    }
+
+    if (syncDebounceTimerRef.current !== null) {
+      window.clearTimeout(syncDebounceTimerRef.current);
+      syncDebounceTimerRef.current = null;
+    }
+
+    setAccountSyncState('syncing');
+    syncDebounceTimerRef.current = window.setTimeout(() => {
+      syncDebounceTimerRef.current = null;
+      if (hydratedUserIdRef.current !== userId) return;
+      void syncAccountVault(userId, apiKeyStateRef.current, {
+        analysisModel,
+        autoAnalyzeOnDrop,
+        autoSaveVideoEnabled,
+        theme,
+      }).then((res) => {
+        if (hydratedUserIdRef.current !== userId) return;
+        if (res.ok) {
+          setAccountSyncState('synced');
+          if (res.syncedAtIso) setLastSyncedAtIso(res.syncedAtIso);
+        } else {
+          setAccountSyncState('error');
+        }
+      });
+    }, 800);
+
+    return () => {
+      if (syncDebounceTimerRef.current !== null) {
+        window.clearTimeout(syncDebounceTimerRef.current);
+        syncDebounceTimerRef.current = null;
+      }
+    };
+  }, [currentUser?.id, apiKeyState, analysisModel, autoAnalyzeOnDrop, autoSaveVideoEnabled, theme]);
 
   useEffect(() => {
     const cached = loadCachedModelsForKey(apiKeyState.activeKeyId);
@@ -581,16 +783,25 @@ export default function App() {
     });
   }, [pushToast, updateApiKeyStateSync]);
 
-  // Hydrate up to 10 persisted WAV recordings from IndexedDB on initial mount
+  // Hydrate up to 10 persisted WAV recordings from IndexedDB scoped to the active account
   useEffect(() => {
+    if (!currentUser?.id) {
+      setHistory([]);
+      setActiveTakeId(null);
+      setIsLoadingHistory(false);
+      return;
+    }
     let cancelled = false;
     setIsLoadingHistory(true);
-    loadRecordingsFromDb()
+    loadRecordingsFromDb(currentUser.id)
       .then((res) => {
         if (cancelled) return;
         if (res.ok && res.data.length > 0) {
           setHistory(res.data);
-          setActiveTakeId((prev) => prev ?? res.data[0].id);
+          setActiveTakeId(res.data[0].id);
+        } else {
+          setHistory([]);
+          setActiveTakeId(null);
         }
       })
       .finally(() => {
@@ -601,7 +812,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [currentUser?.id]);
 
   // Persist auto-save video toggle preference
   useEffect(() => {
@@ -792,6 +1003,9 @@ export default function App() {
 
   // --- Auto-Save Folder & Video Muxing Export Handlers ---
   const handlePickAutoSaveFolder = useCallback(async () => {
+    if (!(await ensureActionAllowedRef.current({ requiresProFeature: true }))) {
+      return;
+    }
     const res = await pickAutoSaveDirectory();
     if (res.ok) {
       setAutoSaveFolderHandle(res.handle);
@@ -960,6 +1174,9 @@ export default function App() {
   }, []);
 
   const handleExportDubbedVideo = useCallback(async () => {
+    if (!(await ensureActionAllowedRef.current({ requiresProFeature: true }))) {
+      return;
+    }
     if (!hasVideoSource || !mediaPreviewUrl) {
       pushToast(
         'warning',
@@ -1063,6 +1280,18 @@ export default function App() {
       });
       setExportProgressPercent(100);
       setExportProgressLabel('Hoàn tất ghép video!');
+
+      const activeUser = currentUserRef.current;
+      if (activeUser) {
+        void logUsageEvent({
+          userId: activeUser.id,
+          userEmail: activeUser.email,
+          action: 'export_video',
+          videoDurationSec: result.durationSec,
+          detail: `${fileName} (${result.engine})`,
+          authMode: activeUser.authMode,
+        });
+      }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         pushToast('info', 'Đã hủy quá trình ghép video.');
@@ -1424,8 +1653,285 @@ export default function App() {
         activeKeyId: nextActive,
       };
     });
-    pushToast('info', 'Đã xóa API Key khỏi kho trình duyệt');
+    pushToast('info', 'Đã xóa API Key khỏi kho tài khoản');
   };
+
+  const handleRenameApiKey = (keyId: string, nextLabel: string) => {
+    const cleaned = nextLabel.trim().slice(0, 60);
+    if (!cleaned) return;
+    updateApiKeyStateSync((prev) => ({
+      ...prev,
+      keys: prev.keys.map((k) => (k.id === keyId ? { ...k, label: cleaned } : k)),
+    }));
+    pushToast('info', `Đã đổi tên Key thành "${cleaned}"`);
+  };
+
+  const handleMoveApiKey = (keyId: string, direction: 'up' | 'down') => {
+    updateApiKeyStateSync((prev) => {
+      const idx = prev.keys.findIndex((k) => k.id === keyId);
+      if (idx === -1) return prev;
+      const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+      if (targetIdx < 0 || targetIdx >= prev.keys.length) return prev;
+      return {
+        ...prev,
+        keys: reorderList(prev.keys, idx, targetIdx),
+      };
+    });
+  };
+
+  const handleManualSyncKeysNow = useCallback(async () => {
+    const userId = currentUser?.id;
+    if (!userId) return;
+    if (syncDebounceTimerRef.current !== null) {
+      window.clearTimeout(syncDebounceTimerRef.current);
+      syncDebounceTimerRef.current = null;
+    }
+    setAccountSyncState('syncing');
+    const res = await syncAccountVault(userId, apiKeyStateRef.current, {
+      analysisModel,
+      autoAnalyzeOnDrop,
+      autoSaveVideoEnabled,
+      theme,
+    });
+    if (res.ok) {
+      setAccountSyncState('synced');
+      if (res.syncedAtIso) setLastSyncedAtIso(res.syncedAtIso);
+      pushToast(
+        'success',
+        res.mode === 'supabase'
+          ? 'Đã đồng bộ Kho API Key lên Cloud'
+          : 'Đã lưu mã hóa Kho API Key theo tài khoản',
+        'Toàn bộ khóa API được mã hóa AES-GCM an toàn.'
+      );
+    } else {
+      setAccountSyncState('error');
+      pushToast('error', 'Đồng bộ API Key thất bại', res.error);
+    }
+  }, [analysisModel, autoAnalyzeOnDrop, autoSaveVideoEnabled, currentUser?.id, pushToast, theme]);
+
+  const handleSignOut = useCallback(async () => {
+    // 1. Cancel any pending debounced sync & prevent stray writes during teardown
+    if (syncDebounceTimerRef.current !== null) {
+      window.clearTimeout(syncDebounceTimerRef.current);
+      syncDebounceTimerRef.current = null;
+    }
+    hydratedUserIdRef.current = null;
+
+    // 2. Abort active media/video tasks and stop audio playback cleanly
+    mediaJobSeqRef.current += 1;
+    videoExportAbortRef.current?.abort();
+    videoExportAbortRef.current = null;
+    previewPlayer.stop();
+    setPlayingAudioKey(null);
+    setPlayingPreviewCharacterId(null);
+    setPlayingHistoryTakeId(null);
+    setIsExportingVideo(false);
+    setIsDetectingSpeakers(false);
+
+    // 3. Revoke sensitive Blob URLs & clear in-memory audio/media caches
+    if (mediaPreviewUrlRef.current) {
+      URL.revokeObjectURL(mediaPreviewUrlRef.current);
+    }
+    if (exportedVideoUrlRef.current) {
+      URL.revokeObjectURL(exportedVideoUrlRef.current);
+    }
+    if (activeTakeUrlsRef.current) {
+      URL.revokeObjectURL(activeTakeUrlsRef.current.mixedWavUrl);
+      if (activeTakeUrlsRef.current.voiceOnlyWavUrl !== activeTakeUrlsRef.current.mixedWavUrl) {
+        URL.revokeObjectURL(activeTakeUrlsRef.current.voiceOnlyWavUrl);
+      }
+    }
+    synthesizedLineCacheRef.current.clear();
+    voicePreviewCache.clear();
+    preparedMediaCacheRef.current = null;
+    lastFailedActionRef.current = null;
+    lastMediaActionRef.current = null;
+
+    // 4. Wipe all API keys, scripts, media & history from React RAM so next account sees zero previous data
+    const cleanKeyState: ApiKeyState = {
+      ...DEFAULT_API_KEY_STATE,
+      keys: [],
+      systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    };
+    apiKeyStateRef.current = cleanKeyState;
+    setApiKeyState(cleanKeyState);
+    setDiscoveredModels([]);
+    setIsApiKeyModalOpen(false);
+    setIsLicenseModalOpen(false);
+    setIsAdminModalOpen(false);
+    setIsSyncPreviewOpen(false);
+    setSystemAnnouncement(null);
+    setHistory([]);
+    setActiveTakeId(null);
+    setActiveTakeUrls(null);
+    setCharacters(INITIAL_CHARACTERS);
+    setLines(INITIAL_LINES);
+    setVietnameseInput(SAMPLE_IDEAS[0].vietnameseScript);
+    setScriptTitle('Quán cà phê sáng Phnom Penh');
+    setContextSummary('Dùng cặp xưng hô បង / អូន thân mật kèm từ đệm khẩu ngữ ហ្នឹង, ណា, តើ tự nhiên.');
+    setRelationshipSummary(INITIAL_CHARACTERS[0]?.relationship || '');
+    setVoiceMode('dual');
+    setStep1Tab('text');
+    setMediaFile(null);
+    setMediaPreviewUrl(null);
+    setMediaDurationSec(null);
+    setMediaError(null);
+    setMediaRawError(null);
+    setAiSpeakerBadge(null);
+    setLineTimingMetrics({});
+    setCachedLineKeys(new Set());
+    setCachedPreviewKeys(new Set());
+    setCastingRationale('');
+    setExportedVideo(null);
+    setExportError(null);
+    setProgress({
+      stage: 'idle',
+      message: 'Sẵn sàng biên kịch, phân vai và lồng tiếng Khmer bản xứ.',
+    });
+    setAccountSyncState('idle');
+    setLastSyncedAtIso(null);
+    setIsPasswordRecoveryMode(false);
+
+    // 5. Purge legacy unscoped storage & clear session
+    purgeLegacyUnscopedStorage();
+    await signOutAccount();
+    setCurrentUser(null);
+  }, []);
+
+  const handleForceSignOut = useCallback(
+    async (noticeMessage?: string) => {
+      await handleSignOut();
+      setForcedLogoutNotice(noticeMessage || FORCED_LOGOUT_MESSAGE);
+    },
+    [handleSignOut]
+  );
+
+  // Commercial Pre-Action Guard: Single Active Session + Lock Check + Plan Expiry + Free 60s Video Limit
+  const ensureActionAllowed = useCallback(
+    async (options?: {
+      requiresProFeature?: boolean;
+      videoDurationSec?: number | null;
+    }): Promise<boolean> => {
+      const activeUser = currentUserRef.current;
+      if (!activeUser) return false;
+
+      const sessionCheck = await validateActiveSession(activeUser);
+      if (!sessionCheck.valid) {
+        await handleForceSignOut(sessionCheck.message || FORCED_LOGOUT_MESSAGE);
+        return false;
+      }
+
+      const latestProfile = sessionCheck.refreshedProfile ?? activeUser;
+      if (
+        latestProfile.plan !== activeUser.plan ||
+        latestProfile.status !== activeUser.status ||
+        latestProfile.expiresAt !== activeUser.expiresAt ||
+        latestProfile.role !== activeUser.role
+      ) {
+        setCurrentUser(latestProfile);
+      }
+
+      const access = evaluateCommercialAccess(latestProfile);
+      if (access.isLocked) {
+        await handleForceSignOut(FORCED_LOGOUT_MESSAGE);
+        return false;
+      }
+
+      if (access.isExpired) {
+        pushToast(
+          'warning',
+          'Gói tài khoản đã hết hạn',
+          'Vui lòng nhập mã kích hoạt để tiếp tục tạo mới. Bạn vẫn có thể nghe & tải lại lịch sử bản thu cũ.',
+          {
+            label: 'Gia hạn ngay',
+            onClick: () => setIsLicenseModalOpen(true),
+          }
+        );
+        setIsLicenseModalOpen(true);
+        return false;
+      }
+
+      if (options?.requiresProFeature && !access.canExportMp4) {
+        pushToast(
+          'info',
+          'Tính năng dành cho gói Pro / Agency',
+          'Nâng cấp Pro để mở khóa Ghép & Xuất Video .MP4 và Tự động lưu vào thư mục.',
+          {
+            label: 'Nâng cấp Pro',
+            onClick: () => setIsLicenseModalOpen(true),
+          }
+        );
+        setIsLicenseModalOpen(true);
+        return false;
+      }
+
+      if (typeof options?.videoDurationSec === 'number' && options.videoDurationSec > 0) {
+        const durCheck = checkVideoDurationAllowance(options.videoDurationSec, access);
+        if (!durCheck.allowed) {
+          const msg =
+            durCheck.reason ||
+            'Gói Dùng thử chỉ hỗ trợ phân tích Video tối đa 60 giây. Vui lòng nâng cấp Pro.';
+          setMediaError(msg);
+          pushToast('warning', 'Vượt giới hạn 60 giây của gói Dùng thử', msg, {
+            label: 'Nâng cấp Pro',
+            onClick: () => setIsLicenseModalOpen(true),
+          });
+          return false;
+        }
+      }
+
+      return true;
+    },
+    [handleForceSignOut, pushToast]
+  );
+  ensureActionAllowedRef.current = ensureActionAllowed;
+
+  // 60-Second Heartbeat: Enforce Single Active Session + Live Global Announcements
+  useEffect(() => {
+    if (!currentUser?.id) return;
+    let cancelled = false;
+
+    const runHeartbeat = async () => {
+      const activeUser = currentUserRef.current;
+      if (!activeUser || cancelled) return;
+
+      const [sessionRes, announcement] = await Promise.all([
+        validateActiveSession(activeUser),
+        fetchActiveAnnouncement(),
+      ]);
+
+      if (cancelled) return;
+
+      if (!sessionRes.valid) {
+        void handleForceSignOut(sessionRes.message || FORCED_LOGOUT_MESSAGE);
+        return;
+      }
+
+      if (sessionRes.refreshedProfile) {
+        const next = sessionRes.refreshedProfile;
+        if (
+          next.plan !== activeUser.plan ||
+          next.status !== activeUser.status ||
+          next.expiresAt !== activeUser.expiresAt ||
+          next.role !== activeUser.role
+        ) {
+          setCurrentUser(next);
+        }
+      }
+
+      setSystemAnnouncement(announcement);
+    };
+
+    void runHeartbeat();
+    const intervalId = window.setInterval(() => {
+      void runHeartbeat();
+    }, SESSION_HEARTBEAT_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+    };
+  }, [currentUser?.id, handleForceSignOut]);
 
   const handleToggleAutoRotate = (enabled: boolean) => {
     updateApiKeyStateSync((prev) => ({ ...prev, autoRotateOn429: enabled }));
@@ -1491,6 +1997,7 @@ export default function App() {
   // Step 1: Translate Vietnamese -> Natural Spoken Khmer JSON
   const handleTranslate = async () => {
     setValidationError(null);
+    if (!(await ensureActionAllowed())) return;
     if (!vietnameseInput.trim()) {
       setValidationError(
         'Vui lòng nhập ý tưởng hoặc đoạn hội thoại tiếng Việt trước khi dịch sang tiếng Khmer.'
@@ -1561,6 +2068,16 @@ export default function App() {
           onClick: () => setIsStep1Collapsed(true),
         }
       );
+      const activeUser = currentUserRef.current;
+      if (activeUser) {
+        void logUsageEvent({
+          userId: activeUser.id,
+          userEmail: activeUser.email,
+          action: 'translate_script',
+          detail: `${nextLines.length} câu (${voiceMode === 'single' ? '1 người' : '2 người'})${result.modelUsed ? ` · ${result.modelUsed}` : ''}`,
+          authMode: activeUser.authMode,
+        });
+      }
     } catch (err) {
       reportApiError('Dịch kịch bản thất bại', err, () => {
         void handleTranslate();
@@ -1624,6 +2141,9 @@ export default function App() {
     if (isAnalyzingMediaRef.current) return;
     const targetFile = fileOverride ?? mediaFile;
     if (!targetFile) return;
+    if (!(await ensureActionAllowed({ videoDurationSec: fileOverride ? null : mediaDurationSec }))) {
+      return;
+    }
 
     const jobSeq = ++mediaJobSeqRef.current;
     if (options?.forceRescan) {
@@ -1790,6 +2310,13 @@ export default function App() {
     const targetFile = fileOverride ?? mediaFile;
     if (!targetFile) {
       setMediaError('Vui lòng kéo thả hoặc chọn một file Video / Âm thanh trước.');
+      return;
+    }
+    if (
+      !(await ensureActionAllowed({
+        videoDurationSec: fileOverride ? null : mediaDurationSec,
+      }))
+    ) {
       return;
     }
 
@@ -1970,6 +2497,30 @@ export default function App() {
 
       const prepared = await getOrPrepareMediaPayload(targetFile);
       activePayloadUsed = prepared;
+
+      // Enforce Free Trial 60s ceiling using extracted/detected media duration before calling Gemini
+      const detectedSec = prepared.durationSec ?? mediaDurationSec;
+      if (detectedSec && detectedSec > 0 && currentUserRef.current) {
+        const durCheck = checkVideoDurationAllowance(
+          detectedSec,
+          evaluateCommercialAccess(currentUserRef.current)
+        );
+        if (!durCheck.allowed) {
+          const msg =
+            durCheck.reason ||
+            'Gói Dùng thử chỉ hỗ trợ phân tích Video tối đa 60 giây. Vui lòng nâng cấp Pro.';
+          setMediaError(msg);
+          setProgress({
+            stage: 'idle',
+            message: msg,
+          });
+          pushToast('warning', 'Vượt giới hạn 60 giây của gói Dùng thử', msg, {
+            label: 'Nâng cấp Pro',
+            onClick: () => setIsLicenseModalOpen(true),
+          });
+          return;
+        }
+      }
 
       // Progress Step 2/3: Attempt 1 — Primary multimodal call (JSON-in-Markdown prompt, NO responseSchema)
       setMediaStepIndex(2);
@@ -2276,6 +2827,18 @@ export default function App() {
         }${result.rescueStepUsed ? ` · ${result.rescueStepUsed}` : result.usedPlainTextFallback ? ' · Đã phục hồi văn bản thuần' : ''} · Đã bật Khớp mốc thời gian Video`
       );
 
+      const activeUser = currentUserRef.current;
+      if (activeUser) {
+        void logUsageEvent({
+          userId: activeUser.id,
+          userEmail: activeUser.email,
+          action: 'analyze_video',
+          videoDurationSec: prepared.durationSec ?? mediaDurationSec ?? null,
+          detail: `${targetFile.name} · ${built.lines.length} câu (${built.voiceMode === 'single' ? '1 người' : '2 người'})`,
+          authMode: activeUser.authMode,
+        });
+      }
+
       // Smoothly scroll down to Step 3 Dialogue Timeline
       window.setTimeout(() => {
         document
@@ -2324,6 +2887,7 @@ export default function App() {
 
   // Step 2: Smart Auto-Casting
   const handleAutoCast = async () => {
+    if (!(await ensureActionAllowed())) return;
     if (lines.length === 0) {
       setProgress({
         stage: 'error',
@@ -2609,6 +3173,7 @@ export default function App() {
       setPlayingAudioKey(null);
       return;
     }
+    if (!(await ensureActionAllowed())) return;
 
     previewPlayer.stop();
     pauseWaveformPlayer();
@@ -2828,6 +3393,7 @@ export default function App() {
 
   // Full Render & Mix Pipeline — 1-Request Combined by default!
   const handleRenderMix = async () => {
+    if (!(await ensureActionAllowed())) return;
     if (validLines.length === 0) {
       setProgress({
         stage: 'error',
@@ -3291,6 +3857,7 @@ export default function App() {
 
       const newRecord: StoredRecordingRecord = {
         id: `take_${nowMs}_${Math.random().toString(36).slice(2, 6)}`,
+        userId: currentUser?.id,
         title: autoTitle,
         createdAt: formatRecordingTimestamp(nowMs),
         createdAtMs: nowMs,
@@ -3316,8 +3883,8 @@ export default function App() {
       setHistory(nextHistory);
       setActiveTakeId(newRecord.id);
 
-      // Persist asynchronously to IndexedDB with strict 10-recording ceiling (safe try/catch inside)
-      const saveResult = await saveRecordingToDb(newRecord);
+      // Persist asynchronously to IndexedDB scoped to active account (strict 10-recording ceiling)
+      const saveResult = await saveRecordingToDb(newRecord, currentUser?.id);
 
       const renderElapsedSec = ((performance.now() - renderStartedAt) / 1000).toFixed(1);
 
@@ -3343,6 +3910,17 @@ export default function App() {
                     : 'Gộp gọn trong 1 lượt gọi API'
               } · ${modelUsed || 'Gemini TTS'}`
       );
+      const activeUser = currentUserRef.current;
+      if (activeUser) {
+        void logUsageEvent({
+          userId: activeUser.id,
+          userEmail: activeUser.email,
+          action: 'generate_tts',
+          videoDurationSec: mixResult.durationSec,
+          detail: `${validLines.length} câu · ${modelUsed || 'Gemini TTS'}${mixerSettings.videoTimeSync ? ' · Time-Sync' : ''}`,
+          authMode: activeUser.authMode,
+        });
+      }
     } catch (err) {
       reportApiError('Tạo lồng tiếng & Mix âm thanh thất bại', err, () => {
         void handleRenderMix();
@@ -3494,8 +4072,8 @@ export default function App() {
     setHistory([]);
     setActiveTakeId(null);
     setPlayingHistoryTakeId(null);
-    void clearAllRecordingsFromDb();
-    pushToast('info', 'Đã xóa toàn bộ lịch sử bản thu và giải phóng bộ nhớ');
+    void clearAllRecordingsFromDb(currentUser?.id);
+    pushToast('info', 'Đã xóa toàn bộ lịch sử bản thu của tài khoản này');
   };
 
   const handleUpdateMixerSettings = (patch: Partial<MixerSettings>) => {
@@ -3513,11 +4091,75 @@ export default function App() {
   const isRendering =
     progress.stage === 'synthesizing' || progress.stage === 'mixing';
 
+  // Gate 1: Auth session bootstrap loading state
+  if (authLoading) {
+    return (
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-300 flex items-center justify-center p-4">
+        <div className="inline-flex items-center gap-2.5 text-sm font-medium">
+          <Loader2 className="w-4 h-4 animate-spin text-cyan-600 dark:text-cyan-400" aria-hidden="true" />
+          <span>Đang tải phiên tài khoản Khmer AI Voice Studio Pro...</span>
+        </div>
+      </div>
+    );
+  }
+
+  // Gate 2: Unauthenticated or Supabase Password Recovery flow
+  if (!currentUser || isPasswordRecoveryMode) {
+    return (
+      <AuthGateScreen
+        theme={theme}
+        onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+        authMode={authBackendMode}
+        isPasswordRecoveryMode={isPasswordRecoveryMode}
+        sessionNotice={forcedLogoutNotice}
+        onDismissSessionNotice={() => setForcedLogoutNotice(null)}
+        onCompleteRecovery={() => {
+          setIsPasswordRecoveryMode(false);
+          void getCurrentUserProfile().then((p) => {
+            if (p) setCurrentUser(p);
+          });
+        }}
+        onAuthenticated={(profile) => {
+          setForcedLogoutNotice(null);
+          setCurrentUser(profile);
+          pushToast(
+            'success',
+            `Xin chào ${profile.fullName}!`,
+            profile.authMode === 'local' && profile.role === 'admin'
+              ? 'Chế độ Demo Cục bộ — Đã cấp quyền Admin để test đầy đủ bảng điều khiển.'
+              : profile.authMode === 'supabase'
+                ? 'Đang tự động đồng bộ Kho API Key mã hóa từ Cloud.'
+                : 'Đã nạp Kho API Key & lịch sử bản thu riêng của tài khoản.'
+          );
+        }}
+      />
+    );
+  }
+
+  // Gate 3: Commercial Account Status Check
+  // Strictly lock full-screen ONLY when account is manually locked (`status === 'locked'`).
+  // Expired accounts stay signed in so users can still play/download IndexedDB history & manage API Keys!
+  const commercialAccess = evaluateCommercialAccess(currentUser);
+  if (commercialAccess.isLocked) {
+    const lockedEval = evaluateAccountAccess(currentUser);
+    return (
+      <AccountStatusGate
+        profile={currentUser}
+        evaluation={lockedEval}
+        theme={theme}
+        onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+        onSignOut={handleSignOut}
+      />
+    );
+  }
+
+  const isCreationLocked = !commercialAccess.canCreateNewContent;
+
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col transition-colors">
       {/* Compact Top Header */}
       <header className="sticky top-0 z-30 bg-white/90 dark:bg-slate-950/90 backdrop-blur-md border-b border-slate-200 dark:border-white/10">
-        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-2 sm:gap-3">
           <a
             href="#step-1-script"
             className="inline-flex items-center gap-2.5 min-w-0"
@@ -3530,14 +4172,66 @@ export default function App() {
             </span>
           </a>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {/* Admin Dashboard Trigger (Strictly visible ONLY when role === 'admin') */}
+            {commercialAccess.isAdmin ? (
+              <button
+                type="button"
+                data-testid="open-admin-dashboard-button"
+                onClick={() => setIsAdminModalOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-800 dark:text-amber-300 text-xs font-bold transition-colors whitespace-nowrap shrink-0"
+              >
+                <Shield className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>Quản trị (Admin)</span>
+              </button>
+            ) : commercialAccess.isTrialActive ? (
+              <button
+                type="button"
+                data-testid="header-upgrade-pro-button"
+                onClick={() => setIsLicenseModalOpen(true)}
+                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-800 dark:text-amber-300 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+              >
+                <Crown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span className="hidden md:inline">
+                  {commercialAccess.planDisplayLabel} ·
+                </span>
+                <span className="font-bold">Nâng cấp Pro</span>
+              </button>
+            ) : commercialAccess.isExpired ? (
+              <button
+                type="button"
+                data-testid="header-renew-button"
+                onClick={() => setIsLicenseModalOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-red-500/15 hover:bg-red-500/25 border border-red-500/40 text-red-700 dark:text-red-300 text-xs font-bold transition-colors whitespace-nowrap shrink-0"
+              >
+                <Crown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>Gia hạn gói</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                data-testid="header-plan-status-button"
+                onClick={() => setIsLicenseModalOpen(true)}
+                title="Xem thời hạn gói, thanh toán VietQR hoặc nhập mã gia hạn"
+                className={`hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  commercialAccess.isLifetime
+                    ? 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/40 text-amber-800 dark:text-amber-300'
+                    : 'bg-emerald-500/10 hover:bg-emerald-500/20 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                }`}
+              >
+                <Crown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>{commercialAccess.planDisplayLabel}</span>
+              </button>
+            )}
+
             {/* API Key Pool Button with active key name, pool counter & live status dot */}
             <button
               type="button"
+              data-testid="open-api-key-modal-button"
               onClick={() => openApiKeyModal('single')}
               aria-label={`Quản lý API Key (đang dùng: ${activeKeyCandidate.label}, sẵn sàng ${poolHealth.ready}/${poolHealth.total})`}
               title="Kho API Key & Tự động xoay vòng khi gặp lỗi 429"
-              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-900 dark:hover:bg-slate-800 border border-slate-200 dark:border-white/10 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors max-w-[230px] sm:max-w-[280px]"
+              className="inline-flex items-center gap-2 px-2.5 sm:px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-900 dark:hover:bg-slate-800 border border-slate-200 dark:border-white/10 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors max-w-[165px] sm:max-w-[215px]"
             >
               <KeyRound className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" aria-hidden="true" />
               <span className="truncate">{activeKeyCandidate.label}</span>
@@ -3557,6 +4251,17 @@ export default function App() {
                 aria-hidden="true"
               />
             </button>
+
+            {/* Authenticated User Profile & Sync Menu */}
+            <AccountMenuHeader
+              profile={currentUser}
+              syncState={accountSyncState}
+              lastSyncedAtIso={lastSyncedAtIso}
+              onSyncNow={handleManualSyncKeysNow}
+              onOpenLicenseModal={() => setIsLicenseModalOpen(true)}
+              onSignOut={handleSignOut}
+              onNotify={(tone, title, desc) => pushToast(tone, title, desc)}
+            />
 
             {/* Light / Dark Mode Toggle */}
             <button
@@ -3584,8 +4289,73 @@ export default function App() {
         </div>
       </header>
 
+      {/* Global System Announcement Banner (Managed by Admin) */}
+      <SystemAnnouncementBanner
+        announcement={systemAnnouncement}
+        dismissedKey={dismissedAnnouncementKey}
+        onDismiss={setDismissedAnnouncementKey}
+      />
+
+      {/* Local Preview Demo Admin Indicator Bar */}
+      {currentUser.authMode === 'local' && currentUser.role === 'admin' ? (
+        <div
+          data-testid="local-demo-admin-bar"
+          className="w-full bg-slate-100 dark:bg-slate-900/80 border-b border-slate-200 dark:border-white/10"
+        >
+          <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+            <span className="inline-flex items-center gap-1.5">
+              <Shield className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" aria-hidden="true" />
+              <span>Chế độ Demo Cục bộ — Đã cấp quyền Admin để test</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setIsAdminModalOpen(true)}
+              className="font-semibold text-amber-700 dark:text-amber-300 hover:underline whitespace-nowrap"
+            >
+              Mở Quản trị (Admin)
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       {/* Main 2-Column Studio Workspace (~61% Left / ~39% Sticky Right) */}
-      <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-5">
+      <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-5 space-y-5">
+        {/* Expired Plan Banner (User remains logged in to access IndexedDB history & API Keys) */}
+        {commercialAccess.isExpired ? (
+          <div
+            role="alert"
+            data-testid="expired-plan-banner"
+            className="rounded-2xl bg-amber-50 dark:bg-amber-500/10 border border-amber-300 dark:border-amber-500/40 px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AlertTriangle
+                className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5"
+                aria-hidden="true"
+              />
+              <div className="min-w-0">
+                <p className="text-xs sm:text-sm font-bold text-amber-950 dark:text-amber-100">
+                  Gói sử dụng của tài khoản đã hết hạn
+                  {commercialAccess.expiresAtFormatted
+                    ? ` (hết hạn ngày ${commercialAccess.expiresAtFormatted})`
+                    : ''}
+                </p>
+                <p className="text-xs text-amber-800/90 dark:text-amber-200/85 mt-0.5 leading-relaxed">
+                  Các nút tạo mới (Phân tích Video, Dịch kịch bản, Tổng hợp giọng &amp; Xuất MP4) tạm khóa. Bạn vẫn có thể xem, nghe, tải lại toàn bộ lịch sử bản thu cũ và quản lý Kho API Key bình thường.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="expired-banner-renew-button"
+              onClick={() => setIsLicenseModalOpen(true)}
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold transition-colors whitespace-nowrap shrink-0"
+            >
+              <Crown className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Nhập mã kích hoạt / Gia hạn ngay</span>
+            </button>
+          </div>
+        ) : null}
+
         <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.58fr)_minmax(340px,1fr)] gap-5 items-start">
           {/* LEFT COLUMN: 3 Clear Numbered Workflow Steps */}
           <div className="space-y-5 min-w-0">
@@ -3625,7 +4395,18 @@ export default function App() {
               mediaFile={mediaFile}
               mediaPreviewUrl={mediaPreviewUrl}
               mediaDurationSec={mediaDurationSec}
-              onMediaDurationDetected={(dur) => setMediaDurationSec(dur)}
+              onMediaDurationDetected={(dur) => {
+                setMediaDurationSec(dur);
+                if (currentUserRef.current) {
+                  const durCheck = checkVideoDurationAllowance(
+                    dur,
+                    evaluateCommercialAccess(currentUserRef.current)
+                  );
+                  if (!durCheck.allowed && durCheck.reason) {
+                    setMediaError(durCheck.reason);
+                  }
+                }
+              }}
               mediaError={mediaError}
               mediaRawError={mediaRawError}
               isAnalyzingMedia={mediaStepIndex !== null}
@@ -3643,6 +4424,9 @@ export default function App() {
                   void handleAnalyzeMedia();
                 }
               }}
+              isCreationLocked={isCreationLocked}
+              maxVideoDurationSec={commercialAccess.maxVideoDurationSec}
+              onOpenUpgradeModal={() => setIsLicenseModalOpen(true)}
             />
 
             <CharacterCastSection
@@ -3657,6 +4441,7 @@ export default function App() {
               previewingCharacterId={previewingCharacterId}
               playingPreviewCharacterId={playingPreviewCharacterId}
               cachedPreviewKeys={cachedPreviewKeys}
+              isCreationLocked={isCreationLocked}
             />
 
             <DialogueTimelineSection
@@ -3740,6 +4525,11 @@ export default function App() {
               onRenameTake={handleRenameTake}
               onDeleteTake={handleDeleteTake}
               onClearAllTakes={handleClearAllTakes}
+              isCreationLocked={isCreationLocked}
+              canExportMp4={commercialAccess.canExportMp4}
+              canUseAutoSaveFolder={commercialAccess.canUseAutoSaveFolder}
+              isPlanExpired={commercialAccess.isExpired}
+              onOpenUpgradeModal={() => setIsLicenseModalOpen(true)}
               videoExport={{
                 videoFileName: mediaFile?.name,
                 autoSaveEnabled: autoSaveVideoEnabled,
@@ -3783,11 +4573,41 @@ export default function App() {
         onBulkAddKeys={handleBulkAddKeys}
         onSelectActiveKey={handleSelectActiveKey}
         onDeleteKey={handleDeleteApiKey}
+        onRenameKey={handleRenameApiKey}
+        onMoveKey={handleMoveApiKey}
         onToggleAutoRotate={handleToggleAutoRotate}
         onUpdateKeyStatus={handleUpdateKeyStatus}
         onResetAllStatuses={handleResetAllStatuses}
+        syncState={accountSyncState}
+        authMode={currentUser.authMode}
         onNotify={(tone, title, desc) => pushToast(tone, title, desc)}
       />
+
+      {/* License Key Activation & Plan Upgrade Modal */}
+      <LicenseActivationModal
+        open={isLicenseModalOpen}
+        onClose={() => setIsLicenseModalOpen(false)}
+        profile={currentUser}
+        onActivated={(updatedProfile, message) => {
+          setCurrentUser(updatedProfile);
+          pushToast('success', 'Kích hoạt gói thành công!', message);
+        }}
+      />
+
+      {/* Commercial Admin Dashboard Modal (Rendered strictly ONLY when role === 'admin') */}
+      {commercialAccess.isAdmin ? (
+        <AdminDashboardModal
+          open={isAdminModalOpen}
+          onClose={() => setIsAdminModalOpen(false)}
+          adminUser={currentUser}
+          onAnnouncementUpdated={(nextAnn) => {
+            setSystemAnnouncement(nextAnn);
+            setDismissedAnnouncementKey(null);
+          }}
+          onSelfProfileUpdated={(updated) => setCurrentUser(updated)}
+          onNotify={(tone, title, desc) => pushToast(tone, title, desc)}
+        />
+      ) : null}
 
       {/* Synchronized Original Video + Dubbed WAV Preview Modal */}
       <SyncVideoPreviewModal

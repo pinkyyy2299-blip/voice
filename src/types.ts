@@ -297,6 +297,7 @@ export interface RecordingScriptSnapshot {
 
 export interface StoredRecordingRecord {
   id: string;
+  userId?: string;
   title: string;
   createdAt: string; // HH:mm · DD/MM/YYYY
   createdAtMs: number;
@@ -329,4 +330,138 @@ export interface ToastItem {
   description?: string;
   actionLabel?: string;
   onAction?: () => void;
+}
+
+export type AuthBackendMode = 'supabase' | 'local';
+
+export type AccountRole = 'user' | 'admin';
+
+export type AccountPlan = 'free' | 'pro' | 'agency';
+
+export type AccountStatus = 'active' | 'locked';
+
+export interface UserProfile {
+  id: string;
+  email: string;
+  fullName: string;
+  role: AccountRole;
+  plan: AccountPlan;
+  expiresAt: string | null; // ISO date string or null for non-expiring
+  status: AccountStatus;
+  createdAt: string;
+  authMode: AuthBackendMode;
+  activeSessionToken?: string | null;
+}
+
+export type AccountSyncState = 'idle' | 'syncing' | 'synced' | 'error';
+
+export interface AccountSettingsSnapshot {
+  analysisModel?: string;
+  autoAnalyzeOnDrop?: boolean;
+  autoSaveVideoEnabled?: boolean;
+  theme?: ThemeMode;
+}
+
+export type AnnouncementTone = 'info' | 'warning' | 'success';
+
+export interface SystemAnnouncement {
+  id: string;
+  message: string;
+  tone: AnnouncementTone;
+  isActive: boolean;
+  updatedAt: string;
+  updatedBy?: string | null;
+}
+
+export type LicensePlanType = 'pro' | 'agency';
+
+export interface LicenseKeyRecord {
+  id: string;
+  code: string;
+  plan: LicensePlanType;
+  durationDays: number;
+  note: string;
+  isUsed: boolean;
+  usedByUserId?: string | null;
+  usedByEmail?: string | null;
+  usedAt?: string | null;
+  createdAt: string;
+  createdBy?: string | null;
+}
+
+export type UsageActionType =
+  | 'analyze_video'
+  | 'translate_script'
+  | 'generate_tts'
+  | 'export_video';
+
+export interface UsageLogEntry {
+  id: string;
+  userId: string;
+  userEmail: string;
+  action: UsageActionType;
+  videoDurationSec?: number | null;
+  detail?: string;
+  createdAt: string;
+}
+
+export type VietQrBankCode =
+  | 'MB'
+  | 'VCB'
+  | 'ACB'
+  | 'TCB'
+  | 'TPB'
+  | 'BIDV'
+  | 'ICB'
+  | 'VPB'
+  | 'VIB'
+  | 'OCB';
+
+export interface PaymentSettings {
+  id: string;
+  bankCode: VietQrBankCode;
+  accountNumber: string;
+  accountName: string;
+  isEnabled: boolean;
+  updatedAt: string;
+  updatedBy?: string | null;
+}
+
+export interface PricingPlanRecord {
+  id: string;
+  name: string;
+  plan: AccountPlan;
+  durationDays: number;
+  priceVnd: number;
+  badge: string;
+  description: string;
+  isActive: boolean;
+  sortOrder: number;
+  updatedAt?: string;
+}
+
+export type PaymentOrderStatus = 'pending' | 'paid' | 'expired';
+
+export interface PaymentOrderRecord {
+  id: string;
+  orderCode: string;
+  userId: string;
+  userEmail: string;
+  planId: string;
+  planName: string;
+  plan: AccountPlan;
+  durationDays: number;
+  amountVnd: number;
+  status: PaymentOrderStatus;
+  createdAt: string;
+  expiresAt: string;
+  paidAt?: string | null;
+  approvedBy?: string | null;
+}
+
+export interface RevenueSummary {
+  monthRevenueVnd: number;
+  totalRevenueVnd: number;
+  paidOrdersCount: number;
+  pendingOrdersCount: number;
 }

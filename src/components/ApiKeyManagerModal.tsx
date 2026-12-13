@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   Check,
   CheckCircle2,
   Clock,
@@ -9,6 +11,7 @@ import {
   KeyRound,
   ListPlus,
   Loader2,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -19,7 +22,9 @@ import {
   XCircle,
 } from 'lucide-react';
 import type {
+  AccountSyncState,
   ApiKeyState,
+  AuthBackendMode,
   KeyEffectiveVisualState,
   KeyPoolStatus,
   StoredApiKey,
@@ -52,6 +57,8 @@ interface ApiKeyManagerModalProps {
   ) => void;
   onSelectActiveKey: (keyId: string) => void;
   onDeleteKey: (keyId: string) => void;
+  onRenameKey?: (keyId: string, nextLabel: string) => void;
+  onMoveKey?: (keyId: string, direction: 'up' | 'down') => void;
   onToggleAutoRotate: (enabled: boolean) => void;
   onUpdateKeyStatus: (
     keyId: string,
@@ -59,6 +66,8 @@ interface ApiKeyManagerModalProps {
     options?: { cooldownUntil?: number; lastError?: string }
   ) => void;
   onResetAllStatuses: () => void;
+  syncState?: AccountSyncState;
+  authMode?: AuthBackendMode;
   onNotify: (
     tone: 'success' | 'error' | 'info' | 'warning',
     title: string,
@@ -119,9 +128,13 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   onBulkAddKeys,
   onSelectActiveKey,
   onDeleteKey,
+  onRenameKey,
+  onMoveKey,
   onToggleAutoRotate,
   onUpdateKeyStatus,
   onResetAllStatuses,
+  syncState = 'synced',
+  authMode = 'local',
   onNotify,
 }) => {
   const [activeTab, setActiveTab] = useState<ApiKeyModalTab>(initialTab);
@@ -133,6 +146,10 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   // Bulk import state
   const [bulkInput, setBulkInput] = useState('');
   const [bulkFeedback, setBulkFeedback] = useState<string | null>(null);
+
+  // Inline rename state
+  const [editingKeyId, setEditingKeyId] = useState<string | null>(null);
+  const [editingLabel, setEditingLabel] = useState('');
 
   // Testing & ticking clock for live cooldown countdowns
   const [testingKeyId, setTestingKeyId] = useState<string | null>(null);
@@ -375,9 +392,12 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     cooldownUntil?: number;
     lastError?: string;
     isSystem?: boolean;
+    customIndex?: number;
+    customTotal?: number;
   }) => {
     const isActive = apiKeyState.activeKeyId === params.id;
     const isTesting = testingKeyId === params.id;
+    const isEditingName = editingKeyId === params.id;
     const visualState = getKeyVisualState(
       isActive,
       params.poolStatus,
@@ -389,6 +409,15 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
       visualState === 'cooldown' && params.cooldownUntil
         ? Math.max(0, params.cooldownUntil - nowMs)
         : 0;
+
+    const commitRename = () => {
+      const cleaned = editingLabel.trim().slice(0, 60);
+      if (cleaned && onRenameKey) {
+        onRenameKey(params.id, cleaned);
+      }
+      setEditingKeyId(null);
+      setEditingLabel('');
+    };
 
     return (
       <div
@@ -403,9 +432,48 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
               className={`w-2 h-2 rounded-full shrink-0 ${style.dotClass}`}
               aria-hidden="true"
             />
-            <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-              {params.label}
-            </span>
+            {isEditingName ? (
+              <div className="inline-flex items-center gap-1">
+                <input
+                  type="text"
+                  value={editingLabel}
+                  onChange={(e) => setEditingLabel(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      commitRename();
+                    } else if (e.key === 'Escape') {
+                      setEditingKeyId(null);
+                    }
+                  }}
+                  aria-label="Sửa tên gợi nhớ cho Key"
+                  data-testid="rename-api-key-input"
+                  autoFocus
+                  className="w-36 rounded-md bg-white dark:bg-slate-950 border border-blue-500 px-2 py-0.5 text-xs text-slate-900 dark:text-slate-100 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={commitRename}
+                  aria-label="Lưu tên Key"
+                  data-testid="save-rename-api-key-button"
+                  className="p-1 rounded bg-blue-600 hover:bg-blue-500 text-white"
+                >
+                  <Check className="w-3 h-3" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditingKeyId(null)}
+                  aria-label="Hủy sửa tên Key"
+                  className="p-1 rounded bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+                >
+                  <X className="w-3 h-3" aria-hidden="true" />
+                </button>
+              </div>
+            ) : (
+              <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                {params.label}
+              </span>
+            )}
             {params.maskedKey ? (
               <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
                 {params.maskedKey}
@@ -484,6 +552,49 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             </button>
           ) : null}
 
+          {!params.isSystem && onMoveKey && (params.customTotal ?? 0) > 1 ? (
+            <div className="inline-flex items-center gap-0.5">
+              <button
+                type="button"
+                disabled={(params.customIndex ?? 0) === 0}
+                onClick={() => onMoveKey(params.id, 'up')}
+                aria-label={`Đưa Key ${params.label} lên trên`}
+                title="Đưa lên trên"
+                data-testid="move-api-key-up-button"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800 disabled:opacity-30 transition-colors"
+              >
+                <ArrowUp className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                disabled={(params.customIndex ?? 0) >= (params.customTotal ?? 1) - 1}
+                onClick={() => onMoveKey(params.id, 'down')}
+                aria-label={`Đưa Key ${params.label} xuống dưới`}
+                title="Đưa xuống dưới"
+                data-testid="move-api-key-down-button"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800 disabled:opacity-30 transition-colors"
+              >
+                <ArrowDown className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          ) : null}
+
+          {!params.isSystem && onRenameKey ? (
+            <button
+              type="button"
+              onClick={() => {
+                setEditingKeyId(params.id);
+                setEditingLabel(params.label);
+              }}
+              aria-label={`Sửa tên Key ${params.label}`}
+              title="Sửa tên gợi nhớ"
+              data-testid="rename-api-key-button"
+              className="p-1.5 rounded-lg text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-500/10 transition-colors"
+            >
+              <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          ) : null}
+
           {!params.isSystem ? (
             <button
               type="button"
@@ -543,11 +654,24 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
 
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-              <ShieldCheck
-                className="w-3.5 h-3.5 text-emerald-500 shrink-0"
-                aria-hidden="true"
-              />
-              <span>Lưu cục bộ trong trình duyệt · Chỉ gửi trực tiếp tới Gemini API</span>
+              {syncState === 'syncing' ? (
+                <Loader2
+                  className="w-3.5 h-3.5 animate-spin text-cyan-600 dark:text-cyan-400 shrink-0"
+                  aria-hidden="true"
+                />
+              ) : (
+                <ShieldCheck
+                  className="w-3.5 h-3.5 text-emerald-500 shrink-0"
+                  aria-hidden="true"
+                />
+              )}
+              <span data-testid="modal-key-sync-status">
+                {syncState === 'syncing'
+                  ? 'Đang đồng bộ mã hóa AES-GCM theo tài khoản...'
+                  : authMode === 'supabase'
+                    ? 'Đã đồng bộ Cloud (Mã hóa AES-GCM theo tài khoản)'
+                    : 'Mã hóa AES-GCM & lưu cô lập theo tài khoản cục bộ'}
+              </span>
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
@@ -824,7 +948,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
               })}
 
               {/* Custom Pool Key Cards */}
-              {apiKeyState.keys.map((item) =>
+              {apiKeyState.keys.map((item, idx) =>
                 renderStatusCard({
                   id: item.id,
                   label: item.label,
@@ -834,6 +958,8 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                   poolStatus: item.status,
                   cooldownUntil: item.cooldownUntil,
                   lastError: item.lastError,
+                  customIndex: idx,
+                  customTotal: apiKeyState.keys.length,
                 })
               )}
             </div>

@@ -35,26 +35,22 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-// Default module-scope clients for the server environment key
-const defaultAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
+type GenerateContentFn = GoogleGenAI['models']['generateContent'];
 
-// Dedicated v1beta client for Gemini TTS (speechMetadata & speechConfig require v1beta)
-const defaultTtsAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
+// Lazy-initialized caches for the optional server environment key.
+// Never instantiate GoogleGenAI at module scope so server startup never warns/fails when GEMINI_API_KEY is unset (BYOK mode).
+let cachedDefaultTextKey: string | null = null;
+let cachedDefaultTextAi: GoogleGenAI | null = null;
+let cachedDefaultTtsKey: string | null = null;
+let cachedDefaultTtsAi: GoogleGenAI | null = null;
+
+function createMissingApiKeyError(): Error & { status?: number } {
+  const err = new Error(
+    'Thiếu khóa API Gemini. Vui lòng thêm API Key cá nhân trong Quản lý API Key hoặc cấu hình GEMINI_API_KEY trên máy chủ.'
+  ) as Error & { status?: number };
+  err.status = 401;
+  return err;
+}
 
 const TTS_MODEL_ALLOWLIST = new Set([
   'gemini-3.8-flash-lite-tts',
@@ -89,32 +85,67 @@ function attachModelAttempted(err: unknown, modelId: string): unknown {
 }
 
 function getTextClient(customApiKey: string | null): GoogleGenAI {
-  if (!customApiKey) {
-    return defaultAi;
-  }
-  return new GoogleGenAI({
-    apiKey: customApiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
+  const trimmedCustom = customApiKey?.trim() || '';
+  if (trimmedCustom) {
+    return new GoogleGenAI({
+      apiKey: trimmedCustom,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
       },
-    },
-  });
+    });
+  }
+
+  const envKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!envKey) {
+    throw createMissingApiKeyError();
+  }
+  if (!cachedDefaultTextAi || cachedDefaultTextKey !== envKey) {
+    cachedDefaultTextKey = envKey;
+    cachedDefaultTextAi = new GoogleGenAI({
+      apiKey: envKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return cachedDefaultTextAi;
 }
 
 function getTtsClient(customApiKey: string | null): GoogleGenAI {
-  if (!customApiKey) {
-    return defaultTtsAi;
-  }
-  return new GoogleGenAI({
-    apiKey: customApiKey,
-    apiVersion: 'v1beta',
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
+  const trimmedCustom = customApiKey?.trim() || '';
+  if (trimmedCustom) {
+    return new GoogleGenAI({
+      apiKey: trimmedCustom,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
       },
-    },
-  });
+    });
+  }
+
+  const envKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!envKey) {
+    throw createMissingApiKeyError();
+  }
+  if (!cachedDefaultTtsAi || cachedDefaultTtsKey !== envKey) {
+    cachedDefaultTtsKey = envKey;
+    cachedDefaultTtsAi = new GoogleGenAI({
+      apiKey: envKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return cachedDefaultTtsAi;
 }
 
 const CONTEXT_DESCRIPTIONS: Record<string, string> = {
@@ -175,7 +206,7 @@ async function discoverAvailableModelsForClient(
 }
 
 interface ModelFallbackResult {
-  response: Awaited<ReturnType<typeof defaultAi.models.generateContent>>;
+  response: Awaited<ReturnType<GenerateContentFn>>;
   modelUsed: string;
   autoFallbackUsed: boolean;
   fallbackReason?: 'not_found' | 'overload';
@@ -210,7 +241,7 @@ function sanitizeConfigForModel(
 
 async function generateWithModelFallback(
   client: GoogleGenAI,
-  params: Omit<Parameters<typeof defaultAi.models.generateContent>[0], 'model'>,
+  params: Omit<Parameters<GenerateContentFn>[0], 'model'>,
   preferredModel?: string,
   clientManagedOverload = false,
   excludeModels: string[] = []
@@ -317,7 +348,7 @@ async function generateTtsWithModelFallback(
   fallbackModel: string,
   buildRequestForModel: (
     modelId: string
-  ) => Omit<Parameters<typeof defaultTtsAi.models.generateContent>[0], 'model'>,
+  ) => Omit<Parameters<GenerateContentFn>[0], 'model'>,
   clientManagedOverload = false
 ): Promise<ModelFallbackResult> {
   const safeRequested =
@@ -698,7 +729,7 @@ function sanitizeBase64Payload(raw: string): string {
 }
 
 function extractResponseMeta(
-  response: Awaited<ReturnType<typeof defaultAi.models.generateContent>>
+  response: Awaited<ReturnType<GenerateContentFn>>
 ): {
   rawModelText: string;
   apiFinishReason: string | null;
@@ -1448,7 +1479,7 @@ app.use(express.json({ limit: '25mb' }));
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
     ok: true,
-    hasApiKey: Boolean(process.env.GEMINI_API_KEY),
+    hasApiKey: Boolean(process.env.GEMINI_API_KEY?.trim()),
   });
 });
 
@@ -1456,7 +1487,7 @@ app.get('/api/health', (_req: Request, res: Response) => {
 app.post('/api/test-key', async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
   try {
-    if (!customApiKey && !process.env.GEMINI_API_KEY) {
+    if (!customApiKey && !process.env.GEMINI_API_KEY?.trim()) {
       res.status(400).json({
         ok: false,
         error: 'Chưa cấu hình Key mặc định trên máy chủ.',

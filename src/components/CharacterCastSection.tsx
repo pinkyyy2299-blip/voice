@@ -42,6 +42,7 @@ interface CharacterCastSectionProps {
   previewingCharacterId: string | null;
   playingPreviewCharacterId: string | null;
   cachedPreviewKeys: Set<string>;
+  isCreationLocked?: boolean;
 }
 
 export const CharacterCastSection: React.FC<CharacterCastSectionProps> = ({
@@ -56,6 +57,7 @@ export const CharacterCastSection: React.FC<CharacterCastSectionProps> = ({
   previewingCharacterId,
   playingPreviewCharacterId,
   cachedPreviewKeys,
+  isCreationLocked = false,
 }) => {
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
@@ -95,7 +97,7 @@ export const CharacterCastSection: React.FC<CharacterCastSectionProps> = ({
         <button
           type="button"
           onClick={onAutoCast}
-          disabled={isAutoCasting}
+          disabled={isAutoCasting || isCreationLocked}
           title="Để Gemini AI phân tích Giới tính, Độ tuổi, Vai vế và tự động chọn giọng đọc tối ưu"
           className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-amber-500/35 text-slate-800 dark:text-amber-300 disabled:opacity-60 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
         >

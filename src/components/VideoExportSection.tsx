@@ -2,6 +2,7 @@ import React from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  Crown,
   Download,
   Film,
   Folder,
@@ -9,6 +10,7 @@ import {
   FolderOpen,
   Info,
   Loader2,
+  Lock,
   RefreshCw,
   ShieldCheck,
   Trash2,
@@ -53,6 +55,11 @@ interface VideoExportSectionProps {
   isSavingCopy: boolean;
   onSaveExportedVideoAgain: () => void;
   onClearExportedVideo: () => void;
+  // Commercial Plan Gating
+  canExportMp4?: boolean;
+  canUseAutoSaveFolder?: boolean;
+  isPlanExpired?: boolean;
+  onOpenUpgradeModal?: () => void;
 }
 
 export const VideoExportSection: React.FC<VideoExportSectionProps> = ({
@@ -84,8 +91,13 @@ export const VideoExportSection: React.FC<VideoExportSectionProps> = ({
   isSavingCopy,
   onSaveExportedVideoAgain,
   onClearExportedVideo,
+  canExportMp4 = true,
+  canUseAutoSaveFolder = true,
+  isPlanExpired = false,
+  onOpenUpgradeModal,
 }) => {
-  const canStartExport = hasVideoSource && hasActiveAudio && !isExportingVideo;
+  const canStartExport =
+    canExportMp4 && hasVideoSource && hasActiveAudio && !isExportingVideo;
   const needsPermissionRegrant = Boolean(folderName) && folderPermission !== 'granted';
   const showDefaultDownloadsCaption =
     !folderName || !canPickFolderInEnv || needsPermissionRegrant;
@@ -117,11 +129,48 @@ export const VideoExportSection: React.FC<VideoExportSectionProps> = ({
         ) : null}
       </div>
 
-      {/* 1. Auto-Save Folder Configuration Cluster (Right above Export CTA) */}
-      <div
-        data-testid="auto-save-folder-card"
-        className="rounded-xl bg-slate-50/90 dark:bg-slate-950/60 border border-slate-200 dark:border-white/10 p-3 space-y-2.5"
-      >
+      {/* Commercial Plan Gate for Free Trial / Expired Accounts */}
+      {!canExportMp4 || !canUseAutoSaveFolder ? (
+        <div
+          data-testid="video-export-pro-gate"
+          className="rounded-xl bg-amber-50/90 dark:bg-amber-500/10 border border-amber-300/80 dark:border-amber-500/35 p-3.5 space-y-2.5"
+        >
+          <div className="flex items-start gap-2.5">
+            <span className="w-7 h-7 rounded-lg bg-amber-500/20 text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0 mt-0.5">
+              <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+            </span>
+            <div className="min-w-0 space-y-1">
+              <p className="text-xs font-bold text-amber-950 dark:text-amber-100">
+                {isPlanExpired
+                  ? 'Gói tài khoản đã hết hạn'
+                  : 'Tính năng dành riêng cho gói Pro & Agency'}
+              </p>
+              <p className="text-[11px] text-amber-800/90 dark:text-amber-200/85 leading-relaxed">
+                {isPlanExpired
+                  ? 'Gia hạn gói để tiếp tục ghép xuất Video .MP4 và tự động lưu vào thư mục. Lịch sử bản thu .WAV bên dưới vẫn có thể nghe & tải bình thường.'
+                  : 'Gói Dùng thử hỗ trợ xuất file .WAV miễn phí. Nâng cấp lên Pro để mở khóa Ghép & Xuất Video .MP4, Tự động lưu thư mục và không giới hạn độ dài video.'}
+              </p>
+            </div>
+          </div>
+          {onOpenUpgradeModal ? (
+            <button
+              type="button"
+              data-testid="upgrade-pro-export-button"
+              onClick={onOpenUpgradeModal}
+              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold transition-colors"
+            >
+              <Crown className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{isPlanExpired ? 'Nhập mã gia hạn ngay' : 'Nâng cấp Pro để mở khóa'}</span>
+            </button>
+          ) : null}
+        </div>
+      ) : (
+        <>
+          {/* 1. Auto-Save Folder Configuration Cluster (Right above Export CTA) */}
+          <div
+            data-testid="auto-save-folder-card"
+            className="rounded-xl bg-slate-50/90 dark:bg-slate-950/60 border border-slate-200 dark:border-white/10 p-3 space-y-2.5"
+          >
         {/* Toggle: Auto-save after muxing finishes */}
         <div className="flex items-center justify-between gap-2.5">
           <label
@@ -388,6 +437,8 @@ export const VideoExportSection: React.FC<VideoExportSectionProps> = ({
           </div>
         ) : null}
       </div>
+        </>
+      )}
 
       {/* 3. Exported Video Preview Card + Persistent "Lưu vào thư mục / Tải xuống" Button */}
       {exportedVideo ? (

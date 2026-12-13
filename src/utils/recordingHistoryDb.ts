@@ -96,13 +96,14 @@ function runTransaction<T>(
 }
 
 /**
- * Loads up to 10 most recent recordings from IndexedDB (sorted newest-first).
- * Automatically prunes any stray records past MAX_RECORDING_HISTORY.
- * Wrapped completely in try/catch so incognito / restricted browsers never crash.
+ * Loads up to 10 most recent recordings for a specific userId from IndexedDB (sorted newest-first).
+ * Backward-compatibility: legacy recordings missing `userId` are seamlessly claimed for the first
+ * logged-in account (persisted back with `userId`) so existing data is never lost or broken.
+ * Enforces MAX_RECORDING_HISTORY (10) strictly within the active account's recordings.
  */
-export async function loadRecordingsFromDb(): Promise<
-  RecordingDbResult<StoredRecordingRecord[]>
-> {
+export async function loadRecordingsFromDb(
+  userId?: string
+): Promise<RecordingDbResult<StoredRecordingRecord[]>> {
   if (!isIndexedDbSupported()) {
     return { ok: false, data: [], unavailable: true };
   }
@@ -112,7 +113,7 @@ export async function loadRecordingsFromDb(): Promise<
     const allRaw = await runTransaction<StoredRecordingRecord[]>(db, 'readonly', (store) =>
       store.getAll()
     );
-    const validRecords = (Array.isArray(allRaw) ? allRaw : [])
+    const allValid = (Array.isArray(allRaw) ? allRaw : [])
       .filter(
         (item): item is StoredRecordingRecord =>
           Boolean(item && typeof item.id === 'string' && item.audioBlob instanceof Blob)
@@ -122,7 +123,35 @@ export async function loadRecordingsFromDb(): Promise<
         mixedPeaks: Array.isArray(item.mixedPeaks) ? item.mixedPeaks : [],
         voicePeaks: Array.isArray(item.voicePeaks) ? item.voicePeaks : [],
       }));
-    const { kept, evictedIds } = enforceHistoryLimit(validRecords, MAX_RECORDING_HISTORY);
+
+    let scopedRecords: StoredRecordingRecord[];
+    if (userId && userId.trim()) {
+      const legacyToClaim: StoredRecordingRecord[] = [];
+      scopedRecords = [];
+      for (const rec of allValid) {
+        if (!rec.userId) {
+          const claimed: StoredRecordingRecord = { ...rec, userId };
+          legacyToClaim.push(claimed);
+          scopedRecords.push(claimed);
+        } else if (rec.userId === userId) {
+          scopedRecords.push(rec);
+        }
+      }
+      // Persist claimed legacy records with userId so subsequent accounts never inherit them
+      if (legacyToClaim.length > 0) {
+        await Promise.all(
+          legacyToClaim.map((claimed) =>
+            runTransaction(db!, 'readwrite', (store) => store.put(claimed)).catch(() => {
+              // Best-effort legacy claim
+            })
+          )
+        );
+      }
+    } else {
+      scopedRecords = allValid;
+    }
+
+    const { kept, evictedIds } = enforceHistoryLimit(scopedRecords, MAX_RECORDING_HISTORY);
 
     if (evictedIds.length > 0) {
       await Promise.all(
@@ -148,11 +177,12 @@ export async function loadRecordingsFromDb(): Promise<
 }
 
 /**
- * Saves a new recording Blob + metadata + scriptSnapshot into IndexedDB,
- * enforcing the strict MAX_RECORDING_HISTORY (10) cap by deleting the oldest record (#11+).
+ * Saves a new recording Blob + metadata + scriptSnapshot into IndexedDB scoped to `userId`,
+ * enforcing the strict MAX_RECORDING_HISTORY (10) cap within that user's recordings.
  */
 export async function saveRecordingToDb(
-  record: StoredRecordingRecord
+  record: StoredRecordingRecord,
+  userId?: string
 ): Promise<RecordingDbResult<{ evictedIds: string[] }>> {
   if (!isIndexedDbSupported()) {
     return { ok: false, data: { evictedIds: [] }, unavailable: true };
@@ -160,21 +190,25 @@ export async function saveRecordingToDb(
   let db: IDBDatabase | null = null;
   try {
     db = await openRecordingDb();
-    await runTransaction(db, 'readwrite', (store) => store.put(record));
+    const effectiveUserId = userId || record.userId;
+    const scopedRecord: StoredRecordingRecord = effectiveUserId
+      ? { ...record, userId: effectiveUserId }
+      : record;
+    await runTransaction(db, 'readwrite', (store) => store.put(scopedRecord));
 
     const allRecords = await runTransaction<StoredRecordingRecord[]>(db, 'readonly', (store) =>
       store.getAll()
     );
-    const { evictedIds } = enforceHistoryLimit(
-      Array.isArray(allRecords) ? allRecords : [],
-      MAX_RECORDING_HISTORY
+    const sameUserRecords = (Array.isArray(allRecords) ? allRecords : []).filter((item) =>
+      effectiveUserId ? item.userId === effectiveUserId : true
     );
+    const { evictedIds } = enforceHistoryLimit(sameUserRecords, MAX_RECORDING_HISTORY);
 
     if (evictedIds.length > 0) {
       await Promise.all(
         evictedIds.map((evictedId) =>
           runTransaction(db!, 'readwrite', (store) => store.delete(evictedId)).catch(() => {
-            // Best-effort cleanup of oldest record
+            // Best-effort cleanup of oldest record for this account
           })
         )
       );
@@ -298,16 +332,35 @@ export async function deleteRecordingFromDb(
 }
 
 /**
- * Clears all stored recordings from IndexedDB.
+ * Clears stored recordings from IndexedDB strictly for the specified userId
+ * (or all recordings if userId is omitted).
  */
-export async function clearAllRecordingsFromDb(): Promise<RecordingDbResult<boolean>> {
+export async function clearAllRecordingsFromDb(
+  userId?: string
+): Promise<RecordingDbResult<boolean>> {
   if (!isIndexedDbSupported()) {
     return { ok: false, data: false, unavailable: true };
   }
   let db: IDBDatabase | null = null;
   try {
     db = await openRecordingDb();
-    await runTransaction(db, 'readwrite', (store) => store.clear());
+    if (userId && userId.trim()) {
+      const all = await runTransaction<StoredRecordingRecord[]>(db, 'readonly', (store) =>
+        store.getAll()
+      );
+      const ownedIds = (Array.isArray(all) ? all : [])
+        .filter((item) => item.userId === userId)
+        .map((item) => item.id);
+      await Promise.all(
+        ownedIds.map((id) =>
+          runTransaction(db!, 'readwrite', (store) => store.delete(id)).catch(() => {
+            // Best-effort per-record delete
+          })
+        )
+      );
+    } else {
+      await runTransaction(db, 'readwrite', (store) => store.clear());
+    }
     return { ok: true, data: true };
   } catch (err) {
     return {

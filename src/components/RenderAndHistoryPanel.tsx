@@ -94,6 +94,12 @@ interface RenderAndHistoryPanelProps {
   onDeleteTake: (id: string) => void;
   onClearAllTakes: () => void;
   videoExport: RenderPanelVideoExportProps;
+  // Commercial Plan Gating
+  isCreationLocked?: boolean;
+  canExportMp4?: boolean;
+  canUseAutoSaveFolder?: boolean;
+  isPlanExpired?: boolean;
+  onOpenUpgradeModal?: () => void;
 }
 
 export const RenderAndHistoryPanel: React.FC<RenderAndHistoryPanelProps> = ({
@@ -123,6 +129,11 @@ export const RenderAndHistoryPanel: React.FC<RenderAndHistoryPanelProps> = ({
   onDeleteTake,
   onClearAllTakes,
   videoExport,
+  isCreationLocked = false,
+  canExportMp4 = true,
+  canUseAutoSaveFolder = true,
+  isPlanExpired = false,
+  onOpenUpgradeModal,
 }) => {
   const isSplitMode = settings.synthesisMode === 'segmented';
   const isTimeSync = settings.videoTimeSync;
@@ -345,13 +356,18 @@ export const RenderAndHistoryPanel: React.FC<RenderAndHistoryPanelProps> = ({
           type="button"
           data-testid="render-mix-button"
           onClick={onRenderMix}
-          disabled={isRendering || !canRender}
+          disabled={isRendering || !canRender || isCreationLocked}
           className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 disabled:opacity-55 disabled:cursor-not-allowed text-slate-950 font-bold text-sm shadow-md shadow-amber-500/15 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
         >
           {isRendering ? (
             <>
               <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
               Đang tổng hợp &amp; Mix âm thanh...
+            </>
+          ) : isCreationLocked ? (
+            <>
+              <Mic className="w-4 h-4" aria-hidden="true" />
+              Gói đã hết hạn — Gia hạn để tạo mới
             </>
           ) : (
             <>
@@ -365,6 +381,10 @@ export const RenderAndHistoryPanel: React.FC<RenderAndHistoryPanelProps> = ({
         {isRendering && statusMessage ? (
           <p className="text-[11px] text-cyan-700 dark:text-amber-300 text-center">
             {statusMessage}
+          </p>
+        ) : isCreationLocked ? (
+          <p className="text-[11px] text-amber-700 dark:text-amber-300 text-center">
+            Bạn vẫn có thể nghe &amp; tải lại toàn bộ bản thu .WAV trong Lịch sử bên dưới.
           </p>
         ) : !canRender ? (
           <p
@@ -406,6 +426,10 @@ export const RenderAndHistoryPanel: React.FC<RenderAndHistoryPanelProps> = ({
         hasVideoSource={hasVideoSource}
         hasActiveAudio={Boolean(activeTake)}
         hasVoiceOnlyAudio={Boolean(activeTake?.voiceOnlyBlob)}
+        canExportMp4={canExportMp4}
+        canUseAutoSaveFolder={canUseAutoSaveFolder}
+        isPlanExpired={isPlanExpired}
+        onOpenUpgradeModal={onOpenUpgradeModal}
         {...videoExport}
       />
 

@@ -1,0 +1,1286 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Activity,
+  Check,
+  Copy,
+  Download,
+  KeyRound,
+  LayoutDashboard,
+  Loader2,
+  Lock,
+  LogOut,
+  Megaphone,
+  Plus,
+  QrCode,
+  RefreshCw,
+  Search,
+  Shield,
+  Trash2,
+  Unlock,
+  Users,
+  X,
+} from 'lucide-react';
+import type {
+  AccountPlan,
+  AnnouncementTone,
+  LicenseKeyRecord,
+  LicensePlanType,
+  PaymentOrderRecord,
+  PaymentSettings,
+  PricingPlanRecord,
+  SystemAnnouncement,
+  UsageActionType,
+  UsageLogEntry,
+  UserProfile,
+} from '../types';
+import {
+  buildUnusedLicenseKeysCsv,
+  computeAdminOverviewStats,
+  evaluateCommercialAccess,
+  formatDateDDMMYYYY,
+  formatDateTimeVN,
+  LIFETIME_DURATION_DAYS,
+  matchesAdminAccountFilter,
+  type AdminAccountFilter,
+} from '../utils/commercialPlan';
+import {
+  adminChangeUserPlan,
+  adminDeleteUnusedLicenseKey,
+  adminExtendUserPlan,
+  adminForceLogoutUser,
+  adminGenerateLicenseKeys,
+  adminToggleUserLock,
+  fetchAdminDashboardData,
+  saveSystemAnnouncement,
+} from '../services/commercialService';
+import {
+  fetchAdminPaymentOrders,
+  fetchPaymentSettings,
+  fetchPricingPlans,
+  getDefaultPaymentSettings,
+} from '../services/paymentService';
+import { AdminVietQrTab } from './AdminVietQrTab';
+
+type AdminTabId = 'overview' | 'accounts' | 'licenses' | 'logs' | 'payments';
+
+interface AdminDashboardModalProps {
+  open: boolean;
+  onClose: () => void;
+  adminUser: UserProfile;
+  onAnnouncementUpdated: (announcement: SystemAnnouncement) => void;
+  onSelfProfileUpdated: (updated: UserProfile) => void;
+  onNotify: (
+    tone: 'success' | 'error' | 'info' | 'warning',
+    title: string,
+    description?: string
+  ) => void;
+}
+
+const ACTION_LABELS: Record<UsageActionType, string> = {
+  analyze_video: 'Phân tích Video',
+  translate_script: 'Dịch kịch bản',
+  generate_tts: 'Tạo giọng TTS',
+  export_video: 'Xuất Video',
+};
+
+const ACCOUNT_FILTER_OPTIONS: Array<{ id: AdminAccountFilter; label: string }> = [
+  { id: 'all', label: 'Tất cả' },
+  { id: 'paid_active', label: 'Pro / Agency' },
+  { id: 'expiring_soon', label: 'Sắp hết hạn (≤ 3 ngày)' },
+  { id: 'expired', label: 'Đã hết hạn' },
+  { id: 'locked', label: 'Bị khóa' },
+];
+
+export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
+  open,
+  onClose,
+  adminUser,
+  onAnnouncementUpdated,
+  onSelfProfileUpdated,
+  onNotify,
+}) => {
+  const [activeTab, setActiveTab] = useState<AdminTabId>('overview');
+  const [isLoading, setIsLoading] = useState(false);
+  const [busyRowId, setBusyRowId] = useState<string | null>(null);
+
+  // Dashboard data
+  const [profiles, setProfiles] = useState<UserProfile[]>([]);
+  const [licenseKeys, setLicenseKeys] = useState<LicenseKeyRecord[]>([]);
+  const [usageLogs, setUsageLogs] = useState<UsageLogEntry[]>([]);
+  const [paymentSettings, setPaymentSettings] = useState<PaymentSettings>(() =>
+    getDefaultPaymentSettings()
+  );
+  const [pricingPlans, setPricingPlans] = useState<PricingPlanRecord[]>([]);
+  const [paymentOrders, setPaymentOrders] = useState<PaymentOrderRecord[]>([]);
+
+  // Tab 1: System Announcement Editor state
+  const [annMessage, setAnnMessage] = useState('');
+  const [annTone, setAnnTone] = useState<AnnouncementTone>('info');
+  const [annActive, setAnnActive] = useState(false);
+  const [isSavingAnn, setIsSavingAnn] = useState(false);
+
+  // Tab 2: Accounts search & filter
+  const [accountQuery, setAccountQuery] = useState('');
+  const [accountFilter, setAccountFilter] = useState<AdminAccountFilter>('all');
+
+  // Tab 3: License Key generator & filter
+  const [genPlan, setGenPlan] = useState<LicensePlanType>('pro');
+  const [genDays, setGenDays] = useState<number>(30);
+  const [genQuantity, setGenQuantity] = useState<number>(5);
+  const [genNote, setGenNote] = useState('');
+  const [isGeneratingKeys, setIsGeneratingKeys] = useState(false);
+  const [licenseFilter, setLicenseFilter] = useState<'all' | 'unused' | 'used'>('unused');
+  const [copiedKeyId, setCopiedKeyId] = useState<string | null>(null);
+
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const adminUserRef = useRef(adminUser);
+  adminUserRef.current = adminUser;
+
+  const loadData = useCallback(async () => {
+    setIsLoading(true);
+    try {
+      const [res, settings, plans, ordersRes] = await Promise.all([
+        fetchAdminDashboardData(adminUserRef.current),
+        fetchPaymentSettings(),
+        fetchPricingPlans({ includeInactive: true }),
+        fetchAdminPaymentOrders(adminUserRef.current),
+      ]);
+      if (!res.ok || !res.data) {
+        onNotifyRef.current('error', 'Không tải được dữ liệu Quản trị', res.error);
+        return;
+      }
+      setProfiles(res.data.profiles);
+      setLicenseKeys(res.data.licenseKeys);
+      setUsageLogs(res.data.usageLogs);
+      setAnnMessage(res.data.announcement.message);
+      setAnnTone(res.data.announcement.tone);
+      setAnnActive(res.data.announcement.isActive);
+      setPaymentSettings(settings);
+      setPricingPlans(plans);
+      if (ordersRes.ok && ordersRes.data) {
+        setPaymentOrders(ordersRes.data);
+      }
+    } finally {
+      setIsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    void loadData();
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onCloseRef.current();
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [open, loadData]);
+
+  const overviewStats = useMemo(
+    () => computeAdminOverviewStats(profiles, licenseKeys),
+    [profiles, licenseKeys]
+  );
+
+  const filteredProfiles = useMemo(() => {
+    const q = accountQuery.trim().toLowerCase();
+    return profiles.filter((p) => {
+      if (!matchesAdminAccountFilter(p, accountFilter)) return false;
+      if (!q) return true;
+      return (
+        p.email.toLowerCase().includes(q) ||
+        p.fullName.toLowerCase().includes(q)
+      );
+    });
+  }, [profiles, accountFilter, accountQuery]);
+
+  const filteredLicenseKeys = useMemo(() => {
+    return licenseKeys.filter((k) => {
+      if (licenseFilter === 'unused') return !k.isUsed;
+      if (licenseFilter === 'used') return k.isUsed;
+      return true;
+    });
+  }, [licenseKeys, licenseFilter]);
+
+  if (!open || adminUser.role !== 'admin') return null;
+
+  const syncProfileRow = (updated: UserProfile) => {
+    setProfiles((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+    if (updated.id === adminUser.id) {
+      onSelfProfileUpdated(updated);
+    }
+  };
+
+  // Tab 1: Save Global Announcement
+  const handleSaveAnnouncement = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (annActive && !annMessage.trim()) {
+      onNotify('warning', 'Vui lòng nhập nội dung thông báo trước khi bật.');
+      return;
+    }
+    setIsSavingAnn(true);
+    try {
+      const res = await saveSystemAnnouncement(
+        { message: annMessage, tone: annTone, isActive: annActive },
+        adminUser
+      );
+      if (!res.ok || !res.data) {
+        onNotify('error', 'Lưu thông báo thất bại', res.error);
+        return;
+      }
+      setAnnActive(res.data.isActive);
+      setAnnMessage(res.data.message);
+      onAnnouncementUpdated(res.data);
+      onNotify('success', res.message || 'Đã cập nhật thông báo hệ thống.');
+    } finally {
+      setIsSavingAnn(false);
+    }
+  };
+
+  // Tab 2: Account 1-click actions
+  const handleExtendDays = async (target: UserProfile, days: number) => {
+    setBusyRowId(target.id);
+    try {
+      const res = await adminExtendUserPlan(adminUser, target, days);
+      if (!res.ok || !res.data) {
+        onNotify('error', 'Gia hạn thất bại', res.error);
+        return;
+      }
+      syncProfileRow(res.data);
+      onNotify('success', res.message || `Đã cộng +${days} ngày.`);
+    } finally {
+      setBusyRowId(null);
+    }
+  };
+
+  const handlePlanChange = async (target: UserProfile, nextPlan: AccountPlan) => {
+    if (target.plan === nextPlan) return;
+    setBusyRowId(target.id);
+    try {
+      const res = await adminChangeUserPlan(adminUser, target.id, nextPlan);
+      if (!res.ok || !res.data) {
+        onNotify('error', 'Đổi gói thất bại', res.error);
+        return;
+      }
+      syncProfileRow(res.data);
+      onNotify('success', res.message || `Đã đổi sang gói ${nextPlan.toUpperCase()}.`);
+    } finally {
+      setBusyRowId(null);
+    }
+  };
+
+  const handleToggleLock = async (target: UserProfile) => {
+    const nextStatus = target.status === 'locked' ? 'active' : 'locked';
+    setBusyRowId(target.id);
+    try {
+      const res = await adminToggleUserLock(adminUser, target.id, nextStatus);
+      if (!res.ok || !res.data) {
+        onNotify('error', 'Không thể thay đổi trạng thái khóa', res.error);
+        return;
+      }
+      syncProfileRow(res.data);
+      onNotify('info', res.message || 'Đã cập nhật trạng thái tài khoản.');
+    } finally {
+      setBusyRowId(null);
+    }
+  };
+
+  const handleForceLogout = async (target: UserProfile) => {
+    setBusyRowId(target.id);
+    try {
+      const res = await adminForceLogoutUser(adminUser, target.id);
+      if (!res.ok || !res.data) {
+        onNotify('error', 'Ép đăng xuất thất bại', res.error);
+        return;
+      }
+      syncProfileRow(res.data);
+      onNotify(
+        'warning',
+        `Đã ép đăng xuất ${target.email}`,
+        'Thiết bị đang đăng nhập sẽ bị đăng xuất ở lần kiểm tra tiếp theo.'
+      );
+    } finally {
+      setBusyRowId(null);
+    }
+  };
+
+  // Tab 3: Generate, Copy, Export CSV & Delete License Keys
+  const handleGenerateKeys = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsGeneratingKeys(true);
+    try {
+      const res = await adminGenerateLicenseKeys(adminUser, {
+        plan: genPlan,
+        durationDays: genDays,
+        quantity: genQuantity,
+        note: genNote,
+      });
+      if (!res.ok || !res.data) {
+        onNotify('error', 'Tạo mã kích hoạt thất bại', res.error);
+        return;
+      }
+      setLicenseKeys((prev) => [...res.data!, ...prev]);
+      setGenNote('');
+      setLicenseFilter('unused');
+      onNotify('success', res.message || `Đã tạo ${res.data.length} mã kích hoạt mới.`);
+    } finally {
+      setIsGeneratingKeys(false);
+    }
+  };
+
+  const handleCopyLicenseCode = async (item: LicenseKeyRecord) => {
+    try {
+      await navigator.clipboard.writeText(item.code);
+      setCopiedKeyId(item.id);
+      window.setTimeout(() => setCopiedKeyId((prev) => (prev === item.id ? null : prev)), 1800);
+    } catch {
+      onNotify('info', 'Mã kích hoạt', item.code);
+    }
+  };
+
+  const handleExportUnusedCsv = () => {
+    const unusedCount = licenseKeys.filter((k) => !k.isUsed).length;
+    if (unusedCount === 0) {
+      onNotify('warning', 'Không có mã chưa sử dụng để xuất CSV.');
+      return;
+    }
+    const csv = buildUnusedLicenseKeysCsv(licenseKeys);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `khmer-license-keys-unused-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    onNotify('success', `Đã xuất ${unusedCount} mã chưa dùng ra file .CSV`);
+  };
+
+  const handleDeleteUnusedKey = async (item: LicenseKeyRecord) => {
+    const res = await adminDeleteUnusedLicenseKey(adminUser, item.id);
+    if (!res.ok) {
+      onNotify('error', 'Xóa mã thất bại', res.error);
+      return;
+    }
+    setLicenseKeys((prev) => prev.filter((k) => k.id !== item.id));
+    onNotify('info', res.message || `Đã xóa mã ${item.code}`);
+  };
+
+  const tabs: Array<{
+    id: AdminTabId;
+    label: string;
+    Icon: React.ComponentType<{ className?: string; 'aria-hidden'?: boolean }>;
+  }> = [
+    { id: 'overview', label: 'Tổng quan & Thông báo', Icon: LayoutDashboard },
+    { id: 'accounts', label: `Tài khoản (${profiles.length})`, Icon: Users },
+    { id: 'licenses', label: `Mã kích hoạt (${overviewStats.unusedLicenseKeys})`, Icon: KeyRound },
+    { id: 'logs', label: `Nhật ký (${usageLogs.length})`, Icon: Activity },
+    { id: 'payments', label: `Thanh toán VietQR (${paymentOrders.length})`, Icon: QrCode },
+  ];
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="admin-dashboard-title"
+      data-testid="admin-dashboard-modal"
+      className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-5 bg-slate-950/75 backdrop-blur-xs"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="w-full max-w-[1220px] h-[92vh] sm:h-[88vh] rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-white/10 shadow-2xl flex flex-col overflow-hidden">
+        {/* Top Bar */}
+        <div className="px-5 py-3.5 border-b border-slate-200 dark:border-white/10 flex flex-wrap items-center justify-between gap-3 shrink-0 bg-slate-50/70 dark:bg-slate-950/60">
+          <div className="flex items-center gap-3 min-w-0">
+            <span className="w-9 h-9 rounded-xl bg-cyan-600 text-white flex items-center justify-center shrink-0">
+              <Shield className="w-4 h-4" aria-hidden="true" />
+            </span>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2
+                  id="admin-dashboard-title"
+                  className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-50"
+                >
+                  Bảng điều khiển Quản trị viên
+                </h2>
+                {adminUser.authMode === 'local' ? (
+                  <span
+                    data-testid="local-demo-admin-label"
+                    className="text-[11px] font-medium text-amber-700 dark:text-amber-300"
+                  >
+                    · Chế độ Demo Cục bộ — Đã cấp quyền Admin để test
+                  </span>
+                ) : (
+                  <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                    · Kết nối Supabase Cloud
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                Quản trị viên: {adminUser.email}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void loadData()}
+              disabled={isLoading}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-white/10 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} aria-hidden="true" />
+              <span>Làm mới</span>
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Đóng bảng điều khiển Quản trị"
+              className="p-2 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors"
+            >
+              <X className="w-4 h-4" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+
+        {/* 4-Tab Navigation Bar */}
+        <div
+          role="tablist"
+          aria-label="Các mục quản trị hệ thống"
+          className="px-5 pt-2.5 border-b border-slate-200 dark:border-white/10 flex items-center gap-1 overflow-x-auto shrink-0 bg-white dark:bg-slate-900"
+        >
+          {tabs.map((tab) => {
+            const active = activeTab === tab.id;
+            const TabIcon = tab.Icon;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                data-testid={`admin-tab-${tab.id}`}
+                onClick={() => setActiveTab(tab.id)}
+                className={`inline-flex items-center gap-2 px-3.5 py-2.5 text-xs font-semibold border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                  active
+                    ? 'border-cyan-600 dark:border-cyan-400 text-cyan-700 dark:text-cyan-300'
+                    : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                <TabIcon className="w-3.5 h-3.5 shrink-0" aria-hidden={true} />
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Scrollable Content Viewport */}
+        <div className="flex-1 overflow-y-auto studio-scroll p-5 space-y-6">
+          {isLoading && profiles.length === 0 ? (
+            <div className="h-48 flex items-center justify-center gap-2 text-xs text-slate-500">
+              <Loader2 className="w-4 h-4 animate-spin text-cyan-600" aria-hidden="true" />
+              <span>Đang tải dữ liệu hệ thống...</span>
+            </div>
+          ) : null}
+
+          {/* ================= TAB 1: OVERVIEW & SYSTEM ANNOUNCEMENTS ================= */}
+          {activeTab === 'overview' ? (
+            <div className="space-y-6" data-testid="admin-panel-overview">
+              {/* 4 KPI Stat Cells */}
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+                <div className="rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-slate-950/60 p-4 space-y-1">
+                  <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                    Tổng số tài khoản
+                  </span>
+                  <div
+                    data-testid="admin-kpi-total-accounts"
+                    className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-slate-50"
+                  >
+                    {overviewStats.totalAccounts}
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-slate-950/60 p-4 space-y-1">
+                  <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                    Pro / Agency đang hoạt động
+                  </span>
+                  <div
+                    data-testid="admin-kpi-paid-accounts"
+                    className="text-2xl font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400"
+                  >
+                    {overviewStats.activePaidAccounts}
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-slate-950/60 p-4 space-y-1">
+                  <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                    Sắp hết hạn (≤ 3 ngày)
+                  </span>
+                  <div
+                    data-testid="admin-kpi-expiring-accounts"
+                    className="text-2xl font-bold font-mono tabular-nums text-amber-700 dark:text-amber-400"
+                  >
+                    {overviewStats.expiringSoonAccounts}
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-slate-950/60 p-4 space-y-1">
+                  <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                    Mã kích hoạt chưa dùng
+                  </span>
+                  <div
+                    data-testid="admin-kpi-unused-keys"
+                    className="text-2xl font-bold font-mono tabular-nums text-cyan-700 dark:text-cyan-400"
+                  >
+                    {overviewStats.unusedLicenseKeys}
+                  </div>
+                </div>
+              </div>
+
+              {/* System Announcement Editor */}
+              <form
+                onSubmit={handleSaveAnnouncement}
+                className="rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-slate-950/50 p-5 space-y-4"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <Megaphone className="w-4 h-4 text-cyan-600 dark:text-cyan-400 shrink-0" aria-hidden="true" />
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                        Thông báo toàn hệ thống
+                      </h3>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        Khi bật, toàn bộ người dùng sẽ thấy 1 thanh banner thông báo gọn ngay đầu trang.
+                      </p>
+                    </div>
+                  </div>
+
+                  <label className="inline-flex items-center gap-2.5 cursor-pointer select-none text-xs font-semibold text-slate-800 dark:text-slate-100">
+                    <span>{annActive ? 'Đang hiển thị' : 'Đang tắt'}</span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={annActive}
+                      data-testid="admin-announcement-toggle"
+                      onClick={() => setAnnActive((v) => !v)}
+                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                        annActive
+                          ? 'bg-emerald-600 border-emerald-600'
+                          : 'bg-slate-300 dark:bg-slate-700 border-slate-300 dark:border-slate-600'
+                      }`}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
+                          annActive ? 'translate-x-4' : 'translate-x-0.5'
+                        }`}
+                      />
+                    </button>
+                  </label>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="admin-announcement-text"
+                    className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
+                  >
+                    Nội dung thông báo
+                  </label>
+                  <textarea
+                    id="admin-announcement-text"
+                    data-testid="admin-announcement-input"
+                    rows={3}
+                    maxLength={500}
+                    value={annMessage}
+                    onChange={(e) => setAnnMessage(e.target.value)}
+                    placeholder="Ví dụ: Đã cập nhật giọng đọc Khmer bản xứ mới và tối ưu tốc độ xuất MP4."
+                    className="w-full rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-white/10 px-3.5 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:outline-none focus:border-cyan-500"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                      Kiểu màu:
+                    </span>
+                    {(
+                      [
+                        { id: 'info', label: 'Thông tin (Xanh)' },
+                        { id: 'warning', label: 'Cảnh báo (Vàng)' },
+                        { id: 'success', label: 'Cập nhật (Xanh lá)' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        data-testid={`admin-announcement-tone-${opt.id}`}
+                        onClick={() => setAnnTone(opt.id)}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap ${
+                          annTone === opt.id
+                            ? opt.id === 'warning'
+                              ? 'bg-amber-500/15 border-amber-500 text-amber-800 dark:text-amber-200'
+                              : opt.id === 'success'
+                                ? 'bg-emerald-500/15 border-emerald-500 text-emerald-800 dark:text-emerald-200'
+                                : 'bg-cyan-500/15 border-cyan-500 text-cyan-800 dark:text-cyan-200'
+                            : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={isSavingAnn}
+                    data-testid="admin-announcement-save"
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold transition-colors disabled:opacity-60 whitespace-nowrap"
+                  >
+                    {isSavingAnn ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                    <span>Lưu thông báo hệ thống</span>
+                  </button>
+                </div>
+              </form>
+            </div>
+          ) : null}
+
+          {/* ================= TAB 2: CUSTOMER ACCOUNTS MANAGEMENT ================= */}
+          {activeTab === 'accounts' ? (
+            <div className="space-y-4" data-testid="admin-panel-accounts">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                <div className="relative flex-1 max-w-md">
+                  <Search
+                    className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="search"
+                    data-testid="admin-account-search"
+                    value={accountQuery}
+                    onChange={(e) => setAccountQuery(e.target.value)}
+                    placeholder="Tìm theo Email hoặc tên tài khoản..."
+                    className="w-full rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-white/10 pl-9 pr-3 py-2 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-cyan-500"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-white/10">
+                  {ACCOUNT_FILTER_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      data-testid={`admin-account-filter-${opt.id}`}
+                      onClick={() => setAccountFilter(opt.id)}
+                      className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                        accountFilter === opt.id
+                          ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-50 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 dark:border-white/10 overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-slate-50 dark:bg-slate-950/70 border-b border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-400">
+                      <th className="py-2.5 px-3.5 font-semibold">Khách hàng</th>
+                      <th className="py-2.5 px-3.5 font-semibold">Gói dịch vụ</th>
+                      <th className="py-2.5 px-3.5 font-semibold">Hạn sử dụng</th>
+                      <th className="py-2.5 px-3.5 font-semibold">Trạng thái</th>
+                      <th className="py-2.5 px-3.5 font-semibold text-right">Thao tác nhanh</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200/80 dark:divide-white/5">
+                    {filteredProfiles.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="py-10 text-center text-slate-500 dark:text-slate-400">
+                          Không tìm thấy tài khoản nào khớp bộ lọc hiện tại.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredProfiles.map((user) => {
+                        const evalAccess = evaluateCommercialAccess(user);
+                        const isSelf = user.id === adminUser.id;
+                        const rowBusy = busyRowId === user.id;
+
+                        return (
+                          <tr
+                            key={user.id}
+                            data-testid={`admin-account-row-${user.email}`}
+                            className="hover:bg-slate-50/70 dark:hover:bg-slate-800/35 transition-colors"
+                          >
+                            <td className="py-3 px-3.5">
+                              <div className="font-semibold text-slate-900 dark:text-slate-100">
+                                {user.email}
+                                {user.role === 'admin' ? (
+                                  <span className="ml-1.5 text-[11px] font-semibold text-cyan-700 dark:text-cyan-400">
+                                    · Admin
+                                  </span>
+                                ) : null}
+                              </div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                {user.fullName} · Tạo {formatDateDDMMYYYY(user.createdAt) || '—'}
+                              </div>
+                            </td>
+
+                            <td className="py-3 px-3.5">
+                              <select
+                                aria-label={`Đổi gói cho ${user.email}`}
+                                value={user.plan}
+                                disabled={rowBusy}
+                                onChange={(e) =>
+                                  void handlePlanChange(user, e.target.value as AccountPlan)
+                                }
+                                className="rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-white/10 px-2 py-1 text-xs font-semibold text-slate-800 dark:text-slate-100 focus:outline-none focus:border-cyan-500"
+                              >
+                                <option value="free">Free</option>
+                                <option value="pro">Pro</option>
+                                <option value="agency">Agency</option>
+                              </select>
+                            </td>
+
+                            <td className="py-3 px-3.5 font-mono tabular-nums whitespace-nowrap">
+                              {user.role === 'admin' ? (
+                                <span className="text-cyan-700 dark:text-cyan-400 font-semibold">
+                                  Vĩnh viễn
+                                </span>
+                              ) : evalAccess.isLifetime ? (
+                                <div>
+                                  <span className="text-amber-700 dark:text-amber-300 font-bold">
+                                    {evalAccess.planDisplayLabel}
+                                  </span>
+                                  <span className="block text-[10px] text-slate-500 dark:text-slate-400">
+                                    Thời hạn: Vĩnh viễn
+                                  </span>
+                                </div>
+                              ) : user.expiresAt ? (
+                                <div>
+                                  <span
+                                    className={
+                                      evalAccess.isExpired
+                                        ? 'text-red-600 dark:text-red-400 font-semibold'
+                                        : evalAccess.isExpiringSoon
+                                          ? 'text-amber-700 dark:text-amber-300 font-semibold'
+                                          : 'text-slate-800 dark:text-slate-200'
+                                    }
+                                  >
+                                    {formatDateDDMMYYYY(user.expiresAt)}
+                                  </span>
+                                  <span className="block text-[10px] text-slate-500 dark:text-slate-400">
+                                    {evalAccess.isExpired
+                                      ? 'Đã hết hạn'
+                                      : `Còn ${evalAccess.daysRemaining ?? 0} ngày`}
+                                  </span>
+                                </div>
+                              ) : (
+                                <span className="text-slate-500">Không giới hạn</span>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-3.5 whitespace-nowrap">
+                              {user.status === 'locked' ? (
+                                <span className="font-semibold text-red-600 dark:text-red-400">
+                                  Bị khóa
+                                </span>
+                              ) : evalAccess.isExpired ? (
+                                <span className="font-semibold text-amber-700 dark:text-amber-300">
+                                  Hết hạn
+                                </span>
+                              ) : (
+                                <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                                  Hoạt động
+                                </span>
+                              )}
+                            </td>
+
+                            <td className="py-3 px-3.5">
+                              <div className="flex flex-wrap items-center justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={rowBusy}
+                                  onClick={() => void handleExtendDays(user, 30)}
+                                  className="px-2 py-1 rounded-md bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-800 dark:text-cyan-300 font-semibold whitespace-nowrap transition-colors"
+                                >
+                                  +1 tháng
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={rowBusy}
+                                  onClick={() => void handleExtendDays(user, 90)}
+                                  className="px-2 py-1 rounded-md bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-800 dark:text-cyan-300 font-semibold whitespace-nowrap transition-colors"
+                                >
+                                  +3 tháng
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={rowBusy}
+                                  onClick={() => void handleExtendDays(user, 180)}
+                                  className="px-2 py-1 rounded-md bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-800 dark:text-cyan-300 font-semibold whitespace-nowrap transition-colors"
+                                >
+                                  +6 tháng
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={rowBusy}
+                                  onClick={() => void handleExtendDays(user, 365)}
+                                  className="px-2 py-1 rounded-md bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-800 dark:text-emerald-300 font-semibold whitespace-nowrap transition-colors"
+                                >
+                                  +1 năm
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={rowBusy}
+                                  data-testid={`admin-grant-lifetime-${user.email}`}
+                                  onClick={() => void handleExtendDays(user, LIFETIME_DURATION_DAYS)}
+                                  className="px-2 py-1 rounded-md bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-300 font-bold whitespace-nowrap transition-colors"
+                                >
+                                  Cấp Vĩnh viễn
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={rowBusy || isSelf}
+                                  onClick={() => void handleToggleLock(user)}
+                                  title={
+                                    isSelf
+                                      ? 'Không thể tự khóa tài khoản đang đăng nhập'
+                                      : user.status === 'locked'
+                                        ? 'Mở khóa tài khoản'
+                                        : 'Khóa tài khoản'
+                                  }
+                                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-md font-semibold whitespace-nowrap transition-colors disabled:opacity-40 ${
+                                    user.status === 'locked'
+                                      ? 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-800 dark:text-emerald-300'
+                                      : 'bg-red-500/10 hover:bg-red-500/20 text-red-700 dark:text-red-400'
+                                  }`}
+                                >
+                                  {user.status === 'locked' ? (
+                                    <>
+                                      <Unlock className="w-3 h-3" aria-hidden="true" />
+                                      <span>Mở khóa</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Lock className="w-3 h-3" aria-hidden="true" />
+                                      <span>Khóa</span>
+                                    </>
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={rowBusy || isSelf}
+                                  data-testid={`admin-force-logout-${user.email}`}
+                                  onClick={() => void handleForceLogout(user)}
+                                  title="Đổi mã phiên ngay để ép thiết bị đang dùng đăng xuất"
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-amber-500/12 hover:bg-amber-500/22 text-amber-800 dark:text-amber-300 font-semibold whitespace-nowrap transition-colors disabled:opacity-40"
+                                >
+                                  <LogOut className="w-3 h-3" aria-hidden="true" />
+                                  <span>Ép đăng xuất</span>
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          ) : null}
+
+          {/* ================= TAB 3: LICENSE KEY GENERATOR & MANAGEMENT ================= */}
+          {activeTab === 'licenses' ? (
+            <div className="space-y-5" data-testid="admin-panel-licenses">
+              {/* Batch Generation Form */}
+              <form
+                onSubmit={handleGenerateKeys}
+                className="rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-slate-950/60 p-4 space-y-4"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                    Tạo hàng loạt Mã kích hoạt (License Keys)
+                  </h3>
+                  <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
+                    Định dạng:{' '}
+                    {genDays >= LIFETIME_DURATION_DAYS
+                      ? 'KHMER-LIFE-XXXX-XXXX'
+                      : genPlan === 'agency'
+                        ? 'KHMER-AGENCY-XXXX-XXXX'
+                        : 'KHMER-PRO-XXXX-XXXX'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div>
+                    <label
+                      htmlFor="gen-license-plan"
+                      className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                    >
+                      Gói áp dụng
+                    </label>
+                    <select
+                      id="gen-license-plan"
+                      data-testid="gen-license-plan"
+                      value={genPlan}
+                      onChange={(e) => setGenPlan(e.target.value as LicensePlanType)}
+                      className="w-full rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-white/10 px-3 py-2 text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-cyan-500"
+                    >
+                      <option value="pro">Pro (KHMER-PRO- / KHMER-LIFE-)</option>
+                      <option value="agency">Agency (KHMER-AGENCY-)</option>
+                    </select>
+                  </div>
+
+                  <div className="sm:col-span-2 lg:col-span-1">
+                    <label
+                      htmlFor="gen-license-days"
+                      className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                    >
+                      Thời hạn (ngày)
+                    </label>
+                    <input
+                      id="gen-license-days"
+                      data-testid="gen-license-days"
+                      type="number"
+                      min={1}
+                      max={LIFETIME_DURATION_DAYS}
+                      value={genDays}
+                      onChange={(e) =>
+                        setGenDays(
+                          Math.min(LIFETIME_DURATION_DAYS, Math.max(1, Number(e.target.value) || 30))
+                        )
+                      }
+                      className="w-full rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-white/10 px-3 py-2 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none focus:border-cyan-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="gen-license-qty"
+                      className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                    >
+                      Số lượng (1–50)
+                    </label>
+                    <input
+                      id="gen-license-qty"
+                      data-testid="gen-license-qty"
+                      type="number"
+                      min={1}
+                      max={50}
+                      value={genQuantity}
+                      onChange={(e) =>
+                        setGenQuantity(Math.min(50, Math.max(1, Number(e.target.value) || 1)))
+                      }
+                      className="w-full rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-white/10 px-3 py-2 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none focus:border-cyan-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="gen-license-note"
+                      className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                    >
+                      Ghi chú (Khách / Đại lý)
+                    </label>
+                    <input
+                      id="gen-license-note"
+                      data-testid="gen-license-note"
+                      type="text"
+                      maxLength={120}
+                      value={genNote}
+                      onChange={(e) => setGenNote(e.target.value)}
+                      placeholder="VD: Khách Minh / Đại lý HN"
+                      className="w-full rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-white/10 px-3 py-2 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-cyan-500"
+                    />
+                  </div>
+                </div>
+
+                {/* 5 Quick-Duration Presets including Lifetime */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mr-1">
+                    Chọn nhanh thời hạn:
+                  </span>
+                  {(
+                    [
+                      { days: 30, label: '30 ngày (1 tháng)' },
+                      { days: 90, label: '90 ngày (3 tháng)' },
+                      { days: 180, label: '180 ngày (6 tháng)' },
+                      { days: 365, label: '365 ngày (1 năm)' },
+                      { days: LIFETIME_DURATION_DAYS, label: 'Vĩnh viễn (36500 ngày)', isLife: true },
+                    ] as Array<{ days: number; label: string; isLife?: boolean }>
+                  ).map((preset) => (
+                    <button
+                      key={preset.days}
+                      type="button"
+                      data-testid={
+                        preset.isLife
+                          ? 'gen-license-preset-lifetime'
+                          : `gen-license-preset-${preset.days}`
+                      }
+                      onClick={() => setGenDays(preset.days)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                        genDays === preset.days
+                          ? preset.isLife
+                            ? 'bg-amber-500 text-slate-950'
+                            : 'bg-cyan-600 text-white'
+                          : preset.isLife
+                            ? 'bg-amber-500/12 border border-amber-500/40 text-amber-800 dark:text-amber-300 hover:bg-amber-500/20'
+                            : 'bg-white dark:bg-slate-800 border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:border-cyan-500'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Mã ngẫu nhiên an toàn, tự động loại trừ ký tự dễ nhầm (<span className="font-mono">0/O, 1/I/L</span>). Chọn Vĩnh viễn sẽ tự sinh tiền tố <span className="font-mono font-semibold">KHMER-LIFE-</span>.
+                  </span>
+                  <button
+                    type="submit"
+                    disabled={isGeneratingKeys}
+                    data-testid="gen-license-submit"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold transition-colors disabled:opacity-60 whitespace-nowrap"
+                  >
+                    {isGeneratingKeys ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                    <span>Tạo {genQuantity} mã kích hoạt</span>
+                  </button>
+                </div>
+              </form>
+
+              {/* Filter & CSV Export Toolbar */}
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-white/10">
+                  {(
+                    [
+                      { id: 'unused', label: `Chưa dùng (${licenseKeys.filter((k) => !k.isUsed).length})` },
+                      { id: 'used', label: `Đã dùng (${licenseKeys.filter((k) => k.isUsed).length})` },
+                      { id: 'all', label: `Tất cả (${licenseKeys.length})` },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setLicenseFilter(opt.id)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                        licenseFilter === opt.id
+                          ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-50 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                <button
+                  type="button"
+                  data-testid="export-unused-csv-button"
+                  onClick={handleExportUnusedCsv}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap"
+                >
+                  <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Xuất mã chưa dùng (.CSV)</span>
+                </button>
+              </div>
+
+              {/* License Keys Table */}
+              <div className="rounded-xl border border-slate-200 dark:border-white/10 overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-slate-50 dark:bg-slate-950/70 border-b border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-400">
+                      <th className="py-2.5 px-3.5 font-semibold">Mã kích hoạt</th>
+                      <th className="py-2.5 px-3.5 font-semibold">Gói &amp; Thời hạn</th>
+                      <th className="py-2.5 px-3.5 font-semibold">Ghi chú</th>
+                      <th className="py-2.5 px-3.5 font-semibold">Trạng thái</th>
+                      <th className="py-2.5 px-3.5 font-semibold text-right">Thao tác</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200/80 dark:divide-white/5">
+                    {filteredLicenseKeys.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="py-10 text-center text-slate-500 dark:text-slate-400">
+                          Chưa có mã kích hoạt nào trong mục này. Hãy dùng biểu mẫu phía trên để tạo mã mới.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredLicenseKeys.map((item) => (
+                        <tr
+                          key={item.id}
+                          data-testid="admin-license-row"
+                          className="hover:bg-slate-50/70 dark:hover:bg-slate-800/35 transition-colors"
+                        >
+                          <td className="py-2.5 px-3.5 font-mono font-semibold tracking-wider text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                            {item.code}
+                          </td>
+                          <td className="py-2.5 px-3.5 whitespace-nowrap">
+                            <span className="font-semibold text-slate-800 dark:text-slate-200">
+                              {item.plan.toUpperCase()}
+                            </span>
+                            {item.durationDays >= LIFETIME_DURATION_DAYS ? (
+                              <span className="text-amber-700 dark:text-amber-300 font-bold">
+                                {' '}· Vĩnh viễn
+                              </span>
+                            ) : (
+                              <span className="text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                                {' '}· {item.durationDays} ngày
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3.5 text-slate-600 dark:text-slate-300 max-w-[220px] truncate">
+                            {item.note || '—'}
+                          </td>
+                          <td className="py-2.5 px-3.5 whitespace-nowrap">
+                            {item.isUsed ? (
+                              <div>
+                                <span className="font-semibold text-slate-500 dark:text-slate-400">
+                                  Đã dùng
+                                </span>
+                                <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                                  {item.usedByEmail || '—'} · {formatDateTimeVN(item.usedAt)}
+                                </span>
+                              </div>
+                            ) : (
+                              <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                                Chưa dùng
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3.5">
+                            <div className="flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => void handleCopyLicenseCode(item)}
+                                aria-label={`Sao chép mã ${item.code}`}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-semibold whitespace-nowrap transition-colors"
+                              >
+                                {copiedKeyId === item.id ? (
+                                  <>
+                                    <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                                    <span>Đã chép</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="w-3 h-3" aria-hidden="true" />
+                                    <span>Sao chép</span>
+                                  </>
+                                )}
+                              </button>
+                              {!item.isUsed ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDeleteUnusedKey(item)}
+                                  aria-label={`Xóa mã ${item.code}`}
+                                  className="p-1.5 rounded-md text-red-600 dark:text-red-400 hover:bg-red-500/10 transition-colors"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                                </button>
+                              ) : null}
+                            </div>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          ) : null}
+
+          {/* ================= TAB 4: RECENT USAGE LOGS (LAST 50) ================= */}
+          {activeTab === 'logs' ? (
+            <div className="space-y-3" data-testid="admin-panel-logs">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Hiển thị tối đa 50 thao tác gần nhất toàn hệ thống để giám sát hành vi bất thường.
+                </p>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 dark:border-white/10 overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-slate-50 dark:bg-slate-950/70 border-b border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-400">
+                      <th className="py-2.5 px-3.5 font-semibold">Thời gian</th>
+                      <th className="py-2.5 px-3.5 font-semibold">Người dùng</th>
+                      <th className="py-2.5 px-3.5 font-semibold">Hành động</th>
+                      <th className="py-2.5 px-3.5 font-semibold text-right">Thời lượng Video</th>
+                      <th className="py-2.5 px-3.5 font-semibold">Chi tiết</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200/80 dark:divide-white/5">
+                    {usageLogs.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="py-10 text-center text-slate-500 dark:text-slate-400">
+                          Chưa ghi nhận thao tác nào. Khi người dùng dịch kịch bản, phân tích video, tạo giọng TTS hoặc xuất video, nhật ký sẽ tự động xuất hiện tại đây.
+                        </td>
+                      </tr>
+                    ) : (
+                      usageLogs.map((entry) => (
+                        <tr
+                          key={entry.id}
+                          className="hover:bg-slate-50/70 dark:hover:bg-slate-800/35 transition-colors"
+                        >
+                          <td className="py-2.5 px-3.5 font-mono tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                            {formatDateTimeVN(entry.createdAt)}
+                          </td>
+                          <td className="py-2.5 px-3.5 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                            {entry.userEmail}
+                          </td>
+                          <td className="py-2.5 px-3.5 font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                            {ACTION_LABELS[entry.action] || entry.action}
+                          </td>
+                          <td className="py-2.5 px-3.5 font-mono tabular-nums text-right text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                            {typeof entry.videoDurationSec === 'number'
+                              ? `${entry.videoDurationSec.toFixed(1)}s`
+                              : '—'}
+                          </td>
+                          <td className="py-2.5 px-3.5 text-slate-500 dark:text-slate-400 max-w-[260px] truncate">
+                            {entry.detail || '—'}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          ) : null}
+
+          {/* ================= TAB 5: VIETQR PAYMENTS & PRICING ================= */}
+          {activeTab === 'payments' ? (
+            <AdminVietQrTab
+              adminUser={adminUser}
+              paymentSettings={paymentSettings}
+              pricingPlans={pricingPlans}
+              orders={paymentOrders}
+              onSettingsSaved={(next) => setPaymentSettings(next)}
+              onPlansSaved={(next) => setPricingPlans(next)}
+              onOrderApproved={(approvedOrder, updatedProfile) => {
+                setPaymentOrders((prev) =>
+                  prev.map((o) => (o.id === approvedOrder.id ? approvedOrder : o))
+                );
+                if (updatedProfile) {
+                  syncProfileRow(updatedProfile);
+                }
+              }}
+              onNotify={onNotify}
+            />
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+};
