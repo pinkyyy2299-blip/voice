@@ -277,10 +277,10 @@ export const RenderAndHistoryPanel: React.FC<RenderAndHistoryPanelProps> = ({
           <label className="flex items-start justify-between gap-2.5 cursor-pointer">
             <div className="min-w-0">
               <span className="block text-xs font-semibold text-slate-800 dark:text-slate-100">
-                Tách từng câu để chèn SFX giữa đoạn
+                Tách từng câu để tinh chỉnh nhịp đọc
               </span>
               <span className="block text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
-                Tắt (mặc định): Gộp toàn bộ kịch bản vào <strong>1 lượt gọi API</strong> duy nhất. Bật: Gọi riêng từng câu để chèn SFX giữa các đoạn chính xác.
+                Tắt (mặc định): Gộp toàn bộ kịch bản vào <strong>1 lượt gọi API</strong> duy nhất. Bật: Gọi riêng từng câu để điều chỉnh khoảng nghỉ giữa các đoạn.
               </span>
             </div>
             <input
@@ -340,7 +340,6 @@ export const RenderAndHistoryPanel: React.FC<RenderAndHistoryPanelProps> = ({
                   ) : (
                     <>
                       Tiết kiệm hạn mức: <strong>Chỉ dùng 1 lượt gọi API</strong>
-                      {apiEstimate.hasMidScriptSfx ? ' (giữ SFX đầu/cuối)' : ''}
                     </>
                   )}
                 </span>

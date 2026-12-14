@@ -494,6 +494,24 @@ export function formatServerGeminiError(
     };
   }
 
+  const isProxyOrEndpointUnsupported =
+    /PROXY_GENERATION_DISABLED|generateContent is not supported|not supported for generateContent|is not supported for this method/i.test(
+      `${rawMessage} ${cleanOriginalMsg}`
+    );
+
+  if (isProxyOrEndpointUnsupported) {
+    return {
+      status: inferredStatus === 400 || inferredStatus === 404 ? inferredStatus : 400,
+      message: `Model (${modelAttempted || 'auto'}) không hỗ trợ generateContent (${inferredStatus}).`,
+      detail: 'Hệ thống sẽ tự bỏ qua model này và chuyển sang model tương thích mà không đánh dấu lỗi API Key.',
+      rawError,
+      isRateLimit: false,
+      isInvalidKey: false,
+      isTransientOverload: false,
+      modelAttempted,
+    };
+  }
+
   if (
     inferredStatus === 401 ||
     (inferredStatus === 400 && /API_KEY_INVALID|API key not valid|INVALID_ARGUMENT.*key/i.test(rawMessage))
@@ -1961,7 +1979,7 @@ export async function serverTranslateVietnameseToKhmer(
       mode === 'single'
         ? `4. CHẾ ĐỘ 1 NGƯỜI NÓI (ĐỘC THOẠI / KỂ CHUYỆN / REVIEW):
    - Chuyển thể thành bài nói ĐỘC THOẠI tự nhiên của DUY NHẤT 1 NGƯỜI NÓI (tuyệt đối KHÔNG tạo hội thoại đối đáp 2 người).
-   - Chia nội dung thành 3–6 đoạn ngắn gọn theo mạch cảm xúc/ý chính để người dùng dễ chỉnh sắc thái và chèn SFX giữa các đoạn.
+   - Chia nội dung thành 3–6 đoạn ngắn gọn theo mạch cảm xúc/ý chính để người dùng dễ chỉnh sắc thái lồng tiếng giữa các đoạn.
    - Mọi đoạn trong mảng "lines" BẮT BUỘC dùng CÙNG MỘT tên nhân vật duy nhất (ví dụ: "Người dẫn chuyện", "Reviewer", hoặc tên nhân vật chính).`
         : `4. CHẾ ĐỘ 2 NGƯỜI NÓI (HỘI THOẠI / ĐỐI ĐÁP):
    - Chuyển thể thành kịch bản đối đáp tự nhiên giữa ĐÚNG 2 NHÂN VẬT (tuyệt đối không thêm nhân vật thứ 3).

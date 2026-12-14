@@ -10,7 +10,10 @@ import {
   clearKeyModelQuotasForKey,
   countTtsWords,
   DAILY_COOLDOWN_SEC,
+  DISCOVERY_STORAGE_KEY_PREFIX,
   discoverProPriorityModelsForKey,
+  extractDiscoveredFlashAnalysisModels,
+  extractDiscoveredProAnalysisModels,
   getCachedDiscoveredModelsForKey,
   getEarliestTierRecoveryMs,
   getKeyModelQuotaStatus,
@@ -18,10 +21,10 @@ import {
   groupLiveDiscoveredModels,
   isAccountInvalidKeyError,
   isBlockedExperimentalAnalysisModel,
+  isGlobalModelEndpointUnsupportedError,
   isKeyModelAvailable,
   isModelSpecificUnavailableError,
   isShortTtsExclamation,
-  loadModelPriorityMode,
   markKeyModelCooldown,
   markKeyModelUnavailable,
   MODEL_DISCOVERY_CACHE_TTL_MS,
@@ -137,52 +140,132 @@ test('discoverProPriorityModelsForKey caches per API Key for 24 hours and preser
   assert.equal(listCallCount, 3);
 });
 
-test('buildTieredModelPlan prioritizes live discovered models and defaults to gemini-3.0-flash when discovery is empty', () => {
-  // Analysis: pro_first with live discovered Gemini 3.x models
-  const proFirstLive = buildTieredModelPlan('analysis', 'pro_first', {
+test('rejects gemini-4-hydrogen, internal codenames, -latest aliases, and non-flash/pro models in all discovery and planning functions', () => {
+  assert.equal(DISCOVERY_STORAGE_KEY_PREFIX, 'model_discovery_v5_');
+
+  const pollutedRawModels = [
+    { name: 'models/gemini-4-hydrogen', supportedActions: ['generateContent'] },
+    { name: 'models/gemini-4-argon', supportedActions: ['generateContent'] },
+    { name: 'models/gemini-4-carbon', supportedActions: ['generateContent'] },
+    { name: 'models/gemini-4-neon', supportedActions: ['generateContent'] },
+    { name: 'models/gemini-4-helium', supportedActions: ['generateContent'] },
+    { name: 'models/gemini-4-lithium', supportedActions: ['generateContent'] },
+    { name: 'models/gemini-4-barium', supportedActions: ['generateContent'] },
+    { name: 'models/gemini-4-cobalt', supportedActions: ['generateContent'] },
+    { name: 'models/gemini-4-experimental', supportedActions: ['generateContent'] },
+    { name: 'models/gemini-pro-latest', supportedActions: ['generateContent'] },
+    { name: 'models/gemini-flash-latest', supportedActions: ['generateContent'] },
+    { name: 'models/gemini-flash-lite-latest', supportedActions: ['generateContent'] },
+    { name: 'models/gemini-3.0-flash', supportedActions: ['generateContent'] },
+    { name: 'models/gemini-3.1-pro-preview', supportedActions: ['generateContent'] },
+    { name: 'models/gemini-2.5-flash', supportedActions: ['generateContent'] },
+  ];
+
+  const ranked = rankProPriorityAnalysisModels(pollutedRawModels);
+  assert.deepEqual(ranked, ['gemini-3.1-pro-preview', 'gemini-3.0-flash', 'gemini-2.5-flash']);
+  assert.equal(ranked.includes('gemini-4-hydrogen'), false);
+  assert.equal(ranked.includes('gemini-pro-latest'), false);
+  assert.equal(ranked.includes('gemini-flash-latest'), false);
+  assert.equal(ranked.includes('gemini-flash-lite-latest'), false);
+  assert.equal(isBlockedExperimentalAnalysisModel('gemini-4-hydrogen'), true);
+  assert.equal(isBlockedExperimentalAnalysisModel('gemini-4-cobalt'), true);
+  assert.equal(isBlockedExperimentalAnalysisModel('gemini-pro-latest'), true);
+  assert.equal(isBlockedExperimentalAnalysisModel('gemini-flash-latest'), true);
+  assert.equal(isBlockedExperimentalAnalysisModel('gemini-flash-lite-latest'), true);
+
+  // extractDiscoveredFlashAnalysisModels MUST strictly require versioned flash (never bucket hydrogen or -latest into Flash)
+  const flashOnly = extractDiscoveredFlashAnalysisModels([
+    'gemini-4-hydrogen',
+    'gemini-4-neon',
+    'gemini-flash-latest',
+    'gemini-flash-lite-latest',
+    'gemini-3.1-pro-preview',
+    'gemini-3.0-flash',
+    'gemini-2.5-flash',
+  ]);
+  assert.deepEqual(flashOnly, ['gemini-3.0-flash', 'gemini-2.5-flash']);
+
+  const proOnly = extractDiscoveredProAnalysisModels([
+    'gemini-4-hydrogen',
+    'gemini-pro-latest',
+    'gemini-3.1-pro-preview',
+    'gemini-3.0-flash',
+  ]);
+  assert.deepEqual(proOnly, ['gemini-3.1-pro-preview']);
+
+  const grouped = groupLiveDiscoveredModels(pollutedRawModels);
+  assert.deepEqual(grouped.flashModels, ['gemini-3.0-flash', 'gemini-2.5-flash']);
+  assert.deepEqual(grouped.proModels, ['gemini-3.1-pro-preview']);
+
+  // Even if passed via discoveredAnalysisModels or preferredModel, hydrogen & -latest are stripped from buildTieredModelPlan
+  const plan = buildTieredModelPlan('analysis', {
+    purpose: 'analyze_short_combined',
+    preferredModel: 'gemini-pro-latest',
+    discoveredAnalysisModels: ['gemini-4-hydrogen', 'gemini-pro-latest', 'gemini-3.0-flash', 'gemini-2.5-flash'],
+  });
+  const flatModels = plan.flatMap((g) => g.models);
+  assert.equal(flatModels.includes('gemini-4-hydrogen'), false);
+  assert.equal(flatModels.includes('gemini-pro-latest'), false);
+  assert.equal(plan[0].tier, 'flash');
+  assert.equal(plan[0].models[0], 'gemini-3.0-flash');
+});
+
+test('buildTieredModelPlan enforces single unified automatic flow across analysis and TTS tasks', () => {
+  // 1. translate_khmer / general_analysis: Tier 1 live Pro -> Tier 2 live Flash
+  const translateLive = buildTieredModelPlan('analysis', {
+    purpose: 'translate_khmer',
     preferredModel: 'auto',
     discoveredAnalysisModels: ['gemini-3.1-pro-preview', 'gemini-3.0-flash', 'gemini-2.5-flash'],
   });
-  assert.equal(proFirstLive[0].tier, 'pro');
-  assert.deepEqual(proFirstLive[0].models, ['gemini-3.1-pro-preview']);
-  assert.equal(proFirstLive[1].tier, 'flash');
-  assert.deepEqual(proFirstLive[1].models, ['gemini-3.0-flash', 'gemini-2.5-flash']);
+  assert.equal(translateLive[0].tier, 'pro');
+  assert.deepEqual(translateLive[0].models, ['gemini-3.1-pro-preview']);
+  assert.equal(translateLive[1].tier, 'flash');
+  assert.deepEqual(translateLive[1].models, ['gemini-3.0-flash', 'gemini-2.5-flash']);
 
-  // Analysis: when discovery fails/is empty, smart_auto & flash_first default to gemini-3.0-flash (NEVER hardcoding gemini-2.5-pro first)
-  const offlineSmartHear = buildTieredModelPlan('analysis', 'smart_auto', {
+  // 2. transcribe_diarize & analyze_short_combined: Tier 1 live Flash -> Tier 2 live Pro
+  const hearLive = buildTieredModelPlan('analysis', {
+    purpose: 'transcribe_diarize',
+    discoveredAnalysisModels: ['gemini-3.1-pro-preview', 'gemini-3.0-flash', 'gemini-2.5-flash'],
+  });
+  assert.equal(hearLive[0].tier, 'flash');
+  assert.deepEqual(hearLive[0].models, ['gemini-3.0-flash', 'gemini-2.5-flash']);
+  assert.equal(hearLive[1].tier, 'pro');
+  assert.deepEqual(hearLive[1].models, ['gemini-3.1-pro-preview']);
+
+  const shortCombinedLive = buildTieredModelPlan('analysis', {
+    purpose: 'analyze_short_combined',
+    discoveredAnalysisModels: ['gemini-3.1-pro-preview', 'gemini-3.0-flash', 'gemini-2.5-flash'],
+  });
+  assert.equal(shortCombinedLive[0].tier, 'flash');
+  assert.equal(shortCombinedLive[0].models[0], 'gemini-3.0-flash');
+  assert.equal(shortCombinedLive[1].tier, 'pro');
+  assert.equal(shortCombinedLive[1].models[0], 'gemini-3.1-pro-preview');
+
+  // 3. When discovery fails/is empty, fallback starts on gemini-3.0-flash -> gemini-2.5-flash
+  const offlineHear = buildTieredModelPlan('analysis', {
     purpose: 'transcribe_diarize',
   });
-  assert.equal(offlineSmartHear[0].tier, 'flash');
-  assert.equal(offlineSmartHear[0].models[0], 'gemini-3.0-flash');
+  assert.equal(offlineHear[0].tier, 'flash');
+  assert.equal(offlineHear[0].models[0], ANALYSIS_FLASH_MODEL);
 
-  const offlineSmartTranslate = buildTieredModelPlan('analysis', 'smart_auto', {
+  const offlineTranslate = buildTieredModelPlan('analysis', {
     purpose: 'translate_khmer',
   });
-  assert.equal(offlineSmartTranslate[0].models[0], 'gemini-3.0-flash');
+  assert.equal(offlineTranslate[0].models[0], ANALYSIS_FLASH_MODEL);
 
-  // Analysis: flash_first starts directly on gemini-3.0-flash
-  const flashFirstPlan = buildTieredModelPlan('analysis', 'flash_first', {
+  // 4. TTS main (> 4 words): Pro TTS -> Flash TTS
+  const ttsMainDefault = buildTieredModelPlan('tts', {
+    purpose: 'tts_main',
     preferredModel: 'auto',
   });
-  assert.equal(flashFirstPlan[0].tier, 'flash');
-  assert.equal(flashFirstPlan[0].models[0], ANALYSIS_FLASH_MODEL);
-
-  // Analysis: pro_only locks strictly to Pro tier (live Pro or fallback Pro)
-  const proOnlyPlan = buildTieredModelPlan('analysis', 'pro_only', {
-    preferredModel: 'auto',
-    discoveredAnalysisModels: ['gemini-3.1-pro-preview', 'gemini-3.0-flash'],
-  });
-  assert.deepEqual(proOnlyPlan, [{ tier: 'pro', models: ['gemini-3.1-pro-preview'] }]);
-
-  // TTS: pro_first defaults to gemini-2.5-pro-preview-tts -> gemini-2.5-flash-preview-tts
-  const ttsProFirst = buildTieredModelPlan('tts', 'pro_first', { preferredModel: 'auto' });
-  assert.deepEqual(ttsProFirst, [
+  assert.deepEqual(ttsMainDefault, [
     { tier: 'pro', models: [TTS_PRO_MODEL] },
     { tier: 'flash', models: [TTS_FLASH_MODEL] },
   ]);
 
-  // TTS: auto-discovers newer *-tts models when returned by models.list()
-  const ttsLive = buildTieredModelPlan('tts', 'pro_first', {
+  // TTS auto-discovers newer *-tts models when returned by models.list()
+  const ttsLive = buildTieredModelPlan('tts', {
+    purpose: 'tts_main',
     preferredModel: 'auto',
     discoveredTtsModels: ['gemini-3.0-pro-tts', 'gemini-3.0-flash-tts'],
   });
@@ -191,8 +274,9 @@ test('buildTieredModelPlan prioritizes live discovered models and defaults to ge
   assert.equal(ttsLive[1].tier, 'flash');
   assert.equal(ttsLive[1].models[0], 'gemini-3.0-flash-tts');
 
-  // TTS: when live models.list() returns only Flash TTS (e.g. new API Key without Pro TTS), skip hardcoded Pro TTS 404
-  const ttsLiveFlashOnly = buildTieredModelPlan('tts', 'smart_auto', {
+  // TTS when live models.list() returns only Flash TTS -> skips hardcoded Pro TTS 404
+  const ttsLiveFlashOnly = buildTieredModelPlan('tts', {
+    purpose: 'tts_main',
     preferredModel: 'auto',
     discoveredTtsModels: ['gemini-3.0-flash-tts', 'gemini-2.5-flash-preview-tts'],
   });
@@ -200,14 +284,12 @@ test('buildTieredModelPlan prioritizes live discovered models and defaults to ge
   assert.equal(ttsLiveFlashOnly[0].tier, 'flash');
   assert.deepEqual(ttsLiveFlashOnly[0].models, ['gemini-3.0-flash-tts', 'gemini-2.5-flash-preview-tts']);
 
-  // TTS: pro_only locks strictly to Pro TTS
-  const ttsProOnly = buildTieredModelPlan('tts', 'pro_only', { preferredModel: 'auto' });
-  assert.deepEqual(ttsProOnly, [{ tier: 'pro', models: [TTS_PRO_MODEL] }]);
-
-  // TTS: flash_first starts directly on Flash TTS
-  const ttsFlashFirst = buildTieredModelPlan('tts', 'flash_first', { preferredModel: 'auto' });
-  assert.equal(ttsFlashFirst[0].tier, 'flash');
-  assert.deepEqual(ttsFlashFirst[0].models, [TTS_FLASH_MODEL]);
+  // 5. TTS short exclamations (<= 4 words): Flash TTS -> fallback Pro TTS
+  const ttsShort = buildTieredModelPlan('tts', { purpose: 'tts_short', preferredModel: 'auto' });
+  assert.deepEqual(ttsShort, [
+    { tier: 'flash', models: [TTS_FLASH_MODEL] },
+    { tier: 'pro', models: [TTS_PRO_MODEL] },
+  ]);
 });
 
 test('per-(Key + Model) cooldown isolates Pro 429 without locking Flash and differentiates RPM vs Daily quota', () => {
@@ -270,6 +352,53 @@ test('error classifiers distinguish account-invalid 401/403 from model-specific 
     false
   );
 
+  assert.equal(
+    isModelSpecificUnavailableError({
+      status: 400,
+      rawErrorMessage: 'PROXY_GENERATION_DISABLED: generateContent is not supported',
+    }),
+    true
+  );
+  assert.equal(
+    isGlobalModelEndpointUnsupportedError({
+      status: 400,
+      rawErrorMessage: 'PROXY_GENERATION_DISABLED: generateContent is not supported',
+    }),
+    true
+  );
+  assert.equal(
+    isGlobalModelEndpointUnsupportedError({
+      status: 400,
+      message: 'Model is not supported for generateContent in this region',
+    }),
+    true
+  );
+
+  // PROXY_GENERATION_DISABLED, generateContent is not supported, and HTTP 404 must NEVER mark an API key invalid
+  assert.equal(
+    isAccountInvalidKeyError({
+      status: 400,
+      isInvalidKey: true,
+      rawErrorMessage: 'PROXY_GENERATION_DISABLED: generateContent is not supported',
+    }),
+    false
+  );
+  assert.equal(
+    isAccountInvalidKeyError({
+      status: 400,
+      message: 'generateContent is not supported for this model',
+    }),
+    false
+  );
+  assert.equal(
+    isAccountInvalidKeyError({
+      status: 404,
+      isInvalidKey: true,
+      message: 'HTTP 404 Not Found',
+    }),
+    false
+  );
+
   // Earliest recovery picks shortest remaining cooldown across keys
   clearAllKeyModelQuotas();
   const T0 = 1_770_200_000_000;
@@ -280,12 +409,11 @@ test('error classifiers distinguish account-invalid 401/403 from model-specific 
   assert.equal(earliest, 42_000);
 });
 
-test('smart_auto purpose routing, 24h discovery cache TTL, short TTS detection, and Gemini 3.x safe thinkingConfig guard', () => {
+test('unified purpose routing, 24h discovery cache TTL, short TTS detection, and Gemini 3.x safe thinkingConfig guard', () => {
   assert.equal(MODEL_DISCOVERY_CACHE_TTL_MS, 24 * 60 * 60 * 1000);
-  assert.equal(loadModelPriorityMode(), 'smart_auto');
 
   // Hearing/diarization -> live Flash first (gemini-3.0-flash)
-  const hearPlan = buildTieredModelPlan('analysis', 'smart_auto', {
+  const hearPlan = buildTieredModelPlan('analysis', {
     purpose: 'transcribe_diarize',
     discoveredAnalysisModels: ['gemini-3.1-pro-preview', 'gemini-3.0-flash', 'gemini-2.5-flash'],
   });
@@ -293,7 +421,7 @@ test('smart_auto purpose routing, 24h discovery cache TTL, short TTS detection, 
   assert.equal(hearPlan[0].models[0], 'gemini-3.0-flash');
 
   // Colloquial Khmer translation -> live Pro first, dropping cleanly to gemini-3.0-flash
-  const translatePlan = buildTieredModelPlan('analysis', 'smart_auto', {
+  const translatePlan = buildTieredModelPlan('analysis', {
     purpose: 'translate_khmer',
     discoveredAnalysisModels: ['gemini-3.1-pro-preview', 'gemini-3.0-flash', 'gemini-2.5-pro'],
   });
@@ -302,15 +430,15 @@ test('smart_auto purpose routing, 24h discovery cache TTL, short TTS detection, 
   assert.equal(translatePlan[1].tier, 'flash');
   assert.equal(translatePlan[1].models[0], 'gemini-3.0-flash');
 
-  // Short exclamation (<= 4 words) -> Flash TTS directly in smart_auto
+  // Short exclamation (<= 4 words) -> Flash TTS directly
   assert.equal(countTtsWords('ចាស៎ អរគុណបង!'), 3);
   assert.equal(isShortTtsExclamation('ចាស៎ អរគុណបង!'), true);
   assert.equal(isShortTtsExclamation('សួស្តី បងប្អូន ទាំងអស់គ្នា ថ្ងៃនេះ យើង មក ញ៉ាំ បាយ'), false);
 
-  const shortTtsPlan = buildTieredModelPlan('tts', 'smart_auto', { purpose: 'tts_short' });
+  const shortTtsPlan = buildTieredModelPlan('tts', { purpose: 'tts_short' });
   assert.equal(shortTtsPlan[0].models[0], TTS_FLASH_MODEL);
 
-  const mainTtsPlan = buildTieredModelPlan('tts', 'smart_auto', { purpose: 'tts_main' });
+  const mainTtsPlan = buildTieredModelPlan('tts', { purpose: 'tts_main' });
   assert.equal(mainTtsPlan[0].models[0], TTS_PRO_MODEL);
   assert.equal(mainTtsPlan[1].models[0], TTS_FLASH_MODEL);
 

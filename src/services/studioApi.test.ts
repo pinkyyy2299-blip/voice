@@ -16,7 +16,9 @@ import {
   executeWithKeyFailover,
   executeWithProPriorityAcrossKeys,
   extractModelText,
+  isBrowserProxyFallbackActive,
   registerApiKeyExecutionContext,
+  resetBrowserProxyFallbackForTesting,
   resetRoundRobinKeyCursor,
   setServerHasSystemApiKey,
   StudioApiError,
@@ -624,7 +626,6 @@ test('analyzeMediaFileUpload with personal key runs directly via browser @google
   setServerHasSystemApiKey(false);
   registerApiKeyExecutionContext({
     getKeyState: () => state,
-    getModelPriorityMode: () => 'pro_first',
     now: () => T0,
     sleep: async () => {},
     onMarkKeyStatus: (keyId, status, opts) => {
@@ -725,6 +726,7 @@ test('analyzeMediaFileUpload with personal key runs directly via browser @google
       fileName: 'clip.wav',
       context: 'daily_family',
       analysisModel: 'auto',
+      purpose: 'translate_khmer',
     });
 
     assert.equal(res.modelUsed, 'gemini-2.5-flash');
@@ -765,7 +767,6 @@ test('analyzeMediaInline with personal key runs directly via browser @google/gen
   setServerHasSystemApiKey(false);
   registerApiKeyExecutionContext({
     getKeyState: () => state,
-    getModelPriorityMode: () => 'smart_auto',
     now: () => T0,
     sleep: async () => {},
   });
@@ -1078,10 +1079,9 @@ test('executeWithProPriorityAcrossKeys exhausts Pro across ALL Keys before dropp
         }
         return { keyId: candidate.id, modelUsed: model };
       },
-      { kind: 'analysis', preferredModel: 'auto' },
+      { kind: 'analysis', purpose: 'translate_khmer', preferredModel: 'auto' },
       {
         getKeyState: () => state,
-        getModelPriorityMode: () => 'pro_first',
         onActiveExecution: (ev) => activeEvents.push(ev),
         onTierDowngrade: (ev) => downgrades.push(ev),
         onModelFailover: (ev) => failovers.push(ev),
@@ -1116,7 +1116,7 @@ test('executeWithProPriorityAcrossKeys exhausts Pro across ALL Keys before dropp
   }
 });
 
-test('executeWithProPriorityAcrossKeys in pro_only mode NEVER drops to Flash and reports shortest Pro recovery countdown', async () => {
+test('executeWithProPriorityAcrossKeys immediately skips HTTP 400 PROXY_GENERATION_DISABLED across ALL keys and jumps straight to gemini-3.0-flash', async () => {
   clearAllKeyModelQuotas();
   clearDiscoveredModelsCache();
   resetKeyLoadTracker();
@@ -1124,7 +1124,7 @@ test('executeWithProPriorityAcrossKeys in pro_only mode NEVER drops to Flash and
   const originalFetch = globalThis.fetch;
   globalThis.fetch = assertFetchNeverCalled();
   setClientGeminiFactoryForTesting(
-    makeMockModelListFactory(['gemini-3.1-pro-preview', 'gemini-3.0-flash'])
+    makeMockModelListFactory(['gemini-3.1-pro-preview', 'gemini-3.0-flash', 'gemini-2.5-flash'])
   );
 
   const callTrace: string[] = [];
@@ -1133,84 +1133,131 @@ test('executeWithProPriorityAcrossKeys in pro_only mode NEVER drops to Flash and
     autoRotateOn429: true,
     systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
     keys: [
-      { id: 'k1', label: 'Key #1', key: 'AIzaSyProOnlyKeyOne000000001', addedAt: '2026-01-01', status: 'ready' },
-      { id: 'k2', label: 'Key #2', key: 'AIzaSyProOnlyKeyTwo000000002', addedAt: '2026-01-02', status: 'ready' },
+      { id: 'k1', label: 'Key #1', key: 'AIzaSyProxyDisKeyOne00000001', addedAt: '2026-01-01', status: 'ready' },
+      { id: 'k2', label: 'Key #2', key: 'AIzaSyProxyDisKeyTwo00000002', addedAt: '2026-01-02', status: 'ready' },
+      { id: 'k3', label: 'Key #3', key: 'AIzaSyProxyDisKeyThree000003', addedAt: '2026-01-03', status: 'ready' },
     ],
   };
 
   try {
-    await assert.rejects(
-      async () => {
-        await executeWithProPriorityAcrossKeys(
-          async (candidate, model) => {
-            callTrace.push(`${candidate.id}::${model}`);
-            throw new StudioApiError({
-              message: '429 Pro limit',
-              status: 429,
-              isRateLimit: true,
-              retryAfterSec: candidate.id === 'k1' ? 90 : 42,
-              modelAttempted: model,
-            });
-          },
-          { kind: 'analysis', preferredModel: 'auto' },
-          {
-            getKeyState: () => state,
-            getModelPriorityMode: () => 'pro_only',
-            now: () => T0,
-            sleep: async () => {},
-          }
-        );
+    const result = await executeWithProPriorityAcrossKeys(
+      async (candidate, model) => {
+        callTrace.push(`${candidate.id}::${model}`);
+        if (model === 'gemini-3.1-pro-preview') {
+          throw new StudioApiError({
+            message: 'PROXY_GENERATION_DISABLED: generateContent is not supported',
+            rawErrorMessage: 'PROXY_GENERATION_DISABLED: generateContent is not supported',
+            rawError: 'PROXY_GENERATION_DISABLED: generateContent is not supported',
+            status: 400,
+            modelAttempted: model,
+          });
+        }
+        return { keyId: candidate.id, modelUsed: model };
       },
-      (err: unknown) => {
-        assert.ok(err instanceof StudioApiError);
-        assert.equal(err.status, 429);
-        assert.equal(err.exhaustedPool, true);
-        assert.equal(err.retryAfterSec, 42);
-        assert.ok(err.message.includes('Tất cả 2 API Key đã hết hạn mức Pro'));
-        assert.ok(err.message.includes('42 giây'));
-        return true;
+      { kind: 'analysis', purpose: 'translate_khmer', preferredModel: 'auto' },
+      {
+        getKeyState: () => state,
+        now: () => T0,
+        sleep: async () => {},
       }
     );
 
-    assert.deepEqual(callTrace, ['k1::gemini-3.1-pro-preview', 'k2::gemini-3.1-pro-preview']);
+    // Must NOT waste calls on k2/k3 for the unsupported model — jumps immediately to gemini-3.0-flash on k1!
+    assert.deepEqual(callTrace, ['k1::gemini-3.1-pro-preview', 'k1::gemini-3.0-flash']);
+    assert.equal(result.keyId, 'k1');
+    assert.equal(result.modelUsed, 'gemini-3.0-flash');
+    // Marked unavailable on ALL keys in the pool
+    assert.equal(isKeyModelAvailable('k1', 'gemini-3.1-pro-preview', T0 + 1000), false);
+    assert.equal(isKeyModelAvailable('k2', 'gemini-3.1-pro-preview', T0 + 1000), false);
+    assert.equal(isKeyModelAvailable('k3', 'gemini-3.1-pro-preview', T0 + 1000), false);
+    assert.equal(isKeyModelAvailable('k1', 'gemini-3.0-flash', T0 + 1000), true);
   } finally {
     setClientGeminiFactoryForTesting(null);
     globalThis.fetch = originalFetch;
   }
 });
 
-test('executeWithProPriorityAcrossKeys in flash_first mode starts directly on Flash for analysis and TTS', async () => {
+test('analyzeMediaInline filters out gemini-4-hydrogen / internal codenames from models.list() and routes straight to gemini-3.0-flash', async () => {
   clearAllKeyModelQuotas();
   clearDiscoveredModelsCache();
   resetKeyLoadTracker();
   setServerHasSystemApiKey(false);
   const originalFetch = globalThis.fetch;
   globalThis.fetch = assertFetchNeverCalled();
-  setClientGeminiFactoryForTesting(makeMockModelListFactory([]));
 
+  const attemptedModels: string[] = [];
   const state: ApiKeyState = {
     activeKeyId: 'k1',
     autoRotateOn429: true,
     systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
     keys: [
-      { id: 'k1', label: 'Key #1', key: 'AIzaSyFlashFirstKey000000001', addedAt: '2026-01-01', status: 'ready' },
+      { id: 'k1', label: 'Key #1', key: 'AIzaSyHydrogenFilterKey00001', addedAt: '2026-01-01', status: 'ready' },
     ],
   };
 
-  try {
-    const analysisRes = await executeWithProPriorityAcrossKeys(
-      async (_candidate, model) => ({ model }),
-      { kind: 'analysis', preferredModel: 'auto' },
-      { getKeyState: () => state, getModelPriorityMode: () => 'flash_first', now: () => T0 }
-    );
-    assert.equal(analysisRes.model, 'gemini-3.0-flash');
+  registerApiKeyExecutionContext({
+    getKeyState: () => state,
+    now: () => T0,
+    sleep: async () => {},
+  });
 
-    const ttsRes = await executeWithProPriorityAcrossKeys(
-      async (_candidate, model) => ({ model }),
-      { kind: 'tts', preferredModel: 'auto' },
-      { getKeyState: () => state, getModelPriorityMode: () => 'flash_first', now: () => T0 }
-    );
-    assert.equal(ttsRes.model, 'gemini-2.5-flash-preview-tts');
+  setClientGeminiFactoryForTesting((() => ({
+    models: {
+      list: async () =>
+        createAsyncIterable([
+          { name: 'models/gemini-4-hydrogen', supportedActions: ['generateContent'] },
+          { name: 'models/gemini-4-neon', supportedActions: ['generateContent'] },
+          { name: 'models/gemini-3.0-flash', supportedActions: ['generateContent'] },
+          { name: 'models/gemini-2.5-flash', supportedActions: ['generateContent'] },
+        ]),
+      generateContent: async (args: { model: string }) => {
+        attemptedModels.push(args.model);
+        return {
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      detectedMode: 'single',
+                      speakerCount: 1,
+                      title: 'Hydrogen Blocked OK',
+                      characters: [
+                        { id: 'spk_1', name: 'MC', gender: 'female', ageGroup: 'young', voiceId: 'Kore' },
+                      ],
+                      segments: [
+                        {
+                          speakerId: 'spk_1',
+                          startTime: '00:00.0',
+                          endTime: '00:02.0',
+                          khmerText: 'សួស្តី!',
+                          vietnameseText: 'Xin chào!',
+                        },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      },
+    },
+    files: { upload: async () => ({}), get: async () => ({}), delete: async () => ({}) },
+  })) as unknown as ClientGeminiFactory);
+
+  try {
+    const res = await analyzeMediaInline({
+      mediaBase64: Buffer.from('RIFF0000WAVEfmt data1234').toString('base64'),
+      mimeType: 'audio/wav',
+      context: 'daily_family',
+      purpose: 'analyze_short_combined',
+    });
+
+    assert.equal(res.modelUsed, 'gemini-3.0-flash');
+    assert.deepEqual(attemptedModels, ['gemini-3.0-flash']);
+    assert.equal(attemptedModels.includes('gemini-4-hydrogen'), false);
   } finally {
     setClientGeminiFactoryForTesting(null);
     globalThis.fetch = originalFetch;
@@ -1255,10 +1302,9 @@ test('404 and model-scoped 403 on Pro mark ONLY key1::pro unavailable without in
         }
         return { keyId: candidate.id, model };
       },
-      { kind: 'analysis', preferredModel: 'auto' },
+      { kind: 'analysis', purpose: 'translate_khmer', preferredModel: 'auto' },
       {
         getKeyState: () => state,
-        getModelPriorityMode: () => 'pro_first',
         onMarkKeyStatus: (keyId, status) => markedStatuses.push({ keyId, status }),
         now: () => T0,
       }
@@ -1314,8 +1360,8 @@ test('lazy per-key discovery only scans active key on demand and skips models un
     // 1) When k1 succeeds immediately, k2 and k3 are NEVER scanned with models.list()!
     const quickOk = await executeWithProPriorityAcrossKeys(
       async (candidate, model) => ({ keyId: candidate.id, model }),
-      { kind: 'analysis', preferredModel: 'auto' },
-      { getKeyState: () => state, getModelPriorityMode: () => 'pro_first', now: () => T0 }
+      { kind: 'analysis', purpose: 'translate_khmer', preferredModel: 'auto' },
+      { getKeyState: () => state, now: () => T0 }
     );
     assert.equal(quickOk.keyId, 'k1');
     assert.equal(quickOk.model, 'gemini-3.1-pro-preview');
@@ -1336,8 +1382,8 @@ test('lazy per-key discovery only scans active key on demand and skips models un
         }
         return { keyId: candidate.id, model };
       },
-      { kind: 'analysis', preferredModel: 'auto' },
-      { getKeyState: () => state, getModelPriorityMode: () => 'pro_first', now: () => T0 }
+      { kind: 'analysis', purpose: 'translate_khmer', preferredModel: 'auto' },
+      { getKeyState: () => state, now: () => T0 }
     );
     assert.equal(rotated.keyId, 'k3');
     assert.equal(rotated.model, 'gemini-3.1-pro-preview');
@@ -1377,8 +1423,8 @@ test('least-busy key leasing routes parallel round_robin requests to idle keys a
   try {
     const picked = await executeWithProPriorityAcrossKeys(
       async (candidate) => candidate.id,
-      { kind: 'tts', preferredModel: 'gemini-2.5-flash-preview-tts' },
-      { getKeyState: () => state, getModelPriorityMode: () => 'flash_first', now: () => T0 },
+      { kind: 'tts', purpose: 'tts_short', preferredModel: 'gemini-2.5-flash-preview-tts' },
+      { getKeyState: () => state, now: () => T0 },
       { loadBalance: 'round_robin' }
     );
     assert.equal(picked, 'k3');
@@ -1414,7 +1460,6 @@ test('analyzeMediaFileUpload re-uploads file with Key #2 via direct client SDK w
 
   registerApiKeyExecutionContext({
     getKeyState: () => state,
-    getModelPriorityMode: () => 'pro_first',
     now: () => T0,
     sleep: async () => {},
   });
@@ -1498,6 +1543,7 @@ test('analyzeMediaFileUpload re-uploads file with Key #2 via direct client SDK w
       fileName: 'sample.wav',
       context: 'daily_family',
       analysisModel: 'auto',
+      purpose: 'translate_khmer',
     });
 
     assert.equal(res.modelUsed, 'gemini-3.1-pro-preview');
@@ -1532,7 +1578,6 @@ test('synthesizeSingleLineTts with auto exhausts gemini-2.5-pro-preview-tts acro
 
   registerApiKeyExecutionContext({
     getKeyState: () => state,
-    getModelPriorityMode: () => 'pro_first',
     now: () => T0,
     sleep: async () => {},
   });
@@ -1605,7 +1650,6 @@ test('smart_auto routes transcribe -> Flash, translate -> Pro, and short <=4 wor
 
   registerApiKeyExecutionContext({
     getKeyState: () => state,
-    getModelPriorityMode: () => 'smart_auto',
     now: () => T0,
     sleep: async () => {},
   });
@@ -1787,7 +1831,6 @@ test('Step 1 immediately switches to next live model (gemini-3.0-flash -> gemini
   setServerHasSystemApiKey(false);
   registerApiKeyExecutionContext({
     getKeyState: () => state,
-    getModelPriorityMode: () => 'smart_auto',
     now: () => T1,
     sleep: async () => {},
   });
@@ -1881,7 +1924,6 @@ test('when server has GEMINI_API_KEY and user has zero personal keys, analyzeMed
   setServerHasSystemApiKey(true);
   registerApiKeyExecutionContext({
     getKeyState: () => emptyState,
-    getModelPriorityMode: () => 'smart_auto',
     now: () => T0,
     sleep: async () => {},
   });
@@ -1975,10 +2017,9 @@ test('Google 404 "models/gemini-2.5-pro is no longer available ... use models/ge
         }
         return { keyId: candidate.id, modelUsed: model };
       },
-      { kind: 'analysis', preferredModel: 'gemini-2.5-pro' },
+      { kind: 'analysis', purpose: 'translate_khmer', preferredModel: 'gemini-2.5-pro' },
       {
         getKeyState: () => state,
-        getModelPriorityMode: () => 'pro_first',
         now: () => T0,
         sleep: async () => {},
       }
@@ -1993,3 +2034,171 @@ test('Google 404 "models/gemini-2.5-pro is no longer available ... use models/ge
     globalThis.fetch = originalFetch;
   }
 });
+
+test('two-environment adaptive routing: PROXY_GENERATION_DISABLED flips to local /api/* with x-gemini-api-key (AI Studio Preview), and Vercel HTML 404 resets back to direct browser SDK', async () => {
+  clearAllKeyModelQuotas();
+  clearDiscoveredModelsCache();
+  resetKeyLoadTracker();
+  resetBrowserProxyFallbackForTesting();
+  setServerHasSystemApiKey(false);
+  const originalFetch = globalThis.fetch;
+
+  const markedStatuses: Array<{ keyId: string; status: string }> = [];
+  const serverHeadersSeen: string[] = [];
+  let directSdkCalls = 0;
+  let simulateBrowserProxyBlocked = true;
+  let simulateVercel404 = false;
+
+  const state: ApiKeyState = {
+    activeKeyId: 'k1',
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [
+      {
+        id: 'k1',
+        label: 'Personal Key Adaptive',
+        key: 'AIzaSyAdaptiveProxyTestKey001',
+        addedAt: '2026-01-01',
+        status: 'ready',
+      },
+    ],
+  };
+
+  registerApiKeyExecutionContext({
+    getKeyState: () => state,
+    onMarkKeyStatus: (keyId, status) => markedStatuses.push({ keyId, status }),
+    now: () => T0,
+    sleep: async () => {},
+  });
+
+  setClientGeminiFactoryForTesting((() => ({
+    models: {
+      list: async () =>
+        createAsyncIterable([
+          { name: 'models/gemini-pro-latest', supportedActions: ['generateContent'] },
+          { name: 'models/gemini-3.0-flash', supportedActions: ['generateContent'] },
+          { name: 'models/gemini-2.5-flash', supportedActions: ['generateContent'] },
+        ]),
+      generateContent: async (args: { model: string }) => {
+        directSdkCalls += 1;
+        if (simulateBrowserProxyBlocked) {
+          const err = new Error('PROXY_GENERATION_DISABLED: generateContent is not supported') as Error & {
+            status: number;
+          };
+          err.status = 400;
+          throw err;
+        }
+        return {
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      detectedMode: 'single',
+                      speakerCount: 1,
+                      title: 'Direct Browser SDK Recovered',
+                      characters: [{ id: 'spk_1', name: 'MC', gender: 'female', ageGroup: 'young', voiceId: 'Kore' }],
+                      segments: [
+                        {
+                          speakerId: 'spk_1',
+                          startTime: '00:00.0',
+                          endTime: '00:02.0',
+                          khmerText: 'សួស្តី!',
+                          vietnameseText: 'Xin chào!',
+                        },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+          modelUsed: args.model,
+        };
+      },
+    },
+    files: { upload: async () => ({}), get: async () => ({}), delete: async () => ({}) },
+  })) as unknown as ClientGeminiFactory);
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const keyHeader = getHeader(init?.headers, 'x-gemini-api-key');
+    serverHeadersSeen.push(keyHeader);
+
+    if (simulateVercel404) {
+      return new Response('<!doctype html><html><body>404: NOT_FOUND - The page could not be found</body></html>', {
+        status: 404,
+        headers: { 'Content-Type': 'text/html' },
+      });
+    }
+
+    if (url.includes('/api/models')) {
+      return jsonResponse({
+        models: ['gemini-3.0-flash', 'gemini-2.5-flash'],
+        rawModels: [
+          { name: 'models/gemini-3.0-flash', supportedActions: ['generateContent'] },
+          { name: 'models/gemini-2.5-flash', supportedActions: ['generateContent'] },
+        ],
+      });
+    }
+    if (url.includes('/api/analyze-media')) {
+      return jsonResponse({
+        detectedMode: 'single',
+        speakerCount: 1,
+        title: 'AI Studio Express Proxy OK',
+        modelUsed: 'gemini-3.0-flash',
+        characters: [{ id: 'spk_1', name: 'MC', gender: 'female', ageGroup: 'young', voiceId: 'Kore' }],
+        segments: [
+          {
+            speakerId: 'spk_1',
+            startTime: '00:00.0',
+            endTime: '00:02.0',
+            khmerText: 'សួស្តីបង!',
+            vietnameseText: 'Xin chào anh!',
+          },
+        ],
+      });
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  }) as typeof fetch;
+
+  try {
+    // 1. AI Studio Preview sandbox blocks direct browser SDK -> flips flag and retries seamlessly via /api/analyze-media with x-gemini-api-key
+    assert.equal(isBrowserProxyFallbackActive(), false);
+    const res1 = await analyzeMediaInline({
+      mediaBase64: Buffer.from('RIFF0000WAVEfmt data1234').toString('base64'),
+      mimeType: 'audio/wav',
+      context: 'daily_family',
+      purpose: 'analyze_short_combined',
+    });
+
+    assert.equal(isBrowserProxyFallbackActive(), true);
+    assert.equal(res1.title, 'AI Studio Express Proxy OK');
+    assert.equal(directSdkCalls, 1);
+    assert.ok(serverHeadersSeen.includes('AIzaSyAdaptiveProxyTestKey001'));
+    // Must NEVER mark the personal key invalid!
+    assert.equal(markedStatuses.some((m) => m.status === 'invalid'), false);
+
+    // 2. If running on Vercel where /api/* returns HTML 404, flag resets to false and retries directly via browser SDK!
+    simulateBrowserProxyBlocked = false;
+    simulateVercel404 = true;
+    const res2 = await analyzeMediaInline({
+      mediaBase64: Buffer.from('RIFF0000WAVEfmt data1234').toString('base64'),
+      mimeType: 'audio/wav',
+      context: 'daily_family',
+      purpose: 'analyze_short_combined',
+    });
+
+    assert.equal(isBrowserProxyFallbackActive(), false);
+    assert.equal(res2.title, 'Direct Browser SDK Recovered');
+    assert.equal(directSdkCalls, 2);
+    assert.equal(markedStatuses.some((m) => m.status === 'invalid'), false);
+  } finally {
+    resetBrowserProxyFallbackForTesting();
+    setClientGeminiFactoryForTesting(null);
+    globalThis.fetch = originalFetch;
+  }
+});
+

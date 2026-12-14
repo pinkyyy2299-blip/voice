@@ -4,7 +4,6 @@ import type {
   DialogueLine,
   KeyPoolStatus,
   MediaAnalysisApiResponse,
-  ModelPriorityMode,
   ScriptContextId,
   SpeakerDetectionApiResponse,
   SpeakerDetectionMode,
@@ -67,6 +66,7 @@ import {
   getEarliestTierRecoveryMs,
   getKeyModelQuotaStatus,
   isAccountInvalidKeyError,
+  isGlobalModelEndpointUnsupportedError,
   isKeyModelAvailable,
   isModelSpecificUnavailableError,
   isShortTtsExclamation,
@@ -175,6 +175,7 @@ export class StudioApiError extends Error {
   isTransientOverload: boolean;
   isTtsEmptyAudio: boolean;
   isEmptyModelResponse: boolean;
+  isVercelEndpointNotFound: boolean;
   retryAfterSec?: number;
   exhaustedPool?: boolean;
   triedKeyCount?: number;
@@ -199,6 +200,7 @@ export class StudioApiError extends Error {
     isTransientOverload?: boolean;
     isTtsEmptyAudio?: boolean;
     isEmptyModelResponse?: boolean;
+    isVercelEndpointNotFound?: boolean;
     retryAfterSec?: number;
     exhaustedPool?: boolean;
     triedKeyCount?: number;
@@ -223,6 +225,7 @@ export class StudioApiError extends Error {
     this.isTransientOverload = Boolean(params.isTransientOverload);
     this.isTtsEmptyAudio = Boolean(params.isTtsEmptyAudio);
     this.isEmptyModelResponse = Boolean(params.isEmptyModelResponse);
+    this.isVercelEndpointNotFound = Boolean(params.isVercelEndpointNotFound);
     this.retryAfterSec = params.retryAfterSec;
     this.exhaustedPool = params.exhaustedPool;
     this.triedKeyCount = params.triedKeyCount;
@@ -292,7 +295,6 @@ export interface ModelFailoverConfig {
 export interface ApiKeyExecutionContext {
   getKeyState: () => ApiKeyState;
   getAnalysisModelQueue?: (preferredModel?: string) => string[];
-  getModelPriorityMode?: () => ModelPriorityMode;
   getDiscoveredModels?: () => string[];
   onActiveExecution?: (event: ActiveExecutionEvent) => void;
   onTierDowngrade?: (event: TierDowngradeEvent) => void;
@@ -312,6 +314,14 @@ let keyExecutionContext: ApiKeyExecutionContext | null = null;
 let roundRobinKeyCursor = 0;
 let serverHasSystemApiKey = false;
 let serverHealthChecked = false;
+/**
+ * Session-scoped adaptive transport flag:
+ * - Default `false`: Personal API Keys call `@google/genai` directly in the browser (0 `/api/*` 404s on Vercel).
+ * - Automatically flips to `true` if the browser sandbox returns `PROXY_GENERATION_DISABLED` (e.g. AI Studio Preview),
+ *   retrying that exact request via local Express `/api/*` with `x-gemini-api-key`.
+ * - Automatically resets to `false` if `/api/*` returns a Vercel static HTML 404 (`The page could not be found`).
+ */
+let isBrowserProxyGenerationBlocked = false;
 
 export function registerApiKeyExecutionContext(ctx: ApiKeyExecutionContext): void {
   keyExecutionContext = ctx;
@@ -320,6 +330,14 @@ export function registerApiKeyExecutionContext(ctx: ApiKeyExecutionContext): voi
 export function resetRoundRobinKeyCursor(): void {
   roundRobinKeyCursor = 0;
   resetKeyLoadTracker();
+}
+
+export function isBrowserProxyFallbackActive(): boolean {
+  return isBrowserProxyGenerationBlocked;
+}
+
+export function resetBrowserProxyFallbackForTesting(): void {
+  isBrowserProxyGenerationBlocked = false;
 }
 
 export function setServerHasSystemApiKey(hasKey: boolean): void {
@@ -343,11 +361,98 @@ function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function isProxyGenerationDisabledError(err: unknown): boolean {
+  if (!err) return false;
+  const e = err as {
+    message?: unknown;
+    detail?: unknown;
+    rawError?: unknown;
+    rawErrorMessage?: unknown;
+  };
+  const combined = `${typeof e.message === 'string' ? e.message : String(err)} ${typeof e.detail === 'string' ? e.detail : ''} ${typeof e.rawErrorMessage === 'string' ? e.rawErrorMessage : ''} ${typeof e.rawError === 'string' ? e.rawError : ''}`;
+  return /PROXY_GENERATION_DISABLED/i.test(combined);
+}
+
+function isVercelApiRoute404Error(err: unknown): boolean {
+  if (!err) return false;
+  if (err instanceof StudioApiError && err.isVercelEndpointNotFound) {
+    return true;
+  }
+  const e = err as {
+    status?: number;
+    message?: unknown;
+    rawError?: unknown;
+    rawErrorMessage?: unknown;
+  };
+  if (e.status !== 404) return false;
+  const combined = `${typeof e.message === 'string' ? e.message : ''} ${typeof e.rawErrorMessage === 'string' ? e.rawErrorMessage : ''} ${typeof e.rawError === 'string' ? e.rawError : ''}`;
+  return /The page could not be found|<!doctype html|<html|Cannot POST \/api\/|NOT_FOUND.*vercel/i.test(
+    combined
+  );
+}
+
+async function runAdaptivePersonalOrServer<T>(
+  personalKey: string | null,
+  callDirectClient: (apiKey: string) => Promise<T>,
+  callServerProxy: (apiKey: string | null) => Promise<T>,
+  operationLabel: string
+): Promise<T> {
+  if (!personalKey) {
+    return callServerProxy(null);
+  }
+
+  if (isBrowserProxyGenerationBlocked) {
+    try {
+      return await callServerProxy(personalKey);
+    } catch (proxyErr) {
+      if (isVercelApiRoute404Error(proxyErr)) {
+        isBrowserProxyGenerationBlocked = false;
+        addDiagnosticLog({
+          level: 'info',
+          category: 'model',
+          message: `Endpoint /api/* trả về 404 tĩnh (${operationLabel}) -> Chuyển về gọi trực tiếp SDK trình duyệt`,
+        });
+        return await callDirectClient(personalKey);
+      }
+      throw proxyErr;
+    }
+  }
+
+  try {
+    return await callDirectClient(personalKey);
+  } catch (directErr) {
+    if (isProxyGenerationDisabledError(directErr)) {
+      isBrowserProxyGenerationBlocked = true;
+      addDiagnosticLog({
+        level: 'info',
+        category: 'model',
+        message: `Sandbox trình duyệt chặn gọi trực tiếp (PROXY_GENERATION_DISABLED) -> Tự động chuyển sang /api/* nội bộ kèm API Key cá nhân (${operationLabel})`,
+      });
+      try {
+        return await callServerProxy(personalKey);
+      } catch (proxyErr) {
+        if (isVercelApiRoute404Error(proxyErr)) {
+          isBrowserProxyGenerationBlocked = false;
+          throw directErr;
+        }
+        throw proxyErr;
+      }
+    }
+    throw directErr;
+  }
+}
+
 function toStudioApiError(err: unknown, operation: string, modelAttempted?: string): StudioApiError {
   if (err instanceof StudioApiError) {
     return err;
   }
   if (err instanceof ClientGeminiEngineError) {
+    const combinedClient = `${err.message} ${err.detail} ${err.rawErrorMessage ?? ''} ${err.rawError ?? ''}`;
+    const blockedFalseInvalid =
+      err.status === 404 ||
+      /PROXY_GENERATION_DISABLED|generateContent is not supported|not supported for generateContent|is not supported for this method/i.test(
+        combinedClient
+      );
     return new StudioApiError({
       message: err.message,
       status: err.status,
@@ -355,7 +460,7 @@ function toStudioApiError(err: unknown, operation: string, modelAttempted?: stri
       rawError: err.rawError,
       rawErrorMessage: err.rawErrorMessage,
       isRateLimit: err.isRateLimit,
-      isInvalidKey: err.isInvalidKey,
+      isInvalidKey: blockedFalseInvalid ? false : err.isInvalidKey,
       isTransientOverload: err.isTransientOverload,
       isTtsEmptyAudio: err.isTtsEmptyAudio,
       isEmptyModelResponse: err.isEmptyModelResponse,
@@ -374,6 +479,11 @@ function toStudioApiError(err: unknown, operation: string, modelAttempted?: stri
       ? (err as { status: number }).status
       : 500;
   const modelTag = modelAttempted ? ` - ${modelAttempted}` : '';
+  const isUnsupportedEndpoint =
+    status === 404 ||
+    /PROXY_GENERATION_DISABLED|generateContent is not supported|not supported for generateContent|is not supported for this method/i.test(
+      fallbackRawMsg
+    );
   return new StudioApiError({
     message: fallbackRawMsg,
     status,
@@ -381,9 +491,10 @@ function toStudioApiError(err: unknown, operation: string, modelAttempted?: stri
     rawErrorMessage: sanitizeRawApiError(fallbackRawMsg),
     isRateLimit: status === 429 || /429|RESOURCE_EXHAUSTED|quota/i.test(fallbackRawMsg),
     isInvalidKey:
-      status === 401 ||
-      status === 403 ||
-      /API_KEY_INVALID|PERMISSION_DENIED/i.test(fallbackRawMsg),
+      !isUnsupportedEndpoint &&
+      (status === 401 ||
+        status === 403 ||
+        /API_KEY_INVALID|PERMISSION_DENIED/i.test(fallbackRawMsg)),
     isTransientOverload: isTransientUnavailableError(err),
     modelAttempted,
   });
@@ -439,14 +550,26 @@ async function parseServerApiError(
     typeof body?.rawErrorMessage === 'string' && body.rawErrorMessage.trim()
       ? body.rawErrorMessage
       : detail || message;
+  const isVercelEndpointNotFound =
+    status === 404 &&
+    (body === null ||
+      /The page could not be found|<!doctype html|<html|Cannot POST \/api\/|NOT_FOUND.*vercel/i.test(
+        rawText
+      ));
+  const isUnsupportedEndpoint =
+    status === 404 ||
+    /PROXY_GENERATION_DISABLED|generateContent is not supported|not supported for generateContent|is not supported for this method/i.test(
+      `${message} ${rawErrorMessage} ${rawError}`
+    );
   const isRateLimit =
     Boolean(body?.isRateLimit) ||
     status === 429 ||
     /429|RESOURCE_EXHAUSTED|quota/i.test(`${message} ${rawError}`);
   const isInvalidKey =
-    Boolean(body?.isInvalidKey) ||
-    status === 401 ||
-    (status === 400 && /API_KEY_INVALID|API key not valid/i.test(`${message} ${rawError}`));
+    !isUnsupportedEndpoint &&
+    (Boolean(body?.isInvalidKey) ||
+      status === 401 ||
+      (status === 400 && /API_KEY_INVALID|API key not valid/i.test(`${message} ${rawError}`)));
   const isTransientOverload =
     Boolean(body?.isTransientOverload) ||
     status === 503 ||
@@ -468,6 +591,7 @@ async function parseServerApiError(
         status === 502 &&
         /không trả về dữ liệu âm thanh|finishReason:\s*OTHER/i.test(`${message} ${rawError}`)),
     isEmptyModelResponse: Boolean(body?.isEmptyModelResponse),
+    isVercelEndpointNotFound,
     retryAfterSec: typeof body?.retryAfterSec === 'number' ? body.retryAfterSec : undefined,
     modelAttempted,
     apiFinishReason:
@@ -989,16 +1113,15 @@ export interface ProPriorityExecutionConfig {
   purpose?: ModelTaskPurpose;
   preferredModel?: string;
   excludeModels?: string[];
-  modeOverride?: ModelPriorityMode;
 }
 
 /**
- * Outer-Tier / Inner-Key Smart Purpose & Pro-Priority Failover Orchestrator:
- * - Outer loop: Model Tiers (routed dynamically by `smart_auto`, `pro_only`, `flash_first`, `pro_first`)
+ * Outer-Tier / Inner-Key Unified Automatic Failover Orchestrator:
+ * - Outer loop: Unified Model Tiers (Flash-first for audio hearing/short video, Pro-first for Khmer translation & main TTS)
  * - Inner loop: ALL enabled API Keys (Key 1 -> Key 2 -> ... -> Key N, least-busy ranked when `round_robin`)
  * - Lazy per-key discovery: calls `models.list` ONLY for the key about to execute if not cached (24h TTL),
  *   skipping models absent from that specific key's discovered list without wasting 404 requests.
- * - Tracks 429 cooldowns & 404/403 model unavailability per composite `${keyId}::${model}`
+ * - Tracks 429 cooldowns & 404/403/400 model unavailability per composite `${keyId}::${model}`
  *   so exhausting Pro on Key 1 rotates to Key 2 on Pro FIRST, while Key 1's Flash stays Ready!
  */
 export async function executeWithProPriorityAcrossKeys<T>(
@@ -1016,8 +1139,6 @@ export async function executeWithProPriorityAcrossKeys<T>(
   const sleepFn = ctx?.sleep ?? defaultSleep;
 
   let workingState: ApiKeyState | null = ctx ? ctx.getKeyState() : null;
-  const mode: ModelPriorityMode =
-    config.modeOverride ?? ctx?.getModelPriorityMode?.() ?? 'smart_auto';
 
   const nowStart = getNow();
   const orderedCandidates: KeyCandidate[] = workingState
@@ -1107,7 +1228,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
     }
   }
 
-  const tierPlan = buildTieredModelPlan(config.kind, mode, {
+  const tierPlan = buildTieredModelPlan(config.kind, {
     purpose: config.purpose,
     preferredModel: config.preferredModel,
     discoveredAnalysisModels: mergedDiscoveredAnalysis,
@@ -1377,13 +1498,23 @@ export async function executeWithProPriorityAcrossKeys<T>(
               break;
             }
 
-            // 3. 404 / "no longer available" / "not found" or model-scoped 403 ->
-            // Permanently mark `${keyId}::${candidateModel}` unavailable (Key stays valid!),
-            // inject any Google-suggested replacement model (e.g. `models/gemini-3.0-flash`) at the front of the queue,
-            // and continue silently across remaining keys / models without halting.
+            // 3. 404 / "no longer available" / "not found" / model-scoped 403 /
+            //    400 PROXY_GENERATION_DISABLED / "generateContent is not supported" ->
+            // Permanently mark model unavailable (across ALL keys when the endpoint itself rejects generateContent),
+            // inject any Google-suggested replacement model at the front of the queue,
+            // and jump immediately to the next model / key without halting.
             if (isModelSpecificUnavailableError(apiErr)) {
               sawModelUnavailable = true;
-              markKeyModelUnavailable(candidate.id, candidateModel, errNowMs, apiErr.message);
+              const isGlobalUnsupported = isGlobalModelEndpointUnsupportedError(apiErr);
+              const reasonText = apiErr.rawErrorMessage || apiErr.message;
+
+              if (isGlobalUnsupported) {
+                for (const c of orderedCandidates) {
+                  markKeyModelUnavailable(c.id, candidateModel, errNowMs, reasonText);
+                }
+              } else {
+                markKeyModelUnavailable(candidate.id, candidateModel, errNowMs, reasonText);
+              }
 
               const suggestedModel = extractSuggestedReplacementModel(apiErr, candidateModel);
               if (suggestedModel) {
@@ -1403,10 +1534,21 @@ export async function executeWithProPriorityAcrossKeys<T>(
                   addDiagnosticLog({
                     level: 'info',
                     category: 'rotation',
-                    message: `Tự chèn model gợi ý từ lỗi 404: ${candidateModel} → ${suggestedModel}`,
+                    message: `Tự chèn model gợi ý từ lỗi model: ${candidateModel} → ${suggestedModel}`,
                     detail: apiErr.rawError || apiErr.message,
                   });
                 }
+              }
+
+              if (isGlobalUnsupported) {
+                addDiagnosticLog({
+                  level: 'warn',
+                  category: 'rotation',
+                  message: `Bỏ qua ngay ${candidateModel} trên toàn bộ ${orderedCandidates.length} Key (endpoint không hỗ trợ generateContent)`,
+                  detail: apiErr.rawErrorMessage || apiErr.rawError || apiErr.message,
+                });
+                pendingRotation = null;
+                continue modelLoop;
               }
 
               pendingRotation = {
@@ -1531,40 +1673,6 @@ export async function executeWithProPriorityAcrossKeys<T>(
     .map((c) => c.id);
   const allPlannedModels = tierPlan.flatMap((g) => g.models);
 
-  // Special Mode 2 (`pro_only`) exhausted message with shortest Pro recovery countdown
-  if (mode === 'pro_only') {
-    const proModels = tierPlan[0]?.models ?? allPlannedModels;
-    const shortestRemainingMs = getEarliestTierRecoveryMs(
-      validCandidateIds.length > 0 ? validCandidateIds : orderedCandidates.map((c) => c.id),
-      proModels,
-      endNowMs
-    );
-    const waitSec =
-      shortestRemainingMs && shortestRemainingMs > 0
-        ? Math.max(1, Math.ceil(shortestRemainingMs / 1000))
-        : RPM_COOLDOWN_SEC;
-    const keyCount = Math.max(1, orderedCandidates.length);
-
-    if (sawInvalidKey && validCandidateIds.length === 0 && lastError) {
-      throw lastError;
-    }
-
-    throw new StudioApiError({
-      message: `Tất cả ${keyCount} API Key đã hết hạn mức Pro. Tự động thử lại sau ${waitSec} giây hoặc thêm Key mới.`,
-      status: 429,
-      detail:
-        'Bạn đang bật chế độ "Khóa cứng dòng Pro (Chất lượng tối đa)". Có thể đợi hết thời gian chờ, thêm API Key mới vào Kho hoặc chuyển sang "Ưu tiên Model cao nhất (Pro → Flash)".',
-      rawError: lastError?.rawError,
-      isRateLimit: true,
-      retryAfterSec: waitSec,
-      exhaustedPool: true,
-      triedKeyCount: keyCount,
-      earliestRecoveryMs: endNowMs + waitSec * 1000,
-      triedModels,
-      modelAttempted: proModels[0],
-    });
-  }
-
   if (sawRateLimit) {
     const shortestRemainingMs = getEarliestTierRecoveryMs(
       validCandidateIds.length > 0 ? validCandidateIds : orderedCandidates.map((c) => c.id),
@@ -1671,24 +1779,11 @@ async function discoverRawModelsForKey(
   const cleanKey = customApiKey?.trim() || null;
   if (!cleanKey && !serverHasSystemApiKey) return [];
   try {
-    // Hybrid Client-Side SDK: when user provides a personal API Key from the Key Vault,
-    // call @google/genai directly in the browser (ZERO /api/* calls on Vercel static builds!)
-    if (cleanKey) {
-      const data = await clientListAvailableAnalysisModels(cleanKey);
-      if (Array.isArray(data.rawModels) && data.rawModels.length > 0) {
-        return data.rawModels;
-      }
-      const combinedIds = [...data.models, ...data.ttsModels];
-      return Array.from(new Set(combinedIds)).map((id) => ({
-        name: id.startsWith('models/') ? id : `models/${id}`,
-        supportedActions: ['generateContent'],
-      }));
-    }
-
-    const data = await postServerJson<AvailableModelsApiResponse>(
-      '/api/models/list',
-      {},
-      null
+    const data = await runAdaptivePersonalOrServer<AvailableModelsApiResponse>(
+      cleanKey,
+      (apiKey) => clientListAvailableAnalysisModels(apiKey),
+      (apiKey) => postServerJson<AvailableModelsApiResponse>('/api/models/list', {}, apiKey),
+      'models.list'
     );
     if (Array.isArray(data.rawModels) && data.rawModels.length > 0) {
       return data.rawModels;
@@ -1709,11 +1804,85 @@ async function discoverRawModelsForKey(
   }
 }
 
+async function testGeminiApiKeyViaServerProxy(
+  customApiKey: string | null
+): Promise<{ result: TestKeyApiResponse; isVercel404: boolean }> {
+  try {
+    const res = await fetch('/api/test-key', {
+      method: 'POST',
+      headers: buildServerApiHeaders(customApiKey, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({}),
+    });
+    const rawText = await res.text().catch(() => '');
+    let data: TestKeyApiResponse = { ok: false };
+    let parsedJson = false;
+    try {
+      if (rawText.trim()) {
+        data = JSON.parse(rawText) as TestKeyApiResponse;
+        parsedJson = true;
+      }
+    } catch {
+      parsedJson = false;
+    }
+
+    const isVercel404 =
+      res.status === 404 &&
+      (!parsedJson ||
+        /The page could not be found|<!doctype html|<html|Cannot POST \/api\//i.test(rawText));
+
+    if (res.ok && data.ok) {
+      return {
+        isVercel404: false,
+        result: {
+          ok: true,
+          message: data.message || 'API Key hoạt động tốt!',
+        },
+      };
+    }
+
+    const combinedErr = `${data.error ?? ''} ${data.detail ?? ''} ${data.rawError ?? ''}`;
+    const isUnsupportedEndpoint =
+      res.status === 404 ||
+      /PROXY_GENERATION_DISABLED|generateContent is not supported/i.test(combinedErr);
+
+    return {
+      isVercel404,
+      result: {
+        ok: false,
+        error: data.error || `Kiểm tra API Key thất bại (HTTP ${res.status}).`,
+        detail: data.detail,
+        rawError: data.rawError,
+        isRateLimit: Boolean(data.isRateLimit) || res.status === 429,
+        isInvalidKey:
+          !isUnsupportedEndpoint &&
+          (Boolean(data.isInvalidKey) || res.status === 401 || res.status === 403),
+        isTransientOverload: Boolean(data.isTransientOverload) || res.status === 503,
+        retryAfterSec: data.retryAfterSec,
+      },
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      isVercel404: false,
+      result: {
+        ok: false,
+        error: 'Không thể kết nối máy chủ để kiểm tra API Key.',
+        detail: msg,
+        rawError: sanitizeRawApiError(msg),
+      },
+    };
+  }
+}
+
 export async function testGeminiApiKey(
   customApiKey: string | null
 ): Promise<TestKeyApiResponse> {
   const cleanKey = customApiKey?.trim() || null;
-  if (cleanKey) {
+  if (!cleanKey) {
+    return (await testGeminiApiKeyViaServerProxy(null)).result;
+  }
+
+  const runDirectTest = async (): Promise<TestKeyApiResponse> => {
     const direct = await clientTestGeminiApiKey(cleanKey);
     return {
       ok: direct.ok,
@@ -1726,39 +1895,31 @@ export async function testGeminiApiKey(
       isTransientOverload: direct.isTransientOverload,
       retryAfterSec: direct.retryAfterSec,
     };
-  }
-  try {
-    const res = await fetch('/api/test-key', {
-      method: 'POST',
-      headers: buildServerApiHeaders(null, { 'Content-Type': 'application/json' }),
-      body: JSON.stringify({}),
-    });
-    const data = (await res.json().catch(() => ({}))) as TestKeyApiResponse;
-    if (res.ok && data.ok) {
-      return {
-        ok: true,
-        message: data.message || 'API Key hoạt động tốt!',
-      };
+  };
+
+  if (isBrowserProxyGenerationBlocked) {
+    const proxied = await testGeminiApiKeyViaServerProxy(cleanKey);
+    if (proxied.isVercel404) {
+      isBrowserProxyGenerationBlocked = false;
+      return runDirectTest();
     }
-    return {
-      ok: false,
-      error: data.error || `Kiểm tra API Key thất bại (HTTP ${res.status}).`,
-      detail: data.detail,
-      rawError: data.rawError,
-      isRateLimit: Boolean(data.isRateLimit) || res.status === 429,
-      isInvalidKey: Boolean(data.isInvalidKey) || res.status === 401 || res.status === 403,
-      isTransientOverload: Boolean(data.isTransientOverload) || res.status === 503,
-      retryAfterSec: data.retryAfterSec,
-    };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return {
-      ok: false,
-      error: 'Không thể kết nối máy chủ để kiểm tra API Key.',
-      detail: msg,
-      rawError: sanitizeRawApiError(msg),
-    };
+    return proxied.result;
   }
+
+  const direct = await runDirectTest();
+  if (
+    !direct.ok &&
+    /PROXY_GENERATION_DISABLED/i.test(`${direct.error ?? ''} ${direct.detail ?? ''} ${direct.rawError ?? ''}`)
+  ) {
+    isBrowserProxyGenerationBlocked = true;
+    const proxied = await testGeminiApiKeyViaServerProxy(cleanKey);
+    if (proxied.isVercel404) {
+      isBrowserProxyGenerationBlocked = false;
+      return direct;
+    }
+    return proxied.result;
+  }
+  return direct;
 }
 
 export function fetchAvailableAnalysisModels(options?: {
@@ -1770,9 +1931,12 @@ export function fetchAvailableAnalysisModels(options?: {
       clearKeyModelQuotasForKey(candidate.id);
     }
     const personalKey = candidate.apiKey?.trim() || null;
-    const res = personalKey
-      ? await clientListAvailableAnalysisModels(personalKey)
-      : await postServerJson<AvailableModelsApiResponse>('/api/models/list', {}, null);
+    const res = await runAdaptivePersonalOrServer<AvailableModelsApiResponse>(
+      personalKey,
+      (apiKey) => clientListAvailableAnalysisModels(apiKey),
+      (apiKey) => postServerJson<AvailableModelsApiResponse>('/api/models/list', {}, apiKey),
+      'fetchAvailableAnalysisModels'
+    );
     const models = Array.isArray(res.models) ? res.models.map(normalizeModelId).filter(Boolean) : [];
     const ttsModels = Array.isArray(res.ttsModels)
       ? res.ttsModels.map(normalizeModelId).filter(Boolean)
@@ -1797,27 +1961,31 @@ export function translateVietnameseToKhmer(
   return executeWithProPriorityAcrossKeys<TranslateApiResponse>(
     (candidate, selectedModel) => {
       const personalKey = candidate.apiKey?.trim() || null;
-      if (personalKey) {
-        return clientTranslateVietnameseToKhmer(personalKey, {
-          inputText,
-          context,
-          voiceMode,
-          analysisModel: selectedModel,
-          strictModel: true,
-          clientManagedOverload: true,
-        }) as Promise<TranslateApiResponse>;
-      }
-      return postServerJson<TranslateApiResponse>(
-        '/api/translate',
-        {
-          inputText,
-          context,
-          voiceMode,
-          analysisModel: selectedModel,
-          strictModel: true,
-        },
-        null,
-        selectedModel
+      return runAdaptivePersonalOrServer<TranslateApiResponse>(
+        personalKey,
+        (apiKey) =>
+          clientTranslateVietnameseToKhmer(apiKey, {
+            inputText,
+            context,
+            voiceMode,
+            analysisModel: selectedModel,
+            strictModel: true,
+            clientManagedOverload: true,
+          }) as Promise<TranslateApiResponse>,
+        (apiKey) =>
+          postServerJson<TranslateApiResponse>(
+            '/api/translate',
+            {
+              inputText,
+              context,
+              voiceMode,
+              analysisModel: selectedModel,
+              strictModel: true,
+            },
+            apiKey,
+            selectedModel
+          ),
+        'translate'
       );
     },
     { kind: 'analysis', purpose: 'translate_khmer', preferredModel: analysisModel }
@@ -1841,29 +2009,33 @@ export function autoCastCharacters(
   return executeWithProPriorityAcrossKeys<AutoCastApiResponse>(
     (candidate, selectedModel) => {
       const personalKey = candidate.apiKey?.trim() || null;
-      if (personalKey) {
-        return clientAutoCastCharacters(personalKey, {
-          lines: mappedLines,
-          context,
-          voiceMode,
-          characterNames,
-          analysisModel: selectedModel,
-          strictModel: true,
-          clientManagedOverload: true,
-        }) as Promise<AutoCastApiResponse>;
-      }
-      return postServerJson<AutoCastApiResponse>(
-        '/api/auto-cast',
-        {
-          lines: mappedLines,
-          context,
-          voiceMode,
-          characterNames,
-          analysisModel: selectedModel,
-          strictModel: true,
-        },
-        null,
-        selectedModel
+      return runAdaptivePersonalOrServer<AutoCastApiResponse>(
+        personalKey,
+        (apiKey) =>
+          clientAutoCastCharacters(apiKey, {
+            lines: mappedLines,
+            context,
+            voiceMode,
+            characterNames,
+            analysisModel: selectedModel,
+            strictModel: true,
+            clientManagedOverload: true,
+          }) as Promise<AutoCastApiResponse>,
+        (apiKey) =>
+          postServerJson<AutoCastApiResponse>(
+            '/api/auto-cast',
+            {
+              lines: mappedLines,
+              context,
+              voiceMode,
+              characterNames,
+              analysisModel: selectedModel,
+              strictModel: true,
+            },
+            apiKey,
+            selectedModel
+          ),
+        'auto-cast'
       );
     },
     { kind: 'analysis', purpose: 'general_analysis', preferredModel: analysisModel }
@@ -1888,33 +2060,37 @@ export function synthesizeSingleLineTts(params: {
     (candidate, selectedModel, execMeta) => {
       const personalKey = candidate.apiKey?.trim() || null;
       const targetModel = selectedModel || TTS_PRO_MODEL;
-      if (personalKey) {
-        return clientSynthesizeSingleLineTts(personalKey, {
-          text: payload.text,
-          voiceName: payload.voiceName,
-          gender: payload.gender,
-          style: payload.style,
-          expressive: payload.expressive,
-          ttsModel: targetModel,
-          pureTextOnly: execMeta.pureTextOnly,
-          strictModel: true,
-          clientManagedOverload: true,
-        });
-      }
-      return postServerJson<TtsApiResponse>(
-        '/api/tts/line',
-        {
-          text: payload.text,
-          voiceName: payload.voiceName,
-          gender: payload.gender,
-          style: payload.style,
-          expressive: payload.expressive,
-          ttsModel: targetModel,
-          pureTextOnly: execMeta.pureTextOnly,
-          strictModel: true,
-        },
-        null,
-        targetModel
+      return runAdaptivePersonalOrServer<TtsApiResponse>(
+        personalKey,
+        (apiKey) =>
+          clientSynthesizeSingleLineTts(apiKey, {
+            text: payload.text,
+            voiceName: payload.voiceName,
+            gender: payload.gender,
+            style: payload.style,
+            expressive: payload.expressive,
+            ttsModel: targetModel,
+            pureTextOnly: execMeta.pureTextOnly,
+            strictModel: true,
+            clientManagedOverload: true,
+          }),
+        (apiKey) =>
+          postServerJson<TtsApiResponse>(
+            '/api/tts/line',
+            {
+              text: payload.text,
+              voiceName: payload.voiceName,
+              gender: payload.gender,
+              style: payload.style,
+              expressive: payload.expressive,
+              ttsModel: targetModel,
+              pureTextOnly: execMeta.pureTextOnly,
+              strictModel: true,
+            },
+            apiKey,
+            targetModel
+          ),
+        'tts/line'
       );
     },
     { kind: 'tts', purpose: ttsPurpose, preferredModel: payload.ttsModel },
@@ -1932,27 +2108,31 @@ export function synthesizeMultiSpeakerTts(params: {
     (candidate, selectedModel, execMeta) => {
       const personalKey = candidate.apiKey?.trim() || null;
       const targetModel = selectedModel || TTS_PRO_MODEL;
-      if (personalKey) {
-        return clientSynthesizeMultiSpeakerTts(personalKey, {
-          lines: params.lines,
-          speakers: params.speakers,
-          ttsModel: targetModel,
-          pureTextOnly: execMeta.pureTextOnly,
-          strictModel: true,
-          clientManagedOverload: true,
-        });
-      }
-      return postServerJson<TtsApiResponse>(
-        '/api/tts/multispeaker',
-        {
-          lines: params.lines,
-          speakers: params.speakers,
-          ttsModel: targetModel,
-          pureTextOnly: execMeta.pureTextOnly,
-          strictModel: true,
-        },
-        null,
-        targetModel
+      return runAdaptivePersonalOrServer<TtsApiResponse>(
+        personalKey,
+        (apiKey) =>
+          clientSynthesizeMultiSpeakerTts(apiKey, {
+            lines: params.lines,
+            speakers: params.speakers,
+            ttsModel: targetModel,
+            pureTextOnly: execMeta.pureTextOnly,
+            strictModel: true,
+            clientManagedOverload: true,
+          }),
+        (apiKey) =>
+          postServerJson<TtsApiResponse>(
+            '/api/tts/multispeaker',
+            {
+              lines: params.lines,
+              speakers: params.speakers,
+              ttsModel: targetModel,
+              pureTextOnly: execMeta.pureTextOnly,
+              strictModel: true,
+            },
+            apiKey,
+            targetModel
+          ),
+        'tts/multispeaker'
       );
     },
     { kind: 'tts', purpose: 'tts_main', preferredModel: params.ttsModel }
@@ -1978,45 +2158,49 @@ export function analyzeMediaInline(params: {
   return executeWithProPriorityAcrossKeys<MediaAnalysisApiResponse>(
     (candidate, selectedModel) => {
       const personalKey = candidate.apiKey?.trim() || null;
-      if (personalKey) {
-        return clientAnalyzeMediaInline(personalKey, {
-          mediaBase64: params.mediaBase64,
-          mimeType: params.mimeType,
-          context: params.context,
-          analysisModel: selectedModel,
-          forcedSpeakerMode: params.forcedSpeakerMode,
-          usedAudioExtraction: params.usedAudioExtraction,
-          originalFileSizeBytes: params.originalFileSizeBytes,
-          responseFormat: params.responseFormat,
-          clientManagedRescue: params.clientManagedRescue,
-          excludeModels: params.excludeModels,
-          preferStableFallbackModel: params.preferStableFallbackModel,
-          purpose: params.purpose ?? 'analyze_short_combined',
-          speakerContextHint: params.speakerContextHint,
-          strictModel: true,
-          clientManagedOverload: true,
-        });
-      }
-      return postServerJson<MediaAnalysisApiResponse>(
-        '/api/analyze-media',
-        {
-          mediaBase64: params.mediaBase64,
-          mimeType: params.mimeType,
-          context: params.context,
-          analysisModel: selectedModel,
-          forcedSpeakerMode: params.forcedSpeakerMode,
-          usedAudioExtraction: params.usedAudioExtraction,
-          originalFileSizeBytes: params.originalFileSizeBytes,
-          responseFormat: params.responseFormat,
-          clientManagedRescue: params.clientManagedRescue,
-          excludeModels: params.excludeModels,
-          preferStableFallbackModel: params.preferStableFallbackModel,
-          purpose: params.purpose ?? 'analyze_short_combined',
-          speakerContextHint: params.speakerContextHint,
-          strictModel: true,
-        },
-        null,
-        selectedModel
+      return runAdaptivePersonalOrServer<MediaAnalysisApiResponse>(
+        personalKey,
+        (apiKey) =>
+          clientAnalyzeMediaInline(apiKey, {
+            mediaBase64: params.mediaBase64,
+            mimeType: params.mimeType,
+            context: params.context,
+            analysisModel: selectedModel,
+            forcedSpeakerMode: params.forcedSpeakerMode,
+            usedAudioExtraction: params.usedAudioExtraction,
+            originalFileSizeBytes: params.originalFileSizeBytes,
+            responseFormat: params.responseFormat,
+            clientManagedRescue: params.clientManagedRescue,
+            excludeModels: params.excludeModels,
+            preferStableFallbackModel: params.preferStableFallbackModel,
+            purpose: params.purpose ?? 'analyze_short_combined',
+            speakerContextHint: params.speakerContextHint,
+            strictModel: true,
+            clientManagedOverload: true,
+          }),
+        (apiKey) =>
+          postServerJson<MediaAnalysisApiResponse>(
+            '/api/analyze-media',
+            {
+              mediaBase64: params.mediaBase64,
+              mimeType: params.mimeType,
+              context: params.context,
+              analysisModel: selectedModel,
+              forcedSpeakerMode: params.forcedSpeakerMode,
+              usedAudioExtraction: params.usedAudioExtraction,
+              originalFileSizeBytes: params.originalFileSizeBytes,
+              responseFormat: params.responseFormat,
+              clientManagedRescue: params.clientManagedRescue,
+              excludeModels: params.excludeModels,
+              preferStableFallbackModel: params.preferStableFallbackModel,
+              purpose: params.purpose ?? 'analyze_short_combined',
+              speakerContextHint: params.speakerContextHint,
+              strictModel: true,
+            },
+            apiKey,
+            selectedModel
+          ),
+        'analyze-media'
       );
     },
     {
@@ -2049,63 +2233,68 @@ export function analyzeMediaFileUpload(params: {
   return executeWithProPriorityAcrossKeys<MediaAnalysisApiResponse>(
     (candidate, selectedModel) => {
       const personalKey = candidate.apiKey?.trim() || null;
-      if (personalKey) {
-        return clientAnalyzeMediaFileUpload(personalKey, {
-          blob: params.blob,
-          mimeType: params.mimeType,
-          context: params.context,
-          analysisModel: selectedModel,
-          forcedSpeakerMode: params.forcedSpeakerMode,
-          usedAudioExtraction: params.usedAudioExtraction,
-          originalFileSizeBytes: params.originalFileSizeBytes,
-          responseFormat: params.responseFormat,
-          clientManagedRescue: params.clientManagedRescue,
-          excludeModels: params.excludeModels,
-          preferStableFallbackModel: params.preferStableFallbackModel,
-          purpose: params.purpose ?? 'analyze_short_combined',
-          speakerContextHint: params.speakerContextHint,
-          strictModel: true,
-          clientManagedOverload: true,
-        });
-      }
-      const headers: Record<string, string> = {
-        'Content-Type': params.mimeType || 'application/octet-stream',
-        'x-media-mime-type': params.mimeType,
-        'x-media-filename': encodeURIComponent(params.fileName || 'media.bin'),
-        'x-media-context': params.context,
-        'x-analysis-model': selectedModel,
-        'x-task-purpose': params.purpose ?? 'analyze_short_combined',
-      };
-      if (params.forcedSpeakerMode) {
-        headers['x-forced-speaker-mode'] = params.forcedSpeakerMode;
-      }
-      if (params.usedAudioExtraction) {
-        headers['x-used-audio-extraction'] = '1';
-      }
-      if (typeof params.originalFileSizeBytes === 'number' && params.originalFileSizeBytes > 0) {
-        headers['x-original-file-size'] = String(params.originalFileSizeBytes);
-      }
-      if (params.responseFormat === 'plain_text') {
-        headers['x-response-format'] = 'plain_text';
-      }
-      if (params.clientManagedRescue) {
-        headers['x-client-managed-rescue'] = '1';
-      }
-      if (params.excludeModels && params.excludeModels.length > 0) {
-        headers['x-exclude-models'] = params.excludeModels.join(',');
-      }
-      if (params.preferStableFallbackModel) {
-        headers['x-prefer-stable-model'] = '1';
-      }
-      if (params.speakerContextHint) {
-        headers['x-speaker-context-hint'] = encodeURIComponent(params.speakerContextHint);
-      }
-      return postServerBinary<MediaAnalysisApiResponse>(
-        '/api/analyze-media/upload',
-        params.blob,
-        headers,
-        null,
-        selectedModel
+      return runAdaptivePersonalOrServer<MediaAnalysisApiResponse>(
+        personalKey,
+        (apiKey) =>
+          clientAnalyzeMediaFileUpload(apiKey, {
+            blob: params.blob,
+            mimeType: params.mimeType,
+            context: params.context,
+            analysisModel: selectedModel,
+            forcedSpeakerMode: params.forcedSpeakerMode,
+            usedAudioExtraction: params.usedAudioExtraction,
+            originalFileSizeBytes: params.originalFileSizeBytes,
+            responseFormat: params.responseFormat,
+            clientManagedRescue: params.clientManagedRescue,
+            excludeModels: params.excludeModels,
+            preferStableFallbackModel: params.preferStableFallbackModel,
+            purpose: params.purpose ?? 'analyze_short_combined',
+            speakerContextHint: params.speakerContextHint,
+            strictModel: true,
+            clientManagedOverload: true,
+          }),
+        (apiKey) => {
+          const headers: Record<string, string> = {
+            'Content-Type': params.mimeType || 'application/octet-stream',
+            'x-media-mime-type': params.mimeType,
+            'x-media-filename': encodeURIComponent(params.fileName || 'media.bin'),
+            'x-media-context': params.context,
+            'x-analysis-model': selectedModel,
+            'x-task-purpose': params.purpose ?? 'analyze_short_combined',
+          };
+          if (params.forcedSpeakerMode) {
+            headers['x-forced-speaker-mode'] = params.forcedSpeakerMode;
+          }
+          if (params.usedAudioExtraction) {
+            headers['x-used-audio-extraction'] = '1';
+          }
+          if (typeof params.originalFileSizeBytes === 'number' && params.originalFileSizeBytes > 0) {
+            headers['x-original-file-size'] = String(params.originalFileSizeBytes);
+          }
+          if (params.responseFormat === 'plain_text') {
+            headers['x-response-format'] = 'plain_text';
+          }
+          if (params.clientManagedRescue) {
+            headers['x-client-managed-rescue'] = '1';
+          }
+          if (params.excludeModels && params.excludeModels.length > 0) {
+            headers['x-exclude-models'] = params.excludeModels.join(',');
+          }
+          if (params.preferStableFallbackModel) {
+            headers['x-prefer-stable-model'] = '1';
+          }
+          if (params.speakerContextHint) {
+            headers['x-speaker-context-hint'] = encodeURIComponent(params.speakerContextHint);
+          }
+          return postServerBinary<MediaAnalysisApiResponse>(
+            '/api/analyze-media/upload',
+            params.blob,
+            headers,
+            apiKey,
+            selectedModel
+          );
+        },
+        'analyze-media/upload'
       );
     },
     {
@@ -2131,29 +2320,33 @@ export function transcribeMediaAudioInline(params: {
   return executeWithProPriorityAcrossKeys<TranscribedMediaStageResult>(
     (candidate, selectedModel) => {
       const personalKey = candidate.apiKey?.trim() || null;
-      if (personalKey) {
-        return clientTranscribeMediaAudioInline(personalKey, {
-          mediaBase64: params.mediaBase64,
-          mimeType: params.mimeType,
-          analysisModel: selectedModel,
-          forcedSpeakerMode: params.forcedSpeakerMode,
-          speakerContextHint: params.speakerContextHint,
-          strictModel: true,
-          clientManagedOverload: true,
-        });
-      }
-      return postServerJson<TranscribedMediaStageResult>(
-        '/api/transcribe-media',
-        {
-          mediaBase64: params.mediaBase64,
-          mimeType: params.mimeType,
-          analysisModel: selectedModel,
-          forcedSpeakerMode: params.forcedSpeakerMode,
-          speakerContextHint: params.speakerContextHint,
-          strictModel: true,
-        },
-        null,
-        selectedModel
+      return runAdaptivePersonalOrServer<TranscribedMediaStageResult>(
+        personalKey,
+        (apiKey) =>
+          clientTranscribeMediaAudioInline(apiKey, {
+            mediaBase64: params.mediaBase64,
+            mimeType: params.mimeType,
+            analysisModel: selectedModel,
+            forcedSpeakerMode: params.forcedSpeakerMode,
+            speakerContextHint: params.speakerContextHint,
+            strictModel: true,
+            clientManagedOverload: true,
+          }),
+        (apiKey) =>
+          postServerJson<TranscribedMediaStageResult>(
+            '/api/transcribe-media',
+            {
+              mediaBase64: params.mediaBase64,
+              mimeType: params.mimeType,
+              analysisModel: selectedModel,
+              forcedSpeakerMode: params.forcedSpeakerMode,
+              speakerContextHint: params.speakerContextHint,
+              strictModel: true,
+            },
+            apiKey,
+            selectedModel
+          ),
+        'transcribe-media'
       );
     },
     {
@@ -2179,27 +2372,31 @@ export function translateTranscriptToKhmer(params: {
   return executeWithProPriorityAcrossKeys<MediaAnalysisApiResponse>(
     (candidate, selectedModel) => {
       const personalKey = candidate.apiKey?.trim() || null;
-      if (personalKey) {
-        return clientTranslateTranscriptToKhmer(personalKey, {
-          transcript: params.transcript,
-          context: params.context,
-          analysisModel: selectedModel,
-          speakerContextHint: params.speakerContextHint,
-          strictModel: true,
-          clientManagedOverload: true,
-        });
-      }
-      return postServerJson<MediaAnalysisApiResponse>(
-        '/api/translate-transcript',
-        {
-          transcript: params.transcript,
-          context: params.context,
-          analysisModel: selectedModel,
-          speakerContextHint: params.speakerContextHint,
-          strictModel: true,
-        },
-        null,
-        selectedModel
+      return runAdaptivePersonalOrServer<MediaAnalysisApiResponse>(
+        personalKey,
+        (apiKey) =>
+          clientTranslateTranscriptToKhmer(apiKey, {
+            transcript: params.transcript,
+            context: params.context,
+            analysisModel: selectedModel,
+            speakerContextHint: params.speakerContextHint,
+            strictModel: true,
+            clientManagedOverload: true,
+          }),
+        (apiKey) =>
+          postServerJson<MediaAnalysisApiResponse>(
+            '/api/translate-transcript',
+            {
+              transcript: params.transcript,
+              context: params.context,
+              analysisModel: selectedModel,
+              speakerContextHint: params.speakerContextHint,
+              strictModel: true,
+            },
+            apiKey,
+            selectedModel
+          ),
+        'translate-transcript'
       );
     },
     {
@@ -2220,25 +2417,29 @@ export function detectMediaSpeakersInline(params: {
   return executeWithProPriorityAcrossKeys<SpeakerDetectionApiResponse>(
     (candidate, selectedModel) => {
       const personalKey = candidate.apiKey?.trim() || null;
-      if (personalKey) {
-        return clientDetectMediaSpeakersInline(personalKey, {
-          mediaBase64: params.mediaBase64,
-          mimeType: params.mimeType,
-          analysisModel: selectedModel,
-          strictModel: true,
-          clientManagedOverload: true,
-        });
-      }
-      return postServerJson<SpeakerDetectionApiResponse>(
-        '/api/detect-speakers',
-        {
-          mediaBase64: params.mediaBase64,
-          mimeType: params.mimeType,
-          analysisModel: selectedModel,
-          strictModel: true,
-        },
-        null,
-        selectedModel
+      return runAdaptivePersonalOrServer<SpeakerDetectionApiResponse>(
+        personalKey,
+        (apiKey) =>
+          clientDetectMediaSpeakersInline(apiKey, {
+            mediaBase64: params.mediaBase64,
+            mimeType: params.mimeType,
+            analysisModel: selectedModel,
+            strictModel: true,
+            clientManagedOverload: true,
+          }),
+        (apiKey) =>
+          postServerJson<SpeakerDetectionApiResponse>(
+            '/api/detect-speakers',
+            {
+              mediaBase64: params.mediaBase64,
+              mimeType: params.mimeType,
+              analysisModel: selectedModel,
+              strictModel: true,
+            },
+            apiKey,
+            selectedModel
+          ),
+        'detect-speakers'
       );
     },
     { kind: 'analysis', purpose: 'transcribe_diarize', preferredModel: params.analysisModel }
@@ -2254,26 +2455,30 @@ export function detectMediaSpeakersFileUpload(params: {
   return executeWithProPriorityAcrossKeys<SpeakerDetectionApiResponse>(
     (candidate, selectedModel) => {
       const personalKey = candidate.apiKey?.trim() || null;
-      if (personalKey) {
-        return clientDetectMediaSpeakersFileUpload(personalKey, {
-          blob: params.blob,
-          mimeType: params.mimeType,
-          analysisModel: selectedModel,
-          strictModel: true,
-          clientManagedOverload: true,
-        });
-      }
-      return postServerBinary<SpeakerDetectionApiResponse>(
-        '/api/detect-speakers/upload',
-        params.blob,
-        {
-          'Content-Type': params.mimeType || 'application/octet-stream',
-          'x-media-mime-type': params.mimeType,
-          'x-media-filename': encodeURIComponent(params.fileName || 'media.bin'),
-          'x-analysis-model': selectedModel,
-        },
-        null,
-        selectedModel
+      return runAdaptivePersonalOrServer<SpeakerDetectionApiResponse>(
+        personalKey,
+        (apiKey) =>
+          clientDetectMediaSpeakersFileUpload(apiKey, {
+            blob: params.blob,
+            mimeType: params.mimeType,
+            analysisModel: selectedModel,
+            strictModel: true,
+            clientManagedOverload: true,
+          }),
+        (apiKey) =>
+          postServerBinary<SpeakerDetectionApiResponse>(
+            '/api/detect-speakers/upload',
+            params.blob,
+            {
+              'Content-Type': params.mimeType || 'application/octet-stream',
+              'x-media-mime-type': params.mimeType,
+              'x-media-filename': encodeURIComponent(params.fileName || 'media.bin'),
+              'x-analysis-model': selectedModel,
+            },
+            apiKey,
+            selectedModel
+          ),
+        'detect-speakers/upload'
       );
     },
     { kind: 'analysis', purpose: 'transcribe_diarize', preferredModel: params.analysisModel }

@@ -1,10 +1,6 @@
 export interface TimelineSegmentInput {
   id: string;
   voiceDurationSec: number;
-  sfxBeforeId: string;
-  sfxBeforeDurationSec: number;
-  sfxAfterId: string;
-  sfxAfterDurationSec: number;
 }
 
 export interface ScheduledVoiceEvent {
@@ -16,14 +12,6 @@ export interface ScheduledVoiceEvent {
   wasPushed?: boolean;
 }
 
-export interface ScheduledSfxEvent {
-  sfxId: string;
-  startSec: number;
-  durationSec: number;
-  position: 'before' | 'after';
-  lineId: string;
-}
-
 export interface GainKeyframe {
   timeSec: number;
   gain: number;
@@ -31,7 +19,6 @@ export interface GainKeyframe {
 
 export interface ComputedTimeline {
   voiceEvents: ScheduledVoiceEvent[];
-  sfxEvents: ScheduledSfxEvent[];
   totalDurationSec: number;
   bgmGainEnvelope: GainKeyframe[];
 }
@@ -49,7 +36,7 @@ export interface TimelineConfig {
 
 /**
  * Pure deterministic timeline layout & Auto-Ducking automation planner.
- * Places Before-SFX -> Voice (speed-adjusted) -> After-SFX -> Pause for each line,
+ * Places Voice (speed-adjusted) -> Pause for each line,
  * and computes smooth ducking + fade-in/fade-out BGM gain curves.
  */
 export const MIN_SAFE_TTS_PLAYBACK_RATE = 0.85;
@@ -69,25 +56,11 @@ export function computeMixTimeline(
   const tailOutSec = config.tailOutSec ?? (config.hasBgm ? 1.45 : 0.35);
 
   const voiceEvents: ScheduledVoiceEvent[] = [];
-  const sfxEvents: ScheduledSfxEvent[] = [];
 
   let cursor = leadInSec;
 
   segments.forEach((seg, idx) => {
-    // 1. Optional SFX before the line
-    if (seg.sfxBeforeId && seg.sfxBeforeId !== 'none' && seg.sfxBeforeDurationSec > 0) {
-      sfxEvents.push({
-        sfxId: seg.sfxBeforeId,
-        startSec: round4(cursor),
-        durationSec: seg.sfxBeforeDurationSec,
-        position: 'before',
-        lineId: seg.id,
-      });
-      // Slight natural overlap of the tail of SFX into the start of speech
-      cursor += Math.max(0.18, seg.sfxBeforeDurationSec * 0.72);
-    }
-
-    // 2. Voice clip scaled by playback speed
+    // 1. Voice clip scaled by playback speed
     const effectiveVoiceDuration = seg.voiceDurationSec / speed;
     const voiceStart = cursor;
     const voiceEnd = voiceStart + effectiveVoiceDuration;
@@ -100,20 +73,7 @@ export function computeMixTimeline(
     });
     cursor = voiceEnd;
 
-    // 3. Optional SFX after the line
-    if (seg.sfxAfterId && seg.sfxAfterId !== 'none' && seg.sfxAfterDurationSec > 0) {
-      const sfxStart = cursor + 0.08;
-      sfxEvents.push({
-        sfxId: seg.sfxAfterId,
-        startSec: round4(sfxStart),
-        durationSec: seg.sfxAfterDurationSec,
-        position: 'after',
-        lineId: seg.id,
-      });
-      cursor = sfxStart + Math.max(0.2, seg.sfxAfterDurationSec * 0.78);
-    }
-
-    // 4. Inter-line pause (except after last line)
+    // 2. Inter-line pause (except after last line)
     if (idx < segments.length - 1) {
       cursor += pauseSec;
     }
@@ -130,7 +90,6 @@ export function computeMixTimeline(
 
   return {
     voiceEvents,
-    sfxEvents,
     totalDurationSec,
     bgmGainEnvelope,
   };
@@ -144,7 +103,7 @@ export interface VideoSyncedSegmentInput extends TimelineSegmentInput {
 export interface VideoSyncedTimelineConfig {
   playbackSpeed: number; // user baseline speed (typically 1.0)
   autoFitToSlot: boolean;
-  maxAutoFitRate?: number; // default 1.35x
+  maxAutoFitRate?: number; // default 1.3x
   minGapSec?: number; // anti-overlap minimum gap (default 0.08s)
   slotSafetyMarginSec?: number; // margin before next line start (default 0.1s)
   videoDurationSec?: number; // actual original video duration
@@ -160,7 +119,7 @@ export interface VideoSyncedTimelineConfig {
  * 2. Computes available slot `maxSlot = nextStart - currentStart - 0.1s` (or `endTime - startTime`
  *    when the next line starts further away).
  * 3. When `autoFitToSlot` is enabled and speech exceeds `maxSlot`, smoothly speeds up
- *    `playbackRate = Math.min(voiceDuration / maxSlot, 1.35)`.
+ *    `playbackRate = Math.min(voiceDuration / maxSlot, 1.3)`.
  * 4. Anti-overlap guard: if line `i-1` still finishes too close to line `i`, nudges line `i`
  *    forward so there is always at least `0.08s` separation and voices NEVER overlap.
  * 5. Guarantees `totalDurationSec = Math.max(videoDurationSec, lastVoiceEnd + 0.5)`.
@@ -182,7 +141,6 @@ export function computeVideoSyncedTimeline(
   const videoDurationSec = Math.max(0, config.videoDurationSec ?? 0);
 
   const voiceEvents: ScheduledVoiceEvent[] = [];
-  const sfxEvents: ScheduledSfxEvent[] = [];
 
   let prevEndSec = 0;
   let maxEventEndSec = 0;
@@ -254,19 +212,6 @@ export function computeVideoSyncedTimeline(
     const fittedDuration = seg.voiceDurationSec / rate;
     const actualEnd = actualStart + fittedDuration;
 
-    // Schedule Before-SFX leading cleanly into exact voice start without pushing voice start!
-    if (seg.sfxBeforeId && seg.sfxBeforeId !== 'none' && seg.sfxBeforeDurationSec > 0) {
-      const sfxStart = Math.max(0, actualStart - seg.sfxBeforeDurationSec * 0.72);
-      sfxEvents.push({
-        sfxId: seg.sfxBeforeId,
-        startSec: round4(sfxStart),
-        durationSec: seg.sfxBeforeDurationSec,
-        position: 'before',
-        lineId: seg.id,
-      });
-      maxEventEndSec = Math.max(maxEventEndSec, sfxStart + seg.sfxBeforeDurationSec);
-    }
-
     voiceEvents.push({
       id: seg.id,
       startSec: round4(actualStart),
@@ -275,19 +220,6 @@ export function computeVideoSyncedTimeline(
       playbackRate: round4(rate),
       wasPushed,
     });
-
-    // Schedule After-SFX right after voice finishes
-    if (seg.sfxAfterId && seg.sfxAfterId !== 'none' && seg.sfxAfterDurationSec > 0) {
-      const sfxStart = actualEnd + 0.05;
-      sfxEvents.push({
-        sfxId: seg.sfxAfterId,
-        startSec: round4(sfxStart),
-        durationSec: seg.sfxAfterDurationSec,
-        position: 'after',
-        lineId: seg.id,
-      });
-      maxEventEndSec = Math.max(maxEventEndSec, sfxStart + seg.sfxAfterDurationSec);
-    }
 
     prevEndSec = actualEnd;
     maxEventEndSec = Math.max(maxEventEndSec, actualEnd);
@@ -308,7 +240,6 @@ export function computeVideoSyncedTimeline(
 
   return {
     voiceEvents,
-    sfxEvents,
     totalDurationSec,
     bgmGainEnvelope,
   };

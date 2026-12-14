@@ -146,13 +146,6 @@ function sanitizeSettingsSnapshot(raw: unknown): AccountSettingsSnapshot {
   if (typeof obj.analysisModel === 'string' && obj.analysisModel.trim()) {
     settings.analysisModel = obj.analysisModel.trim();
   }
-  if (
-    obj.modelPriorityMode === 'pro_first' ||
-    obj.modelPriorityMode === 'pro_only' ||
-    obj.modelPriorityMode === 'flash_first'
-  ) {
-    settings.modelPriorityMode = obj.modelPriorityMode;
-  }
   if (typeof obj.autoAnalyzeOnDrop === 'boolean') {
     settings.autoAnalyzeOnDrop = obj.autoAnalyzeOnDrop;
   }

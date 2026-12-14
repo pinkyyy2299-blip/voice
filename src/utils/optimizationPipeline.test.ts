@@ -9,6 +9,7 @@ import {
 } from '../audio/silenceChunker';
 import { isSkippableTtsLine, mergeAdjacentLinesForTts } from './ttsLineMerger';
 import {
+  ANALYSIS_CACHE_FLOW_ID,
   base64ToArrayBuffer,
   buildAnalysisCacheKey,
   clearMemoryStudioCacheForTesting,
@@ -29,9 +30,7 @@ function makeLine(
   characterId: string,
   startTime: string,
   endTime: string,
-  khmerText: string,
-  sfxBefore: DialogueLine['sfxBefore'] = 'none',
-  sfxAfter: DialogueLine['sfxAfter'] = 'none'
+  khmerText: string
 ): DialogueLine {
   return {
     id,
@@ -43,8 +42,6 @@ function makeLine(
     vietnameseMeaning: '',
     emotion: 'Tự nhiên',
     actingNote: '',
-    sfxBefore,
-    sfxAfter,
   };
 }
 
@@ -199,20 +196,18 @@ test('studioCacheDb persists Step 1 analysis (SHA-256) and Step 2 TTS ArrayBuffe
   const audioBytes = new Uint8Array([10, 20, 30, 40, 50]);
   const key1 = await buildAnalysisCacheKey(audioBytes, {
     context: 'daily_family',
-    priorityMode: 'smart_auto',
   });
   const key2 = await buildAnalysisCacheKey(audioBytes, {
     context: 'daily_family',
-    priorityMode: 'smart_auto',
   });
+  assert.equal(ANALYSIS_CACHE_FLOW_ID, 'unified_v1');
   assert.equal(key1, key2);
+  assert.ok(key1.startsWith('an_'));
   const keyDifferentContext = await buildAnalysisCacheKey(audioBytes, {
     context: 'sales_livestream',
-    priorityMode: 'smart_auto',
   });
   const keyDifferentPromptVer = await buildAnalysisCacheKey(audioBytes, {
     context: 'daily_family',
-    priorityMode: 'smart_auto',
     promptVersion: 'v4',
   });
   assert.notEqual(key1, keyDifferentContext);

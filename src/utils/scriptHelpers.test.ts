@@ -179,7 +179,7 @@ test('resolveLineEffectiveVoice honors voiceOverride in single mode and characte
 test('selectTtsDispatchStrategy & estimateTtsApiCalls default to 1-request combined mode unless split, overridden, or Video Time-Sync', () => {
   const singleCast = getVisibleCharactersForMode(INITIAL_CHARACTERS, 'single');
 
-  // Default seamless mode in 2-speaker mode uses exact 1 request even with mid-script SFX present
+  // Default seamless mode in 2-speaker mode uses exact 1 request
   const dualEstimate = estimateTtsApiCalls({
     voiceMode: 'dual',
     synthesisMode: 'seamless',
@@ -188,7 +188,6 @@ test('selectTtsDispatchStrategy & estimateTtsApiCalls default to 1-request combi
   });
   assert.equal(dualEstimate.strategy, 'dual_multispeaker');
   assert.equal(dualEstimate.requestCount, 1);
-  assert.equal(dualEstimate.hasMidScriptSfx, true);
 
   // Explicit split mode uses N requests
   const splitEstimate = estimateTtsApiCalls({

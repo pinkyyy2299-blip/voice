@@ -18,8 +18,6 @@ export interface MergedTtsGroup {
   speakerKey: string;
   targetStartSec: number | null;
   targetEndSec: number | null;
-  sfxBefore: string;
-  sfxAfter: string;
   isSkippedEmpty: boolean;
 }
 
@@ -75,15 +73,10 @@ function estimateSpeechDurationSec(text: string): number {
   return Math.max(0.8, Math.min(15, clean.length / 13));
 }
 
-function hasActiveSfx(sfxId?: string): boolean {
-  return Boolean(sfxId && sfxId !== 'none');
-}
-
 /**
  * Smart Adjacent Line Merger for Step 2 TTS:
  * - Skips empty / punctuation-only / stage-tag-only lines (`[nhạc]`, `[cười]`, `...`) with 0 API calls.
- * - When `enabled` is true (default), merges consecutive lines of the SAME character/voice
- *   (and no mid-group SFX interrupts the boundary):
+ * - When `enabled` is true (default), merges consecutive lines of the SAME character/voice:
  *   • Dual-speaker dialogues: gap `< 0.7s`, span `<= 12.0s`, length `<= 260 chars`
  *   • Single-speaker scripts (`isSingleSpeaker: true`): gap `< 1.0s`, span `<= 15.0s`, length `<= 340 chars`
  * - Automatically inserts natural Khmer cadence punctuation (`, ` or `។ `) when missing at merge boundaries.
@@ -131,8 +124,6 @@ export function mergeAdjacentLinesForTts(
         speakerKey,
         targetStartSec: startSec,
         targetEndSec: endSec,
-        sfxBefore: line.sfxBefore,
-        sfxAfter: line.sfxAfter,
         isSkippedEmpty: true,
       });
       continue;
@@ -149,9 +140,7 @@ export function mergeAdjacentLinesForTts(
       enabled &&
       prev &&
       !prev.isSkippedEmpty &&
-      prev.speakerKey === speakerKey &&
-      !hasActiveSfx(prev.sfxAfter) &&
-      !hasActiveSfx(line.sfxBefore)
+      prev.speakerKey === speakerKey
     ) {
       if (
         prev.targetStartSec !== null &&
@@ -196,7 +185,6 @@ export function mergeAdjacentLinesForTts(
         prev.targetEndSec =
           prev.targetEndSec !== null ? Math.max(prev.targetEndSec, endSec) : endSec;
       }
-      prev.sfxAfter = line.sfxAfter;
     } else {
       groups.push({
         id: line.id,
@@ -206,8 +194,6 @@ export function mergeAdjacentLinesForTts(
         speakerKey,
         targetStartSec: startSec,
         targetEndSec: endSec,
-        sfxBefore: line.sfxBefore,
-        sfxAfter: line.sfxAfter,
         isSkippedEmpty: false,
       });
     }

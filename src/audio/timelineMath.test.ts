@@ -2,24 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { computeMixTimeline, computeVideoSyncedTimeline } from './timelineMath';
 
-test('computeMixTimeline schedules before/after SFX, speed-scaled voice, and pauses accurately', () => {
+test('computeMixTimeline schedules speed-scaled voice and pauses accurately', () => {
   const result = computeMixTimeline(
     [
       {
         id: 'line_1',
         voiceDurationSec: 2.0,
-        sfxBeforeId: 'sfx_doorbell',
-        sfxBeforeDurationSec: 1.0,
-        sfxAfterId: 'none',
-        sfxAfterDurationSec: 0,
       },
       {
         id: 'line_2',
         voiceDurationSec: 2.0,
-        sfxBeforeId: 'none',
-        sfxBeforeDurationSec: 0,
-        sfxAfterId: 'sfx_ting',
-        sfxAfterDurationSec: 0.7,
       },
     ],
     {
@@ -35,22 +27,16 @@ test('computeMixTimeline schedules before/after SFX, speed-scaled voice, and pau
   );
 
   assert.equal(result.voiceEvents.length, 2);
-  assert.equal(result.sfxEvents.length, 2);
 
-  // Before SFX starts at leadIn (0.5)
-  assert.equal(result.sfxEvents[0].startSec, 0.5);
-  assert.equal(result.sfxEvents[0].position, 'before');
-
-  // Voice 1 starts after 72% of before SFX (0.5 + 0.72 = 1.22), duration = 2.0 / 1.25 = 1.6
-  assert.equal(result.voiceEvents[0].startSec, 1.22);
+  // Voice 1 starts right at leadIn (0.5), duration = 2.0 / 1.25 = 1.6
+  assert.equal(result.voiceEvents[0].startSec, 0.5);
   assert.equal(result.voiceEvents[0].durationSec, 1.6);
+  assert.equal(result.voiceEvents[0].endSec, 2.1);
 
-  // Voice 2 starts after Voice 1 end (2.82) + pause (0.6) = 3.42
-  assert.equal(result.voiceEvents[1].startSec, 3.42);
-
-  // After SFX triggers right after Voice 2 ends (5.02 + 0.08 = 5.1)
-  assert.equal(result.sfxEvents[1].startSec, 5.1);
-  assert.equal(result.sfxEvents[1].position, 'after');
+  // Voice 2 starts after Voice 1 end (2.1) + pause (0.6) = 2.7
+  assert.equal(result.voiceEvents[1].startSec, 2.7);
+  assert.equal(result.voiceEvents[1].endSec, 4.3);
+  assert.equal(result.totalDurationSec, 5.3);
 });
 
 test('computeMixTimeline applies Auto-Ducking during speech and Fade-In/Out at edges', () => {
@@ -59,10 +45,6 @@ test('computeMixTimeline applies Auto-Ducking during speech and Fade-In/Out at e
       {
         id: 'line_1',
         voiceDurationSec: 3.0,
-        sfxBeforeId: 'none',
-        sfxBeforeDurationSec: 0,
-        sfxAfterId: 'none',
-        sfxAfterDurationSec: 0,
       },
     ],
     {
@@ -97,20 +79,12 @@ test('computeVideoSyncedTimeline places lines at exact video timestamps, keeps s
         voiceDurationSec: 2.8,
         targetStartSec: 2.4,
         targetEndSec: 5.8,
-        sfxBeforeId: 'none',
-        sfxBeforeDurationSec: 0,
-        sfxAfterId: 'none',
-        sfxAfterDurationSec: 0,
       },
       {
         id: 'v2',
         voiceDurationSec: 2.0,
         targetStartSec: 10.0,
         targetEndSec: 12.5,
-        sfxBeforeId: 'none',
-        sfxBeforeDurationSec: 0,
-        sfxAfterId: 'none',
-        sfxAfterDurationSec: 0,
       },
     ],
     {
@@ -149,10 +123,6 @@ test('computeVideoSyncedTimeline auto-fits playbackRate up to 1.3x and prevents 
         voiceDurationSec: 2.4,
         targetStartSec: 2.0,
         targetEndSec: 4.0,
-        sfxBeforeId: 'none',
-        sfxBeforeDurationSec: 0,
-        sfxAfterId: 'none',
-        sfxAfterDurationSec: 0,
       },
       {
         // Slot is 1.5s, speech is 3.0s -> caps safely at 1.3x -> ends at 4.1 + 2.3077 = 6.4077s
@@ -160,10 +130,6 @@ test('computeVideoSyncedTimeline auto-fits playbackRate up to 1.3x and prevents 
         voiceDurationSec: 3.0,
         targetStartSec: 4.1,
         targetEndSec: 5.6,
-        sfxBeforeId: 'none',
-        sfxBeforeDurationSec: 0,
-        sfxAfterId: 'none',
-        sfxAfterDurationSec: 0,
       },
       {
         // Target start 5.8s would overlap previous line ending at 6.4077s -> must be nudged >= 0.08s after
@@ -171,10 +137,6 @@ test('computeVideoSyncedTimeline auto-fits playbackRate up to 1.3x and prevents 
         voiceDurationSec: 1.0,
         targetStartSec: 5.8,
         targetEndSec: 7.5,
-        sfxBeforeId: 'none',
-        sfxBeforeDurationSec: 0,
-        sfxAfterId: 'none',
-        sfxAfterDurationSec: 0,
       },
     ],
     {
@@ -216,10 +178,6 @@ test('computeVideoSyncedTimeline compresses final Khmer line within <= 1.25x so 
         voiceDurationSec: 4.7,
         targetStartSec: 6.0,
         targetEndSec: null,
-        sfxBeforeId: 'none',
-        sfxBeforeDurationSec: 0,
-        sfxAfterId: 'none',
-        sfxAfterDurationSec: 0,
       },
     ],
     {
@@ -246,10 +204,6 @@ test('computeVideoSyncedTimeline starts BGM already ducked at 00:00.0 when speec
         voiceDurationSec: 2.0,
         targetStartSec: 0,
         targetEndSec: 2.2,
-        sfxBeforeId: 'none',
-        sfxBeforeDurationSec: 0,
-        sfxAfterId: 'none',
-        sfxAfterDurationSec: 0,
       },
     ],
     {

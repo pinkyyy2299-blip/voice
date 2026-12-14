@@ -1,5 +1,5 @@
 import { addDiagnosticLog } from '../utils/diagnosticsLog';
-import { getBuiltinBgmBuffer, getBuiltinSfxBuffer } from './synthLibrary';
+import { getBuiltinBgmBuffer } from './synthLibrary';
 import { prewarmFfmpegWasm } from './videoMuxer';
 
 let audioContextWarmed = false;
@@ -80,7 +80,7 @@ export function triggerDeferredFfmpegPrewarm(immediate = false): void {
 }
 
 /**
- * Pre-warms lightweight background resources (AudioContext, default BGM/SFX synth cache,
+ * Pre-warms lightweight background resources (AudioContext, default BGM synth cache,
  * and optional model discovery callback) during idle frames.
  * Does NOT download FFmpeg WASM (~31MB) on initial page open unless explicitly requested (`includeFfmpeg: true`).
  */
@@ -106,8 +106,7 @@ export function prewarmStudioBackgroundResources(options?: {
 
     if (!bgmPrewarmStarted) {
       bgmPrewarmStarted = true;
-      void getBuiltinBgmBuffer('bgm_khmer_lofi').catch(() => {});
-      void getBuiltinSfxBuffer('sfx_ting').catch(() => {});
+      void getBuiltinBgmBuffer('tiktok_unboxing_pop').catch(() => {});
     }
 
     if (options?.onWarmModels) {

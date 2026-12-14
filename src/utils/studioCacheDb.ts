@@ -109,16 +109,16 @@ export async function computeSha256Hex(input: Uint8Array | ArrayBuffer | string)
 }
 
 export const ANALYSIS_PROMPT_VERSION = 'v3';
+export const ANALYSIS_CACHE_FLOW_ID = 'unified_v1';
 
 /**
- * Computes the Step 1 IndexedDB cache key: SHA-256 of the audio/media payload + prompt version + translation context & mode.
+ * Computes the Step 1 IndexedDB cache key: SHA-256 of the audio/media payload + prompt version + unified flow + context.
  */
 export async function buildAnalysisCacheKey(
   payloadBytes: Uint8Array | ArrayBuffer | Blob,
   meta: {
     context: string;
     forcedSpeakerMode?: string;
-    priorityMode?: string;
     analysisModel?: string;
     promptVersion?: string;
   }
@@ -131,7 +131,7 @@ export async function buildAnalysisCacheKey(
         : payloadBytes;
 
   const contentHash = await computeSha256Hex(rawBytes);
-  const metaSuffix = `${meta.promptVersion || ANALYSIS_PROMPT_VERSION}|${meta.context}|${meta.forcedSpeakerMode || 'auto'}|${meta.priorityMode || 'smart_auto'}|${meta.analysisModel || 'auto'}`;
+  const metaSuffix = `${meta.promptVersion || ANALYSIS_PROMPT_VERSION}|${ANALYSIS_CACHE_FLOW_ID}|${meta.context}|${meta.forcedSpeakerMode || 'auto'}|${meta.analysisModel || 'auto'}`;
   const metaHash = await computeSha256Hex(metaSuffix);
   return `an_${contentHash}_${metaHash.slice(0, 12)}`;
 }

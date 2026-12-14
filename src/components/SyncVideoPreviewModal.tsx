@@ -419,7 +419,7 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
                       : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                   }`}
                 >
-                  Bản Mix (BGM+SFX)
+                  Bản Mix (Giọng+BGM)
                 </button>
                 <button
                   type="button"

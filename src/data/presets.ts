@@ -1,6 +1,6 @@
 import type {
+  BgmCategoryId,
   BuiltinBgmId,
-  BuiltinSfxId,
   CharacterAgeGroup,
   CharacterGender,
   CharacterProfile,
@@ -205,10 +205,36 @@ export const LINE_EMOTIONS: LineEmotion[] = [
   'Hài hước',
 ];
 
+export interface BgmCategoryMeta {
+  id: BgmCategoryId;
+  label: string;
+  badge: string;
+}
+
+export const BUILTIN_BGM_CATEGORIES: BgmCategoryMeta[] = [
+  {
+    id: 'trending_sales',
+    label: 'Bán hàng & Chốt đơn',
+    badge: 'Trending',
+  },
+  {
+    id: 'product_review',
+    label: 'Review Sản phẩm & Thương hiệu',
+    badge: 'Review',
+  },
+  {
+    id: 'story_lifestyle',
+    label: 'Kể chuyện & Đời sống',
+    badge: 'Đời sống',
+  },
+];
+
 export interface BuiltinBgmMeta {
   id: BuiltinBgmId;
+  category?: BgmCategoryId;
   name: string;
   mood: string;
+  bpm?: number;
   durationLabel: string;
 }
 
@@ -219,48 +245,111 @@ export const BUILTIN_BGM_LIST: BuiltinBgmMeta[] = [
     mood: 'Giữ nguyên giọng thu sạch',
     durationLabel: '—',
   },
+  // Nhóm 1: Bán hàng & Chốt đơn (Trending)
   {
-    id: 'bgm_khmer_lofi',
-    name: 'Giai điệu êm dịu ngũ cung',
-    mood: 'Rhodes ấm áp, hợp tâm sự & đời thường',
-    durationLabel: 'Vòng lặp 16s',
+    id: 'tiktok_unboxing_pop',
+    category: 'trending_sales',
+    name: 'TikTok Unboxing Bắt Tai',
+    mood: 'Pop-pluck bắt nhịp nhanh, hợp đập hộp & review ngắn',
+    bpm: 118,
+    durationLabel: '118 BPM · Stereo',
   },
   {
-    id: 'bgm_gentle_rain',
-    name: 'Tiếng mưa nhẹ thư giãn',
-    mood: 'Mưa hiên nhà dịu mắt, hợp kể chuyện',
-    durationLabel: 'Vòng lặp 12s',
+    id: 'flash_sale_energy',
+    category: 'trending_sales',
+    name: 'Chốt Đơn Flash Sale Sôi Động',
+    mood: 'Beat sôi động dồn nhịp, tăng tỷ lệ chốt đơn',
+    bpm: 124,
+    durationLabel: '124 BPM · Stereo',
   },
   {
-    id: 'bgm_countryside_wind',
-    name: 'Gió đồng quê & Thiên nhiên',
-    mood: 'Thoáng đãng, bình yên vùng quê',
-    durationLabel: 'Vòng lặp 14s',
+    id: 'viral_fast_hook',
+    category: 'trending_sales',
+    name: 'Trend Biến Hình & Hook 3 Giây',
+    mood: 'Hook bắt tai 3 giây đầu, hợp TikTok/Reels',
+    bpm: 120,
+    durationLabel: '120 BPM · Stereo',
+  },
+  // Nhóm 2: Review Sản phẩm & Thương hiệu
+  {
+    id: 'skincare_aesthetic_lofi',
+    category: 'product_review',
+    name: 'Mỹ Phẩm & Skincare Chill Aesthetic',
+    mood: 'Rhodes Lo-fi mượt mà, dịu nhẹ tôn giọng đọc',
+    bpm: 92,
+    durationLabel: '92 BPM · Stereo',
   },
   {
-    id: 'bgm_upbeat_market',
-    name: 'Nhịp điệu vui tươi rộn ràng',
-    mood: 'Gõ phách nhẹ nhàng, hợp review & chợ',
-    durationLabel: 'Vòng lặp 12s',
+    id: 'tech_gadget_clean',
+    category: 'product_review',
+    name: 'Review Công Nghệ & Thiết Bị Hiện Đại',
+    mood: 'Synth tối giản sắc nét, chuyên nghiệp & tin cậy',
+    bpm: 112,
+    durationLabel: '112 BPM · Stereo',
+  },
+  {
+    id: 'food_lifestyle_funk',
+    category: 'product_review',
+    name: 'Review Đồ Ăn & Vlog Vui Nhộn',
+    mood: 'Funk-pop rộn ràng, hợp ẩm thực & vlog đời sống',
+    bpm: 115,
+    durationLabel: '115 BPM · Stereo',
+  },
+  {
+    id: 'luxury_fashion_lounge',
+    category: 'product_review',
+    name: 'Thời Trang & Hàng Cao Cấp Sang Trọng',
+    mood: 'Deep lounge tinh tế, hợp thời trang & phụ kiện',
+    bpm: 106,
+    durationLabel: '106 BPM · Stereo',
+  },
+  {
+    id: 'cozy_home_acoustic',
+    category: 'product_review',
+    name: 'Gia Dụng & Mẹ Bé Ấm Áp',
+    mood: 'Acoustic mộc mạc gần gũi, tạo cảm giác an tâm',
+    bpm: 104,
+    durationLabel: '104 BPM · Stereo',
+  },
+  // Nhóm 3: Kể chuyện & Đời sống (tương thích ngược)
+  {
+    id: 'warm_rhodes_story',
+    category: 'story_lifestyle',
+    name: 'Êm Dịu Tâm Sự & Kể Chuyện',
+    mood: 'Rhodes ngũ cung ấm áp, hợp tâm sự & đời thường',
+    bpm: 82,
+    durationLabel: '82 BPM · Stereo',
+  },
+  {
+    id: 'cinematic_trust',
+    category: 'story_lifestyle',
+    name: 'Giới Thiệu Thương Hiệu Chuyên Nghiệp',
+    mood: 'Pad rộng truyền cảm hứng, hợp giới thiệu doanh nghiệp',
+    bpm: 96,
+    durationLabel: '96 BPM · Stereo',
   },
 ];
 
-export interface BuiltinSfxMeta {
-  id: BuiltinSfxId;
-  name: string;
-  shortLabel: string;
-  durationSec: number;
+const LEGACY_BGM_MAP: Record<string, BuiltinBgmId> = {
+  bgm_khmer_lofi: 'warm_rhodes_story',
+  bgm_gentle_rain: 'warm_rhodes_story',
+  bgm_countryside_wind: 'warm_rhodes_story',
+  bgm_upbeat_market: 'food_lifestyle_funk',
+};
+
+const VALID_BUILTIN_BGM_IDS = new Set<string>(BUILTIN_BGM_LIST.map((b) => b.id));
+
+/**
+ * Seamlessly maps legacy BGM IDs saved in old localStorage / IndexedDB takes to their new upgraded counterparts.
+ * Custom uploaded BGM IDs (`custom_bgm_*`) are preserved untouched.
+ */
+export function normalizeLegacyBgmId(rawId: string | undefined): string {
+  if (!rawId) return 'tiktok_unboxing_pop';
+  if (rawId in LEGACY_BGM_MAP) return LEGACY_BGM_MAP[rawId];
+  if (rawId.startsWith('custom_bgm_')) return rawId;
+  if (VALID_BUILTIN_BGM_IDS.has(rawId)) return rawId;
+  return 'warm_rhodes_story';
 }
-
-export const BUILTIN_SFX_LIST: BuiltinSfxMeta[] = [
-  { id: 'none', name: 'Không có SFX', shortLabel: 'Không có', durationSec: 0 },
-  { id: 'sfx_ting', name: 'Tiếng Ting thông báo', shortLabel: 'Ting thông báo', durationSec: 0.7 },
-  { id: 'sfx_doorbell', name: 'Tiếng chuông cửa', shortLabel: 'Chuông cửa', durationSec: 1.2 },
-  { id: 'sfx_knock', name: 'Tiếng gõ cửa', shortLabel: 'Gõ cửa', durationSec: 0.85 },
-  { id: 'sfx_chuckle', name: 'Tiếng bật cười nhẹ / Pop vui', shortLabel: 'Cười nhẹ / Pop', durationSec: 0.75 },
-  { id: 'sfx_applause', name: 'Tiếng vỗ tay ấm áp', shortLabel: 'Vỗ tay', durationSec: 1.8 },
-  { id: 'sfx_whoosh', name: 'Tiếng chuyển cảnh Whoosh', shortLabel: 'Chuyển cảnh', durationSec: 0.65 },
-];
 
 export interface SampleIdeaPreset {
   id: string;
@@ -369,8 +458,6 @@ export const INITIAL_LINES: DialogueLine[] = [
     vietnameseMeaning: 'Chào buổi sáng em Sreyneang! Hôm nay có cà phê sữa đá không em nè?',
     emotion: 'Thân thiện',
     actingNote: 'Nhấn nhẹ thân mật, nhịp tự nhiên buổi sáng',
-    sfxBefore: 'sfx_doorbell',
-    sfxAfter: 'none',
   },
   {
     id: 'line_2',
@@ -380,8 +467,6 @@ export const INITIAL_LINES: DialogueLine[] = [
     vietnameseMeaning: 'Dạ có chứ anh! Chờ một chút nha, em pha cho anh ngon đặc biệt luôn. Mà anh ăn thêm bánh mì patê không, mới nướng nóng hổi nè!',
     emotion: 'Vui vẻ',
     actingNote: 'Niềm nở, hồ hởi giới thiệu bánh mới nướng',
-    sfxBefore: 'none',
-    sfxAfter: 'sfx_ting',
   },
   {
     id: 'line_3',
@@ -391,7 +476,5 @@ export const INITIAL_LINES: DialogueLine[] = [
     vietnameseMeaning: 'Ồ! Thơm thật sự luôn đó em! Vậy lấy thêm cho anh một ổ bánh mì đi nha, cảm ơn nhiều nhé!',
     emotion: 'Ngạc nhiên',
     actingNote: 'Ngạc nhiên thích thú, kết câu vui vẻ thoải mái',
-    sfxBefore: 'none',
-    sfxAfter: 'sfx_chuckle',
   },
 ];

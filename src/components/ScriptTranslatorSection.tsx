@@ -27,7 +27,6 @@ import type {
   VoiceMode,
 } from '../types';
 import { SAMPLE_IDEAS, SCRIPT_CONTEXTS } from '../data/presets';
-import type { AnalysisModelOption } from '../utils/modelSelector';
 import {
   formatFileSize,
   isVideoMedia,
@@ -53,11 +52,8 @@ interface ScriptTranslatorSectionProps {
   contextSummary: string;
   isCollapsed: boolean;
   onToggleCollapse: () => void;
-  // Shared Analysis / Translation Model Selection
-  analysisModel: string;
-  onChangeAnalysisModel: (model: string) => void;
+  // Shared Analysis / Translation Active Model Display
   lastUsedAnalysisModel: string;
-  availableAnalysisModels: AnalysisModelOption[];
   isLoadingModels: boolean;
   onRefreshModels: () => void;
   // AI Auto Speaker Detection State
@@ -135,10 +131,7 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
   contextSummary,
   isCollapsed,
   onToggleCollapse,
-  analysisModel,
-  onChangeAnalysisModel,
   lastUsedAnalysisModel,
-  availableAnalysisModels,
   isLoadingModels,
   onRefreshModels,
   aiSpeakerBadge,
@@ -192,8 +185,7 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
     SCRIPT_CONTEXTS.find((c) => c.id === selectedContext) ?? SCRIPT_CONTEXTS[0];
   const modeSamples = SAMPLE_IDEAS.filter((preset) => preset.voiceMode === voiceMode);
   const isBusy = isTranslating || isAnalyzingMedia;
-  const effectiveModelLabel =
-    analysisModel === 'auto' ? lastUsedAnalysisModel : analysisModel;
+  const effectiveModelLabel = lastUsedAnalysisModel;
 
   const isSelectedVideo = mediaFile
     ? isVideoMedia(mediaFile.name, mediaFile.type)
@@ -465,22 +457,19 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
             </div>
           </div>
 
-          {/* Shared Analysis / Translation Model Picker Bar (Unified for Tab 1 & Tab 2 + Live Discovery) */}
+          {/* Shared Active AI Model Bar (Unified Automatic Flow + Live Discovery Refresh) */}
           <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl bg-slate-50/90 dark:bg-slate-950/70 border border-slate-200 dark:border-white/10 px-3 py-2">
             <div className="flex flex-wrap items-center gap-2 min-w-0">
               <Cpu
                 className="w-3.5 h-3.5 text-cyan-600 dark:text-amber-400 shrink-0"
                 aria-hidden="true"
               />
-              <label
-                htmlFor="analysis-model-select"
-                className="text-xs font-semibold text-slate-700 dark:text-slate-300 whitespace-nowrap"
-              >
-                Model dịch &amp; nghe video:
-              </label>
+              <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                Model AI tự động:
+              </span>
               <span
                 data-testid="active-analysis-model-label"
-                className="inline-flex items-center text-[11px] font-mono text-cyan-700 dark:text-amber-300 bg-cyan-500/10 dark:bg-amber-500/10 border border-cyan-500/25 dark:border-amber-500/25 rounded-md px-1.5 py-0.5 truncate max-w-[230px]"
+                className="inline-flex items-center text-[11px] font-mono text-cyan-700 dark:text-amber-300 bg-cyan-500/10 dark:bg-amber-500/10 border border-cyan-500/25 dark:border-amber-500/25 rounded-md px-1.5 py-0.5 truncate max-w-[260px]"
                 title={`Model đang dùng: ${effectiveModelLabel}`}
               >
                 Model đang dùng: {effectiveModelLabel}
@@ -488,22 +477,6 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
             </div>
 
             <div className="flex items-center gap-1.5 ml-auto">
-              <select
-                id="analysis-model-select"
-                data-testid="analysis-model-select"
-                value={analysisModel}
-                onChange={(e) => onChangeAnalysisModel(e.target.value)}
-                disabled={isBusy}
-                aria-label="Chọn Model Gemini phân tích video và dịch kịch bản"
-                className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-white/10 pl-2.5 pr-6 py-1 text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:border-cyan-500 dark:focus:border-amber-500/80 disabled:opacity-60 max-w-[240px]"
-              >
-                {availableAnalysisModels.map((opt) => (
-                  <option key={opt.id} value={opt.id}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-
               <button
                 type="button"
                 onClick={onRefreshModels}

@@ -1,18 +1,19 @@
 import React, { useRef } from 'react';
 import {
+  Check,
   Cpu,
   Gauge,
   Music,
   Play,
-  Sliders,
   Square,
   Upload,
-  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import type { CustomAudioAsset, MixerSettings, TtsModelId } from '../types';
 import {
+  BUILTIN_BGM_CATEGORIES,
   BUILTIN_BGM_LIST,
-  BUILTIN_SFX_LIST,
+  normalizeLegacyBgmId,
   TTS_MODEL_OPTIONS,
 } from '../data/presets';
 
@@ -20,29 +21,31 @@ interface AudioMixerPanelProps {
   settings: MixerSettings;
   onUpdateSettings: (patch: Partial<MixerSettings>) => void;
   customBgmList: CustomAudioAsset[];
-  customSfxList: CustomAudioAsset[];
   onUploadBgm: (file: File) => void;
-  onUploadSfx: (file: File) => void;
   onAuditionBgm: (bgmId: string) => void;
-  onAuditionSfx: (sfxId: string) => void;
   playingAudioKey: string | null;
   uploadError: string | null;
 }
+
+const CATEGORY_BADGE_STYLES: Record<string, string> = {
+  trending_sales:
+    'bg-rose-500/15 text-rose-600 dark:text-rose-300 border-rose-500/30',
+  product_review:
+    'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/30',
+  story_lifestyle:
+    'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30',
+};
 
 export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
   settings,
   onUpdateSettings,
   customBgmList,
-  customSfxList,
   onUploadBgm,
-  onUploadSfx,
   onAuditionBgm,
-  onAuditionSfx,
   playingAudioKey,
   uploadError,
 }) => {
   const bgmInputRef = useRef<HTMLInputElement | null>(null);
-  const sfxInputRef = useRef<HTMLInputElement | null>(null);
   const lastPickerOpenRef = useRef<number>(0);
 
   const openPickerSafely = (
@@ -86,9 +89,7 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
   const selectedModelMeta =
     TTS_MODEL_OPTIONS.find((m) => m.id === settings.ttsModel) ?? TTS_MODEL_OPTIONS[0];
 
-  const isPlayingSelectedBgm =
-    settings.bgmSelection !== 'none' &&
-    playingAudioKey === `bgm:${settings.bgmSelection}`;
+  const normalizedBgmSelection = normalizeLegacyBgmId(settings.bgmSelection);
 
   return (
     <section
@@ -105,7 +106,7 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
             Phòng thu &amp; Mixer
           </h2>
           <p className="text-[11px] text-slate-500 dark:text-slate-400">
-            Nhạc nền Auto-Ducking, SFX, tốc độ đọc &amp; Model TTS
+            Nhạc nền Auto-Ducking, tốc độ đọc &amp; Model TTS
           </p>
         </div>
       </div>
@@ -119,12 +120,15 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
         </p>
       ) : null}
 
-      {/* Card 1: BGM + Auto-Ducking + Volume */}
+      {/* Card 1: Categorized BGM Library + Quick Audition + Auto-Ducking + Volume */}
       <div className="rounded-xl bg-slate-50/80 dark:bg-slate-800/60 border border-slate-200 dark:border-white/10 p-3.5 space-y-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100">
             <Music className="w-3.5 h-3.5 text-cyan-600 dark:text-amber-400" aria-hidden="true" />
-            <span>Nhạc nền (BGM)</span>
+            <span>Kho Nhạc nền (BGM)</span>
+            <span className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
+              · 10 bài chuẩn bán hàng
+            </span>
           </div>
           <input
             ref={bgmInputRef}
@@ -145,52 +149,182 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
           </button>
         </div>
 
-        {/* Compact BGM Dropdown + Audition Button */}
-        <div className="flex items-center gap-2">
-          <label htmlFor="bgm-track-select" className="sr-only">
-            Chọn nhạc nền
-          </label>
-          <select
-            id="bgm-track-select"
-            value={settings.bgmSelection}
-            onChange={(e) => onUpdateSettings({ bgmSelection: e.target.value })}
-            className="flex-1 min-w-0 rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-white/10 px-2.5 py-1.5 text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:border-cyan-500 dark:focus:border-amber-500"
+        {/* Categorized BGM Track List with Inline Quick Audition */}
+        <div
+          role="radiogroup"
+          aria-label="Chọn nhạc nền"
+          className="max-h-72 overflow-y-auto space-y-2.5 pr-1"
+        >
+          {/* Option: No BGM */}
+          <button
+            type="button"
+            role="radio"
+            aria-checked={normalizedBgmSelection === 'none'}
+            onClick={() => onUpdateSettings({ bgmSelection: 'none' })}
+            className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border text-left transition-colors ${
+              normalizedBgmSelection === 'none'
+                ? 'bg-cyan-50 dark:bg-amber-500/15 border-cyan-500/70 dark:border-amber-500/60'
+                : 'bg-white dark:bg-slate-900/80 border-slate-200 dark:border-white/10 hover:border-slate-300 dark:hover:border-white/20'
+            }`}
           >
-            {BUILTIN_BGM_LIST.map((track) => (
-              <option key={track.id} value={track.id}>
-                {track.name} ({track.mood})
-              </option>
-            ))}
-            {customBgmList.map((asset) => (
-              <option key={asset.id} value={asset.id}>
-                [Tự tải] {asset.name} ({asset.duration.toFixed(1)}s)
-              </option>
-            ))}
-          </select>
+            <div className="flex items-center gap-2 min-w-0">
+              <VolumeX
+                className="w-3.5 h-3.5 text-slate-400 shrink-0"
+                aria-hidden="true"
+              />
+              <div className="min-w-0">
+                <div className="text-xs font-medium text-slate-800 dark:text-slate-100 truncate">
+                  Không dùng nhạc nền
+                </div>
+                <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                  Giữ nguyên giọng thu sạch
+                </div>
+              </div>
+            </div>
+            {normalizedBgmSelection === 'none' ? (
+              <Check className="w-3.5 h-3.5 text-cyan-600 dark:text-amber-400 shrink-0" aria-hidden="true" />
+            ) : null}
+          </button>
 
-          {settings.bgmSelection !== 'none' ? (
-            <button
-              type="button"
-              onClick={() => onAuditionBgm(settings.bgmSelection)}
-              aria-label={isPlayingSelectedBgm ? 'Dừng nghe thử nhạc nền' : 'Nghe thử nhạc nền'}
-              title={isPlayingSelectedBgm ? 'Dừng nghe thử' : 'Nghe thử nhạc nền'}
-              className={`p-2 rounded-lg border transition-colors shrink-0 ${
-                isPlayingSelectedBgm
-                  ? 'bg-cyan-600 dark:bg-amber-500 text-white dark:text-slate-950 border-transparent'
-                  : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-white/10 hover:border-cyan-500/60 dark:hover:border-amber-500/60'
-              }`}
-            >
-              {isPlayingSelectedBgm ? (
-                <Square className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
-              ) : (
-                <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
-              )}
-            </button>
+          {/* Custom Uploaded BGM Tracks (if any) */}
+          {customBgmList.length > 0 ? (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between px-0.5">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Nhạc nền tự tải
+                </span>
+                <span className="text-[10px] px-1.5 py-0.5 rounded border bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30 font-medium">
+                  MP3/WAV
+                </span>
+              </div>
+              {customBgmList.map((asset) => {
+                const isSelected = normalizedBgmSelection === asset.id;
+                const isPlaying = playingAudioKey === `bgm:${asset.id}`;
+                return (
+                  <div
+                    key={asset.id}
+                    className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border transition-colors ${
+                      isSelected
+                        ? 'bg-cyan-50 dark:bg-amber-500/15 border-cyan-500/70 dark:border-amber-500/60'
+                        : 'bg-white dark:bg-slate-900/80 border-slate-200 dark:border-white/10 hover:border-slate-300 dark:hover:border-white/20'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={isSelected}
+                      onClick={() => onUpdateSettings({ bgmSelection: asset.id })}
+                      className="flex-1 min-w-0 text-left"
+                    >
+                      <div className="text-xs font-medium text-slate-800 dark:text-slate-100 truncate">
+                        {asset.name}
+                      </div>
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                        Tự tải · {asset.duration.toFixed(1)}s
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onAuditionBgm(asset.id)}
+                      aria-label={isPlaying ? `Dừng ${asset.name}` : `Nghe thử ${asset.name}`}
+                      title={isPlaying ? 'Dừng nghe thử' : 'Nghe thử nhanh'}
+                      className={`p-1.5 rounded-md border transition-colors shrink-0 ${
+                        isPlaying
+                          ? 'bg-cyan-600 dark:bg-amber-500 text-white dark:text-slate-950 border-transparent'
+                          : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-white/10 hover:border-cyan-500/60 dark:hover:border-amber-500/60'
+                      }`}
+                    >
+                      {isPlaying ? (
+                        <Square className="w-3 h-3 fill-current" aria-hidden="true" />
+                      ) : (
+                        <Play className="w-3 h-3 fill-current" aria-hidden="true" />
+                      )}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
           ) : null}
+
+          {/* 3 Built-in Categories */}
+          {BUILTIN_BGM_CATEGORIES.map((category) => {
+            const tracks = BUILTIN_BGM_LIST.filter((t) => t.category === category.id);
+            return (
+              <div key={category.id} className="space-y-1.5">
+                <div className="flex items-center justify-between px-0.5 pt-0.5">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    {category.label}
+                  </span>
+                  <span
+                    className={`text-[10px] px-1.5 py-0.5 rounded border font-medium ${
+                      CATEGORY_BADGE_STYLES[category.id] ?? ''
+                    }`}
+                  >
+                    {category.badge}
+                  </span>
+                </div>
+
+                {tracks.map((track) => {
+                  const isSelected = normalizedBgmSelection === track.id;
+                  const isPlaying = playingAudioKey === `bgm:${track.id}`;
+                  return (
+                    <div
+                      key={track.id}
+                      className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border transition-colors ${
+                        isSelected
+                          ? 'bg-cyan-50 dark:bg-amber-500/15 border-cyan-500/70 dark:border-amber-500/60'
+                          : 'bg-white dark:bg-slate-900/80 border-slate-200 dark:border-white/10 hover:border-slate-300 dark:hover:border-white/20'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={isSelected}
+                        onClick={() => onUpdateSettings({ bgmSelection: track.id })}
+                        className="flex-1 min-w-0 text-left"
+                      >
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="text-xs font-medium text-slate-800 dark:text-slate-100 truncate">
+                            {track.name}
+                          </span>
+                          {track.bpm ? (
+                            <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400 shrink-0">
+                              {track.bpm} BPM
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                          {track.mood}
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => onAuditionBgm(track.id)}
+                        aria-label={isPlaying ? `Dừng ${track.name}` : `Nghe thử ${track.name}`}
+                        title={isPlaying ? 'Dừng nghe thử' : 'Nghe thử nhanh'}
+                        className={`p-1.5 rounded-md border transition-colors shrink-0 ${
+                          isPlaying
+                            ? 'bg-cyan-600 dark:bg-amber-500 text-white dark:text-slate-950 border-transparent'
+                            : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-white/10 hover:border-cyan-500/60 dark:hover:border-amber-500/60'
+                        }`}
+                      >
+                        {isPlaying ? (
+                          <Square className="w-3 h-3 fill-current" aria-hidden="true" />
+                        ) : (
+                          <Play className="w-3 h-3 fill-current" aria-hidden="true" />
+                        )}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          })}
         </div>
 
         {/* BGM Volume Slider */}
-        <div>
+        <div className="pt-1 border-t border-slate-200/80 dark:border-white/10">
           <div className="flex items-center justify-between text-xs mb-1">
             <label htmlFor="bgm-volume-slider" className="text-slate-600 dark:text-slate-300">
               Âm lượng nhạc nền
@@ -238,95 +372,7 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
         </div>
       </div>
 
-      {/* Card 2: SFX Library & Volume */}
-      <div className="rounded-xl bg-slate-50/80 dark:bg-slate-800/60 border border-slate-200 dark:border-white/10 p-3.5 space-y-2.5">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100">
-            <Sliders className="w-3.5 h-3.5 text-cyan-600 dark:text-amber-400" aria-hidden="true" />
-            <span>Hiệu ứng âm thanh (SFX)</span>
-          </div>
-          <input
-            ref={sfxInputRef}
-            type="file"
-            accept=".mp3,.wav,audio/mpeg,audio/wav"
-            className="hidden"
-            onClick={(e) => e.stopPropagation()}
-            onChange={(e) => handleDeferredFileChange(e, onUploadSfx)}
-          />
-          <button
-            type="button"
-            onClick={(e) => openPickerSafely(sfxInputRef, e)}
-            title="Tải thêm file SFX MP3 hoặc WAV"
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-200 dark:border-white/10 text-[11px] font-medium text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap"
-          >
-            <Upload className="w-3 h-3" aria-hidden="true" />
-            Tải SFX
-          </button>
-        </div>
-
-        <div className="grid grid-cols-3 gap-1.5">
-          {BUILTIN_SFX_LIST.filter((s) => s.id !== 'none').map((sfx) => {
-            const isPlaying = playingAudioKey === `sfx:${sfx.id}`;
-            return (
-              <button
-                key={sfx.id}
-                type="button"
-                onClick={() => onAuditionSfx(sfx.id)}
-                title={`Nghe thử ${sfx.name}`}
-                className={`flex items-center justify-between gap-1 px-2 py-1.5 rounded-lg text-[11px] border transition-colors ${
-                  isPlaying
-                    ? 'bg-cyan-500/15 border-cyan-500 text-cyan-700 dark:bg-amber-500/20 dark:border-amber-500 dark:text-amber-200'
-                    : 'bg-white dark:bg-slate-900/80 border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-300 hover:border-cyan-500/50 dark:hover:border-amber-500/50'
-                }`}
-              >
-                <span className="truncate">{sfx.shortLabel}</span>
-                <Volume2 className="w-3 h-3 shrink-0 text-cyan-600 dark:text-amber-400" aria-hidden="true" />
-              </button>
-            );
-          })}
-          {customSfxList.map((sfx) => {
-            const isPlaying = playingAudioKey === `sfx:${sfx.id}`;
-            return (
-              <button
-                key={sfx.id}
-                type="button"
-                onClick={() => onAuditionSfx(sfx.id)}
-                className={`flex items-center justify-between gap-1 px-2 py-1.5 rounded-lg text-[11px] border transition-colors ${
-                  isPlaying
-                    ? 'bg-cyan-500/15 border-cyan-500 text-cyan-700 dark:bg-amber-500/20 dark:border-amber-500 dark:text-amber-200'
-                    : 'bg-white dark:bg-slate-900/80 border-slate-200 dark:border-white/10 text-slate-700 dark:text-amber-200'
-                }`}
-              >
-                <span className="truncate">{sfx.name}</span>
-                <Volume2 className="w-3 h-3 shrink-0" aria-hidden="true" />
-              </button>
-            );
-          })}
-        </div>
-
-        <div>
-          <div className="flex items-center justify-between text-xs mb-1">
-            <label htmlFor="sfx-volume-slider" className="text-slate-600 dark:text-slate-300">
-              Âm lượng SFX
-            </label>
-            <span className="font-mono tabular-nums font-semibold text-cyan-700 dark:text-amber-300">
-              {settings.sfxVolume}%
-            </span>
-          </div>
-          <input
-            id="sfx-volume-slider"
-            type="range"
-            min={0}
-            max={100}
-            step={1}
-            value={settings.sfxVolume}
-            onChange={(e) => onUpdateSettings({ sfxVolume: Number(e.target.value) })}
-            className="w-full studio-slider"
-          />
-        </div>
-      </div>
-
-      {/* Card 3: Speed, Pause & Flexible TTS Model Selector */}
+      {/* Card 2: Speed, Pause & Flexible TTS Model Selector */}
       <div className="rounded-xl bg-slate-50/80 dark:bg-slate-800/60 border border-slate-200 dark:border-white/10 p-3.5 space-y-3">
         <div className="grid grid-cols-2 gap-3">
           <div>

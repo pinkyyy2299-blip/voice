@@ -62,9 +62,13 @@ export function isModelNotFoundError(err: unknown): boolean {
     typeof (err as { rawError?: unknown })?.rawError === 'string'
       ? (err as { rawError: string }).rawError
       : '';
-  const combined = `${message} ${detail} ${rawError}`;
+  const rawErrorMessage =
+    typeof (err as { rawErrorMessage?: unknown })?.rawErrorMessage === 'string'
+      ? (err as { rawErrorMessage: string }).rawErrorMessage
+      : '';
+  const combined = `${message} ${detail} ${rawErrorMessage} ${rawError}`;
   if (status === 404) return true;
-  return /NOT_FOUND|not found for API version|is not found|no longer available|is not supported for generateContent|model.*not available|has been retired|deprecated.*model/i.test(
+  return /NOT_FOUND|not found for API version|is not found|no longer available|PROXY_GENERATION_DISABLED|generateContent is not supported|not supported for generateContent|is not supported for this method|model.*not available|has been retired|deprecated.*model/i.test(
     combined
   );
 }
@@ -118,7 +122,7 @@ export function extractSuggestedReplacementModel(
         if (/embedding|embed|imagen|veo|lyria|live/i.test(lower)) continue;
         return candidate;
       }
-      if (EXCLUDED_MODEL_PATTERNS.some((re) => re.test(lower))) continue;
+      if (!isStandardFlashOrProAnalysisModel(lower)) continue;
       return candidate;
     }
   }
@@ -224,10 +228,23 @@ export interface RawGeminiModelInfo {
 }
 
 /**
- * Strictly excludes non-chat / non-multimodal specialized models ONLY.
- * Allows all live `gemini-3.*`, `gemini-2.5-*`, and `preview` conversational/multimodal models.
+ * Strictly excludes non-chat / non-multimodal specialized models and internal codenames
+ * (hydrogen, argon, carbon, neon, helium, lithium, barium, cobalt).
+ * Allows only standard live `-flash` and `-pro` multimodal models.
  */
+export const INTERNAL_CODENAME_MODEL_PATTERNS = [
+  /hydrogen/i,
+  /argon/i,
+  /carbon/i,
+  /neon/i,
+  /helium/i,
+  /lithium/i,
+  /barium/i,
+  /cobalt/i,
+];
+
 const EXCLUDED_MODEL_PATTERNS = [
+  ...INTERNAL_CODENAME_MODEL_PATTERNS,
   /tts/i,
   /embedding/i,
   /embed/i,
@@ -256,6 +273,33 @@ const EXCLUDED_MODEL_PATTERNS = [
   /omni/i,
   /thinking-exp/i,
 ];
+
+export function isInternalCodenameModel(modelId: string | undefined): boolean {
+  const clean = normalizeModelId(modelId).toLowerCase();
+  if (!clean) return false;
+  return INTERNAL_CODENAME_MODEL_PATTERNS.some((re) => re.test(clean));
+}
+
+/**
+ * Explicit versioned Flash/Pro pattern: accepts `gemini-3.0-flash`, `gemini-3.1-pro-preview`,
+ * `gemini-3-flash-preview`, `gemini-2.5-flash`, `gemini-2.5-pro`, `gemini-2.0-flash`, etc.,
+ * while strictly rejecting unversioned aliases (`gemini-pro-latest`, `gemini-flash-latest`,
+ * `gemini-flash-lite-latest`) and internal codename models (`gemini-4-hydrogen`, `neon`, `cobalt`, ...).
+ */
+export const VERSIONED_STANDARD_ANALYSIS_MODEL_REGEX = /^gemini-\d+(?:\.\d+)?-(?:flash|pro)/i;
+
+/**
+ * Enforces that every multimodal analysis model MUST match the explicit versioned `flash` or `pro`
+ * pattern and rejects `-latest` aliases, retired models, specialized models, and internal codenames.
+ */
+export function isStandardFlashOrProAnalysisModel(modelId: string | undefined): boolean {
+  const lower = normalizeModelId(modelId).toLowerCase();
+  if (!lower || !lower.startsWith('gemini-')) return false;
+  if (isRetiredDefaultModel(lower)) return false;
+  if (/-latest\b/i.test(lower)) return false;
+  if (EXCLUDED_MODEL_PATTERNS.some((re) => re.test(lower))) return false;
+  return VERSIONED_STANDARD_ANALYSIS_MODEL_REGEX.test(lower);
+}
 
 export function parseGeminiVersionScore(modelId: string): number {
   const match = modelId.toLowerCase().match(/^gemini-(\d+)(?:\.(\d+))?/);
@@ -293,7 +337,6 @@ function scoreGenerateContentModel(modelId: string): number {
   if (/-00\d$/.test(id) || /-\d{2}-\d{2}$/.test(id) || /-\d{4}$/.test(id)) {
     score -= 10;
   }
-  if (id.includes('-latest')) score += 4;
 
   return score;
 }
@@ -316,16 +359,13 @@ export function selectRankedGenerateContentModels(
     const lower = id.toLowerCase();
     if (seen.has(lower) || excludedLower.has(lower)) continue;
 
-    if (!lower.startsWith('gemini-')) continue;
-    if (isRetiredDefaultModel(lower)) continue;
+    if (!isStandardFlashOrProAnalysisModel(lower)) continue;
 
     const actions = item.supportedActions ?? item.supportedGenerationMethods;
     if (Array.isArray(actions) && actions.length > 0) {
       const supportsGenerate = actions.some((a) => a.toLowerCase().includes('generatecontent'));
       if (!supportsGenerate) continue;
     }
-
-    if (EXCLUDED_MODEL_PATTERNS.some((re) => re.test(lower))) continue;
 
     seen.add(lower);
     candidates.push({ id, score: scoreGenerateContentModel(id) });
@@ -352,8 +392,7 @@ export function selectStableRescueModels(
     if (!clean || clean === 'auto') continue;
     const lower = clean.toLowerCase();
     if (excluded.has(lower)) continue;
-    if (isRetiredDefaultModel(lower)) continue;
-    if (EXCLUDED_MODEL_PATTERNS.some((re) => re.test(lower))) continue;
+    if (!isStandardFlashOrProAnalysisModel(lower)) continue;
     pool.add(clean);
   }
 
@@ -382,12 +421,7 @@ export function buildInitialModelQueue(
   const queue: string[] = [];
   const pushUnique = (m: string) => {
     const clean = normalizeModelId(m);
-    if (
-      clean &&
-      !isRetiredDefaultModel(clean) &&
-      !EXCLUDED_MODEL_PATTERNS.some((re) => re.test(clean)) &&
-      !queue.includes(clean)
-    ) {
+    if (clean && isStandardFlashOrProAnalysisModel(clean) && !queue.includes(clean)) {
       queue.push(clean);
     }
   };

@@ -8,18 +8,16 @@ import {
   Layers,
   Plus,
   Trash2,
-  Volume2,
 } from 'lucide-react';
 import type {
   CharacterProfile,
-  CustomAudioAsset,
   DialogueLine,
   GeminiVoiceId,
   LineEmotion,
   LineTimingMetrics,
   VoiceMode,
 } from '../types';
-import { BUILTIN_SFX_LIST, GEMINI_VOICES, LINE_EMOTIONS } from '../data/presets';
+import { GEMINI_VOICES, LINE_EMOTIONS } from '../data/presets';
 import {
   computeLineSlotDurationSec,
   getCharacterInitial,
@@ -30,7 +28,6 @@ interface DialogueTimelineSectionProps {
   voiceMode: VoiceMode;
   lines: DialogueLine[];
   characters: CharacterProfile[];
-  customSfxList: CustomAudioAsset[];
   videoTimeSync: boolean;
   lineTimingMetrics: Record<string, LineTimingMetrics>;
   mergeAdjacentTtsEnabled?: boolean;
@@ -39,14 +36,12 @@ interface DialogueTimelineSectionProps {
   onUpdateLine: (id: string, patch: Partial<DialogueLine>) => void;
   onDeleteLine: (id: string) => void;
   onMoveLine: (index: number, direction: 'up' | 'down') => void;
-  onAuditionSfx: (sfxId: string) => void;
 }
 
 export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = ({
   voiceMode,
   lines,
   characters,
-  customSfxList,
   videoTimeSync,
   lineTimingMetrics,
   mergeAdjacentTtsEnabled = true,
@@ -55,13 +50,7 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = (
   onUpdateLine,
   onDeleteLine,
   onMoveLine,
-  onAuditionSfx,
 }) => {
-  const sfxOptions = [
-    ...BUILTIN_SFX_LIST.map((s) => ({ id: s.id, label: s.name })),
-    ...customSfxList.map((c) => ({ id: c.id, label: `[Tự tải] ${c.name}` })),
-  ];
-
   const mainCharacter = characters[0];
 
   return (
@@ -460,73 +449,6 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = (
                       placeholder="VD: Cười nhẹ cuối câu, nhấn giọng ngạc nhiên..."
                       className="w-full rounded-lg bg-white/80 dark:bg-slate-900/70 border border-slate-200 dark:border-white/10 px-2.5 py-1.5 text-xs leading-relaxed text-slate-600 dark:text-slate-400 focus:outline-none focus:border-cyan-500 dark:focus:border-amber-500/70 resize-none"
                     />
-                  </div>
-                </div>
-
-                {/* Before / After SFX Cue Selectors */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-slate-200/80 dark:border-white/5">
-                  <div className="flex items-center gap-1.5">
-                    <label
-                      htmlFor={`sfx-before-${line.id}`}
-                      className="text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0"
-                    >
-                      SFX trước:
-                    </label>
-                    <select
-                      id={`sfx-before-${line.id}`}
-                      value={line.sfxBefore}
-                      onChange={(e) => onUpdateLine(line.id, { sfxBefore: e.target.value })}
-                      className="flex-1 min-w-0 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-white/10 px-2 py-1 text-xs text-slate-700 dark:text-slate-200 focus:outline-none focus:border-cyan-500 dark:focus:border-amber-500"
-                    >
-                      {sfxOptions.map((opt) => (
-                        <option key={opt.id} value={opt.id}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                    {line.sfxBefore !== 'none' ? (
-                      <button
-                        type="button"
-                        onClick={() => onAuditionSfx(line.sfxBefore)}
-                        aria-label={`Nghe thử SFX trước câu ${index + 1}`}
-                        title="Nghe thử SFX"
-                        className="p-1 rounded-md text-amber-600 dark:text-amber-400 hover:bg-amber-500/10"
-                      >
-                        <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
-                      </button>
-                    ) : null}
-                  </div>
-
-                  <div className="flex items-center gap-1.5">
-                    <label
-                      htmlFor={`sfx-after-${line.id}`}
-                      className="text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0"
-                    >
-                      SFX sau:
-                    </label>
-                    <select
-                      id={`sfx-after-${line.id}`}
-                      value={line.sfxAfter}
-                      onChange={(e) => onUpdateLine(line.id, { sfxAfter: e.target.value })}
-                      className="flex-1 min-w-0 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-white/10 px-2 py-1 text-xs text-slate-700 dark:text-slate-200 focus:outline-none focus:border-cyan-500 dark:focus:border-amber-500"
-                    >
-                      {sfxOptions.map((opt) => (
-                        <option key={opt.id} value={opt.id}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                    {line.sfxAfter !== 'none' ? (
-                      <button
-                        type="button"
-                        onClick={() => onAuditionSfx(line.sfxAfter)}
-                        aria-label={`Nghe thử SFX sau câu ${index + 1}`}
-                        title="Nghe thử SFX"
-                        className="p-1 rounded-md text-amber-600 dark:text-amber-400 hover:bg-amber-500/10"
-                      >
-                        <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
-                      </button>
-                    ) : null}
                   </div>
                 </div>
               </article>

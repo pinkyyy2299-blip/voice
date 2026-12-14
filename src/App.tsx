@@ -16,7 +16,6 @@ import type {
   ApiKeyState,
   AuthBackendMode,
   BuiltinBgmId,
-  BuiltinSfxId,
   CharacterProfile,
   CustomAudioAsset,
   DialogueLine,
@@ -24,7 +23,6 @@ import type {
   LineTimingMetrics,
   MediaAnalysisApiResponse,
   MixerSettings,
-  ModelPriorityMode,
   PipelineProgress,
   PipelineTimingSummary,
   RecordingTake,
@@ -45,6 +43,7 @@ import {
   GEMINI_VOICES,
   INITIAL_CHARACTERS,
   INITIAL_LINES,
+  normalizeLegacyBgmId,
   SAMPLE_IDEAS,
   TTS_MODEL_OPTIONS,
 } from './data/presets';
@@ -124,11 +123,8 @@ import {
   clearKeyModelQuotasForKey,
   DEFAULT_ANALYSIS_PRO_MODEL,
   getCachedDiscoveredModelsForKey,
-  isBlockedExperimentalAnalysisModel,
   isShortTtsExclamation,
-  loadModelPriorityMode,
   purgeLegacyModelDiscoveryCaches,
-  saveModelPriorityMode,
   setCachedDiscoveredModelsForKey,
 } from './utils/geminiModelSelector';
 import { evaluateAccountAccess } from './utils/authCrypto';
@@ -178,12 +174,8 @@ import {
 } from './services/studioApi';
 import {
   buildInitialModelQueue,
-  DEFAULT_ANALYSIS_MODEL,
-  DEFAULT_ANALYSIS_MODEL_OPTIONS,
   isRecoverableMediaFormatError,
-  isRetiredDefaultModel,
   selectStableRescueModels,
-  type AnalysisModelOption,
 } from './utils/modelSelector';
 import {
   formatMediaDiagnosticsRawError,
@@ -221,7 +213,6 @@ import {
 } from './audio/prewarm';
 import {
   getBuiltinBgmBuffer,
-  getBuiltinSfxBuffer,
   previewPlayer,
 } from './audio/synthLibrary';
 import {
@@ -314,7 +305,6 @@ function probeMediaFileDurationSec(file: File): Promise<number | null> {
     el.src = objUrl;
   });
 }
-const ANALYSIS_MODEL_STORAGE_KEY = 'khmer_studio_analysis_model_v1';
 const AUTO_ANALYZE_MEDIA_STORAGE_KEY = 'khmer_studio_auto_analyze_media_v1';
 const AUTO_PILOT_STORAGE_KEY = 'khmer_studio_auto_pilot_v1';
 const AUTO_SAVE_VIDEO_STORAGE_KEY = 'khmer_studio_auto_save_video_v1';
@@ -326,23 +316,6 @@ function loadInitialTheme(): ThemeMode {
     return stored === 'light' ? 'light' : 'dark';
   } catch {
     return 'dark';
-  }
-}
-
-function loadInitialAnalysisModel(): string {
-  try {
-    purgeLegacyModelDiscoveryCaches();
-    if (typeof window === 'undefined' || !window.localStorage) return 'auto';
-    const stored = window.localStorage.getItem(ANALYSIS_MODEL_STORAGE_KEY)?.trim();
-    if (!stored || isRetiredDefaultModel(stored) || isBlockedExperimentalAnalysisModel(stored)) {
-      if (stored) {
-        window.localStorage.setItem(ANALYSIS_MODEL_STORAGE_KEY, 'auto');
-      }
-      return 'auto';
-    }
-    return stored;
-  } catch {
-    return 'auto';
   }
 }
 
@@ -445,16 +418,9 @@ export default function App() {
   );
   const [validationError, setValidationError] = useState<string | null>(null);
 
-  // Step 1 Tab 2: Video/Audio Drag & Drop State + Shared Analysis Model State
-  const [analysisModel, setAnalysisModel] = useState<string>(loadInitialAnalysisModel);
-  const [modelPriorityMode, setModelPriorityMode] = useState<ModelPriorityMode>(
-    loadModelPriorityMode
-  );
-  const modelPriorityModeRef = useRef<ModelPriorityMode>(modelPriorityMode);
-  modelPriorityModeRef.current = modelPriorityMode;
+  // Step 1 Tab 2: Video/Audio Drag & Drop State + Unified Auto Model Discovery State
   const [lastUsedAnalysisModel, setLastUsedAnalysisModel] = useState<string>(() => {
-    const initial = loadInitialAnalysisModel();
-    if (initial !== 'auto') return initial;
+    purgeLegacyModelDiscoveryCaches();
     const cached = getCachedDiscoveredModelsForKey(SYSTEM_KEY_ID)?.analysisModels ?? [];
     return cached[0] || DEFAULT_ANALYSIS_PRO_MODEL;
   });
@@ -512,9 +478,8 @@ export default function App() {
 
   // Right Column: Studio Mixer (Defaults to 1-Request Combined Mode; auto-switches to Video Time-Sync for Media Tab)
   const [mixerSettings, setMixerSettings] = useState<MixerSettings>({
-    bgmSelection: 'bgm_khmer_lofi',
+    bgmSelection: 'tiktok_unboxing_pop',
     bgmVolume: 35,
-    sfxVolume: 80,
     fadeInOut: true,
     autoDucking: true,
     playbackSpeed: 1.0,
@@ -525,7 +490,6 @@ export default function App() {
     autoFitToSlot: true,
   });
   const [customBgmList, setCustomBgmList] = useState<CustomAudioAsset[]>([]);
-  const [customSfxList, setCustomSfxList] = useState<CustomAudioAsset[]>([]);
   const [uploadError, setUploadError] = useState<string | null>(null);
 
   // Preview Playback & Cache State
@@ -724,12 +688,6 @@ export default function App() {
         if (cancelled) return;
         apiKeyStateRef.current = vault.apiKeyState;
         setApiKeyState(vault.apiKeyState);
-        const resolvedAnalysisModel = vault.settings.analysisModel
-          ? isRetiredDefaultModel(vault.settings.analysisModel)
-            ? 'auto'
-            : vault.settings.analysisModel
-          : analysisModel;
-        const resolvedPriorityMode = vault.settings.modelPriorityMode ?? modelPriorityMode;
         const resolvedAutoAnalyze =
           typeof vault.settings.autoAnalyzeOnDrop === 'boolean'
             ? vault.settings.autoAnalyzeOnDrop
@@ -739,15 +697,6 @@ export default function App() {
             ? vault.settings.autoSaveVideoEnabled
             : autoSaveVideoEnabled;
 
-        if (vault.settings.analysisModel) {
-          setAnalysisModel(resolvedAnalysisModel);
-          if (resolvedAnalysisModel !== 'auto') {
-            setLastUsedAnalysisModel(resolvedAnalysisModel);
-          }
-        }
-        if (vault.settings.modelPriorityMode) {
-          setModelPriorityMode(resolvedPriorityMode);
-        }
         if (typeof vault.settings.autoAnalyzeOnDrop === 'boolean') {
           setAutoAnalyzeOnDrop(resolvedAutoAnalyze);
         }
@@ -761,8 +710,6 @@ export default function App() {
           activeKeyId: vault.apiKeyState.activeKeyId,
           autoRotateOn429: vault.apiKeyState.autoRotateOn429,
           keys: vault.apiKeyState.keys.map((k) => [k.id, k.label, k.key]),
-          analysisModel: resolvedAnalysisModel,
-          modelPriorityMode: resolvedPriorityMode,
           autoAnalyzeOnDrop: resolvedAutoAnalyze,
           autoSaveVideoEnabled: resolvedAutoSave,
           theme,
@@ -776,7 +723,7 @@ export default function App() {
           message: `Đã nạp Kho API Key (${vault.apiKeyState.keys.length} Key · nguồn: ${vault.source})`,
         });
 
-        // Silently pre-warm AudioContext, default BGM/SFX buffers, and available models in idle frames.
+        // Silently pre-warm AudioContext, default BGM buffers, and available models in idle frames.
         // Defer ~31MB FFmpeg WASM download until Step 1 completes on a video (or 8s idle fallback).
         prewarmStudioBackgroundResources({
           includeFfmpeg: false,
@@ -785,7 +732,7 @@ export default function App() {
             const cached = getCachedDiscoveredModelsForKey(activeKeyId)?.analysisModels ?? [];
             if (cached.length > 0) {
               setDiscoveredModels(cached);
-              setLastUsedAnalysisModel((prev) => (analysisModel === 'auto' ? cached[0] : prev));
+              setLastUsedAnalysisModel(cached[0]);
               return;
             }
             const health = summarizePoolHealth(apiKeyStateRef.current, Date.now());
@@ -796,7 +743,7 @@ export default function App() {
               setDiscoveredModels(models);
               const existingTts = getCachedDiscoveredModelsForKey(activeKeyId)?.ttsModels ?? [];
               setCachedDiscoveredModelsForKey(activeKeyId, models, existingTts);
-              setLastUsedAnalysisModel((prev) => (analysisModel === 'auto' ? models[0] : prev));
+              setLastUsedAnalysisModel(models[0]);
             }
           },
         });
@@ -830,8 +777,6 @@ export default function App() {
       activeKeyId: apiKeyState.activeKeyId,
       autoRotateOn429: apiKeyState.autoRotateOn429,
       keys: apiKeyState.keys.map((k) => [k.id, k.label, k.key]),
-      analysisModel,
-      modelPriorityMode,
       autoAnalyzeOnDrop,
       autoSaveVideoEnabled,
       theme,
@@ -851,8 +796,6 @@ export default function App() {
       syncDebounceTimerRef.current = null;
       if (hydratedUserIdRef.current !== userId) return;
       void syncAccountVault(userId, apiKeyStateRef.current, {
-        analysisModel,
-        modelPriorityMode,
         autoAnalyzeOnDrop,
         autoSaveVideoEnabled,
         theme,
@@ -877,16 +820,10 @@ export default function App() {
   }, [
     currentUser?.id,
     apiKeyState,
-    analysisModel,
-    modelPriorityMode,
     autoAnalyzeOnDrop,
     autoSaveVideoEnabled,
     theme,
   ]);
-
-  useEffect(() => {
-    saveModelPriorityMode(modelPriorityMode);
-  }, [modelPriorityMode]);
 
   useEffect(() => {
     const cached = getCachedDiscoveredModelsForKey(apiKeyState.activeKeyId)?.analysisModels ?? [];
@@ -896,14 +833,6 @@ export default function App() {
         : cached
     );
   }, [apiKeyState.activeKeyId]);
-
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(ANALYSIS_MODEL_STORAGE_KEY, analysisModel);
-    } catch {
-      // Ignore storage errors
-    }
-  }, [analysisModel]);
 
   useEffect(() => {
     try {
@@ -998,7 +927,6 @@ export default function App() {
       getKeyState: () => apiKeyStateRef.current,
       getAnalysisModelQueue: (preferredModel) =>
         buildInitialModelQueue(preferredModel, discoveredModelsRef.current),
-      getModelPriorityMode: () => modelPriorityModeRef.current,
       getDiscoveredModels: () => discoveredModelsRef.current,
       onActiveExecution: ({ keyLabel, model, tier, kind }) => {
         if (kind === 'analysis') {
@@ -1737,29 +1665,6 @@ export default function App() {
     [activeKeyCandidate, poolClockMs]
   );
 
-  const availableAnalysisModels = useMemo<AnalysisModelOption[]>(() => {
-    const result: AnalysisModelOption[] = DEFAULT_ANALYSIS_MODEL_OPTIONS.map((opt) =>
-      opt.id === 'auto'
-        ? { ...opt, label: `Tự động (${lastUsedAnalysisModel})` }
-        : opt
-    );
-    const seen = new Set(result.map((opt) => opt.id));
-    const extras = [...discoveredModels];
-    if (analysisModel !== 'auto') extras.push(analysisModel);
-    if (lastUsedAnalysisModel) extras.push(lastUsedAnalysisModel);
-
-    for (const modelId of extras) {
-      if (!modelId || seen.has(modelId)) continue;
-      seen.add(modelId);
-      result.push({
-        id: modelId,
-        label: modelId,
-        hint: 'Model khả dụng được tự động phát hiện từ API Key hiện tại',
-      });
-    }
-    return result;
-  }, [discoveredModels, analysisModel, lastUsedAnalysisModel]);
-
   const recordUsedAnalysisModel = useCallback(
     (
       modelUsed?: string,
@@ -1892,9 +1797,7 @@ export default function App() {
         setDiscoveredModels(models);
         const existingTts = getCachedDiscoveredModelsForKey(activeKeyId)?.ttsModels ?? [];
         setCachedDiscoveredModelsForKey(activeKeyId, models, existingTts);
-        if (analysisModel === 'auto') {
-          setLastUsedAnalysisModel(models[0]);
-        }
+        setLastUsedAnalysisModel(models[0]);
         pushToast(
           'success',
           `Đã làm mới ${models.length} Model Gemini sống`,
@@ -2016,7 +1919,6 @@ export default function App() {
     }
     setAccountSyncState('syncing');
     const res = await syncAccountVault(userId, apiKeyStateRef.current, {
-      analysisModel,
       autoAnalyzeOnDrop,
       autoSaveVideoEnabled,
       theme,
@@ -2035,7 +1937,7 @@ export default function App() {
       setAccountSyncState('error');
       pushToast('error', 'Đồng bộ API Key thất bại', res.error);
     }
-  }, [analysisModel, autoAnalyzeOnDrop, autoSaveVideoEnabled, currentUser?.id, pushToast, theme]);
+  }, [autoAnalyzeOnDrop, autoSaveVideoEnabled, currentUser?.id, pushToast, theme]);
 
   const handleSignOut = useCallback(async () => {
     // 1. Cancel any pending debounced sync & prevent stray writes during teardown
@@ -2367,7 +2269,7 @@ export default function App() {
         vietnameseInput,
         selectedContext,
         voiceMode,
-        analysisModel
+        'auto'
       );
       recordUsedAnalysisModel(
         result.modelUsed,
@@ -2505,13 +2407,13 @@ export default function App() {
         ? detectMediaSpeakersInline({
             mediaBase64: payload.base64,
             mimeType: payload.mimeType,
-            analysisModel,
+            analysisModel: 'auto',
           })
         : detectMediaSpeakersFileUpload({
             blob: payload.blob,
             mimeType: payload.mimeType,
             fileName: payload.fileName,
-            analysisModel,
+            analysisModel: 'auto',
           });
 
     try {
@@ -2697,8 +2599,7 @@ export default function App() {
       !options?.autoTriggered && manualModeOverrideForMediaRef.current
         ? mapVoiceModeToDetectedMode(voiceMode)
         : undefined;
-    const activeAnalysisModelLabel =
-      analysisModel === 'auto' ? 'auto' : analysisModel;
+    const activeAnalysisModelLabel = 'auto';
 
     const sendPreparedPayload = (
       payload: PreparedMediaPayload,
@@ -2711,7 +2612,7 @@ export default function App() {
         forceFilesApiUpload?: boolean;
       }
     ) => {
-      const targetModel = opts?.modelOverride ?? analysisModel;
+      const targetModel = opts?.modelOverride ?? 'auto';
       if (opts?.forceFilesApiUpload || payload.transport === 'files_api') {
         const uploadBlob =
           payload.transport === 'files_api'
@@ -2944,8 +2845,6 @@ export default function App() {
         analysisCacheKey = await buildAnalysisCacheKey(bytesForHash, {
           context: selectedContext,
           forcedSpeakerMode: forcedSpeakerMode || 'auto',
-          priorityMode: modelPriorityModeRef.current,
-          analysisModel: activeAnalysisModelLabel,
         });
       } catch {
         analysisCacheKey = '';
@@ -2977,7 +2876,6 @@ export default function App() {
       }
 
       const resolvedDurationForStrategy = detectedSec ?? prepared.durationSec ?? 0;
-      const activePriorityMode = modelPriorityModeRef.current;
 
       const buildSpeakerHint = (res: MediaAnalysisApiResponse): string => {
         const chars = (res.characters || [])
@@ -3095,7 +2993,7 @@ export default function App() {
           const transcribed = await transcribeMediaAudioInline({
             mediaBase64: inlineBase64,
             mimeType: inlineMimeType,
-            analysisModel,
+            analysisModel: 'auto',
             forcedSpeakerMode,
             speakerContextHint: opts.speakerContextHint,
             loadBalance: opts.loadBalance,
@@ -3106,7 +3004,7 @@ export default function App() {
             return translateTranscriptToKhmer({
               transcript: transcribed,
               context: selectedContext,
-              analysisModel,
+              analysisModel: 'auto',
               speakerContextHint: opts.speakerContextHint,
               loadBalance: opts.loadBalance,
             });
@@ -3118,7 +3016,7 @@ export default function App() {
           mediaBase64: inlineBase64,
           mimeType: inlineMimeType,
           context: selectedContext,
-          analysisModel,
+          analysisModel: 'auto',
           forcedSpeakerMode,
           usedAudioExtraction: true,
           responseFormat: 'json_markdown',
@@ -3152,7 +3050,7 @@ export default function App() {
             });
 
             try {
-              const useTwoStagePerChunk = activePriorityMode === 'smart_auto';
+              const useTwoStagePerChunk = true;
               const chunk0Base64 = await blobToBase64(chunks[0].wavBlob);
               const chunk0Res = await runTwoStageOrCombinedOnInline(chunk0Base64, chunks[0].mimeType, {
                 useTwoStage: useTwoStagePerChunk,
@@ -3210,10 +3108,9 @@ export default function App() {
         }
       }
 
-      // Medium video (60s < duration <= 120s) in smart_auto: 2-stage Flash hearing -> Pro Khmer translation
+      // Medium video (60s < duration <= 120s): 2-stage Flash hearing -> Pro Khmer translation
       if (
         !built &&
-        activePriorityMode === 'smart_auto' &&
         prepared.transport === 'inline' &&
         resolvedDurationForStrategy > 60 &&
         resolvedDurationForStrategy <= LONG_MEDIA_CHUNK_THRESHOLD_SEC
@@ -3765,7 +3662,7 @@ export default function App() {
         selectedContext,
         voiceMode,
         targetNames,
-        analysisModel
+        'auto'
       );
       recordUsedAnalysisModel(
         result.modelUsed,
@@ -4099,8 +3996,6 @@ export default function App() {
       emotion: 'Tự nhiên',
       actingNote: '',
       voiceOverride: '',
-      sfxBefore: 'none',
-      sfxAfter: 'none',
     };
     setLines((prev) => [...prev, newLine]);
   };
@@ -4138,7 +4033,7 @@ export default function App() {
     setLines((prev) => reorderList(prev, index, target));
   };
 
-  // Built-in & Custom BGM / SFX Audition
+  // Built-in & Custom BGM Audition
   const handleAuditionBgm = async (bgmId: string) => {
     const key = `bgm:${bgmId}`;
     if (playingAudioKey === key) {
@@ -4169,37 +4064,6 @@ export default function App() {
     }
   };
 
-  const handleAuditionSfx = async (sfxId: string) => {
-    if (!sfxId || sfxId === 'none') return;
-    const key = `sfx:${sfxId}`;
-    if (playingAudioKey === key) {
-      previewPlayer.stop();
-      setPlayingAudioKey(null);
-      return;
-    }
-
-    setUploadError(null);
-    pauseWaveformPlayer();
-    setPlayingPreviewCharacterId(null);
-    try {
-      const custom = customSfxList.find((c) => c.id === sfxId);
-      const buffer = custom
-        ? custom.buffer
-        : await getBuiltinSfxBuffer(sfxId as BuiltinSfxId);
-      if (!buffer) return;
-      setPlayingAudioKey(key);
-      previewPlayer.playBuffer(key, buffer, {
-        loop: false,
-        volume: Math.max(0.2, mixerSettings.sfxVolume / 100),
-        onEnded: () => setPlayingAudioKey(null),
-      });
-    } catch (err) {
-      setUploadError(
-        err instanceof Error ? err.message : 'Không thể phát thử hiệu ứng SFX này.'
-      );
-    }
-  };
-
   // Custom Audio Upload Handlers
   const handleUploadBgm = async (file: File) => {
     setUploadError(null);
@@ -4217,25 +4081,6 @@ export default function App() {
     } catch {
       setUploadError(
         `Không thể giải mã file nhạc nền "${file.name}". Vui lòng chọn file MP3 hoặc WAV hợp lệ.`
-      );
-    }
-  };
-
-  const handleUploadSfx = async (file: File) => {
-    setUploadError(null);
-    try {
-      const buffer = await decodeUploadedAudioFile(file);
-      const asset: CustomAudioAsset = {
-        id: `custom_sfx_${Date.now()}`,
-        name: file.name,
-        duration: buffer.duration,
-        buffer,
-      };
-      setCustomSfxList((prev) => [...prev, asset]);
-      pushToast('success', 'Đã tải hiệu ứng SFX mới', file.name);
-    } catch {
-      setUploadError(
-        `Không thể giải mã file SFX "${file.name}". Vui lòng chọn file MP3 hoặc WAV hợp lệ.`
       );
     }
   };
@@ -4428,8 +4273,6 @@ export default function App() {
         voiceSegments.push({
           id: 'single_combined_master',
           buffer,
-          sfxBefore: effectiveValidLines[0]?.sfxBefore ?? 'none',
-          sfxAfter: effectiveValidLines[effectiveValidLines.length - 1]?.sfxAfter ?? 'none',
         });
       } else if (strategy === 'dual_multispeaker') {
         const masterCacheKey = buildCombinedMasterAudioCacheKey({
@@ -4532,8 +4375,6 @@ export default function App() {
         voiceSegments.push({
           id: 'dual_multispeaker_master',
           buffer,
-          sfxBefore: effectiveValidLines[0]?.sfxBefore ?? 'none',
-          sfxAfter: effectiveValidLines[effectiveValidLines.length - 1]?.sfxAfter ?? 'none',
         });
       } else {
         // Segmented / Video Time-Sync mode:
@@ -4613,8 +4454,6 @@ export default function App() {
                 computeFallbackSilenceSec(targetStartSec, targetEndSec),
                 24000
               ),
-              sfxBefore: group.sfxBefore as DialogueLine['sfxBefore'],
-              sfxAfter: group.sfxAfter as DialogueLine['sfxAfter'],
               targetStartSec: group.targetStartSec,
               targetEndSec: group.targetEndSec,
               alreadyTrimmed: true,
@@ -4628,11 +4467,9 @@ export default function App() {
             effectiveVisibleChars
           );
           const voiceProfileStyle = resolveCharacterLiveActingPrompt(resolved.character);
-          const effectiveTierModel =
-            modelPriorityModeRef.current === 'smart_auto' &&
-            isShortTtsExclamation(group.mergedKhmerText)
-              ? 'gemini-2.5-flash-preview-tts'
-              : activeTtsModel;
+          const effectiveTierModel = isShortTtsExclamation(group.mergedKhmerText)
+            ? 'gemini-2.5-flash-preview-tts'
+            : activeTtsModel;
 
           const segCacheKey = buildTtsSegmentCacheKey({
             khmerText: group.mergedKhmerText,
@@ -4660,15 +4497,13 @@ export default function App() {
             orderedSegments[i] = {
               id: group.id,
               buffer: cachedSegment.buffer,
-              sfxBefore: group.sfxBefore as DialogueLine['sfxBefore'],
-              sfxAfter: group.sfxAfter as DialogueLine['sfxAfter'],
               targetStartSec: group.targetStartSec,
               targetEndSec: group.targetEndSec,
             };
             continue;
           }
 
-          // 2) Persistent IndexedDB LRU 300 Cache check (survives page reloads & BGM/SFX edits!)
+          // 2) Persistent IndexedDB LRU 300 Cache check (survives page reloads & BGM edits!)
           const cachedIdb = await getCachedTtsAudioFromDb(persistentCacheKey);
           if (cachedIdb) {
             try {
@@ -4682,8 +4517,6 @@ export default function App() {
               orderedSegments[i] = {
                 id: group.id,
                 buffer: decodedBuf,
-                sfxBefore: group.sfxBefore as DialogueLine['sfxBefore'],
-                sfxAfter: group.sfxAfter as DialogueLine['sfxAfter'],
                 targetStartSec: group.targetStartSec,
                 targetEndSec: group.targetEndSec,
               };
@@ -4860,8 +4693,6 @@ export default function App() {
             orderedSegments[item.task.groupIndex] = {
               id: item.task.group.id,
               buffer: item.buffer,
-              sfxBefore: item.task.group.sfxBefore as DialogueLine['sfxBefore'],
-              sfxAfter: item.task.group.sfxAfter as DialogueLine['sfxAfter'],
               targetStartSec: item.task.group.targetStartSec,
               targetEndSec: item.task.group.targetEndSec,
               alreadyTrimmed: item.alreadyTrimmed,
@@ -4895,12 +4726,12 @@ export default function App() {
       const ttsFinishedAt = performance.now();
       const ttsMs = Math.max(0, ttsFinishedAt - renderStartedAt);
 
-      // Mix voices + SFX + Auto-Ducked BGM via OfflineAudioContext (exact Video Time-Sync when enabled)
+      // Mix voices + Auto-Ducked BGM via OfflineAudioContext (exact Video Time-Sync when enabled)
       setProgress({
         stage: 'mixing',
         message: effectiveMixerSettings.videoTimeSync
           ? 'Đang cắt im lặng thừa, căn khớp từng mốc giờ Video & xuất WAV 16-bit...'
-          : 'Đang trộn giọng lồng tiếng, SFX và nhạc nền Auto-Ducking (WAV 16-bit)...',
+          : 'Đang trộn giọng lồng tiếng và nhạc nền Auto-Ducking (WAV 16-bit)...',
       });
 
       const mixStartedAt = performance.now();
@@ -4916,7 +4747,6 @@ export default function App() {
         voiceSegments,
         settings: effectiveSettings,
         customBgmList,
-        customSfxList,
         videoDurationSec: effectiveMediaDurationSec ?? undefined,
       });
       const mixMs = Math.max(0, performance.now() - mixStartedAt);
@@ -4942,8 +4772,9 @@ export default function App() {
         setLineTimingMetrics(nextMetrics);
       }
 
+      const normalizedBgmId = normalizeLegacyBgmId(effectiveMixerSettings.bgmSelection);
       const bgmMeta =
-        BUILTIN_BGM_LIST.find((b) => b.id === effectiveMixerSettings.bgmSelection)?.name ||
+        BUILTIN_BGM_LIST.find((b) => b.id === normalizedBgmId)?.name ||
         customBgmList.find((c) => c.id === effectiveMixerSettings.bgmSelection)?.name ||
         'Không nhạc nền';
 
@@ -5727,13 +5558,7 @@ export default function App() {
               contextSummary={contextSummary}
               isCollapsed={isStep1Collapsed}
               onToggleCollapse={() => setIsStep1Collapsed((v) => !v)}
-              analysisModel={analysisModel}
-              onChangeAnalysisModel={(m) => {
-                setAnalysisModel(m);
-                if (m !== 'auto') setLastUsedAnalysisModel(m);
-              }}
               lastUsedAnalysisModel={lastUsedAnalysisModel}
-              availableAnalysisModels={availableAnalysisModels}
               isLoadingModels={isLoadingModels}
               onRefreshModels={handleRefreshAnalysisModels}
               aiSpeakerBadge={aiSpeakerBadge}
@@ -5801,7 +5626,6 @@ export default function App() {
               voiceMode={voiceMode}
               lines={lines}
               characters={visibleCharacters}
-              customSfxList={customSfxList}
               videoTimeSync={mixerSettings.videoTimeSync}
               lineTimingMetrics={lineTimingMetrics}
               mergeAdjacentTtsEnabled={mergeAdjacentTtsEnabled}
@@ -5810,7 +5634,6 @@ export default function App() {
               onUpdateLine={handleUpdateLine}
               onDeleteLine={handleDeleteLine}
               onMoveLine={handleMoveLine}
-              onAuditionSfx={handleAuditionSfx}
             />
           </div>
 
@@ -5839,11 +5662,8 @@ export default function App() {
               settings={mixerSettings}
               onUpdateSettings={handleUpdateMixerSettings}
               customBgmList={customBgmList}
-              customSfxList={customSfxList}
               onUploadBgm={handleUploadBgm}
-              onUploadSfx={handleUploadSfx}
               onAuditionBgm={handleAuditionBgm}
-              onAuditionSfx={handleAuditionSfx}
               playingAudioKey={playingAudioKey}
               uploadError={uploadError}
             />
@@ -5948,18 +5768,6 @@ export default function App() {
         onToggleAutoRotate={handleToggleAutoRotate}
         onUpdateKeyStatus={handleUpdateKeyStatus}
         onResetAllStatuses={handleResetAllStatuses}
-        modelPriorityMode={modelPriorityMode}
-        onChangeModelPriorityMode={(nextMode) => {
-          setModelPriorityMode(nextMode);
-          pushToast(
-            'info',
-            nextMode === 'pro_only'
-              ? 'Đã bật: Khóa cứng dòng Pro (Chất lượng tối đa)'
-              : nextMode === 'flash_first'
-                ? 'Đã bật: Ưu tiên tốc độ (Flash)'
-                : 'Đã bật: Ưu tiên Model cao nhất (Pro → Flash)'
-          );
-        }}
         syncState={accountSyncState}
         authMode={currentUser.authMode}
         onNotify={(tone, title, desc) => pushToast(tone, title, desc)}

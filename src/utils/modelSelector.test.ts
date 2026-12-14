@@ -227,9 +227,12 @@ test('isTransientUnavailableError and extractTransientStatusCode accurately clas
   );
 });
 
-test('selectStableRescueModels prioritizes live gemini-3.0-flash and excludes TTS/retired/tried models', () => {
+test('selectStableRescueModels prioritizes live gemini-3.0-flash and excludes TTS/retired/latest/tried models', () => {
   const candidates = selectStableRescueModels(
     [
+      'gemini-pro-latest',
+      'gemini-flash-latest',
+      'gemini-flash-lite-latest',
       'gemini-3.0-flash',
       'gemini-3.1-pro-preview',
       'gemini-2.5-flash-preview-tts',
@@ -241,11 +244,23 @@ test('selectStableRescueModels prioritizes live gemini-3.0-flash and excludes TT
   );
 
   assert.equal(candidates.includes('gemini-4-hydrogen'), false);
+  assert.equal(candidates.includes('gemini-pro-latest'), false);
+  assert.equal(candidates.includes('gemini-flash-latest'), false);
+  assert.equal(candidates.includes('gemini-flash-lite-latest'), false);
   assert.equal(candidates.includes('gemini-2.5-flash-preview-tts'), false);
   assert.equal(candidates.includes('gemini-1.5-pro'), false);
   assert.equal(candidates[0], 'gemini-3.0-flash');
   assert.ok(candidates.includes('gemini-3.1-pro-preview'));
   assert.ok(candidates.includes('gemini-2.5-flash'));
+
+  const ranked = selectRankedGenerateContentModels([
+    { name: 'models/gemini-pro-latest', supportedActions: ['generateContent'] },
+    { name: 'models/gemini-flash-latest', supportedActions: ['generateContent'] },
+    { name: 'models/gemini-flash-lite-latest', supportedActions: ['generateContent'] },
+    { name: 'models/gemini-4-hydrogen', supportedActions: ['generateContent'] },
+    { name: 'models/gemini-2.5-flash', supportedActions: ['generateContent'] },
+  ]);
+  assert.deepEqual(ranked, ['gemini-2.5-flash']);
 });
 
 test('extractSuggestedReplacementModel extracts live *-tts replacement model from TTS 404 errors', () => {

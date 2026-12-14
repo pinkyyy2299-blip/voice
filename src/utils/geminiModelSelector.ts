@@ -1,14 +1,16 @@
 import {
   extractSuggestedReplacementModel,
+  isInternalCodenameModel,
   isModelNotFoundError,
   isPreviewOrExperimentalModel,
   isRetiredDefaultModel,
+  isStandardFlashOrProAnalysisModel,
   normalizeModelId,
   parseGeminiVersionScore,
   selectRankedTtsModels,
   type RawGeminiModelInfo,
 } from './modelSelector.ts';
-import type { KeyPoolStatus, ModelPriorityMode } from '../types';
+import type { KeyPoolStatus } from '../types';
 
 export { extractSuggestedReplacementModel };
 
@@ -56,7 +58,7 @@ export interface DiscoveredModelsCacheEntry {
 // Model Hierarchy Constants (Live Discovery First + Gemini 3.0 Flash Fallback)
 // =============================================================================
 
-/** Fallback Pro candidates ONLY when explicitly needed in pro_only mode without discovery */
+/** Fallback Pro candidates when Pro tier needs a safe baseline */
 export const ANALYSIS_PRO_CANDIDATES: readonly string[] = [
   'gemini-3.1-pro-preview',
   'gemini-2.5-pro',
@@ -77,14 +79,11 @@ export const MODEL_DISCOVERY_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours per
 export const RPM_COOLDOWN_SEC = 65; // Standard RPM/TPM 429 cooldown
 export const DAILY_COOLDOWN_SEC = 15 * 60; // 15 minutes for daily/RPD quota exhaustion
 export const MODEL_UNAVAILABLE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours (permanent for session/cache until Refresh Model)
-export const SHORT_TTS_WORD_THRESHOLD = 4; // <= 4 words uses fast Flash TTS in smart_auto mode
+export const SHORT_TTS_WORD_THRESHOLD = 4; // <= 4 words routes directly to fast Flash TTS
 
-export const MODEL_PRIORITY_STORAGE_KEY = 'khmer_studio_model_priority_mode_v2';
-const LEGACY_MODEL_PRIORITY_STORAGE_KEY = 'khmer_studio_model_priority_mode_v1';
-
-/** New v3 model discovery cache prefix — purges all legacy caches immediately on startup */
-export const DISCOVERY_STORAGE_KEY_PREFIX = 'model_discovery_v3_';
-const UNAVAILABLE_STORAGE_KEY_PREFIX = 'model_discovery_v3_unavail_';
+/** New v5 model discovery cache prefix — purges all legacy v1/v2/v3/v4 & priority-mode caches immediately on startup */
+export const DISCOVERY_STORAGE_KEY_PREFIX = 'model_discovery_v5_';
+const UNAVAILABLE_STORAGE_KEY_PREFIX = 'model_discovery_v5_unavail_';
 const LEGACY_DISCOVERY_STORAGE_PREFIXES = [
   'khmer_studio_model_list_24h_v1_',
   'khmer_studio_model_list_24h_v2_',
@@ -93,46 +92,28 @@ const LEGACY_DISCOVERY_STORAGE_PREFIXES = [
   'khmer_studio_models_cache_v2_',
   'model_discovery_v1_',
   'model_discovery_v2_',
+  'model_discovery_v3_',
+  'model_discovery_v3_unavail_',
+  'model_discovery_v4_',
+  'model_discovery_v4_unavail_',
+  'khmer_studio_model_priority_mode_v1',
+  'khmer_studio_model_priority_mode_v2',
 ] as const;
 
-export const MODEL_PRIORITY_MODE_OPTIONS: ReadonlyArray<{
-  id: ModelPriorityMode;
-  title: string;
-  badge: string;
-  description: string;
-}> = [
-  {
-    id: 'smart_auto',
-    title: 'Tự động thông minh (Model sống từ API Key — Khuyên dùng)',
-    badge: 'Thông minh',
-    description:
-      'Tự dò model sống từ từng API Key: ưu tiên gemini-3.0-flash / Flash 3.* để nghe âm thanh & video ≤60s, ưu tiên Pro 3.* (hoặc hạ ngay về Flash 3.0) để dịch khẩu ngữ Khmer; TTS tự nhận diện model *-tts mới nhất.',
-  },
-  {
-    id: 'pro_only',
-    title: 'Khóa cứng dòng Pro (Chất lượng tối đa)',
-    badge: 'Chỉ Pro',
-    description:
-      'Ưu tiên tuyệt đối các model dòng Pro khả dụng trên API Key & Pro TTS; khi mọi Key hết hạn mức Pro sẽ tạm dừng và hiển thị thời gian chờ hồi phục ngắn nhất.',
-  },
-  {
-    id: 'flash_first',
-    title: 'Siêu tốc Flash (Ưu tiên tốc độ & Quota)',
-    badge: 'Siêu tốc',
-    description:
-      'Chạy thẳng nhóm Flash cao nhất (gemini-3.0-flash / 3.*-flash) & Flash TTS xoay vòng qua tất cả API Key để tối ưu tốc độ phản hồi và tiết kiệm hạn mức.',
-  },
-];
-
 /**
- * Retained for API compatibility: no longer blocks `gemini-3.*` or `preview` models.
+ * Blocks internal codename models (e.g. gemini-4-hydrogen, neon, carbon, argon, helium, lithium, barium, cobalt)
+ * and unversioned `-latest` aliases (gemini-pro-latest, gemini-flash-latest, gemini-flash-lite-latest)
+ * while keeping standard versioned live `gemini-3.*` / `preview` Flash & Pro models unblocked.
  */
-export function isBlockedExperimentalAnalysisModel(_modelName: string | undefined): boolean {
-  return false;
+export function isBlockedExperimentalAnalysisModel(modelName: string | undefined): boolean {
+  if (!modelName) return false;
+  const lower = modelName.trim().toLowerCase();
+  if (/-latest\b/.test(lower)) return true;
+  return isInternalCodenameModel(modelName);
 }
 
 /**
- * Removes ALL legacy model-discovery cache keys from localStorage and sessionStorage
+ * Removes ALL legacy model-discovery & removed priority-mode cache keys from localStorage and sessionStorage
  * immediately at startup so stale blocked/retired model lists are wiped cleanly.
  */
 export function purgeLegacyModelDiscoveryCaches(): number {
@@ -165,43 +146,8 @@ export function purgeLegacyModelDiscoveryCaches(): number {
 purgeLegacyModelDiscoveryCaches();
 
 // =============================================================================
-// Mode Persistence, Thinking Config Guard & Short TTS Classifier
+// Thinking Config Guard & Short TTS Classifier
 // =============================================================================
-
-export function isValidModelPriorityMode(value: unknown): value is ModelPriorityMode {
-  return (
-    value === 'smart_auto' ||
-    value === 'pro_first' ||
-    value === 'pro_only' ||
-    value === 'flash_first'
-  );
-}
-
-export function loadModelPriorityMode(): ModelPriorityMode {
-  if (typeof window === 'undefined') return 'smart_auto';
-  try {
-    const raw = window.localStorage.getItem(MODEL_PRIORITY_STORAGE_KEY);
-    if (isValidModelPriorityMode(raw)) {
-      return raw === 'pro_first' ? 'smart_auto' : raw;
-    }
-    const legacy = window.localStorage.getItem(LEGACY_MODEL_PRIORITY_STORAGE_KEY);
-    if (legacy === 'pro_only' || legacy === 'flash_first') {
-      return legacy;
-    }
-  } catch {
-    // Ignore storage errors
-  }
-  return 'smart_auto';
-}
-
-export function saveModelPriorityMode(mode: ModelPriorityMode): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(MODEL_PRIORITY_STORAGE_KEY, mode);
-  } catch {
-    // Ignore storage errors
-  }
-}
 
 /**
  * Deterministic lightweight hash for API key / keyId cache partitioning (never stores raw API key in localStorage key names).
@@ -324,33 +270,7 @@ export function classifyModelTier(modelName: string): ModelTier {
 function isAnalysisCapableModel(raw: RawGeminiModelInfo): boolean {
   const id = normalizeModelId(raw.name);
   if (!id) return false;
-  const lower = id.toLowerCase();
-  if (!lower.startsWith('gemini-')) return false;
-  if (isRetiredDefaultModel(lower)) return false;
-  if (
-    lower.includes('tts') ||
-    lower.includes('embedding') ||
-    lower.includes('embed') ||
-    lower.includes('aqa') ||
-    lower.includes('imagen') ||
-    lower.includes('veo') ||
-    lower.includes('robotics') ||
-    lower.includes('live') ||
-    lower.includes('native-audio') ||
-    lower.includes('audio-only') ||
-    lower.includes('computer-use') ||
-    lower.includes('deep-research') ||
-    lower.includes('image-generation') ||
-    /-image\b/.test(lower) ||
-    lower.includes('lyria') ||
-    lower.includes('transcribe') ||
-    lower.includes('nano-banana') ||
-    lower.includes('omni') ||
-    lower.includes('decision') ||
-    lower.includes('genie')
-  ) {
-    return false;
-  }
+  if (!isStandardFlashOrProAnalysisModel(id)) return false;
   const actions = raw.supportedActions ?? raw.supportedGenerationMethods;
   if (Array.isArray(actions) && actions.length > 0) {
     return actions.some((a) => a.toLowerCase().includes('generatecontent'));
@@ -435,7 +355,7 @@ export function extractDiscoveredProAnalysisModels(discoveredAnalysisModels: str
     const id = normalizeModelId(raw);
     if (!id) continue;
     const lower = id.toLowerCase();
-    if (isRetiredDefaultModel(lower) || lower.includes('tts')) continue;
+    if (!isStandardFlashOrProAnalysisModel(lower)) continue;
     if (classifyModelTier(lower) !== 'pro') continue;
     if (seen.has(lower)) continue;
     seen.add(lower);
@@ -448,6 +368,7 @@ export function extractDiscoveredProAnalysisModels(discoveredAnalysisModels: str
 /**
  * Extracts live multimodal Flash analysis models sorted highest version first (`3.5 > 3.1 > 3.0 > 2.5`),
  * stable before preview at the same version, prioritizing `gemini-3.0-flash` / `gemini-3.*-flash`.
+ * Strictly requires `lower.includes('flash')` so non-Flash / internal codename models can NEVER leak into Flash.
  */
 export function extractDiscoveredFlashAnalysisModels(discoveredAnalysisModels: string[]): string[] {
   const flash: string[] = [];
@@ -457,8 +378,8 @@ export function extractDiscoveredFlashAnalysisModels(discoveredAnalysisModels: s
     const id = normalizeModelId(raw);
     if (!id) continue;
     const lower = id.toLowerCase();
-    if (isRetiredDefaultModel(lower) || lower.includes('tts')) continue;
-    if (classifyModelTier(lower) === 'pro') continue;
+    if (!isStandardFlashOrProAnalysisModel(lower)) continue;
+    if (!lower.includes('flash')) continue;
     if (seen.has(lower)) continue;
     seen.add(lower);
     flash.push(id);
@@ -492,7 +413,7 @@ export function groupLiveDiscoveredModels(rawModels: RawGeminiModelInfo[]): {
 }
 
 // =============================================================================
-// Per-Key 24-Hour Auto-Discovery Cache (`model_discovery_v3_<hash>` in localStorage + RAM)
+// Per-Key 24-Hour Auto-Discovery Cache (`model_discovery_v4_<hash>` in localStorage + RAM)
 // =============================================================================
 
 const discoveryCacheMap = new Map<string, DiscoveredModelsCacheEntry>();
@@ -524,7 +445,7 @@ export function getCachedDiscoveredModelsForKey(
           const entry: DiscoveredModelsCacheEntry = {
             keyId,
             analysisModels: parsed.analysisModels.filter(
-              (m): m is string => typeof m === 'string' && !isRetiredDefaultModel(m)
+              (m): m is string => typeof m === 'string' && isStandardFlashOrProAnalysisModel(m)
             ),
             ttsModels: Array.isArray(parsed.ttsModels)
               ? parsed.ttsModels.filter((m): m is string => typeof m === 'string')
@@ -555,7 +476,7 @@ export function setCachedDiscoveredModelsForKey(
       new Set(
         analysisModels
           .map(normalizeModelId)
-          .filter((m) => Boolean(m) && !isRetiredDefaultModel(m))
+          .filter((m) => Boolean(m) && isStandardFlashOrProAnalysisModel(m))
       )
     ),
     ttsModels: Array.from(new Set(ttsModels.map(normalizeModelId).filter(Boolean))),
@@ -605,7 +526,7 @@ export function clearDiscoveredModelsCache(keyId?: string): void {
 
 /**
  * Queries live models supported by a specific API Key via `ai.models.list()` and caches
- * the ranked result for 24 hours in `localStorage` (`model_discovery_v3_<hash>`).
+ * the ranked result for 24 hours in `localStorage` (`model_discovery_v4_<hash>`).
  * On transient network failure, falls back cleanly starting with `gemini-3.0-flash` (never hardcodes `gemini-2.5-pro`).
  */
 export async function discoverProPriorityModelsForKey(
@@ -633,12 +554,11 @@ export async function discoverProPriorityModelsForKey(
 }
 
 // =============================================================================
-// Tiered Model Plan Builder (Driven by Live Models from ai.models.list())
+// Unified Optimal Tiered Model Plan Builder (Single Auto Flow from Live Models)
 // =============================================================================
 
 export function buildTieredModelPlan(
   kind: ModelTaskKind,
-  mode: ModelPriorityMode = 'smart_auto',
   options?: {
     preferredModel?: string;
     discoveredAnalysisModels?: string[];
@@ -655,9 +575,13 @@ export function buildTieredModelPlan(
       ? normalizeModelId(options.preferredModel)
       : '';
   const rawPreferred =
-    kind === 'analysis' && isRetiredDefaultModel(rawPreferredCandidate)
-      ? ''
-      : rawPreferredCandidate;
+    kind === 'analysis'
+      ? isStandardFlashOrProAnalysisModel(rawPreferredCandidate)
+        ? rawPreferredCandidate
+        : ''
+      : rawPreferredCandidate && !isInternalCodenameModel(rawPreferredCandidate)
+        ? rawPreferredCandidate
+        : '';
   const purpose = options?.purpose;
 
   const dedupeFilter = (models: string[]): string[] => {
@@ -667,7 +591,8 @@ export function buildTieredModelPlan(
       const clean = normalizeModelId(m);
       if (!clean) continue;
       const lower = clean.toLowerCase();
-      if (kind === 'analysis' && isRetiredDefaultModel(lower)) continue;
+      if (kind === 'analysis' && !isStandardFlashOrProAnalysisModel(lower)) continue;
+      if (kind === 'tts' && (!lower.includes('tts') || isInternalCodenameModel(lower))) continue;
       if (excluded.has(lower) || seen.has(lower)) continue;
       seen.add(lower);
       out.push(clean);
@@ -678,14 +603,14 @@ export function buildTieredModelPlan(
   if (kind === 'tts') {
     const liveTts = (options?.discoveredTtsModels ?? [])
       .map(normalizeModelId)
-      .filter((m) => Boolean(m) && m.toLowerCase().includes('tts'));
+      .filter((m) => Boolean(m) && m.toLowerCase().includes('tts') && !isInternalCodenameModel(m));
     const liveProTts = liveTts.filter((m) => classifyModelTier(m) === 'pro');
     const liveFlashTts = liveTts.filter((m) => classifyModelTier(m) !== 'pro');
 
     const proModels = dedupeFilter([
       rawPreferred && classifyModelTier(rawPreferred) === 'pro' ? rawPreferred : '',
       ...liveProTts,
-      ...(liveTts.length === 0 || mode === 'pro_only' ? [TTS_PRO_MODEL] : []),
+      ...(liveTts.length === 0 ? [TTS_PRO_MODEL] : []),
     ]);
     const flashModels = dedupeFilter([
       rawPreferred && classifyModelTier(rawPreferred) !== 'pro' ? rawPreferred : '',
@@ -693,19 +618,9 @@ export function buildTieredModelPlan(
       TTS_FLASH_MODEL,
     ]);
 
-    if (mode === 'pro_only') {
-      return proModels.length > 0 ? [{ tier: 'pro', models: proModels }] : [];
-    }
-
-    if (mode === 'flash_first') {
-      const plan: ModelTierGroup[] = [];
-      if (flashModels.length > 0) plan.push({ tier: 'flash', models: flashModels });
-      if (proModels.length > 0) plan.push({ tier: 'pro', models: proModels });
-      return plan;
-    }
-
+    // Short exclamations (<= 4 words) or explicit Flash TTS preference: Flash TTS -> Pro TTS fallback
     if (
-      (mode === 'smart_auto' && purpose === 'tts_short' && !rawPreferred) ||
+      (purpose === 'tts_short' && !rawPreferred) ||
       (rawPreferred && classifyModelTier(rawPreferred) !== 'pro')
     ) {
       const plan: ModelTierGroup[] = [];
@@ -714,30 +629,25 @@ export function buildTieredModelPlan(
       return plan;
     }
 
-    // Default (smart_auto main lines & pro_first): Pro TTS across all keys first -> Flash TTS
+    // Main dialogue lines (> 4 words): Pro TTS across all active Keys first -> silent drop to Flash TTS
     const plan: ModelTierGroup[] = [];
     if (proModels.length > 0) plan.push({ tier: 'pro', models: proModels });
     if (flashModels.length > 0) plan.push({ tier: 'flash', models: flashModels });
     return plan;
   }
 
-  // Group A: Multimodal Video/Audio Analysis & Khmer Translation
-  // Driven directly by live models returned by ai.models.list() for the active keys
+  // Group A: Multimodal Video/Audio Analysis & Khmer Translation (Single Unified Auto Flow)
   const discovered = options?.discoveredAnalysisModels ?? [];
   const hasLiveDiscovery = discovered.length > 0;
 
   const livePro = extractDiscoveredProAnalysisModels(discovered);
   const liveFlash = extractDiscoveredFlashAnalysisModels(discovered);
 
-  // Pro group: live Pro models (3.5 > 3.1 > 3.0 > 2.5); if none live, NEVER force hardcoded gemini-2.5-pro unless in pro_only
   const proModels = dedupeFilter([
     rawPreferred && classifyModelTier(rawPreferred) === 'pro' ? rawPreferred : '',
     ...livePro,
-    ...(mode === 'pro_only' && livePro.length === 0 ? [...ANALYSIS_PRO_CANDIDATES] : []),
   ]);
 
-  // Flash group: live Flash models (3.0-flash / 3.*-flash first, then 2.5-flash only if open on Key);
-  // fallback starts with gemini-3.0-flash when discovery failed or returned no Flash models
   const flashModels = dedupeFilter([
     rawPreferred && classifyModelTier(rawPreferred) !== 'pro' ? rawPreferred : '',
     ...liveFlash,
@@ -746,41 +656,33 @@ export function buildTieredModelPlan(
       : [ANALYSIS_FLASH_MODEL, ANALYSIS_SECONDARY_FLASH_MODEL]),
   ]);
 
-  if (mode === 'pro_only') {
-    return proModels.length > 0 ? [{ tier: 'pro', models: proModels }] : [];
-  }
-
-  if (mode === 'flash_first') {
-    const plan: ModelTierGroup[] = [];
-    if (flashModels.length > 0) plan.push({ tier: 'flash', models: flashModels });
-    if (proModels.length > 0) plan.push({ tier: 'pro', models: proModels });
-    return plan;
-  }
-
-  // Smart Auto purpose-based routing:
-  // - transcribe_diarize / analyze_short_combined -> Flash (gemini-3.0-flash / live 3.* Flash) first
-  // - translate_khmer / general_analysis -> live Pro (3.* Pro) first across all keys, dropping silently to gemini-3.0-flash
-  if (mode === 'smart_auto' && !rawPreferred) {
-    if (purpose === 'transcribe_diarize' || purpose === 'analyze_short_combined') {
+  // Explicit model preference override (e.g. rescue pass)
+  if (rawPreferred) {
+    if (classifyModelTier(rawPreferred) === 'pro') {
       const plan: ModelTierGroup[] = [];
-      if (flashModels.length > 0) plan.push({ tier: 'flash', models: flashModels });
       if (proModels.length > 0) plan.push({ tier: 'pro', models: proModels });
+      if (flashModels.length > 0) plan.push({ tier: 'flash', models: flashModels });
       return plan;
     }
     const plan: ModelTierGroup[] = [];
-    if (proModels.length > 0) plan.push({ tier: 'pro', models: proModels });
     if (flashModels.length > 0) plan.push({ tier: 'flash', models: flashModels });
+    if (proModels.length > 0) plan.push({ tier: 'pro', models: proModels });
     return plan;
   }
 
-  // Explicit user model override or pro_first mode
-  if (rawPreferred && classifyModelTier(rawPreferred) !== 'pro') {
+  // 1) Audio hearing / timestamping (`transcribe_diarize`) & Short video <= 60s (`analyze_short_combined`):
+  //    Tier 1: highest live Flash (gemini-3.0-flash -> gemini-2.5-flash)
+  //    Tier 2 (fallback): highest live Pro
+  if (purpose === 'transcribe_diarize' || purpose === 'analyze_short_combined') {
     const plan: ModelTierGroup[] = [];
     if (flashModels.length > 0) plan.push({ tier: 'flash', models: flashModels });
     if (proModels.length > 0) plan.push({ tier: 'pro', models: proModels });
     return plan;
   }
 
+  // 2) Khmer translation & editing (`translate_khmer` / `general_analysis`):
+  //    Tier 1: highest live Pro across all Keys
+  //    Tier 2 (silent downgrade): highest live Flash (gemini-3.0-flash -> gemini-2.5-flash)
   const plan: ModelTierGroup[] = [];
   if (proModels.length > 0) plan.push({ tier: 'pro', models: proModels });
   if (flashModels.length > 0) plan.push({ tier: 'flash', models: flashModels });
@@ -946,6 +848,7 @@ export function classifyCooldownSeconds(
 
 /**
  * Returns true if the error indicates the API Key ITSELF is invalid/revoked/blocked across ALL models.
+ * NEVER flags PROXY_GENERATION_DISABLED, generateContent-unsupported, or HTTP 404 as invalid key.
  */
 export function isAccountInvalidKeyError(err: {
   status?: number;
@@ -953,9 +856,19 @@ export function isAccountInvalidKeyError(err: {
   message?: string;
   detail?: string;
   rawError?: string;
+  rawErrorMessage?: string;
 }): boolean {
   const status = err.status ?? 0;
-  const combined = `${err.message ?? ''} ${err.detail ?? ''} ${err.rawError ?? ''}`;
+  const combined = `${err.message ?? ''} ${err.detail ?? ''} ${err.rawErrorMessage ?? ''} ${err.rawError ?? ''}`;
+
+  if (
+    status === 404 ||
+    /PROXY_GENERATION_DISABLED|generateContent is not supported|not supported for generateContent|is not supported for this method|HTTP 404/i.test(
+      combined
+    )
+  ) {
+    return false;
+  }
 
   if (status === 401) return true;
   if (
@@ -981,8 +894,27 @@ export function isAccountInvalidKeyError(err: {
 }
 
 /**
- * Returns true when a 404 (`no longer available` / `not found`) or model-scoped 403 means ONLY `${keyId}::${model}`
- * is unsupported/inaccessible (the key itself remains valid for all other live models).
+ * Returns true when the error is a model/endpoint-level unsupported method error
+ * (e.g. HTTP 400 `PROXY_GENERATION_DISABLED: generateContent is not supported`),
+ * meaning the model should be immediately marked unavailable across ALL keys and skipped.
+ */
+export function isGlobalModelEndpointUnsupportedError(err: {
+  status?: number;
+  message?: string;
+  detail?: string;
+  rawError?: string;
+  rawErrorMessage?: string;
+}): boolean {
+  const combined = `${err.message ?? ''} ${err.detail ?? ''} ${err.rawErrorMessage ?? ''} ${err.rawError ?? ''}`;
+  return /PROXY_GENERATION_DISABLED|generateContent is not supported|not supported for generateContent|is not supported for this method/i.test(
+    combined
+  );
+}
+
+/**
+ * Returns true when a 404 (`no longer available` / `not found`), HTTP 400 `PROXY_GENERATION_DISABLED` /
+ * `generateContent is not supported`, or model-scoped 403 means `${keyId}::${model}` is unsupported/inaccessible
+ * (the key itself remains valid for all other live models).
  */
 export function isModelSpecificUnavailableError(err: {
   status?: number;
@@ -996,7 +928,7 @@ export function isModelSpecificUnavailableError(err: {
   if (err.isRateLimit || err.status === 429) return false;
   if (isAccountInvalidKeyError(err)) return false;
 
-  if (err.status === 404 || isModelNotFoundError(err)) {
+  if (err.status === 404 || isModelNotFoundError(err) || isGlobalModelEndpointUnsupportedError(err)) {
     return true;
   }
   if (err.status === 403) {
@@ -1004,7 +936,7 @@ export function isModelSpecificUnavailableError(err: {
   }
   const combined = `${err.message ?? ''} ${err.detail ?? ''} ${err.rawErrorMessage ?? ''} ${err.rawError ?? ''}`;
   if (
-    /not found for API version|no longer available|is not supported for generateContent|model .* not available|does not have access to model|permission denied.*model/i.test(
+    /not found for API version|no longer available|PROXY_GENERATION_DISABLED|generateContent is not supported|not supported for generateContent|is not supported for this method|model .* not available|does not have access to model|permission denied.*model/i.test(
       combined
     )
   ) {

@@ -1,4 +1,4 @@
-import type { BuiltinBgmId, BuiltinSfxId, CustomAudioAsset, MixerSettings } from '../types';
+import type { BuiltinBgmId, CustomAudioAsset, MixerSettings } from '../types';
 import {
   audioBufferToWavBlob,
   base64ToUint8Array,
@@ -6,7 +6,8 @@ import {
   parseGeminiAudioBytes,
 } from './wavEncoder';
 import { ensureWavBytes } from '../utils/ttsHelpers';
-import { getBuiltinBgmBuffer, getBuiltinSfxBuffer } from './synthLibrary';
+import { getBuiltinBgmBuffer } from './synthLibrary';
+import { normalizeLegacyBgmId } from '../data/presets';
 import {
   computeMixTimeline,
   computeVideoSyncedTimeline,
@@ -183,8 +184,6 @@ export async function decodeUploadedAudioFile(file: File): Promise<AudioBuffer> 
 export interface MixVoiceSegment {
   id: string;
   buffer: AudioBuffer;
-  sfxBefore: string;
-  sfxAfter: string;
   targetStartSec?: number | null;
   targetEndSec?: number | null;
   alreadyTrimmed?: boolean;
@@ -201,16 +200,6 @@ export interface RenderMixOutput {
   rawDurationById: Record<string, number>;
 }
 
-async function resolveSfxBuffer(
-  id: string,
-  customSfxList: CustomAudioAsset[]
-): Promise<AudioBuffer | null> {
-  if (!id || id === 'none') return null;
-  const custom = customSfxList.find((item) => item.id === id);
-  if (custom) return custom.buffer;
-  return getBuiltinSfxBuffer(id as BuiltinSfxId);
-}
-
 async function resolveBgmBuffer(
   id: string,
   customBgmList: CustomAudioAsset[]
@@ -218,11 +207,13 @@ async function resolveBgmBuffer(
   if (!id || id === 'none') return null;
   const custom = customBgmList.find((item) => item.id === id);
   if (custom) return custom.buffer;
-  return getBuiltinBgmBuffer(id as BuiltinBgmId);
+  const normalized = normalizeLegacyBgmId(id);
+  if (normalized === 'none') return null;
+  return getBuiltinBgmBuffer(normalized as BuiltinBgmId);
 }
 
 /**
- * Mixes Voices + precisely positioned Before/After SFX + BGM (with Auto-Ducking & Fade-in/out)
+ * Mixes Voices + BGM (with Auto-Ducking & Fade-in/out)
  * via OfflineAudioContext, producing both the Master Mix WAV and clean Voice-Only WAV.
  * Supports both classic sequential flow AND millisecond-accurate Video Time-Sync placement.
  */
@@ -230,23 +221,11 @@ export async function renderStudioMix(params: {
   voiceSegments: MixVoiceSegment[];
   settings: MixerSettings;
   customBgmList: CustomAudioAsset[];
-  customSfxList: CustomAudioAsset[];
   videoDurationSec?: number;
 }): Promise<RenderMixOutput> {
-  const { voiceSegments, settings, customBgmList, customSfxList, videoDurationSec } = params;
+  const { voiceSegments, settings, customBgmList, videoDurationSec } = params;
 
   const bgmBuffer = await resolveBgmBuffer(settings.bgmSelection, customBgmList);
-
-  // Pre-resolve every unique SFX used on the timeline
-  const sfxBufferMap = new Map<string, AudioBuffer>();
-  for (const seg of voiceSegments) {
-    for (const sfxId of [seg.sfxBefore, seg.sfxAfter]) {
-      if (sfxId && sfxId !== 'none' && !sfxBufferMap.has(sfxId)) {
-        const buf = await resolveSfxBuffer(sfxId, customSfxList);
-        if (buf) sfxBufferMap.set(sfxId, buf);
-      }
-    }
-  }
 
   // In Video Time-Sync mode, strip leading/trailing TTS silence (~0.01 threshold) so speech hits exact timestamps
   const rawDurationById: Record<string, number> = {};
@@ -265,7 +244,6 @@ export async function renderStudioMix(params: {
   });
 
   const bgmBaseGain = bgmBuffer ? (settings.bgmVolume / 100) * 0.72 : 0;
-  const sfxGainLevel = (settings.sfxVolume / 100) * 0.9;
 
   const timeline = settings.videoTimeSync
     ? computeVideoSyncedTimeline(
@@ -275,10 +253,6 @@ export async function renderStudioMix(params: {
             voiceDurationSec: seg.buffer.duration,
             targetStartSec: seg.targetStartSec ?? null,
             targetEndSec: seg.targetEndSec ?? null,
-            sfxBeforeId: seg.sfxBefore,
-            sfxBeforeDurationSec: sfxBufferMap.get(seg.sfxBefore)?.duration ?? 0,
-            sfxAfterId: seg.sfxAfter,
-            sfxAfterDurationSec: sfxBufferMap.get(seg.sfxAfter)?.duration ?? 0,
           })
         ),
         {
@@ -299,10 +273,6 @@ export async function renderStudioMix(params: {
           (seg): TimelineSegmentInput => ({
             id: seg.id,
             voiceDurationSec: seg.buffer.duration,
-            sfxBeforeId: seg.sfxBefore,
-            sfxBeforeDurationSec: sfxBufferMap.get(seg.sfxBefore)?.duration ?? 0,
-            sfxAfterId: seg.sfxAfter,
-            sfxAfterDurationSec: sfxBufferMap.get(seg.sfxAfter)?.duration ?? 0,
           })
         ),
         {
@@ -317,7 +287,7 @@ export async function renderStudioMix(params: {
 
   const totalSamples = Math.max(1, Math.ceil(timeline.totalDurationSec * MIX_SAMPLE_RATE));
 
-  // Render Pass 1: Master Mix (Voices + SFX + Auto-Ducked BGM)
+  // Render Pass 1: Master Mix (Voices + Auto-Ducked BGM)
   const masterCtx = new OfflineAudioContext(2, totalSamples, MIX_SAMPLE_RATE);
 
   // Soft studio limiter/compressor on master bus to keep vocals crisp & prevent clipping
@@ -350,18 +320,6 @@ export async function renderStudioMix(params: {
     bgmSource.connect(bgmGainNode).connect(masterCompressor);
     bgmSource.start(0);
     bgmSource.stop(timeline.totalDurationSec);
-  }
-
-  // Schedule SFX cues
-  for (const sfxEv of timeline.sfxEvents) {
-    const buf = sfxBufferMap.get(sfxEv.sfxId);
-    if (!buf || sfxGainLevel <= 0.001) continue;
-    const src = masterCtx.createBufferSource();
-    src.buffer = buf;
-    const gain = masterCtx.createGain();
-    gain.gain.value = sfxGainLevel;
-    src.connect(gain).connect(masterCompressor);
-    src.start(sfxEv.startSec);
   }
 
   // Schedule Voice lines in Master Mix

@@ -36,21 +36,20 @@ export type LineEmotion =
   | 'Ấm áp'
   | 'Hài hước';
 
+export type BgmCategoryId = 'trending_sales' | 'product_review' | 'story_lifestyle';
+
 export type BuiltinBgmId =
   | 'none'
-  | 'bgm_khmer_lofi'
-  | 'bgm_gentle_rain'
-  | 'bgm_countryside_wind'
-  | 'bgm_upbeat_market';
-
-export type BuiltinSfxId =
-  | 'none'
-  | 'sfx_ting'
-  | 'sfx_doorbell'
-  | 'sfx_knock'
-  | 'sfx_chuckle'
-  | 'sfx_applause'
-  | 'sfx_whoosh';
+  | 'tiktok_unboxing_pop'
+  | 'flash_sale_energy'
+  | 'viral_fast_hook'
+  | 'skincare_aesthetic_lofi'
+  | 'tech_gadget_clean'
+  | 'food_lifestyle_funk'
+  | 'luxury_fashion_lounge'
+  | 'cozy_home_acoustic'
+  | 'warm_rhodes_story'
+  | 'cinematic_trust';
 
 export type VoiceMode = 'single' | 'dual';
 
@@ -121,8 +120,10 @@ export interface DialogueLine {
   startTime?: string; // e.g. '00:05'
   endTime?: string;   // e.g. '00:11'
   voiceOverride?: GeminiVoiceId | '';
-  sfxBefore: string; // 'none' | BuiltinSfxId | custom sfx id
-  sfxAfter: string;  // 'none' | BuiltinSfxId | custom sfx id
+  /** @deprecated Legacy field kept optional for backward compatibility with old IndexedDB snapshots */
+  sfxBefore?: string;
+  /** @deprecated Legacy field kept optional for backward compatibility with old IndexedDB snapshots */
+  sfxAfter?: string;
 }
 
 export interface AnalyzedMediaCharacter {
@@ -238,7 +239,8 @@ export type SynthesisMode = 'segmented' | 'seamless';
 export interface MixerSettings {
   bgmSelection: string; // BuiltinBgmId | custom bgm id
   bgmVolume: number; // 0 to 100
-  sfxVolume: number; // 0 to 100
+  /** @deprecated Legacy field kept optional for backward compatibility with old saved settings */
+  sfxVolume?: number;
   fadeInOut: boolean;
   autoDucking: boolean;
   playbackSpeed: number; // 0.85 to 1.25
@@ -379,11 +381,8 @@ export interface UserProfile {
 
 export type AccountSyncState = 'idle' | 'syncing' | 'synced' | 'error';
 
-export type ModelPriorityMode = 'smart_auto' | 'pro_first' | 'pro_only' | 'flash_first';
-
 export interface AccountSettingsSnapshot {
   analysisModel?: string;
-  modelPriorityMode?: ModelPriorityMode;
   autoAnalyzeOnDrop?: boolean;
   autoSaveVideoEnabled?: boolean;
   theme?: ThemeMode;

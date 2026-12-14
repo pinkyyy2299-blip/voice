@@ -311,8 +311,6 @@ export function buildCastAndLinesFromTranslation(
       emotion: normalizeEmotion(raw.emotion),
       actingNote: (raw.actingNote || '').trim(),
       voiceOverride: '',
-      sfxBefore: 'none',
-      sfxAfter: 'none',
     }));
 
     // Preserve any existing 2nd character in the backing array so toggling back to dual keeps it
@@ -384,8 +382,6 @@ export function buildCastAndLinesFromTranslation(
       emotion: normalizeEmotion(raw.emotion),
       actingNote: (raw.actingNote || '').trim(),
       voiceOverride: '',
-      sfxBefore: 'none',
-      sfxAfter: 'none',
     });
   });
 
@@ -506,7 +502,6 @@ export interface TtsApiCallEstimate {
   requestCount: number;
   cachedLineCount: number;
   strategy: TtsDispatchStrategy;
-  hasMidScriptSfx: boolean;
   hasSingleModeOverride: boolean;
   isVideoTimeSync: boolean;
 }
@@ -592,11 +587,6 @@ export function estimateTtsApiCalls(params: {
     visibleCharacters,
     videoTimeSync,
   });
-  const hasMidScriptSfx = validLines.some(
-    (l, idx) =>
-      (idx > 0 && l.sfxBefore !== 'none') ||
-      (idx < validLines.length - 1 && l.sfxAfter !== 'none')
-  );
   const hasSingleModeOverride =
     voiceMode === 'single' &&
     validLines.some(
@@ -662,7 +652,6 @@ export function estimateTtsApiCalls(params: {
     requestCount,
     cachedLineCount,
     strategy,
-    hasMidScriptSfx: !videoTimeSync && synthesisMode === 'seamless' && hasMidScriptSfx,
     hasSingleModeOverride,
     isVideoTimeSync: Boolean(videoTimeSync),
   };
@@ -1132,8 +1121,6 @@ export function buildCastAndLinesFromMediaAnalysis(
         startTime,
         endTime,
         voiceOverride: '',
-        sfxBefore: 'none',
-        sfxAfter: 'none',
       };
     });
 

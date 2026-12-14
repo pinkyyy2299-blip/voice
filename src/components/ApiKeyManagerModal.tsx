@@ -27,7 +27,6 @@ import type {
   AuthBackendMode,
   KeyEffectiveVisualState,
   KeyPoolStatus,
-  ModelPriorityMode,
   StoredApiKey,
 } from '../types';
 import {
@@ -45,7 +44,6 @@ import {
   clearAllKeyModelQuotas,
   clearKeyModelQuotasForKey,
   getKeyTierBadgeStatus,
-  MODEL_PRIORITY_MODE_OPTIONS,
   subscribeKeyModelQuotas,
   type KeyTierBadgeStatus,
 } from '../utils/geminiModelSelector';
@@ -75,8 +73,6 @@ interface ApiKeyManagerModalProps {
     options?: { cooldownUntil?: number; lastError?: string }
   ) => void;
   onResetAllStatuses: () => void;
-  modelPriorityMode?: ModelPriorityMode;
-  onChangeModelPriorityMode?: (mode: ModelPriorityMode) => void;
   syncState?: AccountSyncState;
   authMode?: AuthBackendMode;
   onNotify: (
@@ -144,8 +140,6 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   onToggleAutoRotate,
   onUpdateKeyStatus,
   onResetAllStatuses,
-  modelPriorityMode = 'smart_auto',
-  onChangeModelPriorityMode,
   syncState = 'synced',
   authMode = 'local',
   onNotify,
@@ -1012,69 +1006,6 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
               className="h-4 w-4 accent-blue-600 rounded shrink-0"
             />
           </label>
-
-          {/* 3-Mode Pro-Priority Model Strategy Selector */}
-          <div
-            data-testid="model-priority-selector"
-            className="rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-white/10 p-3.5 space-y-2.5"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="text-xs font-bold text-slate-900 dark:text-slate-100">
-                  Chế độ ưu tiên Model AI (Phân tích Video &amp; Giọng đọc TTS)
-                </h3>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                  Tách biệt hạn mức theo từng cặp (API Key + Model) — hết Pro trên Key #1 sẽ xoay sang Key #2 giữ nguyên Pro.
-                </p>
-              </div>
-            </div>
-            <div className="grid grid-cols-1 gap-2" role="radiogroup" aria-label="Chế độ ưu tiên Model AI">
-              {MODEL_PRIORITY_MODE_OPTIONS.map((opt) => {
-                const selected = modelPriorityMode === opt.id;
-                return (
-                  <label
-                    key={opt.id}
-                    data-testid={`model-priority-option-${opt.id}`}
-                    className={`flex items-start gap-2.5 rounded-lg border px-3 py-2.5 cursor-pointer transition-colors ${
-                      selected
-                        ? 'bg-blue-500/10 dark:bg-blue-500/15 border-blue-500/60 dark:border-blue-400/60'
-                        : 'bg-white dark:bg-slate-900/60 border-slate-200 dark:border-white/10 hover:border-slate-300 dark:hover:border-white/20'
-                    }`}
-                  >
-                    <input
-                      type="radio"
-                      name="model-priority-mode"
-                      value={opt.id}
-                      checked={selected}
-                      onChange={() => onChangeModelPriorityMode?.(opt.id)}
-                      className="mt-0.5 h-3.5 w-3.5 accent-blue-600 shrink-0"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                          {opt.title}
-                        </span>
-                        <span
-                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                            opt.id === 'pro_only'
-                              ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
-                              : opt.id === 'pro_first'
-                                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                                : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
-                          }`}
-                        >
-                          {opt.badge}
-                        </span>
-                      </div>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
-                        {opt.description}
-                      </p>
-                    </div>
-                  </label>
-                );
-              })}
-            </div>
-          </div>
 
           {/* Pool Health Summary + List */}
           <div className="space-y-2.5">
