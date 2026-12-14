@@ -112,16 +112,11 @@ export class ClientGeminiEngineError extends Error {
 
 export type ClientGeminiFactory = (apiKey: string, mode: 'text' | 'tts') => GoogleGenAI;
 
-const defaultClientFactory: ClientGeminiFactory = (apiKey, mode) => {
+const defaultClientFactory: ClientGeminiFactory = (apiKey, _mode) => {
   const cleanKey = apiKey.trim();
-  if (mode === 'tts') {
-    return new GoogleGenAI({
-      apiKey: cleanKey,
-      apiVersion: 'v1beta',
-    });
-  }
   return new GoogleGenAI({
     apiKey: cleanKey,
+    apiVersion: 'v1beta',
   });
 };
 
@@ -787,8 +782,11 @@ function isClientThinkingConfigBadRequestError(err: unknown): boolean {
 }
 
 /**
- * Executes `client.models.generateContent` with an automatic single-shot HTTP 400 thinkingConfig strip-and-retry
- * on the exact same model (works even when `strictModel: true` / `MAX_MODEL_ATTEMPTS = 1`).
+ * Executes `client.models.generateContentStream` for non-TTS requests (to keep the HTTP stream alive
+ * and avoid idle client/proxy timeouts on dense audio) while strictly keeping unary
+ * `client.models.generateContent` for all `*-tts` models and mock clients without streaming.
+ * Includes an automatic single-shot HTTP 400 thinkingConfig strip-and-retry on the exact same model
+ * (works even when `strictModel: true` / `MAX_MODEL_ATTEMPTS = 1`).
  */
 export async function callGenerateContentWithThinkingFallback(
   client: GoogleGenAI,
@@ -805,8 +803,93 @@ export async function callGenerateContentWithThinkingFallback(
     ...(safeConfig ? { config: safeConfig } : {}),
   } as Parameters<GenerateContentFn>[0];
 
+  const isTtsModel = normalizeModelId(requestParams.model).toLowerCase().includes('tts');
+  const modelsApi = client.models as unknown as {
+    generateContent: GenerateContentFn;
+    generateContentStream?: (
+      params: Parameters<GenerateContentFn>[0]
+    ) => Promise<AsyncIterable<Record<string, unknown>>>;
+  };
+  const useStreaming = !isTtsModel && typeof modelsApi.generateContentStream === 'function';
+
+  const invokeOnce = async (
+    payload: Parameters<GenerateContentFn>[0]
+  ): Promise<Awaited<ReturnType<GenerateContentFn>>> => {
+    if (!useStreaming) {
+      return await client.models.generateContent(payload);
+    }
+
+    const stream = await modelsApi.generateContentStream!(payload);
+    let fullText = '';
+    let lastFinishReason: string | undefined;
+    let lastBlockReason: string | undefined;
+    let lastPromptFeedback: unknown;
+
+    for await (const chunk of stream) {
+      if (!chunk || typeof chunk !== 'object') continue;
+      const chunkRec = chunk as {
+        text?: unknown;
+        candidates?: Array<{
+          finishReason?: string;
+          content?: { parts?: Array<{ text?: unknown; thought?: unknown }> };
+        }>;
+        promptFeedback?: { blockReason?: string } & Record<string, unknown>;
+      };
+
+      let chunkText = '';
+      try {
+        const piece = chunkRec.text;
+        if (typeof piece === 'string' && piece) {
+          chunkText = piece;
+        }
+      } catch {
+        // Ignore getter errors on safety-blocked or metadata-only stream chunks
+      }
+
+      if (!chunkText && Array.isArray(chunkRec.candidates?.[0]?.content?.parts)) {
+        for (const part of chunkRec.candidates[0].content.parts) {
+          if (part && typeof part.text === 'string' && !part.thought) {
+            chunkText += part.text;
+          }
+        }
+      }
+      if (chunkText) {
+        fullText += chunkText;
+      }
+
+      const finishReason = chunkRec.candidates?.[0]?.finishReason;
+      if (finishReason) {
+        lastFinishReason = finishReason;
+      }
+      if (chunkRec.promptFeedback !== undefined) {
+        lastPromptFeedback = chunkRec.promptFeedback;
+        if (typeof chunkRec.promptFeedback?.blockReason === 'string' && chunkRec.promptFeedback.blockReason) {
+          lastBlockReason = chunkRec.promptFeedback.blockReason;
+        }
+      }
+    }
+
+    const resolvedPromptFeedback =
+      lastPromptFeedback !== undefined
+        ? lastPromptFeedback
+        : lastBlockReason
+          ? { blockReason: lastBlockReason }
+          : undefined;
+
+    return {
+      text: fullText,
+      candidates: [
+        {
+          content: { parts: [{ text: fullText }] },
+          ...(lastFinishReason ? { finishReason: lastFinishReason } : {}),
+        },
+      ],
+      ...(resolvedPromptFeedback !== undefined ? { promptFeedback: resolvedPromptFeedback } : {}),
+    } as unknown as Awaited<ReturnType<GenerateContentFn>>;
+  };
+
   try {
-    return await client.models.generateContent(firstPayload);
+    return await invokeOnce(firstPayload);
   } catch (err: unknown) {
     if (isClientAbortError(err)) {
       throw err;
@@ -821,7 +904,7 @@ export async function callGenerateContentWithThinkingFallback(
         contents: requestParams.contents,
         ...(Object.keys(restConfig).length > 0 ? { config: restConfig } : {}),
       } as Parameters<GenerateContentFn>[0];
-      return await client.models.generateContent(retryPayload);
+      return await invokeOnce(retryPayload);
     }
     throw err;
   }
@@ -1073,34 +1156,18 @@ async function generateTtsWithModelFallback(
   throw lastError ?? new Error('Không tìm thấy Model Gemini TTS khả dụng cho API Key này.');
 }
 
-const SPEAKER_DETECTION_STRICT_RULES = `QUY TẮC NHẬN DIỆN SỐ NGƯỜI NÓI (KẾT HỢP CẢ ÂM THANH & HÌNH ẢNH NẾU LÀ VIDEO):
-- Kết hợp đồng thời âm sắc/cao độ giọng nói (Audio) và hình ảnh nhân vật cử động miệng/chuyển góc máy nói chuyện trong khung hình (Visual, nếu file là video).
-- CHỌN "single" (1 Người nói) khi xuyên suốt video/audio chỉ có 1 giọng đọc/thuyết minh/review/kể chuyện chính. TUYỆT ĐỐI BỎ QUA nhạc nền (BGM), tiếng hát nền, tiếng cười ghép, hiệu ứng âm thanh, tiếng ồn môi trường hoặc tiếng người nói lướt qua không rõ lời ở hậu cảnh.
-- CHỌN "duo" (2 Người nói) khi có sự đối đáp rõ rệt giữa 2 tông giọng khác nhau HOẶC thấy 2 nhân vật khác nhau luân phiên nói chuyện trong khung hình. Nếu có từ 3 người nói chính trở lên, ghi đúng số lượng thực tế vào speakerCount (VD: 3) nhưng BẮT BUỘC gom detectedMode về "duo" đại diện cho 2 vai chính xuyên suốt hội thoại.`;
+const SPEAKER_DETECTION_STRICT_RULES = `NHẬN DIỆN NGƯỜI NÓI (Audio + Visual nếu là video):
+- "single": chỉ 1 giọng đọc/thuyết minh/review chính (bỏ qua BGM, hát nền, tiếng cười ghép, SFX, tiếng ồn hậu cảnh).
+- "duo": 2 tông giọng đối đáp hoặc 2 người luân phiên nói. Nếu >=3 người, ghi đúng speakerCount nhưng gom detectedMode="duo" theo 2 vai chính.`;
 
-const MULTI_SIGNAL_CHARACTER_ANALYSIS_RULES = `QUY TẮC QUÉT ĐA TÍN HIỆU (GIỚI TÍNH + KHOẢNG ĐỘ TUỔI + VAI VẾ / MỐI QUAN HỆ):
-Phân tích ĐỒNG THỜI 3 nguồn tín hiệu: (1) Âm sắc/cao độ/độ khàn/nhịp thở của giọng nói thực tế, (2) Hình ảnh nhân vật đang mở miệng thoại trên khung hình (nếu là video), và (3) Ngữ cảnh/từ xưng hô trong lời thoại gốc (ví dụ: ครับ/ค่ะ, anh/chị/chú/cô/ông/bà/cháu/em, sir/ma'am...).
-Với từng nhân vật trong characters, BẮT BUỘC xác định chính xác:
-- gender: CHỈ dùng đúng 1 trong 2 giá trị "male" (Nam) hoặc "female" (Nữ). Nếu là giọng thuyết minh (voice-over) khác giới tính với người xuất hiện trên hình, ƯU TIÊN THEO GIỚI TÍNH GIỌNG NÓI THỰC TẾ; nếu nhân vật trên hình trực tiếp thoại, đối chiếu khớp cả hình và tiếng.
-- ageGroup: CHỈ dùng đúng 1 trong 4 giá trị: "child" (5–14 tuổi), "young" (15–30 tuổi), "middle" (31–55 tuổi), "elder" (56+ tuổi).
-- ageRange: chuỗi khoảng độ tuổi ước lượng cụ thể gọn gàng (VD: "22–28 tuổi", "55–65 tuổi", "8–12 tuổi").
-- socialRole: vai vế / vị trí thực tế của nhân vật trong bối cảnh (VD: "Ông/Chú lớn tuổi (Khách hàng)", "Cô nhân viên bán hàng", "Cháu gái", "Người kể chuyện / Review").
-- relationship: mô tả mối quan hệ vai vế giữa 2 nhân vật (ở chế độ 2 người nói, VD: "Chú lớn tuổi (bề trên) nói chuyện với Cô bán hàng trẻ (bề dưới, lễ phép)" hoặc "Bạn bè ngang hàng thân thiết").
-- toneStyle: tông giọng & nhịp điệu đặc trưng nghe được (VD: "Trầm chậm, hiền hậu, hơi khàn ấm", "Tươi sáng, lễ phép, niềm nở, nhịp nhanh vừa", "Nhí nhảnh, hào hứng").
-- analysisReason: 1 câu giải thích ngắn gọn lý do nhận diện để người dùng kiểm tra nhanh.
-
-MA TRẬN GIỌNG ĐỌC GEMINI CHUẨN (KHÓA CỨNG GIỚI TÍNH — TUYỆT ĐỐI KHÔNG CHỌN GIỌNG TRÁI GIỚI TÍNH):
-- Nhóm Giọng Nam (gender = "male"):
-  • Puck: Nam trẻ / thiếu niên (5–28 tuổi), sáng, năng động, bạn bè / cháu trai / review sôi nổi.
-  • Fenrir: Nam thanh niên – trưởng thành (25–45 tuổi), rõ ràng, dứt khoát, vai anh / nhân viên tư vấn / giải thích.
-  • Charon: Nam trung niên – lớn tuổi (40–65 tuổi), trầm ấm, điềm đạm, hiền hậu, vai chú / bác / cha / kể chuyện từng trải.
-  • Orus: Nam lớn tuổi / bề trên (50+ tuổi), sâu, chững chạc, uy tín, vai ông / người lớn tuổi nghiêm nghị / bác sĩ / chuyên gia.
-- Nhóm Giọng Nữ (gender = "female"):
-  • Leda: Nữ trẻ / thiếu niên (5–25 tuổi), mềm, ngọt ngào, dễ thương, vai cháu gái / em gái / khách hàng trẻ.
-  • Zephyr: Nữ trẻ (18–32 tuổi), tươi sáng, nhanh nhẹn, niềm nở, vai cô bán hàng / nhân viên tư vấn / review năng lượng.
-  • Kore: Nữ trưởng thành (28–48 tuổi), rõ nét, đĩnh đạc, đáng tin cậy, vai chị / cô giáo / người hướng dẫn.
-  • Aoede: Nữ trung niên – lớn tuổi (45+ tuổi), ấm áp, truyền cảm, dịu dàng, vai cô / dì / mẹ / bà.
-(Ở chế độ 2 người nói, BẮT BUỘC chọn 2 voiceId KHÁC NHAU cho 2 nhân vật kể cả khi cùng giới tính).`;
+const MULTI_SIGNAL_CHARACTER_ANALYSIS_RULES = `HỒ SƠ NHÂN VẬT (âm sắc giọng + hình ảnh nếu có + xưng hô gốc):
+- gender: CHỈ "male" | "female" (voice-over ưu tiên giới tính giọng thực tế; KHÓA CỨNG GIỚI TÍNH, cấm chọn giọng trái giới).
+- ageGroup: CHỈ "child" (5–14) | "young" (15–30) | "middle" (31–55) | "elder" (56+).
+- Điền gọn: ageRange (VD "22–28 tuổi"), socialRole, relationship (khi duo), toneStyle, analysisReason (1 câu ngắn).
+- Giọng Gemini CHUẨN:
+  • Nam ("male"): Puck (trẻ 5–28, năng động), Fenrir (25–45, rõ dứt khoát), Charon (40–65, trầm ấm), Orus (50+, sâu uy tín).
+  • Nữ ("female"): Leda (trẻ 5–25, ngọt), Zephyr (18–32, tươi sáng bán hàng), Kore (28–48, rõ đĩnh đạc), Aoede (45+, ấm dịu).
+  • Chế độ "duo" BẮT BUỘC 2 voiceId khác nhau kể cả cùng giới.`;
 
 function buildSpeakerDetectionPromptAndConfig() {
   const systemInstruction = `Bạn là chuyên gia phân tích âm thanh & hình ảnh đa phương tiện (Speaker Diarization & Audio-Visual Analysis).
@@ -1165,50 +1232,27 @@ function buildMediaAnalysisPromptAndConfig(
 
   const forcedModeNote =
     forcedSpeakerMode === 'single'
-      ? `\nLƯU Ý CHẾ ĐỘ NGƯỜI DÙNG CHỌN TAY: Người dùng yêu cầu xuất đúng kịch bản 1 người nói ("single") — đặt detectedMode="single", chỉ trả về 1 nhân vật trong characters (id="spk_1") và gán toàn bộ câu thoại trong segments cho speakerId="spk_1".`
+      ? `\nCHẾ ĐỘ CHỌN TAY: Bắt buộc detectedMode="single", 1 nhân vật "spk_1", mọi câu gán p="spk_1".`
       : forcedSpeakerMode === 'duo'
-        ? `\nLƯU Ý CHẾ ĐỘ NGƯỜI DÙNG CHỌN TAY: Người dùng yêu cầu xuất kịch bản 2 người nói ("duo") — đặt detectedMode="duo", trả về đúng 2 nhân vật (id="spk_1" và id="spk_2") với 2 voiceId khác nhau trong characters.`
+        ? `\nCHẾ ĐỘ CHỌN TAY: Bắt buộc detectedMode="duo", đúng 2 nhân vật "spk_1" & "spk_2" với 2 voiceId khác nhau.`
         : '';
 
-  const systemInstruction = `Bạn là chuyên gia nghe bóc băng đa ngôn ngữ (Việt, Anh, Trung, Thái, Khmer...), đọc phụ đề trên video, phân biệt người nói âm thanh-hình ảnh và biên kịch chuyển thể sang tiếng Khmer khẩu ngữ bản xứ Campuchia (Phnom Penh).
+  const systemInstruction = `Chuyên gia nghe bóc băng đa ngôn ngữ, đọc phụ đề video và chuyển thể khẩu ngữ Khmer bản xứ Campuchia (Phnom Penh).
 
 ${SPEAKER_DETECTION_STRICT_RULES}${forcedModeNote}
 
 ${MULTI_SIGNAL_CHARACTER_ANALYSIS_RULES}
 
-QUY TẮC BẮT BUỘC KHI TÁCH THOẠI & ĐỒNG BỘ VAI VẾ TIẾNG KHMER:
-- Nghe kỹ toàn bộ lời nói trong file VÀ đọc cả chữ phụ đề trên màn hình (nếu có) để dịch đầy đủ các câu thoại sang tiếng Khmer khẩu ngữ bản xứ; tuyệt đối không trả về mảng segments rỗng hoặc object rỗng {} nếu có người nói hoặc chữ phụ đề.
-- Nếu file có nhạc nền lớn, giọng nói nhỏ, nói nhanh hoặc tiếng địa phương (Thái/Trung/Việt/Anh...), vẫn phải nghe kỹ + đọc phụ đề để trích xuất đầy đủ từng câu nói trong mảng segments.
-- ĐỒNG BỘ VAI VẾ VÀO BẢN DỊCH TIẾNG KHMER: BẮT BUỘC dùng chính ageRange, socialRole và relationship vừa quét được để chọn chuẩn xác đại từ xưng hô & kính ngữ tiếng Khmer trong TỪNG câu thoại ở segments:
-  • Người lớn tuổi hơn gọi người nhỏ tuổi là ក្មួយ / អូន.
-  • Người nhỏ tuổi / nhân viên xưng ខ្ញុំ / ក្មួយ và gọi người lớn tuổi là លោកពូ / អ្នកមីង / លោកតា / លោកយាយ (hoặc បង với người lớn hơn ít tuổi).
-  • Dùng CHUẨN đuôi lịch sự theo giới tính người nói: បាទ cho Nam ("male") và ចាស / ចាស៎ cho Nữ ("female").
-- CHỐNG GÁN LỘN NGƯỜI NÓI (2 NGƯỜI NÓI): Đối chiếu thật kỹ từng đoạn âm sắc giọng đang phát ra (và cử động miệng trên video nếu có) để gán chính xác speakerId ("spk_1" hoặc "spk_2") cho từng câu trong segments, tuyệt đối không đảo lộn vai nói giữa 2 nhân vật.
-- Dịch khớp thời lượng (Isochronous Translation): độ dài câu tiếng Khmer (khmerText) cô đọng vừa khít khoảng thời gian (endTime - startTime), văn nói đời thường tự nhiên Campuchia có từ đệm mềm mại (ណា, ហ្នឹង, ទៅ, ម៉េចដែរ, តើ, ហ្មង, ចាស៎, បាទ, អញ្ចឹង...) đúng vai vế theo bối cảnh (${contextDesc}).`;
+QUY TẮC TÁCH THOẠI & DỊCH KHMER:
+- Nghe kỹ toàn bộ lời nói + đọc phụ đề (kể cả khi BGM lớn/nói nhanh); không trả về seg rỗng hoặc {} nếu có tiếng nói/phụ đề.
+- Đồng bộ xưng hô & kính ngữ Khmer theo vai vế: người lớn gọi ក្មួយ/អូន; người nhỏ xưng ខ្ញុំ/ក្មួយ gọi លោកពូ/អ្នកមីង/លោកតា/លោកយាយ/បង; đuôi lịch sự chuẩn giới: បាទ (Nam), ចាស/ចាស៎ (Nữ).
+- Chống gán nhầm speakerId ("spk_1"|"spk_2") khi duo. Dịch cô đọng khớp thời lượng (e - s), tự nhiên có từ đệm (ណា, ហ្នឹង, ទៅ, ម៉េចដែរ, ហ្មង, អញ្ចឹង) theo bối cảnh (${contextDesc}).`;
 
-  const promptText = `Hãy nghe kỹ toàn bộ lời nói trong file đính kèm VÀ đọc cả chữ phụ đề trên màn hình (nếu là video) theo bối cảnh "${contextDesc}":
-1. Phân tích đồng thời 3 nguồn tín hiệu (Âm sắc giọng nói + Hình ảnh nhân vật trên khung hình + Ngữ cảnh xưng hô như ครับ/ค่ะ, anh/chú/cô/cháu...) để xác định 1 người nói ("single") hay 2 người nói ("duo"), mô tả mối quan hệ vai vế (relationship) và tạo danh sách nhân vật gọn trong mảng "ch" (id, n, g, a, ar, r, v, t khớp cứng giới tính & tuổi tác).
-2. Tách ĐẦY ĐỦ tất cả các câu thoại theo thứ tự thời gian vào mảng "seg" với khóa siêu gọn: s (startTime dạng MM:SS.s), e (endTime dạng MM:SS.s), p (speakerId "spk_1"|"spk_2" đối chiếu chuẩn theo đúng giọng để không gán nhầm), k (câu tiếng Khmer khẩu ngữ Campuchia đồng bộ chuẩn đại từ xưng hô/kính ngữ & đuôi បាទ/ចាស៎ cô đọng vừa khít thời lượng), v (nghĩa tiếng Việt ngắn gọn sát ý), m (cảm xúc 1 từ trong [Tự nhiên, Vui vẻ, Thân thiện, Ngạc nhiên, Trầm lắng, Cười nhẹ, Hào hứng, Ấm áp, Hài hước]).
-
-TRẢ VỀ DUY NHẤT 1 OBJECT JSON SIÊU GỌN THEO ĐÚNG MẪU SAU (KHÔNG thêm giải thích thừa, KHÔNG trả về {} hay seg rỗng nếu có tiếng nói/phụ đề):
+  const promptText = `Nghe kỹ lời nói + đọc phụ đề theo bối cảnh "${contextDesc}". Trả về DUY NHẤT 1 JSON siêu gọn (không giải thích thừa):
+- "ch": nhân vật (id, n, g, a, ar, r, v, t — khóa cứng giới tính & tuổi).
+- "seg": đủ tất cả câu thoại theo thời gian với khóa: s (MM:SS.s), e (MM:SS.s), p ("spk_1"|"spk_2"), k (Khmer khẩu ngữ chuẩn xưng hô បង/អូន/ពូ/មីង/បាទ/ចាស៎ vừa thời lượng), v (nghĩa Việt ngắn), m (1 từ trong [Tự nhiên, Vui vẻ, Thân thiện, Ngạc nhiên, Trầm lắng, Cười nhẹ, Hào hứng, Ấm áp, Hài hước]).
 \`\`\`json
-{
-  "detectedMode": "duo",
-  "speakerCount": 2,
-  "speakersSummary": "Nam 55–65 tuổi (Chú khách) & Nữ 22–28 tuổi (Cô bán hàng)",
-  "relationship": "Chú lớn tuổi (bề trên) nói chuyện với Cô bán hàng trẻ (lễ phép)",
-  "title": "Chú khách hỏi mua hàng",
-  "detectedLanguage": "Tiếng Việt",
-  "contextSummary": "Chú gọi ក្មួយ/អូន, cô bán hàng xưng ខ្ញុំ gọi លោកពូ và dùng đuôi ចាស៎.",
-  "ch": [
-    {"id":"spk_1","n":"Chú khách hàng","g":"male","a":"elder","ar":"55-65 tuổi","r":"Chú lớn tuổi (Khách)","v":"Charon","t":"Trầm chậm, hiền hậu"},
-    {"id":"spk_2","n":"Cô bán hàng","g":"female","a":"young","ar":"22-28 tuổi","r":"Cô bán hàng","v":"Zephyr","t":"Tươi sáng, lễ phép"}
-  ],
-  "seg": [
-    {"s":"00:00.2","e":"00:03.6","p":"spk_1","k":"សួស្តីក្មួយ! របស់នេះលក់យ៉ាងម៉េចដែរហ្នឹង?","v":"Chào cháu! Món này bán sao vậy cháu?","m":"Thân thiện"},
-    {"s":"00:03.8","e":"00:07.2","p":"spk_2","k":"ចាស៎ លោកពូ! មួយនេះតម្លៃធូរណាស់ ខ្ញុំជូនលោកពូមើលណា។","v":"Dạ chú ơi! Cái này giá mềm lắm, cháu đưa chú xem nha.","m":"Vui vẻ"}
-  ]
-}
+{"detectedMode":"duo","speakerCount":2,"speakersSummary":"Nam 55-65 (Chú) & Nữ 22-28 (Bán hàng)","relationship":"Chú khách (bề trên) & Cô bán hàng (lễ phép)","title":"Hỏi mua hàng","detectedLanguage":"Tiếng Việt","contextSummary":"Chú gọi ក្មួយ, cô gọi លោកពូ dùng ចាស៎","ch":[{"id":"spk_1","n":"Chú khách","g":"male","a":"elder","ar":"55-65 tuổi","r":"Chú khách","v":"Charon","t":"Trầm ấm"},{"id":"spk_2","n":"Cô bán hàng","g":"female","a":"young","ar":"22-28 tuổi","r":"Bán hàng","v":"Zephyr","t":"Tươi sáng"}],"seg":[{"s":"00:00.2","e":"00:03.6","p":"spk_1","k":"សួស្តីក្មួយ! របស់នេះលក់ម៉េចដែរ?","v":"Chào cháu! Món này bán sao?","m":"Thân thiện"},{"s":"00:03.8","e":"00:07.2","p":"spk_2","k":"ចាស៎ លោកពូ! តម្លៃធូរណាស់ ខ្ញុំជូនមើលណា។","v":"Dạ chú! Giá mềm lắm, cháu đưa xem nha.","m":"Vui vẻ"}]}
 \`\`\``;
 
   return {

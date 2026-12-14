@@ -121,9 +121,11 @@ import {
 import {
   clearAllKeyModelQuotas,
   clearKeyModelQuotasForKey,
+  clearSessionTimeoutDeprioritizedModels,
   clearSessionZeroQuotaDeprioritizedModels,
   DEFAULT_ANALYSIS_PRO_MODEL,
   getCachedDiscoveredModelsForKey,
+  isMediaTimeoutProneModel,
   isShortTtsExclamation,
   purgeLegacyModelDiscoveryCaches,
   setCachedDiscoveredModelsForKey,
@@ -432,8 +434,7 @@ export default function App() {
   // Step 1 Tab 2: Video/Audio Drag & Drop State + Unified Auto Model Discovery State
   const [lastUsedAnalysisModel, setLastUsedAnalysisModel] = useState<string>(() => {
     purgeLegacyModelDiscoveryCaches();
-    const cached = getCachedDiscoveredModelsForKey(SYSTEM_KEY_ID)?.analysisModels ?? [];
-    return cached[0] || DEFAULT_ANALYSIS_PRO_MODEL;
+    return DEFAULT_ANALYSIS_PRO_MODEL;
   });
   const [discoveredModels, setDiscoveredModels] = useState<string[]>(
     () => getCachedDiscoveredModelsForKey(SYSTEM_KEY_ID)?.analysisModels ?? []
@@ -736,27 +737,16 @@ export default function App() {
           message: `Đã nạp Kho API Key (${vault.apiKeyState.keys.length} Key · nguồn: ${vault.source})`,
         });
 
-        // Silently pre-warm AudioContext, default BGM buffers, and available models in idle frames.
+        // Silently pre-warm AudioContext and default BGM buffers in idle frames.
+        // Skip proactive models.list() on login so startup keeps pinned 2-model plans with 0 extra requests.
         // Defer ~31MB FFmpeg WASM download until Step 1 completes on a video (or 8s idle fallback).
         prewarmStudioBackgroundResources({
           includeFfmpeg: false,
-          onWarmModels: async () => {
+          onWarmModels: () => {
             const activeKeyId = apiKeyStateRef.current.activeKeyId;
             const cached = getCachedDiscoveredModelsForKey(activeKeyId)?.analysisModels ?? [];
             if (cached.length > 0) {
               setDiscoveredModels(cached);
-              setLastUsedAnalysisModel(cached[0]);
-              return;
-            }
-            const health = summarizePoolHealth(apiKeyStateRef.current, Date.now());
-            if (health.ready === 0 && !hasSystemEnvKeyRef.current) return;
-            const res = await fetchAvailableAnalysisModels();
-            const models = Array.isArray(res.models) ? res.models : [];
-            if (models.length > 0) {
-              setDiscoveredModels(models);
-              const existingTts = getCachedDiscoveredModelsForKey(activeKeyId)?.ttsModels ?? [];
-              setCachedDiscoveredModelsForKey(activeKeyId, models, existingTts);
-              setLastUsedAnalysisModel(models[0]);
             }
           },
         });
@@ -939,7 +929,10 @@ export default function App() {
     registerApiKeyExecutionContext({
       getKeyState: () => apiKeyStateRef.current,
       getAnalysisModelQueue: (preferredModel) =>
-        buildInitialModelQueue(preferredModel, discoveredModelsRef.current),
+        buildInitialModelQueue(
+          preferredModel,
+          discoveredModelsRef.current.filter((m) => !isMediaTimeoutProneModel(m))
+        ),
       getDiscoveredModels: () => discoveredModelsRef.current,
       onActiveExecution: ({ keyLabel, model, tier, kind }) => {
         if (kind === 'analysis') {
@@ -971,8 +964,15 @@ export default function App() {
       onMarkKeyStatus: (keyId, status, options) => {
         updateApiKeyStateSync((prev) => updatePoolKeyStatus(prev, keyId, status, options));
       },
-      onTransientStatus: () => {
-        // Keep transient 429/503 retries silent in UI; only surface errors if all keys & fallbacks fail
+      onTransientStatus: (event) => {
+        // Show 429 Auto-Wait & Resume countdown live in PipelineStatusBar (Cancel remains active);
+        // keep transient 503/504 retries silent in UI.
+        if (event.status === 429 && event.message) {
+          setProgress((prev) => ({
+            ...prev,
+            message: event.message,
+          }));
+        }
       },
       onModelFailover: ({ kind, toModel }) => {
         // Silent failover: keep 'auto' intact so future requests still prioritize Pro first
@@ -1722,6 +1722,30 @@ export default function App() {
       setHasRetryAction(Boolean(retryAction));
 
       if (err instanceof StudioApiError) {
+        if (err.isTimeout) {
+          setProgress({
+            stage: 'error',
+            message: err.message,
+            detail: err.detail || undefined,
+            rawError: err.rawError || `[HTTP ${err.status}] ${err.detail || err.message}`,
+            statusCode: err.status,
+            isTransientOverload: false,
+            triedModels: err.triedModels,
+          });
+          pushToast(
+            'error',
+            'Hết thời gian chờ phản hồi từ AI',
+            err.message,
+            retryAction
+              ? {
+                  label: 'Thử lại ngay',
+                  onClick: retryAction,
+                }
+              : undefined
+          );
+          return;
+        }
+
         if (err.isTransientOverload) {
           setProgress({
             stage: 'error',
@@ -1807,6 +1831,7 @@ export default function App() {
       const activeKeyId = apiKeyStateRef.current.activeKeyId;
       clearKeyModelQuotasForKey(activeKeyId);
       clearSessionZeroQuotaDeprioritizedModels();
+      clearSessionTimeoutDeprioritizedModels();
       const res = await fetchAvailableAnalysisModels({ forceRefresh: true });
       const models = Array.isArray(res.models) ? res.models : [];
       if (models.length > 0) {
@@ -1823,7 +1848,7 @@ export default function App() {
         pushToast(
           'warning',
           'Không tìm thấy Model mới nào',
-          'Vẫn đang giữ danh sách Model mặc định (gemini-3.0-flash).'
+          'Vẫn đang giữ bộ đôi Model mặc định (gemini-2.5-flash).'
         );
       }
     } catch (err) {
@@ -2210,6 +2235,7 @@ export default function App() {
   const handleResetAllStatuses = () => {
     clearAllKeyModelQuotas();
     clearSessionZeroQuotaDeprioritizedModels();
+    clearSessionTimeoutDeprioritizedModels();
     updateApiKeyStateSync((prev) => ({
       ...prev,
       systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
@@ -2934,11 +2960,11 @@ export default function App() {
         chunkRes: MediaAnalysisApiResponse,
         prewarmSignal?: AbortSignal
       ) => {
-        // Pipeline Overlap: Only overlap TTS synthesis while remaining chunks finish when >= 4 keys are ready
-        // so parallel Step 1 chunk workers never collide with background TTS pre-warming.
+        // Pipeline Overlap: Only overlap TTS synthesis while remaining chunks finish when >= 8 keys are ready
+        // so parallel Step 1 chunk workers never collide with background TTS pre-warming for RPM/TPM.
         if (prewarmSignal?.aborted) return;
         const poolHealth = summarizePoolHealth(apiKeyStateRef.current, Date.now());
-        if (poolHealth.ready < 4) return;
+        if (poolHealth.ready < 8) return;
         const builtChunk = buildCastAndLinesFromMediaAnalysis(chunkRes);
         if (builtChunk.lines.length === 0) return;
 
@@ -3046,8 +3072,8 @@ export default function App() {
           );
           if (chunks.length >= 2) {
             const livePool = summarizePoolHealth(apiKeyStateRef.current, Date.now());
-            const chunkConcurrency = Math.min(4, chunks.length, Math.max(1, livePool.ready));
-            const chunkStaggerMs = computeTtsLaunchStaggerMs(livePool.ready);
+            const chunkConcurrency = Math.min(2, chunks.length, Math.max(1, livePool.ready));
+            const chunkStaggerMs = Math.max(600, computeTtsLaunchStaggerMs(livePool.ready));
 
             setMediaStepLabel(
               `2/3: Video dài (${Math.round(resolvedDurationForStrategy)}s) -> Chia ${chunks.length} đoạn & xử lý song song ${chunkConcurrency} luồng...`
@@ -3085,7 +3111,7 @@ export default function App() {
                     message: `Đoạn ${slice.chunkIndex + 1}/${chunks.length} hoàn tất bằng ${sliceRes.modelUsed || 'auto'}`,
                     durationMs: Math.max(0, performance.now() - sliceStartedAt),
                   });
-                  // Pipeline Overlap: Only prewarm Chunk 0 TTS when >= 4 keys are ready so Step 1 workers stay uncontested
+                  // Pipeline Overlap: Only prewarm Chunk 0 TTS when >= 8 keys are ready so Step 1 workers stay uncontested
                   if (slice.chunkIndex === 0 && !workerSignal.aborted && !signal.aborted) {
                     prewarmChunkLinesTtsInBackground(sliceRes, signal);
                   }
@@ -3297,11 +3323,17 @@ export default function App() {
       if (!built || built.lines.length === 0) {
         if (signal.aborted) return { ok: false };
         const excludedList = Array.from(modelsTriedForEmpty);
+        const safeDiscoveredForRescue = discoveredModels.filter(
+          (m) => !isMediaTimeoutProneModel(m)
+        );
         const stableCandidates = selectStableRescueModels(
-          discoveredModels,
+          safeDiscoveredForRescue,
           excludedList
         );
-        const rescueModel = stableCandidates[0] || 'auto';
+        const rescueModelCandidate = stableCandidates.find(
+          (m) => !isMediaTimeoutProneModel(m)
+        );
+        const rescueModel = rescueModelCandidate || 'auto';
         const step2Payload = rescueWavPayload ?? prepared;
         activePayloadUsed = step2Payload;
 

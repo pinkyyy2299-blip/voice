@@ -2,9 +2,9 @@ import type { MediaAnalysisApiResponse } from '../types';
 import { encodeWav16BitPcm } from './wavEncoder';
 import { normalizeMediaAnalysisPayload } from '../utils/mediaResponseParser';
 
-export const LONG_MEDIA_CHUNK_THRESHOLD_SEC = 90; // Auto-split videos > 90 seconds into parallel ~55s slices
-export const DEFAULT_MIN_CHUNK_SEC = 45;
-export const DEFAULT_MAX_CHUNK_SEC = 65;
+export const LONG_MEDIA_CHUNK_THRESHOLD_SEC = 40; // Auto-split videos & audio > 40 seconds into parallel 25–35s slices
+export const DEFAULT_MIN_CHUNK_SEC = 25;
+export const DEFAULT_MAX_CHUNK_SEC = 35;
 
 export interface AudioChunkSlice {
   chunkIndex: number;
@@ -19,8 +19,8 @@ export interface AudioChunkSlice {
 
 /**
  * Scans mono PCM samples with 50ms RMS energy frames to locate natural silence boundaries
- * inside each [minChunkSec, maxChunkSec] window (default 45–65 seconds) so long videos
- * split cleanly without cutting mid-sentence.
+ * inside each [minChunkSec, maxChunkSec] window (default 25–35 seconds) so media > 40s
+ * splits cleanly without cutting mid-sentence.
  */
 export function findSilenceSplitPoints(
   samples: Float32Array,
@@ -37,7 +37,7 @@ export function findSilenceSplitPoints(
   }
 
   const totalSec = samples.length / sampleRate;
-  const minChunkSec = Math.max(20, options?.minChunkSec ?? DEFAULT_MIN_CHUNK_SEC);
+  const minChunkSec = Math.max(15, options?.minChunkSec ?? DEFAULT_MIN_CHUNK_SEC);
   const maxChunkSec = Math.max(minChunkSec + 5, options?.maxChunkSec ?? DEFAULT_MAX_CHUNK_SEC);
 
   if (totalSec <= maxChunkSec) {
@@ -49,6 +49,7 @@ export function findSilenceSplitPoints(
     Math.floor(((options?.frameMs ?? 50) / 1000) * sampleRate)
   );
   const silenceThreshold = options?.silenceRmsThreshold ?? 0.015;
+  const minTailSec = Math.max(8, Math.min(12, Math.floor(minChunkSec * 0.4)));
 
   const computeFrameRms = (frameStartSample: number): number => {
     const end = Math.min(samples.length, frameStartSample + frameSamples);
@@ -65,19 +66,29 @@ export function findSilenceSplitPoints(
   let cursorSec = 0;
 
   while (totalSec - cursorSec > maxChunkSec) {
-    // Avoid creating a tiny trailing tail (< 20s) by balancing slightly earlier if near the end
+    // Avoid creating a tiny trailing tail (< minTailSec) by balancing earlier when near the end
     const remainingSec = totalSec - cursorSec;
     let searchStartSec = cursorSec + minChunkSec;
-    let searchEndSec = Math.min(totalSec - 15, cursorSec + maxChunkSec);
+    let searchEndSec = Math.min(totalSec - minTailSec, cursorSec + maxChunkSec);
 
-    if (remainingSec < minChunkSec + 30) {
+    if (remainingSec < minChunkSec + Math.round(maxChunkSec * 0.5)) {
       // Split roughly in half when remaining audio is just slightly over maxChunkSec
-      searchStartSec = cursorSec + Math.max(30, remainingSec * 0.42);
-      searchEndSec = cursorSec + Math.min(remainingSec - 20, remainingSec * 0.58);
+      searchStartSec = cursorSec + Math.max(minTailSec, remainingSec * 0.4);
+      searchEndSec = Math.max(
+        searchStartSec + 1,
+        cursorSec + Math.min(remainingSec - minTailSec, remainingSec * 0.6)
+      );
+    }
+
+    if (searchEndSec < searchStartSec) {
+      searchEndSec = Math.min(totalSec - 2, searchStartSec + 1);
     }
 
     const startSample = Math.max(0, Math.floor(searchStartSec * sampleRate));
-    const endSample = Math.min(samples.length - frameSamples, Math.floor(searchEndSec * sampleRate));
+    const endSample = Math.min(
+      samples.length - frameSamples,
+      Math.max(startSample, Math.floor(searchEndSec * sampleRate))
+    );
 
     let bestSample = Math.floor(((searchStartSec + searchEndSec) / 2) * sampleRate);
     let bestRms = Number.POSITIVE_INFINITY;
@@ -113,7 +124,7 @@ export function findSilenceSplitPoints(
 
     const chosenSample = bestSilentMidSample ?? bestSample;
     const chosenSec = Math.max(
-      cursorSec + 10,
+      cursorSec + minTailSec,
       Math.min(totalSec - 5, chosenSample / sampleRate)
     );
 
@@ -125,9 +136,48 @@ export function findSilenceSplitPoints(
   return splitPointsSec;
 }
 
+export const CHUNK_WAV_MAX_SAMPLE_RATE = 12000;
+
+/**
+ * Linearly downsamples mono PCM samples when `sourceRate > targetRate`
+ * (e.g., 16kHz -> 12kHz) to trim Base64 upload size by ~25% while keeping
+ * speech intelligibility crisp for Gemini multimodal audio analysis.
+ */
+export function downsampleMonoSamplesLinear(
+  samples: Float32Array,
+  sourceRate: number,
+  targetRate: number
+): Float32Array {
+  if (
+    !samples ||
+    samples.length <= 1 ||
+    !Number.isFinite(sourceRate) ||
+    !Number.isFinite(targetRate) ||
+    sourceRate <= targetRate ||
+    targetRate <= 0
+  ) {
+    return samples;
+  }
+
+  const ratio = sourceRate / targetRate;
+  const outLength = Math.max(1, Math.round(samples.length / ratio));
+  const out = new Float32Array(outLength);
+  const maxSrcIdx = samples.length - 1;
+
+  for (let i = 0; i < outLength; i++) {
+    const srcPos = i * ratio;
+    const idx0 = Math.min(maxSrcIdx, Math.floor(srcPos));
+    const idx1 = Math.min(maxSrcIdx, idx0 + 1);
+    const frac = srcPos - idx0;
+    out[i] = samples[idx0] * (1 - frac) + samples[idx1] * frac;
+  }
+
+  return out;
+}
+
 /**
  * Splits a mono PCM Float32Array at RMS silence boundaries (45–65s per chunk)
- * and encodes each slice into a compact 16-bit PCM WAV Blob ready for inlineData.
+ * and encodes each slice into a compact 16-bit PCM WAV Blob (downsampled to <=12kHz) ready for inlineData.
  */
 export function splitMonoSamplesIntoWavChunks(
   samples: Float32Array,
@@ -142,6 +192,8 @@ export function splitMonoSamplesIntoWavChunks(
   const boundaries: number[] = [0, ...splitSecs, totalSec];
   const totalChunks = boundaries.length - 1;
   const chunks: AudioChunkSlice[] = [];
+  const targetSampleRate =
+    sampleRate > CHUNK_WAV_MAX_SAMPLE_RATE ? CHUNK_WAV_MAX_SAMPLE_RATE : sampleRate;
 
   for (let i = 0; i < totalChunks; i++) {
     const startSec = boundaries[i];
@@ -150,8 +202,12 @@ export function splitMonoSamplesIntoWavChunks(
     const endSample = Math.min(samples.length, Math.ceil(endSec * sampleRate));
     if (endSample <= startSample) continue;
 
-    const slice = samples.subarray(startSample, endSample);
-    const wavAb = encodeWav16BitPcm([slice], sampleRate);
+    const rawSlice = samples.subarray(startSample, endSample);
+    const slice =
+      sampleRate > CHUNK_WAV_MAX_SAMPLE_RATE
+        ? downsampleMonoSamplesLinear(rawSlice, sampleRate, CHUNK_WAV_MAX_SAMPLE_RATE)
+        : rawSlice;
+    const wavAb = encodeWav16BitPcm([slice], targetSampleRate);
     const wavBlob = new Blob([wavAb], { type: 'audio/wav' });
 
     chunks.push({
@@ -162,7 +218,7 @@ export function splitMonoSamplesIntoWavChunks(
       wavBlob,
       sizeBytes: wavBlob.size,
       mimeType: 'audio/wav',
-      sampleRate,
+      sampleRate: targetSampleRate,
     });
   }
 

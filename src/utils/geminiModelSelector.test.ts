@@ -2,15 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ANALYSIS_FLASH_MODEL,
+  ANALYSIS_SECONDARY_FLASH_MODEL,
   buildSafeThinkingConfig,
   buildTieredModelPlan,
   classifyCooldownSeconds,
   clearAllKeyModelQuotas,
   clearDiscoveredModelsCache,
   clearKeyModelQuotasForKey,
+  clearSessionTimeoutDeprioritizedModels,
   clearSessionZeroQuotaDeprioritizedModels,
   countTtsWords,
   DAILY_COOLDOWN_SEC,
+  DEFAULT_ANALYSIS_PRO_MODEL,
   DISCOVERY_STORAGE_KEY_PREFIX,
   discoverProPriorityModelsForKey,
   extractDiscoveredFlashAnalysisModels,
@@ -24,16 +27,24 @@ import {
   isBlockedExperimentalAnalysisModel,
   isGlobalModelEndpointUnsupportedError,
   isKeyModelAvailable,
+  isMediaTimeoutProneModel,
+  isModelDeprioritizedForTimeoutSession,
   isModelDeprioritizedForZeroQuotaSession,
   isModelSpecificUnavailableError,
   isShortTtsExclamation,
   isZeroQuotaFreeTierModelError,
   markKeyModelCooldown,
   markKeyModelUnavailable,
+  MEDIA_TIMEOUT_PRONE_MODELS,
   MODEL_DISCOVERY_CACHE_TTL_MS,
+  PINNED_MEDIA_ANALYSIS_MODELS,
+  PINNED_TEXT_ANALYSIS_MODELS,
+  PINNED_TTS_MODELS,
   purgeLegacyModelDiscoveryCaches,
+  rankAnalysisRescueModels,
   rankProPriorityAnalysisModels,
   rankProPriorityTtsModels,
+  recordTimeoutHitForModel,
   recordZeroQuotaHitForModel,
   RPM_COOLDOWN_SEC,
   TTS_FLASH_MODEL,
@@ -146,7 +157,7 @@ test('discoverProPriorityModelsForKey caches per API Key for 24 hours and preser
 });
 
 test('rejects gemini-4-hydrogen, internal codenames, -latest aliases, and non-flash/pro models in all discovery and planning functions', () => {
-  assert.equal(DISCOVERY_STORAGE_KEY_PREFIX, 'model_discovery_v5_');
+  assert.equal(DISCOVERY_STORAGE_KEY_PREFIX, 'model_discovery_v6_');
 
   const pollutedRawModels = [
     { name: 'models/gemini-4-hydrogen', supportedActions: ['generateContent'] },
@@ -212,88 +223,115 @@ test('rejects gemini-4-hydrogen, internal codenames, -latest aliases, and non-fl
   assert.equal(flatModels.includes('gemini-4-hydrogen'), false);
   assert.equal(flatModels.includes('gemini-pro-latest'), false);
   assert.equal(plan[0].tier, 'flash');
-  assert.equal(plan[0].models[0], 'gemini-3.0-flash');
+  assert.equal(plan[0].models[0], 'gemini-2.5-flash');
 });
 
-test('buildTieredModelPlan enforces single unified automatic flow across analysis and TTS tasks', () => {
-  // 1. translate_khmer / general_analysis: Tier 1 live Pro -> Tier 2 live Flash
-  const translateLive = buildTieredModelPlan('analysis', {
+test('buildTieredModelPlan enforces Pinned 2-Model-Per-Task in auto mode and preferred + 1 backup when explicit', () => {
+  assert.equal(DEFAULT_ANALYSIS_PRO_MODEL, 'gemini-2.5-flash');
+  assert.equal(ANALYSIS_FLASH_MODEL, 'gemini-2.5-flash');
+  assert.deepEqual([...PINNED_MEDIA_ANALYSIS_MODELS], ['gemini-2.5-flash', 'gemini-3.5-flash']);
+  assert.deepEqual([...PINNED_TEXT_ANALYSIS_MODELS], ['gemini-2.5-flash', 'gemini-2.5-pro']);
+  assert.deepEqual([...PINNED_TTS_MODELS], ['gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts']);
+
+  // 1. translate_khmer / general_analysis in auto: strictly Tier 1 flash ['gemini-2.5-flash'], Tier 2 pro ['gemini-2.5-pro']
+  //    (NEVER appends discoveredAnalysisModels!)
+  const translateAuto = buildTieredModelPlan('analysis', {
     purpose: 'translate_khmer',
     preferredModel: 'auto',
-    discoveredAnalysisModels: ['gemini-3.1-pro-preview', 'gemini-3.0-flash', 'gemini-2.5-flash'],
+    discoveredAnalysisModels: ['gemini-3.8-flash', 'gemini-3.1-pro-preview', 'gemini-3.0-flash', 'gemini-2.5-flash'],
   });
-  assert.equal(translateLive[0].tier, 'pro');
-  assert.deepEqual(translateLive[0].models, ['gemini-3.1-pro-preview']);
-  assert.equal(translateLive[1].tier, 'flash');
-  assert.deepEqual(translateLive[1].models, ['gemini-3.0-flash', 'gemini-2.5-flash']);
-
-  // 2. transcribe_diarize & analyze_short_combined: Tier 1 live Flash -> Tier 2 live Pro
-  const hearLive = buildTieredModelPlan('analysis', {
-    purpose: 'transcribe_diarize',
-    discoveredAnalysisModels: ['gemini-3.1-pro-preview', 'gemini-3.0-flash', 'gemini-2.5-flash'],
-  });
-  assert.equal(hearLive[0].tier, 'flash');
-  assert.deepEqual(hearLive[0].models, ['gemini-3.0-flash', 'gemini-2.5-flash']);
-  assert.equal(hearLive[1].tier, 'pro');
-  assert.deepEqual(hearLive[1].models, ['gemini-3.1-pro-preview']);
-
-  const shortCombinedLive = buildTieredModelPlan('analysis', {
-    purpose: 'analyze_short_combined',
-    discoveredAnalysisModels: ['gemini-3.1-pro-preview', 'gemini-3.0-flash', 'gemini-2.5-flash'],
-  });
-  assert.equal(shortCombinedLive[0].tier, 'flash');
-  assert.equal(shortCombinedLive[0].models[0], 'gemini-3.0-flash');
-  assert.equal(shortCombinedLive[1].tier, 'pro');
-  assert.equal(shortCombinedLive[1].models[0], 'gemini-3.1-pro-preview');
-
-  // 3. When discovery fails/is empty, fallback starts on gemini-3.0-flash -> gemini-2.5-flash
-  const offlineHear = buildTieredModelPlan('analysis', {
-    purpose: 'transcribe_diarize',
-  });
-  assert.equal(offlineHear[0].tier, 'flash');
-  assert.equal(offlineHear[0].models[0], ANALYSIS_FLASH_MODEL);
-
-  const offlineTranslate = buildTieredModelPlan('analysis', {
-    purpose: 'translate_khmer',
-  });
-  assert.equal(offlineTranslate[0].models[0], ANALYSIS_FLASH_MODEL);
-
-  // 4. TTS main (> 4 words): Pro TTS -> Flash TTS
-  const ttsMainDefault = buildTieredModelPlan('tts', {
-    purpose: 'tts_main',
-    preferredModel: 'auto',
-  });
-  assert.deepEqual(ttsMainDefault, [
-    { tier: 'pro', models: [TTS_PRO_MODEL] },
-    { tier: 'flash', models: [TTS_FLASH_MODEL] },
+  assert.deepEqual(translateAuto, [
+    { tier: 'flash', models: ['gemini-2.5-flash'] },
+    { tier: 'pro', models: ['gemini-2.5-pro'] },
   ]);
 
-  // TTS auto-discovers newer *-tts models when returned by models.list()
-  const ttsLive = buildTieredModelPlan('tts', {
+  const generalAuto = buildTieredModelPlan('analysis', {
+    purpose: 'general_analysis',
+    discoveredAnalysisModels: ['gemini-3.1-pro-preview', 'gemini-3.0-flash'],
+  });
+  assert.deepEqual(generalAuto, [
+    { tier: 'flash', models: ['gemini-2.5-flash'] },
+    { tier: 'pro', models: ['gemini-2.5-pro'] },
+  ]);
+
+  // 2. transcribe_diarize & analyze_short_combined in auto: strictly 1 flash tier ['gemini-2.5-flash', 'gemini-3.5-flash']
+  const hearAuto = buildTieredModelPlan('analysis', {
+    purpose: 'transcribe_diarize',
+    discoveredAnalysisModels: [
+      'gemini-3.1-pro-preview',
+      'gemini-3.8-flash',
+      'gemini-3.7-flash',
+      'gemini-3.0-flash',
+      'gemini-3-flash-preview',
+      'gemini-2.5-flash',
+    ],
+  });
+  assert.deepEqual(hearAuto, [
+    { tier: 'flash', models: ['gemini-2.5-flash', 'gemini-3.5-flash'] },
+  ]);
+
+  const shortCombinedAuto = buildTieredModelPlan('analysis', {
+    purpose: 'analyze_short_combined',
+    discoveredAnalysisModels: ['gemini-3.1-pro-preview', 'gemini-3.8-flash', 'gemini-3.7-flash'],
+  });
+  assert.deepEqual(shortCombinedAuto, [
+    { tier: 'flash', models: ['gemini-2.5-flash', 'gemini-3.5-flash'] },
+  ]);
+
+  // 3. TTS in auto (both tts_main & tts_short): strictly 1 flash tier ['gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts']
+  //    (zero gemini-2.5-pro-preview-tts spam, NEVER appends discoveredTtsModels, respects excludeModels)
+  const ttsMainAuto = buildTieredModelPlan('tts', {
     purpose: 'tts_main',
     preferredModel: 'auto',
-    discoveredTtsModels: ['gemini-3.0-pro-tts', 'gemini-3.0-flash-tts'],
+    discoveredTtsModels: ['gemini-2.5-pro-preview-tts', 'gemini-3.0-pro-tts', 'gemini-3.8-flash-tts'],
   });
-  assert.equal(ttsLive[0].tier, 'pro');
-  assert.equal(ttsLive[0].models[0], 'gemini-3.0-pro-tts');
-  assert.equal(ttsLive[1].tier, 'flash');
-  assert.equal(ttsLive[1].models[0], 'gemini-3.0-flash-tts');
+  assert.deepEqual(ttsMainAuto, [
+    { tier: 'flash', models: ['gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts'] },
+  ]);
 
-  // TTS when live models.list() returns only Flash TTS -> skips hardcoded Pro TTS 404
-  const ttsLiveFlashOnly = buildTieredModelPlan('tts', {
+  const ttsShortAuto = buildTieredModelPlan('tts', {
+    purpose: 'tts_short',
+    preferredModel: 'auto',
+  });
+  assert.deepEqual(ttsShortAuto, [
+    { tier: 'flash', models: ['gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts'] },
+  ]);
+
+  const ttsExcluded = buildTieredModelPlan('tts', {
     purpose: 'tts_main',
     preferredModel: 'auto',
-    discoveredTtsModels: ['gemini-3.0-flash-tts', 'gemini-2.5-flash-preview-tts'],
+    excludeModels: ['gemini-3.8-flash-tts'],
   });
-  assert.equal(ttsLiveFlashOnly.length, 1);
-  assert.equal(ttsLiveFlashOnly[0].tier, 'flash');
-  assert.deepEqual(ttsLiveFlashOnly[0].models, ['gemini-3.0-flash-tts', 'gemini-2.5-flash-preview-tts']);
+  assert.deepEqual(ttsExcluded, [
+    { tier: 'flash', models: ['gemini-2.5-flash-preview-tts'] },
+  ]);
 
-  // 5. TTS short exclamations (<= 4 words): Flash TTS -> fallback Pro TTS
-  const ttsShort = buildTieredModelPlan('tts', { purpose: 'tts_short', preferredModel: 'auto' });
-  assert.deepEqual(ttsShort, [
-    { tier: 'flash', models: [TTS_FLASH_MODEL] },
+  // 4. Explicit preferredModel: [rawPreferred] + at most 1 matching backup from PINNED_* (max 2 models total)
+  const explicitProText = buildTieredModelPlan('analysis', {
+    purpose: 'translate_khmer',
+    preferredModel: 'gemini-3.1-pro-preview',
+    discoveredAnalysisModels: ['gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.0-flash'],
+  });
+  assert.deepEqual(explicitProText, [
+    { tier: 'pro', models: ['gemini-3.1-pro-preview'] },
+    { tier: 'flash', models: ['gemini-2.5-flash'] },
+  ]);
+
+  const explicitMedia = buildTieredModelPlan('analysis', {
+    purpose: 'analyze_short_combined',
+    preferredModel: 'gemini-3.0-flash',
+  });
+  assert.deepEqual(explicitMedia, [
+    { tier: 'flash', models: ['gemini-3.0-flash', 'gemini-2.5-flash'] },
+  ]);
+
+  const explicitProTts = buildTieredModelPlan('tts', {
+    purpose: 'tts_main',
+    preferredModel: TTS_PRO_MODEL,
+  });
+  assert.deepEqual(explicitProTts, [
     { tier: 'pro', models: [TTS_PRO_MODEL] },
+    { tier: 'flash', models: ['gemini-3.8-flash-tts'] },
   ]);
 });
 
@@ -414,44 +452,53 @@ test('error classifiers distinguish account-invalid 401/403 from model-specific 
   assert.equal(earliest, 42_000);
 });
 
-test('unified purpose routing, 24h discovery cache TTL, short TTS detection, and Gemini 3.x safe thinkingConfig guard', () => {
+test('unified purpose routing, 24h discovery cache TTL, short TTS detection, and safe thinkingConfig guard', () => {
   assert.equal(MODEL_DISCOVERY_CACHE_TTL_MS, 24 * 60 * 60 * 1000);
 
-  // Hearing/diarization -> live Flash first (gemini-3.0-flash)
+  // Hearing/diarization -> pinned ['gemini-2.5-flash', 'gemini-3.5-flash']
   const hearPlan = buildTieredModelPlan('analysis', {
     purpose: 'transcribe_diarize',
     discoveredAnalysisModels: ['gemini-3.1-pro-preview', 'gemini-3.0-flash', 'gemini-2.5-flash'],
   });
   assert.equal(hearPlan[0].tier, 'flash');
-  assert.equal(hearPlan[0].models[0], 'gemini-3.0-flash');
+  assert.deepEqual(hearPlan[0].models, ['gemini-2.5-flash', 'gemini-3.5-flash']);
 
-  // Colloquial Khmer translation -> live Pro first, dropping cleanly to gemini-3.0-flash
+  // Colloquial Khmer translation -> pinned Tier 1 flash ['gemini-2.5-flash'] -> Tier 2 pro ['gemini-2.5-pro']
   const translatePlan = buildTieredModelPlan('analysis', {
     purpose: 'translate_khmer',
     discoveredAnalysisModels: ['gemini-3.1-pro-preview', 'gemini-3.0-flash', 'gemini-2.5-pro'],
   });
-  assert.equal(translatePlan[0].tier, 'pro');
-  assert.equal(translatePlan[0].models[0], 'gemini-3.1-pro-preview');
-  assert.equal(translatePlan[1].tier, 'flash');
-  assert.equal(translatePlan[1].models[0], 'gemini-3.0-flash');
+  assert.equal(translatePlan[0].tier, 'flash');
+  assert.deepEqual(translatePlan[0].models, ['gemini-2.5-flash']);
+  assert.equal(translatePlan[1].tier, 'pro');
+  assert.deepEqual(translatePlan[1].models, ['gemini-2.5-pro']);
 
-  // Short exclamation (<= 4 words) -> Flash TTS directly
+  // Short exclamation detection & pinned TTS pair
   assert.equal(countTtsWords('ចាស៎ អរគុណបង!'), 3);
   assert.equal(isShortTtsExclamation('ចាស៎ អរគុណបង!'), true);
   assert.equal(isShortTtsExclamation('សួស្តី បងប្អូន ទាំងអស់គ្នា ថ្ងៃនេះ យើង មក ញ៉ាំ បាយ'), false);
 
   const shortTtsPlan = buildTieredModelPlan('tts', { purpose: 'tts_short' });
-  assert.equal(shortTtsPlan[0].models[0], TTS_FLASH_MODEL);
+  assert.deepEqual(shortTtsPlan, [
+    { tier: 'flash', models: ['gemini-3.8-flash-tts', TTS_FLASH_MODEL] },
+  ]);
 
   const mainTtsPlan = buildTieredModelPlan('tts', { purpose: 'tts_main' });
-  assert.equal(mainTtsPlan[0].models[0], TTS_PRO_MODEL);
-  assert.equal(mainTtsPlan[1].models[0], TTS_FLASH_MODEL);
+  assert.deepEqual(mainTtsPlan, [
+    { tier: 'flash', models: ['gemini-3.8-flash-tts', TTS_FLASH_MODEL] },
+  ]);
 
   // Strict thinkingConfig guard:
-  // - gemini-3.*-flash -> { thinkingLevel: 'MINIMAL' } (prevents deep reasoning latency)
-  // - gemini-2.5-flash hearing/short_combined -> { thinkingBudget: 0 }
-  // - gemini-3.*-pro, gemini-2.5-pro, gemini-2.0-flash, *-tts -> undefined
+  // - gemini-3.*-flash (including gemini-3.5-flash) -> { thinkingLevel: 'MINIMAL' }
+  // - gemini-2.5-flash & gemini-2.5-flash-lite (purpose !== 'translate_khmer') -> { thinkingBudget: 0 }
+  // - gemini-2.5-pro, gemini-3.*-pro, gemini-2.0-flash, *-tts -> undefined
   assert.deepEqual(buildSafeThinkingConfig('gemini-3.0-flash', 'transcribe_diarize'), {
+    thinkingLevel: 'MINIMAL',
+  });
+  assert.deepEqual(buildSafeThinkingConfig('gemini-3.5-flash', 'transcribe_diarize'), {
+    thinkingLevel: 'MINIMAL',
+  });
+  assert.deepEqual(buildSafeThinkingConfig('gemini-3.5-flash', 'analyze_short_combined'), {
     thinkingLevel: 'MINIMAL',
   });
   assert.deepEqual(buildSafeThinkingConfig('gemini-3.6-flash', 'analyze_short_combined'), {
@@ -465,12 +512,49 @@ test('unified purpose routing, 24h discovery cache TTL, short TTS detection, and
   assert.deepEqual(buildSafeThinkingConfig('gemini-2.5-flash', 'analyze_short_combined'), {
     thinkingBudget: 0,
   });
+  assert.deepEqual(buildSafeThinkingConfig('gemini-2.5-flash-lite', 'transcribe_diarize'), {
+    thinkingBudget: 0,
+  });
+  assert.deepEqual(buildSafeThinkingConfig('gemini-2.5-flash-lite', 'analyze_short_combined'), {
+    thinkingBudget: 0,
+  });
   assert.equal(buildSafeThinkingConfig('gemini-2.5-flash', 'translate_khmer'), undefined);
+  assert.equal(buildSafeThinkingConfig('gemini-2.5-flash-lite', 'translate_khmer'), undefined);
   assert.equal(buildSafeThinkingConfig('gemini-2.5-pro', 'translate_khmer'), undefined);
   assert.equal(buildSafeThinkingConfig('gemini-2.5-pro', 'transcribe_diarize'), undefined);
   assert.equal(buildSafeThinkingConfig('gemini-2.0-flash', 'transcribe_diarize'), undefined);
+  assert.equal(buildSafeThinkingConfig('gemini-3.8-flash-tts', 'tts_main'), undefined);
   assert.equal(buildSafeThinkingConfig('gemini-2.5-pro-preview-tts', 'tts_main'), undefined);
   assert.equal(buildSafeThinkingConfig('gemini-2.5-flash-preview-tts', 'tts_short'), undefined);
+
+  // MEDIA_TIMEOUT_PRONE_MODELS blocks ONLY 3.7/3.8 flash analysis, NEVER gemini-3.8-flash-tts
+  assert.equal(MEDIA_TIMEOUT_PRONE_MODELS.has('gemini-3.7-flash'), true);
+  assert.equal(MEDIA_TIMEOUT_PRONE_MODELS.has('gemini-3.8-flash'), true);
+  assert.equal(isMediaTimeoutProneModel('gemini-3.7-flash'), true);
+  assert.equal(isMediaTimeoutProneModel('models/gemini-3.8-flash'), true);
+  assert.equal(isMediaTimeoutProneModel('gemini-3.8-flash-tts'), false);
+  assert.equal(isMediaTimeoutProneModel('gemini-3.5-flash'), false);
+
+  // rankAnalysisRescueModels excludes 3.7/3.8 flash and strictly follows rescue priority order
+  const rescueRanked = rankAnalysisRescueModels([
+    'gemini-3.8-flash',
+    'gemini-3.7-flash',
+    'gemini-3.1-pro-preview',
+    'gemini-3.1-flash-lite',
+    'gemini-3.0-flash',
+    'gemini-3.6-flash',
+    'gemini-3.5-flash',
+    'gemini-2.5-flash',
+  ]);
+  assert.equal(rescueRanked.includes('gemini-3.8-flash'), false);
+  assert.equal(rescueRanked.includes('gemini-3.7-flash'), false);
+  assert.deepEqual(rescueRanked.slice(0, 5), [
+    'gemini-2.5-flash',
+    'gemini-3.5-flash',
+    'gemini-3.6-flash',
+    'gemini-3.0-flash',
+    'gemini-3.1-flash-lite',
+  ]);
 
   // Legacy model discovery cache purge helper is safe to call in Node/Browser
   assert.equal(typeof purgeLegacyModelDiscoveryCaches, 'function');
@@ -552,6 +636,26 @@ test('isZeroQuotaFreeTierModelError and RAM-only session fast-skip trigger after
   // Clearing session cache immediately re-enables the model for newly added / paid keys
   clearSessionZeroQuotaDeprioritizedModels();
   assert.equal(isModelDeprioritizedForZeroQuotaSession(TTS_PRO_MODEL), false);
+});
+
+test('RAM-only session timeout tracker deprioritizes 3.x after 1 hit, requires >= 2 hits for gemini-2.5-flash, and clears via clearAllKeyModelQuotas', () => {
+  clearSessionTimeoutDeprioritizedModels();
+  assert.equal(isModelDeprioritizedForTimeoutSession('gemini-3.8-flash'), false);
+  assert.equal(isModelDeprioritizedForTimeoutSession('gemini-2.5-flash'), false);
+
+  // 3.x models deprioritize on the 1st timeout
+  recordTimeoutHitForModel('models/gemini-3.8-flash');
+  assert.equal(isModelDeprioritizedForTimeoutSession('gemini-3.8-flash'), true);
+
+  // gemini-2.5-flash is protected on its 1st timeout, deprioritized only on >= 2 timeouts
+  recordTimeoutHitForModel('gemini-2.5-flash');
+  assert.equal(isModelDeprioritizedForTimeoutSession('gemini-2.5-flash'), false);
+  recordTimeoutHitForModel('gemini-2.5-flash');
+  assert.equal(isModelDeprioritizedForTimeoutSession('gemini-2.5-flash'), true);
+
+  clearAllKeyModelQuotas();
+  assert.equal(isModelDeprioritizedForTimeoutSession('gemini-3.8-flash'), false);
+  assert.equal(isModelDeprioritizedForTimeoutSession('gemini-2.5-flash'), false);
 });
 
 

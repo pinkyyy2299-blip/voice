@@ -227,12 +227,16 @@ test('isTransientUnavailableError and extractTransientStatusCode accurately clas
   );
 });
 
-test('selectStableRescueModels prioritizes live gemini-3.0-flash and excludes TTS/retired/latest/tried models', () => {
+test('selectStableRescueModels excludes timeout-prone 3.7/3.8 flash, TTS/retired/latest/tried models and prioritizes 2.5-flash -> 3.5-flash -> 3.6-flash -> 3.0-flash', () => {
   const candidates = selectStableRescueModels(
     [
       'gemini-pro-latest',
       'gemini-flash-latest',
       'gemini-flash-lite-latest',
+      'gemini-3.8-flash',
+      'gemini-3.7-flash',
+      'gemini-3.6-flash',
+      'gemini-3.5-flash',
       'gemini-3.0-flash',
       'gemini-3.1-pro-preview',
       'gemini-2.5-flash-preview-tts',
@@ -244,14 +248,33 @@ test('selectStableRescueModels prioritizes live gemini-3.0-flash and excludes TT
   );
 
   assert.equal(candidates.includes('gemini-4-hydrogen'), false);
+  assert.equal(candidates.includes('gemini-3.8-flash'), false);
+  assert.equal(candidates.includes('gemini-3.7-flash'), false);
   assert.equal(candidates.includes('gemini-pro-latest'), false);
   assert.equal(candidates.includes('gemini-flash-latest'), false);
   assert.equal(candidates.includes('gemini-flash-lite-latest'), false);
   assert.equal(candidates.includes('gemini-2.5-flash-preview-tts'), false);
   assert.equal(candidates.includes('gemini-1.5-pro'), false);
-  assert.equal(candidates[0], 'gemini-3.0-flash');
+  assert.deepEqual(candidates.slice(0, 4), [
+    'gemini-2.5-flash',
+    'gemini-3.5-flash',
+    'gemini-3.6-flash',
+    'gemini-3.0-flash',
+  ]);
   assert.ok(candidates.includes('gemini-3.1-pro-preview'));
-  assert.ok(candidates.includes('gemini-2.5-flash'));
+
+  // When gemini-2.5-flash already failed/excluded, next rescue candidate is gemini-3.5-flash -> gemini-3.6-flash -> gemini-3.0-flash
+  const afterExcluded = selectStableRescueModels(
+    ['gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3.0-flash'],
+    ['gemini-2.5-flash']
+  );
+  assert.equal(afterExcluded.includes('gemini-3.8-flash'), false);
+  assert.equal(afterExcluded.includes('gemini-3.7-flash'), false);
+  assert.deepEqual(afterExcluded.slice(0, 3), [
+    'gemini-3.5-flash',
+    'gemini-3.6-flash',
+    'gemini-3.0-flash',
+  ]);
 
   const ranked = selectRankedGenerateContentModels([
     { name: 'models/gemini-pro-latest', supportedActions: ['generateContent'] },

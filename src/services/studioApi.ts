@@ -50,24 +50,27 @@ import {
   buildInitialTtsModelQueue,
   extractSuggestedReplacementModel,
   extractTransientStatusCode,
+  isPreviewOrExperimentalModel,
   isTransientUnavailableError,
   normalizeModelId,
   sanitizeRawApiError,
   type RawGeminiModelInfo,
 } from '../utils/modelSelector';
 import {
+  ANALYSIS_SECONDARY_FLASH_MODEL,
   buildTieredModelPlan,
   classifyCooldownSeconds,
   classifyModelTier,
   clearDiscoveredModelsCache,
   clearKeyModelQuotasForKey,
-  discoverProPriorityModelsForKey,
-  getCachedDiscoveredModelsForKey,
+  DAILY_COOLDOWN_SEC,
   getEarliestTierRecoveryMs,
   getKeyModelQuotaStatus,
   isAccountInvalidKeyError,
   isGlobalModelEndpointUnsupportedError,
   isKeyModelAvailable,
+  isMediaTimeoutProneModel,
+  isModelDeprioritizedForTimeoutSession,
   isModelDeprioritizedForZeroQuotaSession,
   isModelSpecificUnavailableError,
   isShortTtsExclamation,
@@ -75,10 +78,15 @@ import {
   markKeyModelCooldown,
   markKeyModelReady,
   markKeyModelUnavailable,
+  PINNED_TTS_MODELS,
+  rankAnalysisRescueModels,
+  rankProPriorityAnalysisModels,
+  rankProPriorityTtsModels,
+  recordConsecutive429ForPair,
+  recordTimeoutHitForModel,
   recordZeroQuotaHitForModel,
   RPM_COOLDOWN_SEC,
   setCachedDiscoveredModelsForKey,
-  TTS_PRO_MODEL,
   type ModelTaskKind,
   type ModelTaskPurpose,
   type ModelTier,
@@ -280,7 +288,7 @@ export interface TierDowngradeEvent {
 export interface TransientStatusEvent {
   kind: 'analysis' | 'tts';
   model: string;
-  status: 503 | 500 | 504 | 502;
+  status: 429 | 503 | 500 | 504 | 502;
   message: string;
 }
 
@@ -361,10 +369,10 @@ export interface KeyFailoverExecutionOptions {
 }
 
 export const TIMEOUT_LIST_TEST_MS = 10_000;
-export const TIMEOUT_MEDIA_CHUNK_MS = 35_000;
-export const TIMEOUT_MEDIA_ANALYSIS_MS = 55_000;
+export const TIMEOUT_MEDIA_CHUNK_MS = 50_000;
+export const TIMEOUT_MEDIA_ANALYSIS_MS = 65_000;
 export const TIMEOUT_TEXT_MS = 35_000;
-export const TIMEOUT_TTS_MS = 30_000;
+export const TIMEOUT_TTS_MS = 40_000;
 export const FAST_OVERLOAD_RETRY_DELAY_MS = 300;
 export const MAX_OVERLOAD_KEYS_PER_MODEL = 2;
 export const MAX_NETWORK_FAILURES_PER_MODEL = 4;
@@ -403,7 +411,8 @@ export async function withTimeout<T>(
   fn: (signal: AbortSignal) => Promise<T>,
   timeoutMs: number,
   externalSignal?: AbortSignal,
-  timeoutLabel = 'Gemini API'
+  timeoutLabel = 'Gemini API',
+  modelAttempted?: string
 ): Promise<T> {
   if (externalSignal?.aborted) {
     throw createStudioAbortError();
@@ -429,6 +438,8 @@ export async function withTimeout<T>(
     externalSignal.addEventListener('abort', onExternalAbort, { once: true });
   }
 
+  const labelWithModel = modelAttempted ? `${timeoutLabel} [${modelAttempted}]` : timeoutLabel;
+
   let timerId: ReturnType<typeof setTimeout> | null = null;
   if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
     timerId = setTimeout(() => {
@@ -437,15 +448,18 @@ export async function withTimeout<T>(
       if (!controller.signal.aborted) {
         controller.abort();
       }
+      const timeoutSec = Math.max(1, Math.round(timeoutMs / 1000));
       rejectRace(
         new StudioApiError({
-          message: `Yêu cầu ${timeoutLabel} quá thời gian chờ (${Math.round(timeoutMs / 1000)}s) — đang tự động chuyển Model/Key khác...`,
+          message: `Yêu cầu ${labelWithModel} quá thời gian chờ (${timeoutSec}s) — đang tự động chuyển Model/Key khác...`,
           status: 504,
-          detail: `Client hard timeout after ${timeoutMs}ms (${timeoutLabel})`,
-          rawError: `[504] (${timeoutLabel}) Request timed out after ${timeoutMs}ms`,
+          detail: `Client hard timeout after ${timeoutMs}ms (${labelWithModel})`,
+          rawError: `[504] (${labelWithModel}) Request timed out after ${timeoutMs}ms`,
           rawErrorMessage: `TIMEOUT_${timeoutMs}ms`,
           isTransientOverload: true,
           isTimeout: true,
+          retryAfterSec: timeoutSec,
+          modelAttempted,
         })
       );
     }, timeoutMs);
@@ -462,16 +476,22 @@ export async function withTimeout<T>(
     }
     if (timedOut) {
       if (err instanceof StudioApiError && err.isTimeout) {
+        if (!err.modelAttempted && modelAttempted) {
+          err.modelAttempted = modelAttempted;
+        }
         throw err;
       }
+      const timeoutSec = Math.max(1, Math.round(timeoutMs / 1000));
       throw new StudioApiError({
-        message: `Yêu cầu ${timeoutLabel} quá thời gian chờ (${Math.round(timeoutMs / 1000)}s) — đang tự động chuyển Model/Key khác...`,
+        message: `Yêu cầu ${labelWithModel} quá thời gian chờ (${timeoutSec}s) — đang tự động chuyển Model/Key khác...`,
         status: 504,
-        detail: `Client hard timeout after ${timeoutMs}ms (${timeoutLabel})`,
-        rawError: `[504] (${timeoutLabel}) Request timed out after ${timeoutMs}ms`,
+        detail: `Client hard timeout after ${timeoutMs}ms (${labelWithModel})`,
+        rawError: `[504] (${labelWithModel}) Request timed out after ${timeoutMs}ms`,
         rawErrorMessage: `TIMEOUT_${timeoutMs}ms`,
         isTransientOverload: true,
         isTimeout: true,
+        retryAfterSec: timeoutSec,
+        modelAttempted,
       });
     }
     throw err;
@@ -529,14 +549,21 @@ async function runAdaptivePersonalOrServer<T>(
   callServerProxy: (apiKey: string | null, signal: AbortSignal) => Promise<T>,
   operationLabel: string,
   timeoutMs: number,
-  externalSignal?: AbortSignal
+  externalSignal?: AbortSignal,
+  modelAttempted?: string
 ): Promise<T> {
   if (externalSignal?.aborted) {
     throw createStudioAbortError();
   }
 
   if (!personalKey) {
-    return withTimeout((sig) => callServerProxy(null, sig), timeoutMs, externalSignal, operationLabel);
+    return withTimeout(
+      (sig) => callServerProxy(null, sig),
+      timeoutMs,
+      externalSignal,
+      operationLabel,
+      modelAttempted
+    );
   }
 
   if (isBrowserProxyGenerationBlocked) {
@@ -545,7 +572,8 @@ async function runAdaptivePersonalOrServer<T>(
         (sig) => callServerProxy(personalKey, sig),
         timeoutMs,
         externalSignal,
-        operationLabel
+        operationLabel,
+        modelAttempted
       );
     } catch (proxyErr) {
       if (externalSignal?.aborted || isAbortError(proxyErr)) {
@@ -562,7 +590,8 @@ async function runAdaptivePersonalOrServer<T>(
           (sig) => callDirectClient(personalKey, sig),
           timeoutMs,
           externalSignal,
-          operationLabel
+          operationLabel,
+          modelAttempted
         );
       }
       throw proxyErr;
@@ -574,7 +603,8 @@ async function runAdaptivePersonalOrServer<T>(
       (sig) => callDirectClient(personalKey, sig),
       timeoutMs,
       externalSignal,
-      operationLabel
+      operationLabel,
+      modelAttempted
     );
   } catch (directErr) {
     if (externalSignal?.aborted || isAbortError(directErr)) {
@@ -592,7 +622,8 @@ async function runAdaptivePersonalOrServer<T>(
           (sig) => callServerProxy(personalKey, sig),
           timeoutMs,
           externalSignal,
-          operationLabel
+          operationLabel,
+          modelAttempted
         );
       } catch (proxyErr) {
         if (externalSignal?.aborted || isAbortError(proxyErr)) {
@@ -611,6 +642,9 @@ async function runAdaptivePersonalOrServer<T>(
 
 function toStudioApiError(err: unknown, operation: string, modelAttempted?: string): StudioApiError {
   if (err instanceof StudioApiError) {
+    if (!err.modelAttempted && modelAttempted) {
+      err.modelAttempted = modelAttempted;
+    }
     return err;
   }
   if (err instanceof ClientGeminiEngineError) {
@@ -1340,115 +1374,11 @@ export async function executeWithProPriorityAcrossKeys<T>(
     throw createStudioAbortError();
   }
 
-  // Shared live model discovery reuse:
-  // If any key already has a 24h `model_discovery_v5_` cache entry, reuse it across the pool
-  // without calling `models.list()` for every key during rotation across 38+ keys!
-  // Only calls `models.list()` once for the first eligible key when no cache exists (or if a key hits 404 / user refreshes).
-  const perKeyDiscoveredCache = new Map<string, { analysisModels: string[]; ttsModels: string[] }>();
-  let sharedDiscoveredEntry: { analysisModels: string[]; ttsModels: string[] } | null = null;
-
-  const ensureDiscoveryForCandidate = async (
-    candidate: KeyCandidate,
-    nowMs: number,
-    forceIndividual = false
-  ): Promise<{ analysisModels: string[]; ttsModels: string[] } | null> => {
-    if (options?.signal?.aborted) {
-      throw createStudioAbortError();
-    }
-    const existing = perKeyDiscoveredCache.get(candidate.id);
-    if (existing && !forceIndividual) return existing;
-
-    const cached = getCachedDiscoveredModelsForKey(candidate.id, nowMs);
-    if (cached && !forceIndividual) {
-      const entry = {
-        analysisModels: cached.analysisModels,
-        ttsModels: cached.ttsModels,
-      };
-      perKeyDiscoveredCache.set(candidate.id, entry);
-      if (
-        !sharedDiscoveredEntry &&
-        (entry.analysisModels.length > 0 || entry.ttsModels.length > 0)
-      ) {
-        sharedDiscoveredEntry = entry;
-      }
-      return entry;
-    }
-
-    // Reuse shared live model list discovered from the first key across remaining keys during rotation
-    if (
-      !forceIndividual &&
-      sharedDiscoveredEntry &&
-      (sharedDiscoveredEntry.analysisModels.length > 0 ||
-        sharedDiscoveredEntry.ttsModels.length > 0)
-    ) {
-      perKeyDiscoveredCache.set(candidate.id, sharedDiscoveredEntry);
-      return sharedDiscoveredEntry;
-    }
-
-    if (!candidate.apiKey?.trim() && !serverHasSystemApiKey) {
-      return null;
-    }
-    if (workingState && isKeyGloballyInvalid(workingState, candidate.id)) {
-      return null;
-    }
-
-    const discovered = await discoverProPriorityModelsForKey(
-      candidate.id,
-      () => discoverRawModelsForKey(candidate.apiKey, options?.signal),
-      nowMs
-    );
-    const entry = {
-      analysisModels: discovered.analysisModels,
-      ttsModels: discovered.ttsModels,
-    };
-    perKeyDiscoveredCache.set(candidate.id, entry);
-    if (entry.analysisModels.length > 0 || entry.ttsModels.length > 0) {
-      sharedDiscoveredEntry = entry;
-    }
-    return entry;
-  };
-
-  // Seed initial tier plan from any already-cached keys + lazy discovery of ONLY the first eligible key when no cache exists
-  const mergedDiscoveredAnalysis: string[] = [...(ctx?.getDiscoveredModels?.() ?? [])];
-  const mergedDiscoveredTts: string[] = [];
-  if (config.kind === 'analysis' || config.kind === 'tts') {
-    let firstEligibleCandidate: KeyCandidate | null = null;
-    for (const candidate of orderedCandidates) {
-      if (workingState && isKeyGloballyInvalid(workingState, candidate.id)) continue;
-      const cached = getCachedDiscoveredModelsForKey(candidate.id, nowStart);
-      if (cached) {
-        const entry = {
-          analysisModels: cached.analysisModels,
-          ttsModels: cached.ttsModels,
-        };
-        perKeyDiscoveredCache.set(candidate.id, entry);
-        if (
-          !sharedDiscoveredEntry &&
-          (entry.analysisModels.length > 0 || entry.ttsModels.length > 0)
-        ) {
-          sharedDiscoveredEntry = entry;
-        }
-        mergedDiscoveredAnalysis.push(...cached.analysisModels);
-        mergedDiscoveredTts.push(...cached.ttsModels);
-      } else if (!firstEligibleCandidate && (candidate.apiKey?.trim() || serverHasSystemApiKey)) {
-        firstEligibleCandidate = candidate;
-      }
-    }
-    // Discover ONCE on the first eligible key only when no shared cache exists yet
-    if (!sharedDiscoveredEntry && firstEligibleCandidate) {
-      const firstDiscovered = await ensureDiscoveryForCandidate(firstEligibleCandidate, nowStart);
-      if (firstDiscovered) {
-        mergedDiscoveredAnalysis.push(...firstDiscovered.analysisModels);
-        mergedDiscoveredTts.push(...firstDiscovered.ttsModels);
-      }
-    }
-  }
-
+  // Zero-latency startup: run directly against the pinned 2-model plan without proactive models.list().
+  // models.list() is invoked ONLY passively if every pinned model fails with 404/unavailable.
   const tierPlan = buildTieredModelPlan(config.kind, {
     purpose: config.purpose,
     preferredModel: config.preferredModel,
-    discoveredAnalysisModels: mergedDiscoveredAnalysis,
-    discoveredTtsModels: mergedDiscoveredTts,
     excludeModels: config.excludeModels,
   });
 
@@ -1468,6 +1398,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
     cooldownSec?: number;
   } | null = null;
   let lastError: StudioApiError | null = null;
+  let lastRateLimitError: StudioApiError | null = null;
   let sawRateLimit = false;
   let sawTransientOverload = false;
   let sawInvalidKey = false;
@@ -1475,31 +1406,17 @@ export async function executeWithProPriorityAcrossKeys<T>(
   let pureTextOnly = false;
   let lastTierName: ModelTier | null = null;
   const orchestratorStartedAt = getNow();
-  // Overall hard ceiling prevents infinite/multi-minute loops across large 38+ key pools
-  const maxTotalAttempts = Math.max(20, tierPlan.length * 8);
+  // Overall hard ceiling sized for large multi-key pools without prematurely halting mid-pool
+  const maxTotalAttempts = Math.max(40, Math.min(orderedCandidates.length, 24) * 3);
+  const maxRateLimitKeysPerModel = Math.max(1, Math.min(orderedCandidates.length, 15));
   let totalAttempts = 0;
 
   const allFlattenedPlannedModels = tierPlan.flatMap((g) => g.models);
-  const dynamicallySuggestedModels = new Set<string>();
-
-  const doesCandidateSupportModel = (
-    discovered: { analysisModels: string[]; ttsModels: string[] } | null,
-    candidateModel: string
-  ): boolean => {
-    const targetLower = normalizeModelId(candidateModel).toLowerCase();
-    // Always allow models explicitly suggested by a Google 404 replacement message
-    if (dynamicallySuggestedModels.has(targetLower)) return true;
-    if (!discovered) return true;
-    const keyModels = config.kind === 'tts' ? discovered.ttsModels : discovered.analysisModels;
-    // If models.list() returned empty (e.g. restricted key or mock), allow fallback defaults to proceed
-    if (keyModels.length === 0) return true;
-    return keyModels.some((m) => normalizeModelId(m).toLowerCase() === targetLower);
-  };
+  const timedOutModels = new Set<string>();
 
   const hasViableRemainingModelsAfter = (
     currentTierIdx: number,
-    currentModelIdx: number,
-    discoveredContext: { analysisModels: string[]; ttsModels: string[] } | null
+    currentModelIdx: number
   ): boolean => {
     const remaining: string[] = [
       ...tierPlan[currentTierIdx].models.slice(currentModelIdx + 1),
@@ -1508,15 +1425,20 @@ export async function executeWithProPriorityAcrossKeys<T>(
     return remaining.some(
       (m) =>
         !isModelDeprioritizedForZeroQuotaSession(m) &&
-        doesCandidateSupportModel(discoveredContext, m)
+        !isModelDeprioritizedForTimeoutSession(m)
     );
   };
 
-  tierLoop: for (let tierIdx = 0; tierIdx < tierPlan.length; tierIdx++) {
-    const tierGroup = tierPlan[tierIdx];
-    let announcedDowngradeForThisTier = false;
+  let passive404Rescued = false;
+  let waitCycle = 0;
+  let startTierIdx = 0;
 
-    modelLoop: for (let modelIdx = 0; modelIdx < tierGroup.models.length; modelIdx++) {
+  while (true) {
+    tierLoop: for (let tierIdx = startTierIdx; tierIdx < tierPlan.length; tierIdx++) {
+      const tierGroup = tierPlan[tierIdx];
+      let announcedDowngradeForThisTier = false;
+
+      modelLoop: for (let modelIdx = 0; modelIdx < tierGroup.models.length; modelIdx++) {
       if (options?.signal?.aborted) {
         throw createStudioAbortError();
       }
@@ -1526,7 +1448,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
       // (and another viable fallback model exists), skip straight to the next model without wasting 35+ 429 calls.
       if (
         isModelDeprioritizedForZeroQuotaSession(candidateModel) &&
-        hasViableRemainingModelsAfter(tierIdx, modelIdx, sharedDiscoveredEntry)
+        hasViableRemainingModelsAfter(tierIdx, modelIdx)
       ) {
         sawRateLimit = true;
         addDiagnosticLog({
@@ -1537,12 +1459,25 @@ export async function executeWithProPriorityAcrossKeys<T>(
         continue modelLoop;
       }
 
-      if (!triedModels.includes(candidateModel)) {
-        triedModels.push(candidateModel);
+      // RAM session fast-skip for models that already timed out earlier in this session
+      if (
+        isModelDeprioritizedForTimeoutSession(candidateModel) &&
+        hasViableRemainingModelsAfter(tierIdx, modelIdx)
+      ) {
+        addDiagnosticLog({
+          level: 'info',
+          category: 'rotation',
+          message: `Bỏ qua nhanh ${candidateModel} trong phiên (đã bị Timeout trước đó)`,
+        });
+        continue modelLoop;
       }
+
       let retriedEmptyOnModel = false;
-      // Per-model failure caps (count ONLY real network attempts, NEVER skipped cooldown/unavailable keys)
-      let networkFailuresForModel = 0;
+      // Separate per-model caps: strict cap for slow errors (503/504/Timeout/502) vs fast rotation for 429
+      let slowFailuresForModel = 0;
+      let rateLimitKeysForModel = 0;
+      let consecutiveRapid429Count = 0;
+      let rapid429WindowStartMs = 0;
       const overloadKeysForModel = new Set<string>();
 
       // Re-rank keys by least-busy right before each model pass when running in parallel round_robin mode
@@ -1558,7 +1493,10 @@ export async function executeWithProPriorityAcrossKeys<T>(
         if (totalAttempts >= maxTotalAttempts) {
           break tierLoop;
         }
-        if (networkFailuresForModel >= MAX_NETWORK_FAILURES_PER_MODEL) {
+        if (
+          slowFailuresForModel >= MAX_NETWORK_FAILURES_PER_MODEL ||
+          rateLimitKeysForModel >= maxRateLimitKeysPerModel
+        ) {
           continue modelLoop;
         }
         const nowMs = getNow();
@@ -1578,27 +1516,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
           continue;
         }
 
-        // Reuse shared live discovery list across keys without extra models.list() calls during rotation
-        const keyDiscovered = await ensureDiscoveryForCandidate(candidate, nowMs);
-        if (keyDiscovered) {
-          // Splice any newly discovered live models from this key into the matching tier if not already planned
-          const liveList =
-            config.kind === 'tts' ? keyDiscovered.ttsModels : keyDiscovered.analysisModels;
-          for (const liveModel of liveList) {
-            const liveTier = classifyModelTier(liveModel);
-            const targetGroup = tierPlan.find((g) => g.tier === liveTier);
-            if (targetGroup && !targetGroup.models.includes(liveModel)) {
-              targetGroup.models.push(liveModel);
-            }
-          }
-          // Skip immediately without wasting a 404 request if this key's list lacks candidateModel
-          if (!doesCandidateSupportModel(keyDiscovered, candidateModel)) {
-            sawModelUnavailable = true;
-            continue;
-          }
-        }
-
-        // Emit Pro -> Flash silent tier downgrade notification exactly once (NEVER emit fake 503 failover!)
+        // Emit silent tier-switch notification exactly once (NEVER emit fake 503 failover!)
         if (
           tierIdx > 0 &&
           !announcedDowngradeForThisTier &&
@@ -1606,13 +1524,23 @@ export async function executeWithProPriorityAcrossKeys<T>(
           lastTierName !== tierGroup.tier
         ) {
           announcedDowngradeForThisTier = true;
-          const tierLabel = tierGroup.tier === 'flash' ? 'Flash' : 'tương thích (2.0)';
-          const fromLabel = lastTierName === 'pro' ? 'Pro' : 'Flash';
+          const tierLabel =
+            tierGroup.tier === 'pro'
+              ? 'Pro'
+              : tierGroup.tier === 'flash'
+                ? 'Flash'
+                : 'tương thích (2.0)';
+          const fromLabel =
+            lastTierName === 'pro'
+              ? 'Pro'
+              : lastTierName === 'flash'
+                ? 'Flash'
+                : 'tương thích (2.0)';
           const downgradeMsg = `Toàn bộ ${orderedCandidates.length} API Key đã hết tầng ${fromLabel} -> Tự động chuyển sang tầng ${tierLabel} (${candidate.label} · ${candidateModel})`;
           addDiagnosticLog({
             level: 'warn',
             category: 'rotation',
-            message: `Hạ tầng im lặng (${config.kind}): ${fromLabel} → ${tierLabel} (${candidateModel})`,
+            message: `Chuyển tầng im lặng (${config.kind}): ${fromLabel} → ${tierLabel} (${candidateModel})`,
             detail: downgradeMsg,
           });
           ctx?.onTierDowngrade?.({
@@ -1658,6 +1586,9 @@ export async function executeWithProPriorityAcrossKeys<T>(
         lastTierName = tierGroup.tier;
         lastExecutedCandidate = candidate;
         triedKeyIds.add(candidate.id);
+        if (!triedModels.includes(candidateModel)) {
+          triedModels.push(candidateModel);
+        }
 
         ctx?.onActiveExecution?.({
           keyId: candidate.id,
@@ -1710,8 +1641,10 @@ export async function executeWithProPriorityAcrossKeys<T>(
               throw isAbortError(err) ? err : createStudioAbortError();
             }
 
-            networkFailuresForModel += 1;
             const apiErr = toStudioApiError(err, config.kind, candidateModel);
+            if (!apiErr.modelAttempted && candidateModel) {
+              apiErr.modelAttempted = candidateModel;
+            }
             lastError = apiErr;
             const errNowMs = getNow();
 
@@ -1725,6 +1658,8 @@ export async function executeWithProPriorityAcrossKeys<T>(
 
             // 1. Account-level invalid / revoked key (401 or API_KEY_INVALID / blocked) -> globally invalidate
             if (isAccountInvalidKeyError(apiErr)) {
+              consecutiveRapid429Count = 0;
+              slowFailuresForModel += 1;
               sawInvalidKey = true;
               if (workingState) {
                 workingState = updatePoolKeyStatus(workingState, candidate.id, 'invalid', {
@@ -1738,18 +1673,21 @@ export async function executeWithProPriorityAcrossKeys<T>(
                 fromCandidate: candidate,
                 reason: 'invalid_key',
               };
-              if (networkFailuresForModel >= MAX_NETWORK_FAILURES_PER_MODEL) {
+              if (slowFailuresForModel >= MAX_NETWORK_FAILURES_PER_MODEL) {
                 pendingRotation = null;
                 continue modelLoop;
               }
               break;
             }
 
-            // 2. 429 Rate Limit -> distinguish Free-Tier `limit: 0` from standard RPM/RPD cooldown
+            // 2. 429 Rate Limit -> fast key rotation (up to min(pool, 15) keys) separated from slow-error cap
             if (apiErr.isRateLimit || apiErr.status === 429) {
               sawRateLimit = true;
+              lastRateLimitError = apiErr;
+              rateLimitKeysForModel += 1;
 
               if (isZeroQuotaFreeTierModelError(apiErr)) {
+                consecutiveRapid429Count = 0;
                 const zq = recordZeroQuotaHitForModel(
                   candidate.id,
                   candidateModel,
@@ -1758,7 +1696,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
                 );
                 if (
                   zq.deprioritizedForSession &&
-                  hasViableRemainingModelsAfter(tierIdx, modelIdx, keyDiscovered ?? sharedDiscoveredEntry)
+                  hasViableRemainingModelsAfter(tierIdx, modelIdx)
                 ) {
                   addDiagnosticLog({
                     level: 'warn',
@@ -1773,17 +1711,21 @@ export async function executeWithProPriorityAcrossKeys<T>(
                   fromCandidate: candidate,
                   reason: 'skip_unavailable',
                 };
-                if (networkFailuresForModel >= MAX_NETWORK_FAILURES_PER_MODEL) {
+                if (rateLimitKeysForModel >= maxRateLimitKeysPerModel) {
                   pendingRotation = null;
                   continue modelLoop;
                 }
                 break;
               }
 
-              const cooldownSec = classifyCooldownSeconds(
+              const pair429Count = recordConsecutive429ForPair(candidate.id, candidateModel);
+              let cooldownSec = classifyCooldownSeconds(
                 `${apiErr.message} ${apiErr.detail} ${apiErr.rawError ?? ''}`,
                 apiErr.retryAfterSec
               );
+              if (pair429Count >= 2) {
+                cooldownSec = Math.max(cooldownSec, DAILY_COOLDOWN_SEC);
+              }
               markKeyModelCooldown(
                 candidate.id,
                 candidateModel,
@@ -1791,23 +1733,62 @@ export async function executeWithProPriorityAcrossKeys<T>(
                 errNowMs,
                 apiErr.message
               );
+
+              if (consecutiveRapid429Count === 0 || errNowMs - rapid429WindowStartMs >= 5_000) {
+                rapid429WindowStartMs = errNowMs;
+                consecutiveRapid429Count = 1;
+              } else {
+                consecutiveRapid429Count += 1;
+              }
+
+              if (
+                consecutiveRapid429Count >= 6 &&
+                errNowMs - rapid429WindowStartMs < 5_000 &&
+                hasViableRemainingModelsAfter(tierIdx, modelIdx)
+              ) {
+                addDiagnosticLog({
+                  level: 'warn',
+                  category: 'rotation',
+                  message: `6 Key liên tiếp trả 429 trên ${candidateModel} trong <5s (nghi chung hạn mức Project) → chuyển ngay model kế tiếp`,
+                  detail: apiErr.rawError || apiErr.message,
+                });
+                pendingRotation = null;
+                continue modelLoop;
+              }
+
               pendingRotation = {
                 fromCandidate: candidate,
                 reason: 'rate_limit',
                 cooldownSec,
               };
-              if (networkFailuresForModel >= MAX_NETWORK_FAILURES_PER_MODEL) {
+              if (rateLimitKeysForModel >= maxRateLimitKeysPerModel) {
                 pendingRotation = null;
                 continue modelLoop;
+              }
+
+              const hasAnother429Candidate = passCandidates.some(
+                (c) =>
+                  c.id !== candidate.id &&
+                  !(workingState && isKeyGloballyInvalid(workingState, c.id)) &&
+                  isKeyModelAvailable(c.id, candidateModel, errNowMs)
+              );
+              if (hasAnother429Candidate) {
+                await sleepFn(120);
+                if (options?.signal?.aborted) {
+                  throw createStudioAbortError();
+                }
               }
               break;
             }
 
+            // Non-429 errors reset rapid 429 burst counter and count toward slowFailuresForModel
+            consecutiveRapid429Count = 0;
+            slowFailuresForModel += 1;
+
             // 3. 404 / "no longer available" / "not found" / model-scoped 403 /
             //    400 PROXY_GENERATION_DISABLED / "generateContent is not supported" ->
-            // Permanently mark model unavailable, re-discover only if key-specific 404,
-            // inject any Google-suggested replacement model at the front of the queue,
-            // and jump immediately to the next model / key without halting.
+            // Permanently mark model unavailable, inject any Google-suggested replacement model
+            // at the front of the queue, and jump immediately to the next model / key without halting.
             if (isModelSpecificUnavailableError(apiErr)) {
               sawModelUnavailable = true;
               const isGlobalUnsupported = isGlobalModelEndpointUnsupportedError(apiErr);
@@ -1819,10 +1800,6 @@ export async function executeWithProPriorityAcrossKeys<T>(
                 }
               } else {
                 markKeyModelUnavailable(candidate.id, candidateModel, errNowMs, reasonText);
-                // Re-discover models ONLY for this specific key if it unexpectedly hit HTTP 404
-                if (apiErr.status === 404) {
-                  perKeyDiscoveredCache.delete(candidate.id);
-                }
               }
 
               const suggestedModel = extractSuggestedReplacementModel(apiErr, candidateModel);
@@ -1830,12 +1807,14 @@ export async function executeWithProPriorityAcrossKeys<T>(
                 const isTtsSuggestion = suggestedModel.toLowerCase().includes('tts');
                 const matchesTaskKind =
                   config.kind === 'tts' ? isTtsSuggestion : !isTtsSuggestion;
+                const blockedTimeoutModel =
+                  config.kind === 'analysis' && isMediaTimeoutProneModel(suggestedModel);
                 if (
                   matchesTaskKind &&
+                  !blockedTimeoutModel &&
                   !triedModels.includes(suggestedModel) &&
                   !tierGroup.models.includes(suggestedModel)
                 ) {
-                  dynamicallySuggestedModels.add(normalizeModelId(suggestedModel).toLowerCase());
                   tierGroup.models.splice(modelIdx + 1, 0, suggestedModel);
                   if (!allFlattenedPlannedModels.includes(suggestedModel)) {
                     allFlattenedPlannedModels.splice(modelIdx + 1, 0, suggestedModel);
@@ -1849,7 +1828,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
                 }
               }
 
-              if (isGlobalUnsupported || networkFailuresForModel >= MAX_NETWORK_FAILURES_PER_MODEL) {
+              if (isGlobalUnsupported || slowFailuresForModel >= MAX_NETWORK_FAILURES_PER_MODEL) {
                 addDiagnosticLog({
                   level: 'warn',
                   category: 'rotation',
@@ -1887,9 +1866,60 @@ export async function executeWithProPriorityAcrossKeys<T>(
                   ? allFlattenedPlannedModels[currentModelIdx + 1]
                   : undefined;
 
+              if (apiErr.isTimeout) {
+                recordTimeoutHitForModel(candidateModel);
+                timedOutModels.add(candidateModel);
+                if (timedOutModels.size >= 2) {
+                  const rescueModel = ANALYSIS_SECONDARY_FLASH_MODEL;
+                  const rescueLower = normalizeModelId(rescueModel).toLowerCase();
+                  const alreadyTriedRescue = triedModels.some(
+                    (m) => normalizeModelId(m).toLowerCase() === rescueLower
+                  );
+                  if (config.kind === 'analysis' && !alreadyTriedRescue) {
+                    // Remove any later duplicate occurrence of gemini-2.5-flash so it runs immediately at modelIdx + 1
+                    for (let t = tierIdx; t < tierPlan.length; t++) {
+                      const startIdx = t === tierIdx ? modelIdx + 1 : 0;
+                      for (let idx = tierPlan[t].models.length - 1; idx >= startIdx; idx--) {
+                        if (normalizeModelId(tierPlan[t].models[idx]).toLowerCase() === rescueLower) {
+                          tierPlan[t].models.splice(idx, 1);
+                        }
+                      }
+                    }
+                    tierGroup.models.splice(modelIdx + 1, 0, rescueModel);
+                    allFlattenedPlannedModels.length = 0;
+                    allFlattenedPlannedModels.push(...tierPlan.flatMap((g) => g.models));
+
+                    addDiagnosticLog({
+                      level: 'warn',
+                      category: 'rotation',
+                      message: `Timeout trên ${timedOutModels.size} model (${Array.from(timedOutModels).join(' → ')}) → Ép chạy cứu hộ ngay ${rescueModel}`,
+                      detail: apiErr.detail || apiErr.message,
+                    });
+                    ctx?.onModelFailover?.({
+                      kind: config.kind,
+                      fromModel: candidateModel,
+                      toModel: rescueModel,
+                      status: 504,
+                      message: `${candidateModel} quá thời gian chờ → Chuyển cứu hộ ngay sang ${rescueModel}`,
+                    });
+                    pendingRotation = null;
+                    continue modelLoop;
+                  }
+
+                  addDiagnosticLog({
+                    level: 'error',
+                    category: 'rotation',
+                    message: `Dừng sớm do Timeout trên ${timedOutModels.size} model liên tiếp (${Array.from(timedOutModels).join(' → ')})`,
+                    detail: apiErr.detail || apiErr.message,
+                  });
+                  pendingRotation = null;
+                  break tierLoop;
+                }
+              }
+
               if (
                 apiErr.isTimeout &&
-                hasViableRemainingModelsAfter(tierIdx, modelIdx, keyDiscovered ?? sharedDiscoveredEntry)
+                hasViableRemainingModelsAfter(tierIdx, modelIdx)
               ) {
                 addDiagnosticLog({
                   level: 'warn',
@@ -1913,7 +1943,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
               const maxKeysForThisTransient = apiErr.isTimeout ? 2 : MAX_OVERLOAD_KEYS_PER_MODEL;
               const hasAnotherKeyToTry =
                 overloadKeysForModel.size < maxKeysForThisTransient &&
-                networkFailuresForModel < MAX_NETWORK_FAILURES_PER_MODEL &&
+                slowFailuresForModel < MAX_NETWORK_FAILURES_PER_MODEL &&
                 passCandidates.some(
                   (c) =>
                     c.id !== candidate.id &&
@@ -1973,7 +2003,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
                   : undefined;
               const shouldSwitchImmediately =
                 retriedEmptyOnModel ||
-                networkFailuresForModel >= MAX_NETWORK_FAILURES_PER_MODEL ||
+                slowFailuresForModel >= MAX_NETWORK_FAILURES_PER_MODEL ||
                 apiErr.apiFinishReason === 'UNKNOWN' ||
                 Boolean(apiErr.blockReason);
 
@@ -2021,7 +2051,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
                 fromCandidate: candidate,
                 reason: 'tts_fallback',
               };
-              if (networkFailuresForModel >= MAX_NETWORK_FAILURES_PER_MODEL) {
+              if (slowFailuresForModel >= MAX_NETWORK_FAILURES_PER_MODEL) {
                 pendingRotation = null;
                 continue modelLoop;
               }
@@ -2038,6 +2068,177 @@ export async function executeWithProPriorityAcrossKeys<T>(
     }
   }
 
+    // Passive 404 Rescue: ONLY when ALL pinned models genuinely failed due to 404/unavailable
+    // (NEVER trigger if ANY pinned model only hit 429, 503/500/504 transient overload, or Timeout).
+    const postCycleNowMs = getNow();
+    const validCandidateIdsNow = orderedCandidates
+      .filter((c) => !workingState || !isKeyGloballyInvalid(workingState, c.id))
+      .map((c) => c.id);
+    const allPlannedModelsNow = tierPlan.flatMap((g) => g.models);
+    const canTriggerPassive404Rescue =
+      sawModelUnavailable &&
+      !sawRateLimit &&
+      !sawTransientOverload &&
+      timedOutModels.size === 0 &&
+      !passive404Rescued;
+
+    if (canTriggerPassive404Rescue) {
+      passive404Rescued = true;
+      const rescueCandidate = orderedCandidates.find(
+        (c) =>
+          !(workingState && isKeyGloballyInvalid(workingState, c.id)) &&
+          (Boolean(c.apiKey?.trim()) || serverHasSystemApiKey)
+      );
+      if (rescueCandidate) {
+        const rawModels = await discoverRawModelsForKey(rescueCandidate.apiKey, options?.signal);
+        const triedLower = new Set(triedModels.map((m) => normalizeModelId(m).toLowerCase()));
+        const plannedLower = new Set(
+          allPlannedModelsNow.map((m) => normalizeModelId(m).toLowerCase())
+        );
+        const excludedLower = new Set(
+          (config.excludeModels ?? []).map((m) => normalizeModelId(m).toLowerCase())
+        );
+
+        const rankedAnalysis = rankProPriorityAnalysisModels(rawModels);
+        const rankedTts = rankProPriorityTtsModels(rawModels);
+        if (rankedAnalysis.length > 0 || rankedTts.length > 0) {
+          setCachedDiscoveredModelsForKey(
+            rescueCandidate.id,
+            rankedAnalysis,
+            rankedTts,
+            postCycleNowMs
+          );
+        }
+
+        const candidateListForKind =
+          config.kind === 'tts'
+            ? [...rankedTts].sort((a, b) => {
+                const aPrev = isPreviewOrExperimentalModel(a) ? 1 : 0;
+                const bPrev = isPreviewOrExperimentalModel(b) ? 1 : 0;
+                if (aPrev !== bPrev) return aPrev - bPrev;
+                const aPro = classifyModelTier(a) === 'pro' ? 1 : 0;
+                const bPro = classifyModelTier(b) === 'pro' ? 1 : 0;
+                return aPro - bPro;
+              })
+            : rankAnalysisRescueModels(rankedAnalysis);
+
+        const rescueModels = candidateListForKind
+          .filter((m) => {
+            const lower = normalizeModelId(m).toLowerCase();
+            return (
+              Boolean(lower) &&
+              !(config.kind === 'analysis' && isMediaTimeoutProneModel(lower)) &&
+              !triedLower.has(lower) &&
+              !plannedLower.has(lower) &&
+              !excludedLower.has(lower)
+            );
+          })
+          .slice(0, 2);
+
+        if (rescueModels.length > 0) {
+          const rescueTierIdx = tierPlan.length;
+          const rescueTier = classifyModelTier(rescueModels[0]);
+          tierPlan.push({ tier: rescueTier, models: rescueModels });
+          allFlattenedPlannedModels.push(...rescueModels);
+          addDiagnosticLog({
+            level: 'warn',
+            category: 'rotation',
+            message: `[ROTATION] Cứu hộ 404 thụ động (${config.kind}): gọi models.list() 1 lần trên ${rescueCandidate.label} → bổ sung tầng cứu hộ (${rescueModels.join(' → ')})`,
+            detail: lastError?.rawError || lastError?.message,
+          });
+          totalAttempts = 0;
+          sawModelUnavailable = false;
+          pendingRotation = null;
+          startTierIdx = rescueTierIdx;
+          continue;
+        }
+      }
+    }
+
+    // Auto-Wait & Resume: when waitCycle 0 hits minute-scoped 429 RPM/TPM (<= 75s) across valid keys,
+    // wait with a +4s rolling-window buffer and pacing, then resume automatically.
+    if (waitCycle === 0 && sawRateLimit && !lastError?.isTimeout) {
+      const cycleEndNowMs = getNow();
+      if (validCandidateIdsNow.length > 0) {
+        const shortestRemainingMs = getEarliestTierRecoveryMs(
+          validCandidateIdsNow,
+          allPlannedModelsNow,
+          cycleEndNowMs
+        );
+        const rawWaitSec =
+          shortestRemainingMs && shortestRemainingMs > 0
+            ? Math.max(1, Math.ceil(shortestRemainingMs / 1000))
+            : 0;
+
+        if (rawWaitSec > 0 && rawWaitSec <= 75) {
+          const waitSec = rawWaitSec + 4;
+          const recoveryTargetMs = cycleEndNowMs + waitSec * 1000;
+          const displayModel =
+            lastRateLimitError?.modelAttempted || allPlannedModelsNow[0] || 'Gemini';
+          addDiagnosticLog({
+            level: 'warn',
+            category: 'rotation',
+            message: `Chạm giới hạn phút (429) trên toàn bộ ${validCandidateIdsNow.length} Key — tự động chờ ${waitSec}s rồi tiếp tục`,
+            detail: lastRateLimitError?.rawError || lastRateLimitError?.message,
+          });
+
+          let lastReportedSec = -1;
+          const maxTicks = Math.ceil((waitSec * 1000) / 500) + 4;
+          for (let tick = 0; tick < maxTicks; tick++) {
+            if (options?.signal?.aborted) {
+              throw createStudioAbortError();
+            }
+            const currentMs = getNow();
+            const remMs = recoveryTargetMs - currentMs;
+            if (remMs <= 0) {
+              break;
+            }
+            const remSec = Math.max(1, Math.ceil(remMs / 1000));
+            if (remSec !== lastReportedSec) {
+              lastReportedSec = remSec;
+              ctx?.onTransientStatus?.({
+                kind: config.kind,
+                model: displayModel,
+                status: 429,
+                message: `Chạm giới hạn phút (429) — tự động tiếp tục sau ${remSec}s...`,
+              });
+            }
+            await sleepFn(Math.min(500, remMs));
+            if (options?.signal?.aborted) {
+              throw createStudioAbortError();
+            }
+            // Unit-test compatibility guard: if mock clock did not advance after sleepFn, exit countdown immediately
+            if (getNow() <= currentMs) {
+              break;
+            }
+          }
+
+          // Unit-test compatibility guard: only resume in waitCycle 1 if clock actually reached cooldown recovery
+          if (getNow() < recoveryTargetMs) {
+            break;
+          }
+
+          waitCycle += 1;
+          startTierIdx = 0;
+          totalAttempts = 0;
+          sawRateLimit = false;
+          sawTransientOverload = false;
+          sawModelUnavailable = false;
+          pendingRotation = null;
+          timedOutModels.clear();
+          addDiagnosticLog({
+            level: 'info',
+            category: 'rotation',
+            message: `Đã hết thời gian chờ giới hạn phút (${waitSec}s) — tự động tiếp tục xử lý`,
+          });
+          continue;
+        }
+      }
+    }
+
+    break;
+  }
+
   // All planned tiers & keys have been exhausted!
   const endNowMs = getNow();
   addDiagnosticLog({
@@ -2045,14 +2246,36 @@ export async function executeWithProPriorityAcrossKeys<T>(
     category: 'rotation',
     message: `Đã thử hết ${triedKeyIds.size || orderedCandidates.length} Key & ${triedModels.length} Model (${config.kind})`,
     durationMs: Math.max(0, endNowMs - orchestratorStartedAt),
-    detail: lastError?.rawError || lastError?.message,
+    detail: (lastRateLimitError ?? lastError)?.rawError || (lastRateLimitError ?? lastError)?.message,
   });
   const validCandidateIds = orderedCandidates
     .filter((c) => !workingState || !isKeyGloballyInvalid(workingState, c.id))
     .map((c) => c.id);
   const allPlannedModels = tierPlan.flatMap((g) => g.models);
 
+  if (lastError?.isTimeout) {
+    const timeoutSec = Math.round(
+      (lastError.retryAfterSec ? lastError.retryAfterSec * 1000 : TIMEOUT_MEDIA_CHUNK_MS) / 1000
+    );
+    throw new StudioApiError({
+      message: `Hết thời gian chờ phản hồi từ AI (Timeout sau ${timeoutSec}s trên model ${lastError.modelAttempted || 'Gemini'}). Vui lòng kiểm tra kết nối mạng hoặc thử lại.`,
+      status: 504,
+      detail:
+        lastError.detail ||
+        `Đã thử ${triedModels.join(' → ')} nhưng vượt quá thời gian chờ phản hồi.`,
+      rawError: lastError.rawError,
+      rawErrorMessage: lastError.rawErrorMessage,
+      isTimeout: true,
+      isTransientOverload: false,
+      retryAfterSec: timeoutSec,
+      exhaustedModels: true,
+      triedModels,
+      modelAttempted: lastError.modelAttempted,
+    });
+  }
+
   if (sawRateLimit) {
+    const primaryRateErr = lastRateLimitError ?? lastError;
     const shortestRemainingMs = getEarliestTierRecoveryMs(
       validCandidateIds.length > 0 ? validCandidateIds : orderedCandidates.map((c) => c.id),
       allPlannedModels,
@@ -2072,14 +2295,14 @@ export async function executeWithProPriorityAcrossKeys<T>(
           : `${lastExecutedCandidate?.label || 'API Key'} đã hết hạn mức (429) trên các tầng Model khả dụng.`,
       status: 429,
       detail: `Key sớm nhất sẽ hồi lại sau ${waitLabel}. Bạn có thể thêm API Key mới vào Kho để tiếp tục ngay.`,
-      rawError: lastError?.rawError,
+      rawError: primaryRateErr?.rawError,
       isRateLimit: true,
       retryAfterSec: waitSec,
       exhaustedPool: true,
       triedKeyCount: keyCount,
       earliestRecoveryMs: endNowMs + waitSec * 1000,
       triedModels,
-      modelAttempted: lastError?.modelAttempted || allPlannedModels[0],
+      modelAttempted: primaryRateErr?.modelAttempted || allPlannedModels[0],
     });
   }
 
@@ -2426,7 +2649,8 @@ export function translateVietnameseToKhmer(
           ),
         'translate',
         TIMEOUT_TEXT_MS,
-        signal
+        signal,
+        selectedModel
       );
     },
     { kind: 'analysis', purpose: 'translate_khmer', preferredModel: analysisModel },
@@ -2483,7 +2707,8 @@ export function autoCastCharacters(
           ),
         'auto-cast',
         TIMEOUT_TEXT_MS,
-        signal
+        signal,
+        selectedModel
       );
     },
     { kind: 'analysis', purpose: 'general_analysis', preferredModel: analysisModel },
@@ -2512,7 +2737,7 @@ export function synthesizeSingleLineTts(params: {
   return executeWithProPriorityAcrossKeys<TtsApiResponse>(
     (candidate, selectedModel, execMeta) => {
       const personalKey = candidate.apiKey?.trim() || null;
-      const targetModel = selectedModel || TTS_PRO_MODEL;
+      const targetModel = selectedModel || PINNED_TTS_MODELS[0];
       return runAdaptivePersonalOrServer<TtsApiResponse>(
         personalKey,
         (apiKey, sig) =>
@@ -2547,7 +2772,8 @@ export function synthesizeSingleLineTts(params: {
           ),
         'tts/line',
         TIMEOUT_TTS_MS,
-        signal
+        signal,
+        targetModel
       );
     },
     { kind: 'tts', purpose: ttsPurpose, preferredModel: payload.ttsModel },
@@ -2565,7 +2791,7 @@ export function synthesizeMultiSpeakerTts(params: {
   return executeWithProPriorityAcrossKeys<TtsApiResponse>(
     (candidate, selectedModel, execMeta) => {
       const personalKey = candidate.apiKey?.trim() || null;
-      const targetModel = selectedModel || TTS_PRO_MODEL;
+      const targetModel = selectedModel || PINNED_TTS_MODELS[0];
       return runAdaptivePersonalOrServer<TtsApiResponse>(
         personalKey,
         (apiKey, sig) =>
@@ -2594,7 +2820,8 @@ export function synthesizeMultiSpeakerTts(params: {
           ),
         'tts/multispeaker',
         TIMEOUT_TTS_MS,
-        params.signal
+        params.signal,
+        targetModel
       );
     },
     { kind: 'tts', purpose: 'tts_main', preferredModel: params.ttsModel },
@@ -2670,7 +2897,8 @@ export function analyzeMediaInline(params: {
           ),
         'analyze-media',
         params.timeoutMs ?? TIMEOUT_MEDIA_ANALYSIS_MS,
-        params.signal
+        params.signal,
+        selectedModel
       );
     },
     {
@@ -2771,7 +2999,8 @@ export function analyzeMediaFileUpload(params: {
         },
         'analyze-media/upload',
         TIMEOUT_MEDIA_ANALYSIS_MS,
-        params.signal
+        params.signal,
+        selectedModel
       );
     },
     {
@@ -2831,7 +3060,8 @@ export function transcribeMediaAudioInline(params: {
           ),
         'transcribe-media',
         params.timeoutMs ?? TIMEOUT_MEDIA_ANALYSIS_MS,
-        params.signal
+        params.signal,
+        selectedModel
       );
     },
     {
@@ -2888,7 +3118,8 @@ export function translateTranscriptToKhmer(params: {
           ),
         'translate-transcript',
         TIMEOUT_TEXT_MS,
-        params.signal
+        params.signal,
+        selectedModel
       );
     },
     {
@@ -2938,7 +3169,8 @@ export function detectMediaSpeakersInline(params: {
           ),
         'detect-speakers',
         TIMEOUT_MEDIA_ANALYSIS_MS,
-        params.signal
+        params.signal,
+        selectedModel
       );
     },
     { kind: 'analysis', purpose: 'transcribe_diarize', preferredModel: params.analysisModel },
@@ -2984,7 +3216,8 @@ export function detectMediaSpeakersFileUpload(params: {
           ),
         'detect-speakers/upload',
         TIMEOUT_MEDIA_ANALYSIS_MS,
-        params.signal
+        params.signal,
+        selectedModel
       );
     },
     { kind: 'analysis', purpose: 'transcribe_diarize', preferredModel: params.analysisModel },

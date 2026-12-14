@@ -1,6 +1,7 @@
 import { encodeWav16BitPcm } from './wavEncoder';
 import { computeAudioAmplitudeMetrics } from '../utils/mediaResponseParser';
 import { seedDecodedAudioCache } from './mixer';
+import { LONG_MEDIA_CHUNK_THRESHOLD_SEC } from './silenceChunker';
 import { extractCompressedAudioViaFfmpeg, isFfmpegWasmReady, isValidMp3Bytes } from './videoMuxer';
 
 export { isValidMp3Bytes };
@@ -19,7 +20,8 @@ export const SUPPORTED_MEDIA_EXTENSIONS = [
 export const MEDIA_ACCEPT_ATTRIBUTE =
   '.mp4,.mov,.webm,.mkv,.mp3,.wav,.m4a,.ogg,video/mp4,video/quicktime,video/webm,video/x-matroska,audio/mpeg,audio/wav,audio/mp4,audio/x-m4a,audio/ogg';
 
-export const MEDIA_EXTRACT_THRESHOLD_BYTES = 10 * 1024 * 1024; // 10 MB: large audio files auto-extract
+export const MEDIA_EXTRACT_THRESHOLD_BYTES = 10 * 1024 * 1024; // 10 MB legacy threshold (kept for compatibility)
+export const AUDIO_CHUNKING_EXTRACT_THRESHOLD_BYTES = 400 * 1024; // 400 KB: decode audio files > 400KB via Web Audio so >40s clips also split into 25–35s chunks
 export const MAX_DIRECT_INLINE_BYTES = 12 * 1024 * 1024; // 12 MB raw (~16 MB Base64, safely < 20 MB Gemini inlineData limit)
 export const WAV_ADAPTIVE_DOWNSAMPLE_CEILING_BYTES = Math.floor(11.5 * 1024 * 1024); // 11.5 MB: auto-step WAV down 16kHz -> 12kHz -> 8kHz
 export const MAX_ORIGINAL_VIDEO_RETRY_BYTES = 12 * 1024 * 1024; // 12 MB ceiling for automatic original-video retry when extracted audio yields 0 lines
@@ -406,11 +408,11 @@ export async function prepareMediaPayloadForAnalysis(
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
     );
 
-  // Audio-First Pipeline: extract lightweight Mono 16kHz WAV for video files (and large >10MB audio)
-  // whenever browser Web Audio decoding is available.
+  // Audio-First Pipeline: extract lightweight Mono WAV & monoSamples for all video files AND audio files > 400KB
+  // whenever browser Web Audio decoding is available so any media > 40s can split into parallel 25–35s chunks.
   const shouldExtractAudioFirst =
     hasBrowserAudioDecode &&
-    (validation.isVideo || file.size > MEDIA_EXTRACT_THRESHOLD_BYTES);
+    (validation.isVideo || file.size > AUDIO_CHUNKING_EXTRACT_THRESHOLD_BYTES);
 
   if (!shouldExtractAudioFirst) {
     if (file.size <= MAX_DIRECT_INLINE_BYTES) {
@@ -470,7 +472,7 @@ export async function prepareMediaPayloadForAnalysis(
           if (metrics.isSilent) {
             throw new SilentMediaError('Video không có âm thanh để tách thoại.');
           }
-          if (decoded.duration > 120) {
+          if (decoded.duration > LONG_MEDIA_CHUNK_THRESHOLD_SEC) {
             const targetRate = 16000;
             const frames = Math.max(1, Math.ceil(decoded.duration * targetRate));
             const off = new OfflineAudioContext(1, frames, targetRate);

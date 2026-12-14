@@ -375,9 +375,23 @@ export function selectRankedGenerateContentModels(
   return candidates.map((c) => c.id);
 }
 
+const STABLE_RESCUE_TIMEOUT_BLOCKLIST = new Set<string>([
+  'gemini-3.7-flash',
+  'gemini-3.8-flash',
+]);
+
+const STABLE_RESCUE_PRIORITY = [
+  'gemini-2.5-flash',
+  'gemini-3.5-flash',
+  'gemini-3.6-flash',
+  'gemini-3.0-flash',
+  'gemini-3.1-flash-lite',
+] as const;
+
 /**
  * Picks alternative live Flash/multimodal models for Rescue Step 2 when the active model
- * returned `{}` or 0 segments. Strongly prefers stable models & highest versions while excluding already-tried models.
+ * returned `{}` or 0 segments. Strictly excludes timeout-prone `gemini-3.7-flash` / `gemini-3.8-flash`
+ * and prioritizes `gemini-2.5-flash` -> `gemini-3.5-flash` -> `gemini-3.6-flash` -> `gemini-3.0-flash`.
  */
 export function selectStableRescueModels(
   availableModelIds: string[],
@@ -387,20 +401,34 @@ export function selectStableRescueModels(
     excludedModels.map((m) => normalizeModelId(m).toLowerCase()).filter(Boolean)
   );
   const pool = new Set<string>();
-  for (const id of [...availableModelIds, DEFAULT_ANALYSIS_MODEL, FALLBACK_ANALYSIS_MODEL]) {
+  for (const id of [
+    ...availableModelIds,
+    'gemini-2.5-flash',
+    'gemini-3.5-flash',
+    'gemini-3.6-flash',
+    'gemini-3.0-flash',
+  ]) {
     const clean = normalizeModelId(id);
     if (!clean || clean === 'auto') continue;
     const lower = clean.toLowerCase();
     if (excluded.has(lower)) continue;
+    if (STABLE_RESCUE_TIMEOUT_BLOCKLIST.has(lower)) continue;
     if (!isStandardFlashOrProAnalysisModel(lower)) continue;
     pool.add(clean);
   }
 
+  const priorityIndex = new Map<string, number>(
+    STABLE_RESCUE_PRIORITY.map((m, idx) => [m, idx])
+  );
+
   const scoreStableRescue = (modelId: string): number => {
     const id = modelId.toLowerCase();
+    const pri = priorityIndex.get(id);
+    if (pri !== undefined) {
+      return 100_000 - pri * 1_000;
+    }
     let score = scoreGenerateContentModel(modelId);
     if (!isPreviewOrExperimentalModel(id)) score += 200;
-    if (id === 'gemini-3.0-flash') score += 90;
     if (id.includes('flash') && !isPreviewOrExperimentalModel(id)) score += 50;
     return score;
   };

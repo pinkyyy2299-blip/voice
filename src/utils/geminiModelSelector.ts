@@ -55,8 +55,36 @@ export interface DiscoveredModelsCacheEntry {
 }
 
 // =============================================================================
-// Model Hierarchy Constants (Live Discovery First + Gemini 3.0 Flash Fallback)
+// Model Hierarchy Constants (Pinned 2-Model-Per-Task + Passive 404 Rescue)
 // =============================================================================
+
+/** Pinned 2-model pairs for each auto task (0ms startup, consistent Khmer tone, zero limit:0 Pro TTS spam) */
+export const PINNED_MEDIA_ANALYSIS_MODELS = ['gemini-2.5-flash', 'gemini-3.5-flash'] as const;
+export const PINNED_TEXT_ANALYSIS_MODELS = ['gemini-2.5-flash', 'gemini-2.5-pro'] as const;
+export const PINNED_TTS_MODELS = ['gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts'] as const;
+
+/**
+ * Models prone to >35–60s hanging timeouts on audio/video media analysis.
+ * Strictly exact match on Flash analysis models so `gemini-3.8-flash-tts` is NEVER blocked.
+ */
+export const MEDIA_TIMEOUT_PRONE_MODELS = new Set<string>([
+  'gemini-3.7-flash',
+  'gemini-3.8-flash',
+]);
+
+export function isMediaTimeoutProneModel(modelName: string | undefined): boolean {
+  if (!modelName) return false;
+  return MEDIA_TIMEOUT_PRONE_MODELS.has(normalizeModelId(modelName).toLowerCase());
+}
+
+/** Exact priority order for Step 1 analysis passive 404 rescue (excludes timeout-prone 3.7/3.8 flash) */
+export const ANALYSIS_404_RESCUE_PRIORITY = [
+  'gemini-2.5-flash',
+  'gemini-3.5-flash',
+  'gemini-3.6-flash',
+  'gemini-3.0-flash',
+  'gemini-3.1-flash-lite',
+] as const;
 
 /** Fallback Pro candidates when Pro tier needs a safe baseline */
 export const ANALYSIS_PRO_CANDIDATES: readonly string[] = [
@@ -64,13 +92,13 @@ export const ANALYSIS_PRO_CANDIDATES: readonly string[] = [
   'gemini-2.5-pro',
 ];
 
-/** Default primary fallback model when models.list() is unavailable (NEVER hardcodes gemini-2.5-pro first) */
-export const ANALYSIS_FLASH_MODEL = 'gemini-3.0-flash';
+/** Default primary model constants pinned to stable high-speed gemini-2.5-flash */
+export const ANALYSIS_FLASH_MODEL = 'gemini-2.5-flash';
 export const ANALYSIS_SECONDARY_FLASH_MODEL = 'gemini-2.5-flash';
-export const DEFAULT_ANALYSIS_PRO_MODEL = 'gemini-3.0-flash';
+export const DEFAULT_ANALYSIS_PRO_MODEL = 'gemini-2.5-flash';
 export const ANALYSIS_COMPAT_MODEL = 'gemini-2.5-flash';
 
-/** Group B (TTS Voice Generation) Pro-First Fallback Hierarchy */
+/** Group B (TTS Voice Generation) reference model constants */
 export const TTS_PRO_MODEL = 'gemini-2.5-pro-preview-tts';
 export const TTS_FLASH_MODEL = 'gemini-2.5-flash-preview-tts';
 
@@ -81,9 +109,9 @@ export const DAILY_COOLDOWN_SEC = 15 * 60; // 15 minutes for daily/RPD quota exh
 export const MODEL_UNAVAILABLE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours (permanent for session/cache until Refresh Model)
 export const SHORT_TTS_WORD_THRESHOLD = 4; // <= 4 words routes directly to fast Flash TTS
 
-/** New v5 model discovery cache prefix — purges all legacy v1/v2/v3/v4 & priority-mode caches immediately on startup */
-export const DISCOVERY_STORAGE_KEY_PREFIX = 'model_discovery_v5_';
-const UNAVAILABLE_STORAGE_KEY_PREFIX = 'model_discovery_v5_unavail_';
+/** New v6 model discovery cache prefix — purges all legacy v1..v5 & unavailable 24h caches immediately on startup */
+export const DISCOVERY_STORAGE_KEY_PREFIX = 'model_discovery_v6_';
+const UNAVAILABLE_STORAGE_KEY_PREFIX = 'model_discovery_v6_unavail_';
 const LEGACY_DISCOVERY_STORAGE_PREFIXES = [
   'khmer_studio_model_list_24h_v1_',
   'khmer_studio_model_list_24h_v2_',
@@ -96,6 +124,8 @@ const LEGACY_DISCOVERY_STORAGE_PREFIXES = [
   'model_discovery_v3_unavail_',
   'model_discovery_v4_',
   'model_discovery_v4_unavail_',
+  'model_discovery_v5_',
+  'model_discovery_v5_unavail_',
   'khmer_studio_model_priority_mode_v1',
   'khmer_studio_model_priority_mode_v2',
 ] as const;
@@ -224,7 +254,7 @@ export interface SafeThinkingConfig {
 
 /**
  * HTTP 400-safe `thinkingConfig` builder:
- * - `gemini-2.5-flash` (when `purpose !== 'translate_khmer'`): `{ thinkingBudget: 0 }`
+ * - `gemini-2.5-flash` & `gemini-2.5-flash-lite` (when `purpose !== 'translate_khmer'`): `{ thinkingBudget: 0 }`
  * - `gemini-3.*-flash`: `{ thinkingLevel: 'MINIMAL' }` (disables deep reasoning latency on Gemini 3 Flash)
  * - ALL `Pro`, `gemini-2.0-*`, `gemini-4.*`, and `*-tts` models: `undefined`
  */
@@ -341,6 +371,43 @@ export function rankProPriorityAnalysisModels(rawModels: RawGeminiModelInfo[]): 
     const scoreDiff = scoreWithinTier(b, true) - scoreWithinTier(a, true);
     if (scoreDiff !== 0) return scoreDiff;
     return a.localeCompare(b);
+  });
+}
+
+/**
+ * Ranks live analysis rescue candidates for Step 1 passive 404 rescue:
+ * Strictly excludes timeout-prone models (`gemini-3.7-flash`, `gemini-3.8-flash`) and prioritizes
+ * `gemini-2.5-flash` -> `gemini-3.5-flash` -> `gemini-3.6-flash` -> `gemini-3.0-flash` -> `gemini-3.1-flash-lite`,
+ * followed by remaining stable live models ahead of preview models.
+ */
+export function rankAnalysisRescueModels(models: string[]): string[] {
+  const priorityMap = new Map<string, number>(
+    ANALYSIS_404_RESCUE_PRIORITY.map((m, idx) => [m, idx])
+  );
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of models) {
+    const clean = normalizeModelId(raw);
+    if (!clean) continue;
+    const lower = clean.toLowerCase();
+    if (seen.has(lower)) continue;
+    if (!isStandardFlashOrProAnalysisModel(lower)) continue;
+    if (MEDIA_TIMEOUT_PRONE_MODELS.has(lower)) continue;
+    seen.add(lower);
+    unique.push(clean);
+  }
+  return unique.sort((a, b) => {
+    const aLower = a.toLowerCase();
+    const bLower = b.toLowerCase();
+    const aPri = priorityMap.get(aLower);
+    const bPri = priorityMap.get(bLower);
+    if (aPri !== undefined || bPri !== undefined) {
+      return (aPri ?? 999) - (bPri ?? 999);
+    }
+    const aPrev = isPreviewOrExperimentalModel(aLower) ? 1 : 0;
+    const bPrev = isPreviewOrExperimentalModel(bLower) ? 1 : 0;
+    if (aPrev !== bPrev) return aPrev - bPrev;
+    return scoreWithinTier(b, true) - scoreWithinTier(a, true) || a.localeCompare(b);
   });
 }
 
@@ -551,18 +618,18 @@ export async function discoverProPriorityModelsForKey(
     const ttsModels = rankProPriorityTtsModels(rawModels);
     return setCachedDiscoveredModelsForKey(keyId, analysisModels, ttsModels, nowMs);
   } catch {
-    // Graceful fallback starting with gemini-3.0-flash (does NOT poison 24h cache)
+    // Graceful fallback using pinned 2-model pairs (does NOT poison 24h cache)
     return {
       keyId,
-      analysisModels: [ANALYSIS_FLASH_MODEL, ANALYSIS_SECONDARY_FLASH_MODEL],
-      ttsModels: [TTS_PRO_MODEL, TTS_FLASH_MODEL],
+      analysisModels: [...PINNED_MEDIA_ANALYSIS_MODELS],
+      ttsModels: [...PINNED_TTS_MODELS],
       fetchedAtMs: nowMs,
     };
   }
 }
 
 // =============================================================================
-// Unified Optimal Tiered Model Plan Builder (Single Auto Flow from Live Models)
+// Pinned 2-Model-Per-Task Tiered Plan Builder (0ms Startup, Consistent Tone)
 // =============================================================================
 
 export function buildTieredModelPlan(
@@ -587,7 +654,9 @@ export function buildTieredModelPlan(
       ? isStandardFlashOrProAnalysisModel(rawPreferredCandidate)
         ? rawPreferredCandidate
         : ''
-      : rawPreferredCandidate && !isInternalCodenameModel(rawPreferredCandidate)
+      : rawPreferredCandidate &&
+          rawPreferredCandidate.toLowerCase().includes('tts') &&
+          !isInternalCodenameModel(rawPreferredCandidate)
         ? rawPreferredCandidate
         : '';
   const purpose = options?.purpose;
@@ -600,6 +669,7 @@ export function buildTieredModelPlan(
       if (!clean) continue;
       const lower = clean.toLowerCase();
       if (kind === 'analysis' && !isStandardFlashOrProAnalysisModel(lower)) continue;
+      if (kind === 'analysis' && !rawPreferred && MEDIA_TIMEOUT_PRONE_MODELS.has(lower)) continue;
       if (kind === 'tts' && (!lower.includes('tts') || isInternalCodenameModel(lower))) continue;
       if (excluded.has(lower) || seen.has(lower)) continue;
       seen.add(lower);
@@ -608,92 +678,56 @@ export function buildTieredModelPlan(
     return out;
   };
 
+  const groupModelsByTier = (models: string[]): ModelTierGroup[] => {
+    const plan: ModelTierGroup[] = [];
+    for (const model of models) {
+      const tier = classifyModelTier(model);
+      const last = plan[plan.length - 1];
+      if (last && last.tier === tier) {
+        last.models.push(model);
+      } else {
+        plan.push({ tier, models: [model] });
+      }
+    }
+    return plan;
+  };
+
   if (kind === 'tts') {
-    const liveTts = (options?.discoveredTtsModels ?? [])
-      .map(normalizeModelId)
-      .filter((m) => Boolean(m) && m.toLowerCase().includes('tts') && !isInternalCodenameModel(m));
-    const liveProTts = liveTts.filter((m) => classifyModelTier(m) === 'pro');
-    const liveFlashTts = liveTts.filter((m) => classifyModelTier(m) !== 'pro');
-
-    const proModels = dedupeFilter([
-      rawPreferred && classifyModelTier(rawPreferred) === 'pro' ? rawPreferred : '',
-      ...liveProTts,
-      ...(liveTts.length === 0 ? [TTS_PRO_MODEL] : []),
-    ]);
-    const flashModels = dedupeFilter([
-      rawPreferred && classifyModelTier(rawPreferred) !== 'pro' ? rawPreferred : '',
-      ...liveFlashTts,
-      TTS_FLASH_MODEL,
-    ]);
-
-    // Short exclamations (<= 4 words) or explicit Flash TTS preference: Flash TTS -> Pro TTS fallback
-    if (
-      (purpose === 'tts_short' && !rawPreferred) ||
-      (rawPreferred && classifyModelTier(rawPreferred) !== 'pro')
-    ) {
-      const plan: ModelTierGroup[] = [];
-      if (flashModels.length > 0) plan.push({ tier: 'flash', models: flashModels });
-      if (proModels.length > 0) plan.push({ tier: 'pro', models: proModels });
-      return plan;
+    if (rawPreferred) {
+      const chosen = dedupeFilter([rawPreferred, ...PINNED_TTS_MODELS]).slice(0, 2);
+      return groupModelsByTier(chosen);
     }
-
-    // Main dialogue lines (> 4 words): Pro TTS across all active Keys first -> silent drop to Flash TTS
-    const plan: ModelTierGroup[] = [];
-    if (proModels.length > 0) plan.push({ tier: 'pro', models: proModels });
-    if (flashModels.length > 0) plan.push({ tier: 'flash', models: flashModels });
-    return plan;
+    const pinnedTts = dedupeFilter([...PINNED_TTS_MODELS]);
+    return pinnedTts.length > 0 ? [{ tier: 'flash', models: pinnedTts }] : [];
   }
 
-  // Group A: Multimodal Video/Audio Analysis & Khmer Translation (Single Unified Auto Flow)
-  const discovered = options?.discoveredAnalysisModels ?? [];
-  const hasLiveDiscovery = discovered.length > 0;
+  // Group A: Multimodal Video/Audio Analysis & Khmer Script Translation
+  const isMediaHearingPurpose =
+    purpose === 'analyze_short_combined' || purpose === 'transcribe_diarize';
+  const pinnedForPurpose = isMediaHearingPurpose
+    ? PINNED_MEDIA_ANALYSIS_MODELS
+    : PINNED_TEXT_ANALYSIS_MODELS;
 
-  const livePro = extractDiscoveredProAnalysisModels(discovered);
-  const liveFlash = extractDiscoveredFlashAnalysisModels(discovered);
-
-  const proModels = dedupeFilter([
-    rawPreferred && classifyModelTier(rawPreferred) === 'pro' ? rawPreferred : '',
-    ...livePro,
-  ]);
-
-  const flashModels = dedupeFilter([
-    rawPreferred && classifyModelTier(rawPreferred) !== 'pro' ? rawPreferred : '',
-    ...liveFlash,
-    ...(hasLiveDiscovery && liveFlash.length > 0
-      ? [ANALYSIS_FLASH_MODEL]
-      : [ANALYSIS_FLASH_MODEL, ANALYSIS_SECONDARY_FLASH_MODEL]),
-  ]);
-
-  // Explicit model preference override (e.g. rescue pass)
+  // Explicit model override (dropdown selection or directed rescue pass): [rawPreferred] + at most 1 pinned backup
   if (rawPreferred) {
-    if (classifyModelTier(rawPreferred) === 'pro') {
-      const plan: ModelTierGroup[] = [];
-      if (proModels.length > 0) plan.push({ tier: 'pro', models: proModels });
-      if (flashModels.length > 0) plan.push({ tier: 'flash', models: flashModels });
-      return plan;
-    }
-    const plan: ModelTierGroup[] = [];
-    if (flashModels.length > 0) plan.push({ tier: 'flash', models: flashModels });
-    if (proModels.length > 0) plan.push({ tier: 'pro', models: proModels });
-    return plan;
+    const chosen = dedupeFilter([rawPreferred, ...pinnedForPurpose]).slice(0, 2);
+    return groupModelsByTier(chosen);
   }
 
-  // 1) Audio hearing / timestamping (`transcribe_diarize`) & Short video <= 60s (`analyze_short_combined`):
-  //    Tier 1: highest live Flash (gemini-3.0-flash -> gemini-2.5-flash)
-  //    Tier 2 (fallback): highest live Pro
-  if (purpose === 'transcribe_diarize' || purpose === 'analyze_short_combined') {
-    const plan: ModelTierGroup[] = [];
-    if (flashModels.length > 0) plan.push({ tier: 'flash', models: flashModels });
-    if (proModels.length > 0) plan.push({ tier: 'pro', models: proModels });
-    return plan;
+  // Auto mode — NEVER append discoveredAnalysisModels; strictly return the pinned 2-model pair:
+  // 1) Audio/Video hearing (`analyze_short_combined` / `transcribe_diarize`): 1 Flash tier ['gemini-2.5-flash', 'gemini-3.5-flash']
+  if (isMediaHearingPurpose) {
+    const pinnedMedia = dedupeFilter([...PINNED_MEDIA_ANALYSIS_MODELS]);
+    return pinnedMedia.length > 0 ? [{ tier: 'flash', models: pinnedMedia }] : [];
   }
 
-  // 2) Khmer translation & editing (`translate_khmer` / `general_analysis`):
-  //    Tier 1: highest live Pro across all Keys
-  //    Tier 2 (silent downgrade): highest live Flash (gemini-3.0-flash -> gemini-2.5-flash)
+  // 2) Pure text Khmer translation & auto-cast (`translate_khmer` / `general_analysis`):
+  //    Tier 1 flash: ['gemini-2.5-flash'], Tier 2 pro: ['gemini-2.5-pro']
+  const tier1Flash = dedupeFilter([PINNED_TEXT_ANALYSIS_MODELS[0]]);
+  const tier2Pro = dedupeFilter([PINNED_TEXT_ANALYSIS_MODELS[1]]);
   const plan: ModelTierGroup[] = [];
-  if (proModels.length > 0) plan.push({ tier: 'pro', models: proModels });
-  if (flashModels.length > 0) plan.push({ tier: 'flash', models: flashModels });
+  if (tier1Flash.length > 0) plan.push({ tier: 'flash', models: tier1Flash });
+  if (tier2Pro.length > 0) plan.push({ tier: 'pro', models: tier2Pro });
   return plan;
 }
 
@@ -1029,6 +1063,52 @@ export function clearSessionZeroQuotaDeprioritizedModels(): void {
   sessionDeprioritizedZeroQuotaModels.clear();
 }
 
+// =============================================================================
+// RAM-Only Session Timeout Deprioritization (Never persisted to localStorage)
+// =============================================================================
+
+const sessionTimeoutHitCounts = new Map<string, number>();
+const sessionDeprioritizedTimeoutModels = new Set<string>();
+
+export function recordTimeoutHitForModel(modelName: string): void {
+  const cleanModel = normalizeSessionModelKey(modelName);
+  if (!cleanModel) return;
+  const nextCount = (sessionTimeoutHitCounts.get(cleanModel) ?? 0) + 1;
+  sessionTimeoutHitCounts.set(cleanModel, nextCount);
+  const threshold = cleanModel === ANALYSIS_SECONDARY_FLASH_MODEL ? 2 : 1;
+  if (nextCount >= threshold) {
+    sessionDeprioritizedTimeoutModels.add(cleanModel);
+  }
+}
+
+export function isModelDeprioritizedForTimeoutSession(modelName: string): boolean {
+  const cleanModel = normalizeSessionModelKey(modelName);
+  if (!cleanModel) return false;
+  return sessionDeprioritizedTimeoutModels.has(cleanModel);
+}
+
+export function clearSessionTimeoutDeprioritizedModels(): void {
+  sessionTimeoutHitCounts.clear();
+  sessionDeprioritizedTimeoutModels.clear();
+}
+
+// =============================================================================
+// Consecutive 429 Counter per (Key + Model) Pair (Escalates to 15-min Daily Cooldown)
+// =============================================================================
+
+const consecutive429ByPair = new Map<string, number>();
+
+export function recordConsecutive429ForPair(keyId: string, modelName: string): number {
+  const pairId = makeKeyModelPairId(keyId, modelName);
+  const next = (consecutive429ByPair.get(pairId) ?? 0) + 1;
+  consecutive429ByPair.set(pairId, next);
+  return next;
+}
+
+export function resetConsecutive429ForPair(keyId: string, modelName: string): void {
+  consecutive429ByPair.delete(makeKeyModelPairId(keyId, modelName));
+}
+
 export function markKeyModelCooldown(
   keyId: string,
   modelName: string,
@@ -1080,6 +1160,7 @@ export function markKeyModelUnavailable(
 
 export function markKeyModelReady(keyId: string, modelName: string): void {
   const pairId = makeKeyModelPairId(keyId, modelName);
+  consecutive429ByPair.delete(pairId);
   removePersistedUnavailableEntry(pairId);
   if (keyModelQuotaStore.has(pairId)) {
     keyModelQuotaStore.delete(pairId);
@@ -1131,6 +1212,11 @@ export function isKeyModelAvailable(
 export function clearKeyModelQuotasForKey(keyId: string): void {
   let changed = false;
   const prefix = `${keyId}::`;
+  for (const key of Array.from(consecutive429ByPair.keys())) {
+    if (key.startsWith(prefix)) {
+      consecutive429ByPair.delete(key);
+    }
+  }
   for (const key of Array.from(keyModelQuotaStore.keys())) {
     if (key.startsWith(prefix)) {
       keyModelQuotaStore.delete(key);
@@ -1147,6 +1233,8 @@ export function clearKeyModelQuotasForKey(keyId: string): void {
 export function clearAllKeyModelQuotas(): void {
   clearAllPersistedUnavailableEntries();
   clearSessionZeroQuotaDeprioritizedModels();
+  clearSessionTimeoutDeprioritizedModels();
+  consecutive429ByPair.clear();
   if (keyModelQuotaStore.size > 0) {
     keyModelQuotaStore.clear();
     notifyQuotaListeners();
@@ -1195,8 +1283,10 @@ const PRO_TRACKED_MODELS = [
 const FLASH_TRACKED_MODELS = [
   'gemini-3.5-flash',
   'gemini-3.1-flash',
+  'gemini-3.0-flash',
   ANALYSIS_FLASH_MODEL,
-  ANALYSIS_SECONDARY_FLASH_MODEL,
+  'gemini-2.5-flash-lite',
+  'gemini-3.8-flash-tts',
   TTS_FLASH_MODEL,
 ];
 

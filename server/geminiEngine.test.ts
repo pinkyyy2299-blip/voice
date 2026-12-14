@@ -879,3 +879,137 @@ test('callGenerateContentWithThinkingFallback retries once without thinkingConfi
   assert.equal(invalidKeyCalls, 1);
 });
 
+test('callGenerateContentWithThinkingFallback streams non-TTS models, keeps unary generateContent for TTS, and retries HTTP 400 thinkingConfig on stream', async () => {
+  // 1. Non-TTS model uses generateContentStream and concatenates chunks + finishReason + promptFeedback
+  let unaryCalls = 0;
+  let streamCalls = 0;
+  const streamClient = {
+    models: {
+      generateContent: async () => {
+        unaryCalls += 1;
+        return { text: 'should-not-be-used' };
+      },
+      generateContentStream: async () => {
+        streamCalls += 1;
+        return (async function* () {
+          yield { text: '{"ch":[],' };
+          yield {
+            candidates: [
+              {
+                content: { parts: [{ text: 'internal', thought: true }, { text: '"seg":[]}' }] },
+                finishReason: 'STOP',
+              },
+            ],
+            promptFeedback: { blockReason: undefined },
+          };
+        })();
+      },
+    },
+  } as never;
+
+  const streamed = await callGenerateContentWithThinkingFallback(streamClient, {
+    model: 'gemini-3.6-flash',
+    contents: 'analyze',
+    config: { maxOutputTokens: 8192, thinkingConfig: { thinkingLevel: 'MINIMAL' } },
+  });
+  assert.equal(streamCalls, 1);
+  assert.equal(unaryCalls, 0);
+  assert.equal((streamed as unknown as { text: string }).text, '{"ch":[],"seg":[]}');
+  assert.equal(streamed.candidates?.[0]?.finishReason, 'STOP');
+
+  // 2. TTS model MUST strictly use unary generateContent (never generateContentStream)
+  let ttsUnaryCalls = 0;
+  let ttsStreamCalls = 0;
+  const ttsClient = {
+    models: {
+      generateContent: async () => {
+        ttsUnaryCalls += 1;
+        return {
+          candidates: [
+            { content: { parts: [{ inlineData: { data: 'AAAA', mimeType: 'audio/L16;rate=24000' } }] } },
+          ],
+        };
+      },
+      generateContentStream: async () => {
+        ttsStreamCalls += 1;
+        throw new Error('TTS must never call generateContentStream');
+      },
+    },
+  } as never;
+
+  const ttsRes = await callGenerateContentWithThinkingFallback(ttsClient, {
+    model: 'gemini-2.5-flash-preview-tts',
+    contents: 'សួស្តី',
+    config: { responseModalities: ['AUDIO'] },
+  });
+  assert.equal(ttsUnaryCalls, 1);
+  assert.equal(ttsStreamCalls, 0);
+  assert.equal(
+    ttsRes.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data,
+    'AAAA'
+  );
+
+  // 3. Streaming HTTP 400 thinkingConfig error retries once without thinkingConfig via generateContentStream
+  const seenStreamConfigs: Array<Record<string, unknown> | undefined> = [];
+  const retryStreamClient = {
+    models: {
+      generateContent: async () => {
+        throw new Error('Unary should not be used when generateContentStream exists');
+      },
+      generateContentStream: async (req: { config?: Record<string, unknown> }) => {
+        seenStreamConfigs.push(req.config);
+        if (seenStreamConfigs.length === 1) {
+          throw Object.assign(
+            new Error('INVALID_ARGUMENT: thinkingLevel is not supported for this model'),
+            { status: 400 }
+          );
+        }
+        return (async function* () {
+          yield { text: '{"retried":true}', candidates: [{ finishReason: 'STOP' }] };
+        })();
+      },
+    },
+  } as never;
+
+  const retriedRes = await callGenerateContentWithThinkingFallback(retryStreamClient, {
+    model: 'gemini-3.6-flash',
+    contents: 'analyze',
+    config: { maxOutputTokens: 8192, thinkingConfig: { thinkingLevel: 'MINIMAL' } },
+  });
+  assert.equal(seenStreamConfigs.length, 2);
+  assert.deepEqual(seenStreamConfigs[0]?.thinkingConfig, { thinkingLevel: 'MINIMAL' });
+  assert.equal('thinkingConfig' in (seenStreamConfigs[1] || {}), false);
+  assert.equal((retriedRes as unknown as { text: string }).text, '{"retried":true}');
+
+  // 4. Streaming chunk whose `.text` getter throws is safely caught while preserving fallback parts & blockReason
+  const throwingGetterClient = {
+    models: {
+      generateContent: async () => {
+        throw new Error('Should use stream');
+      },
+      generateContentStream: async () =>
+        (async function* () {
+          yield {
+            get text() {
+              throw new Error('Getter failed on metadata chunk');
+            },
+            candidates: [{ content: { parts: [{ text: '{"safe":1}' }] }, finishReason: 'SAFETY' }],
+            promptFeedback: { blockReason: 'SAFETY' },
+          };
+        })(),
+    },
+  } as never;
+
+  const safeStreamRes = await callGenerateContentWithThinkingFallback(throwingGetterClient, {
+    model: 'gemini-2.5-flash',
+    contents: 'analyze',
+    config: { maxOutputTokens: 8192 },
+  });
+  assert.equal((safeStreamRes as unknown as { text: string }).text, '{"safe":1}');
+  assert.equal(safeStreamRes.candidates?.[0]?.finishReason, 'SAFETY');
+  assert.equal(
+    (safeStreamRes as unknown as { promptFeedback?: { blockReason?: string } }).promptFeedback?.blockReason,
+    'SAFETY'
+  );
+});
+
