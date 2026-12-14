@@ -876,22 +876,10 @@ export default function App() {
     }
   }, [autoPilotEnabled]);
 
-  // Check server health for optional system default key (on static Vercel builds, /api/health returns 404 -> false)
+  // Client-side direct Gemini architecture: users supply personal Gemini API Keys via Kho API Key
   useEffect(() => {
-    fetch('/api/health')
-      .then(async (res) => {
-        if (!res.ok) return { hasApiKey: false };
-        const data = (await res.json().catch(() => ({}))) as { hasApiKey?: boolean };
-        return { hasApiKey: data.hasApiKey === true };
-      })
-      .then(({ hasApiKey }) => {
-        setHasSystemEnvKey(hasApiKey);
-        setServerHasSystemApiKey(hasApiKey);
-      })
-      .catch(() => {
-        setHasSystemEnvKey(false);
-        setServerHasSystemApiKey(false);
-      });
+    setHasSystemEnvKey(false);
+    setServerHasSystemApiKey(false);
   }, []);
 
   // Toast helper

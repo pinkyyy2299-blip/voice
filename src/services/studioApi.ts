@@ -50,6 +50,22 @@ import {
   type ModelTier,
 } from '../utils/geminiModelSelector';
 import { addDiagnosticLog } from '../utils/diagnosticsLog';
+import {
+  ClientGeminiEngineError,
+  clientAnalyzeMediaInline,
+  clientAnalyzeMediaWithFileRef,
+  clientAutoCastCharacters,
+  clientDeleteUploadedFile,
+  clientDetectMediaSpeakersInline,
+  clientDetectMediaSpeakersWithFileRef,
+  clientListAvailableAnalysisModels,
+  clientSynthesizeMultiSpeakerTts,
+  clientSynthesizeSingleLineTts,
+  clientTestGeminiApiKey,
+  clientTranslateVietnameseToKhmer,
+  clientUploadBlobToGeminiFilesApi,
+  type UploadedGeminiFileRef,
+} from './clientGeminiEngine';
 
 export const TRANSIENT_RETRY_DELAY_MS = 2000;
 
@@ -280,6 +296,23 @@ function toStudioApiError(err: unknown, operation: string, modelAttempted?: stri
   if (err instanceof StudioApiError) {
     return err;
   }
+  if (err instanceof ClientGeminiEngineError) {
+    return new StudioApiError({
+      message: err.message,
+      status: err.status,
+      detail: err.detail,
+      rawError: err.rawError,
+      isRateLimit: err.isRateLimit,
+      isInvalidKey: err.isInvalidKey,
+      isTransientOverload: err.isTransientOverload,
+      isTtsEmptyAudio: err.isTtsEmptyAudio,
+      retryAfterSec: err.retryAfterSec,
+      modelAttempted: err.modelAttempted || modelAttempted,
+      apiFinishReason: err.apiFinishReason,
+      blockReason: err.blockReason,
+      attempts: err.attempts,
+    });
+  }
   const fallbackRawMsg = err instanceof Error ? err.message : String(err ?? 'Unknown error');
   const status =
     typeof (err as { status?: number })?.status === 'number'
@@ -298,172 +331,6 @@ function toStudioApiError(err: unknown, operation: string, modelAttempted?: stri
     isTransientOverload: isTransientUnavailableError(err),
     modelAttempted,
   });
-}
-
-async function parseApiResponseOrThrow<T>(
-  response: Response,
-  meta?: { endpoint?: string; model?: string }
-): Promise<T> {
-  const rawBodyText = await response.text().catch(() => '');
-  let payload: Record<string, unknown> = {};
-  if (rawBodyText) {
-    try {
-      const parsed = JSON.parse(rawBodyText) as unknown;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        payload = parsed as Record<string, unknown>;
-      }
-    } catch {
-      // Non-JSON response (e.g., static host HTML 404/502 page)
-    }
-  }
-
-  if (!response.ok) {
-    const endpointLabel = meta?.endpoint || response.url || '/api';
-    const modelAttempted =
-      (typeof payload.modelAttempted === 'string' && payload.modelAttempted.trim()
-        ? payload.modelAttempted.trim()
-        : undefined) ||
-      (meta?.model && meta.model !== 'auto' ? meta.model : undefined);
-
-    const strippedHtmlSnippet = rawBodyText
-      .replace(/<[^>]+>/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 240);
-
-    const errMsg =
-      (typeof payload.error === 'string' && payload.error.trim()) ||
-      `Lỗi máy chủ (${endpointLabel} · HTTP ${response.status})`;
-
-    const detail =
-      typeof payload.detail === 'string' && payload.detail.trim()
-        ? payload.detail.trim()
-        : strippedHtmlSnippet && strippedHtmlSnippet !== errMsg
-          ? strippedHtmlSnippet
-          : '';
-
-    const rawPayloadError =
-      typeof payload.rawError === 'string' && payload.rawError.trim()
-        ? payload.rawError.trim()
-        : '';
-    const combinedText = `${errMsg} ${detail} ${rawPayloadError}`;
-
-    const isRateLimit =
-      typeof payload.isRateLimit === 'boolean'
-        ? payload.isRateLimit
-        : Boolean(
-            response.status === 429 ||
-              /RESOURCE_EXHAUSTED|quota|rate limit/i.test(combinedText)
-          );
-    const isInvalidKey =
-      typeof payload.isInvalidKey === 'boolean'
-        ? payload.isInvalidKey
-        : Boolean(
-            response.status === 401 ||
-              response.status === 403 ||
-              (response.status === 400 && /API_KEY_INVALID|không hợp lệ/i.test(combinedText))
-          );
-    const isTransientOverload =
-      typeof payload.isTransientOverload === 'boolean'
-        ? payload.isTransientOverload
-        : !isRateLimit &&
-          !isInvalidKey &&
-          response.status !== 404 &&
-          Boolean(isTransientUnavailableError({ status: response.status, message: combinedText }));
-    const retryAfterSec =
-      typeof payload.retryAfterSec === 'number'
-        ? payload.retryAfterSec
-        : parseRetryAfterSeconds(detail || errMsg);
-
-    const modelTag = modelAttempted ? ` - ${modelAttempted}` : '';
-    const rawError = sanitizeRawApiError(
-      rawPayloadError ||
-        `[HTTP ${response.status}${modelTag}] (${endpointLabel}) ${detail || strippedHtmlSnippet || errMsg}`
-    );
-
-    const apiFinishReason =
-      typeof payload.apiFinishReason === 'string' && payload.apiFinishReason.trim()
-        ? payload.apiFinishReason.trim()
-        : null;
-    const blockReason =
-      typeof payload.blockReason === 'string' && payload.blockReason.trim()
-        ? payload.blockReason.trim()
-        : null;
-    const attempts = Array.isArray(payload.attempts)
-      ? (payload.attempts as MediaAnalysisAttemptDiagnostic[])
-      : undefined;
-
-    const isTtsEmptyAudio = Boolean(
-      payload.isTtsEmptyAudio ||
-        (response.status === 502 &&
-          /không trả về dữ liệu âm thanh|inlineData|apiFinishReason.*OTHER/i.test(combinedText))
-    );
-
-    throw new StudioApiError({
-      message: errMsg,
-      status: response.status,
-      detail,
-      rawError,
-      isRateLimit,
-      isInvalidKey,
-      isTransientOverload,
-      isTtsEmptyAudio,
-      retryAfterSec,
-      modelAttempted,
-      apiFinishReason,
-      blockReason,
-      attempts,
-    });
-  }
-  return payload as T;
-}
-
-async function rawPostJson<T>(
-  url: string,
-  body: unknown,
-  customApiKey: string | null,
-  extraHeaders?: Record<string, string>,
-  model?: string
-): Promise<T> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    ...extraHeaders,
-  };
-  if (customApiKey) {
-    headers['X-Gemini-Api-Key'] = customApiKey;
-  }
-
-  const response = await fetch(url, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-  });
-
-  return parseApiResponseOrThrow<T>(response, { endpoint: url, model });
-}
-
-async function rawPostBinary<T>(
-  url: string,
-  blob: Blob,
-  extraHeaders: Record<string, string>,
-  customApiKey: string | null,
-  model?: string
-): Promise<T> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/octet-stream',
-    ...extraHeaders,
-  };
-  if (customApiKey) {
-    headers['X-Gemini-Api-Key'] = customApiKey;
-  }
-
-  const response = await fetch(url, {
-    method: 'POST',
-    headers,
-    body: blob,
-  });
-
-  return parseApiResponseOrThrow<T>(response, { endpoint: url, model });
 }
 
 function buildModelQueueForTask(
@@ -496,9 +363,8 @@ function buildModelQueueForTask(
  *
  * Behavior:
  * 1. Selects the active key (or automatically skips to the next READY key if active is cooling/invalid).
- * 2. Executes `apiTask(candidate, modelOverride)` strictly via the Express server `/api/*` routes:
- *    - When `candidate.apiKey` is present (BYOK), the server uses that key via `X-Gemini-Api-Key`.
- *    - When `candidate.apiKey` is null (`SYSTEM_KEY_ID`), the server uses `process.env.GEMINI_API_KEY`.
+ * 2. Executes `apiTask(candidate, modelOverride)` directly from the browser via `@google/genai`
+ *    using the user's API Keys from Kho API Key (zero backend AI proxy routes).
  * 3. On 503 (UNAVAILABLE / high demand) or transient 500 / 504:
  *    - NEVER marks the API Key as invalid or cooldown.
  *    - Waits 2 seconds and retries 1 time on the current model, then switches to next model in queue.
@@ -946,19 +812,20 @@ export async function executeWithProPriorityAcrossKeys<T>(
     ? buildOrderedPoolCandidates(workingState, options)
     : [{ id: SYSTEM_KEY_ID, label: 'Key mặc định hệ thống', apiKey: null, status: 'ready' }];
 
-  // Auto-discover available models per key via the Express server (cached 15 minutes) for Group A analysis
+  // Auto-discover available models per key directly via @google/genai (cached 15 minutes) for Group A analysis
   const mergedDiscoveredAnalysis: string[] = [...(ctx?.getDiscoveredModels?.() ?? [])];
   if (config.kind === 'analysis') {
     const nowInit = getNow();
     for (const candidate of orderedCandidates) {
       if (workingState && isKeyGloballyInvalid(workingState, candidate.id)) continue;
+      if (!candidate.apiKey?.trim()) continue;
       const cached = getCachedDiscoveredModelsForKey(candidate.id, nowInit);
       if (cached) {
         mergedDiscoveredAnalysis.push(...cached.analysisModels);
       } else {
         const discovered = await discoverProPriorityModelsForKey(
           candidate.id,
-          () => discoverRawModelsFromServer(candidate.apiKey),
+          () => discoverRawModelsDirect(candidate.apiKey),
           nowInit
         );
         mergedDiscoveredAnalysis.push(...discovered.analysisModels);
@@ -1370,11 +1237,12 @@ export async function executeWithProPriorityAcrossKeys<T>(
   );
 }
 
-async function discoverRawModelsFromServer(
+async function discoverRawModelsDirect(
   customApiKey: string | null
 ): Promise<RawGeminiModelInfo[]> {
   const cleanKey = customApiKey?.trim() || null;
-  const data = await rawPostJson<AvailableModelsApiResponse>('/api/models/list', {}, cleanKey);
+  if (!cleanKey) return [];
+  const data = await clientListAvailableAnalysisModels(cleanKey);
   if (Array.isArray(data.rawModels) && data.rawModels.length > 0) {
     return data.rawModels;
   }
@@ -1391,35 +1259,12 @@ export async function testGeminiApiKey(
   customApiKey: string | null
 ): Promise<TestKeyApiResponse> {
   const cleanKey = customApiKey?.trim() || null;
-  try {
-    return await rawPostJson<TestKeyApiResponse>('/api/test-key', {}, cleanKey);
-  } catch (err) {
-    if (err instanceof StudioApiError) {
-      return {
-        ok: false,
-        error: err.message,
-        detail: err.detail,
-        rawError: err.rawError,
-        isRateLimit: err.isRateLimit,
-        isInvalidKey: err.isInvalidKey,
-        isTransientOverload: err.isTransientOverload,
-        retryAfterSec: err.retryAfterSec,
-      };
-    }
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : 'Không thể kiểm tra API Key.',
-    };
-  }
+  return clientTestGeminiApiKey(cleanKey);
 }
 
 export function fetchAvailableAnalysisModels(): Promise<AvailableModelsApiResponse> {
   return executeWithKeyFailover<AvailableModelsApiResponse>((candidate) =>
-    rawPostJson<AvailableModelsApiResponse>(
-      '/api/models/list',
-      {},
-      candidate.apiKey?.trim() || null
-    )
+    clientListAvailableAnalysisModels(candidate.apiKey?.trim() || null)
   );
 }
 
@@ -1431,13 +1276,13 @@ export function translateVietnameseToKhmer(
 ): Promise<TranslateApiResponse> {
   return executeWithProPriorityAcrossKeys<TranslateApiResponse>(
     (candidate, selectedModel) =>
-      rawPostJson<TranslateApiResponse>(
-        '/api/translate',
-        { inputText, context, voiceMode, analysisModel: selectedModel, strictModel: true },
-        candidate.apiKey?.trim() || null,
-        { 'X-Client-Managed-Overload': '1', 'X-Strict-Model': '1' },
-        selectedModel
-      ),
+      clientTranslateVietnameseToKhmer(candidate.apiKey?.trim() || null, {
+        inputText,
+        context,
+        voiceMode,
+        analysisModel: selectedModel,
+        strictModel: true,
+      }),
     { kind: 'analysis', preferredModel: analysisModel }
   );
 }
@@ -1458,20 +1303,14 @@ export function autoCastCharacters(
 
   return executeWithProPriorityAcrossKeys<AutoCastApiResponse>(
     (candidate, selectedModel) =>
-      rawPostJson<AutoCastApiResponse>(
-        '/api/auto-cast',
-        {
-          context,
-          voiceMode,
-          characterNames,
-          analysisModel: selectedModel,
-          lines: mappedLines,
-          strictModel: true,
-        },
-        candidate.apiKey?.trim() || null,
-        { 'X-Client-Managed-Overload': '1', 'X-Strict-Model': '1' },
-        selectedModel
-      ),
+      clientAutoCastCharacters(candidate.apiKey?.trim() || null, {
+        context,
+        voiceMode,
+        characterNames,
+        analysisModel: selectedModel,
+        lines: mappedLines,
+        strictModel: true,
+      }),
     { kind: 'analysis', preferredModel: analysisModel }
   );
 }
@@ -1488,18 +1327,12 @@ export function synthesizeSingleLineTts(params: {
   const { loadBalance, ...payload } = params;
   return executeWithProPriorityAcrossKeys<TtsApiResponse>(
     (candidate, selectedModel, execMeta) =>
-      rawPostJson<TtsApiResponse>(
-        '/api/tts/line',
-        {
-          ...payload,
-          ttsModel: selectedModel,
-          pureTextOnly: execMeta.pureTextOnly,
-          strictModel: true,
-        },
-        candidate.apiKey?.trim() || null,
-        { 'X-Client-Managed-Overload': '1', 'X-Strict-Model': '1' },
-        selectedModel || TTS_PRO_MODEL
-      ),
+      clientSynthesizeSingleLineTts(candidate.apiKey?.trim() || null, {
+        ...payload,
+        ttsModel: selectedModel || TTS_PRO_MODEL,
+        pureTextOnly: execMeta.pureTextOnly,
+        strictModel: true,
+      }),
     { kind: 'tts', preferredModel: payload.ttsModel },
     undefined,
     loadBalance ? { loadBalance } : undefined
@@ -1513,18 +1346,12 @@ export function synthesizeMultiSpeakerTts(params: {
 }): Promise<TtsApiResponse> {
   return executeWithProPriorityAcrossKeys<TtsApiResponse>(
     (candidate, selectedModel, execMeta) =>
-      rawPostJson<TtsApiResponse>(
-        '/api/tts/multispeaker',
-        {
-          ...params,
-          ttsModel: selectedModel,
-          pureTextOnly: execMeta.pureTextOnly,
-          strictModel: true,
-        },
-        candidate.apiKey?.trim() || null,
-        { 'X-Client-Managed-Overload': '1', 'X-Strict-Model': '1' },
-        selectedModel || TTS_PRO_MODEL
-      ),
+      clientSynthesizeMultiSpeakerTts(candidate.apiKey?.trim() || null, {
+        ...params,
+        ttsModel: selectedModel || TTS_PRO_MODEL,
+        pureTextOnly: execMeta.pureTextOnly,
+        strictModel: true,
+      }),
     { kind: 'tts', preferredModel: params.ttsModel }
   );
 }
@@ -1544,13 +1371,12 @@ export function analyzeMediaInline(params: {
 }): Promise<MediaAnalysisApiResponse> {
   return executeWithProPriorityAcrossKeys<MediaAnalysisApiResponse>(
     (candidate, selectedModel) =>
-      rawPostJson<MediaAnalysisApiResponse>(
-        '/api/analyze-media',
-        { ...params, analysisModel: selectedModel, strictModel: true },
-        candidate.apiKey?.trim() || null,
-        { 'X-Client-Managed-Overload': '1', 'X-Strict-Model': '1' },
-        selectedModel
-      ),
+      clientAnalyzeMediaInline(candidate.apiKey?.trim() || null, {
+        ...params,
+        analysisModel: selectedModel,
+        strictModel: true,
+        sleep: keyExecutionContext?.sleep,
+      }),
     {
       kind: 'analysis',
       preferredModel: params.analysisModel,
@@ -1559,7 +1385,7 @@ export function analyzeMediaInline(params: {
   );
 }
 
-export function analyzeMediaFileUpload(params: {
+export async function analyzeMediaFileUpload(params: {
   blob: Blob;
   mimeType: string;
   fileName: string;
@@ -1573,48 +1399,65 @@ export function analyzeMediaFileUpload(params: {
   excludeModels?: string[];
   preferStableFallbackModel?: boolean;
 }): Promise<MediaAnalysisApiResponse> {
-  return executeWithProPriorityAcrossKeys<MediaAnalysisApiResponse>(
-    (candidate, selectedModel) => {
-      const extraHeaders: Record<string, string> = {
-        'X-Media-Mime-Type': params.mimeType,
-        'X-Media-Context': params.context,
-        'X-Media-Filename': encodeURIComponent(params.fileName),
-        'X-Client-Managed-Overload': '1',
-        'X-Strict-Model': '1',
-        'X-Used-Audio-Extraction': params.usedAudioExtraction ? '1' : '0',
-        'X-Response-Format':
-          params.responseFormat === 'plain_text' ? 'plain_text' : 'json_markdown',
-        'X-Client-Managed-Rescue': params.clientManagedRescue ? '1' : '0',
-      };
-      if (params.preferStableFallbackModel) {
-        extraHeaders['X-Prefer-Stable-Model'] = '1';
+  // Track uploaded Gemini File API refs strictly per API Key so rotating from Key #1 -> Key #2 on 429
+  // automatically re-uploads with Key #2 (preventing 403 fileUri ownership mismatch) and cleans up ALL temp files.
+  const uploadedByKey = new Map<string, UploadedGeminiFileRef>();
+
+  try {
+    return await executeWithProPriorityAcrossKeys<MediaAnalysisApiResponse>(
+      async (candidate, selectedModel) => {
+        const cleanKey = candidate.apiKey?.trim() || null;
+        const effectiveBytes =
+          typeof params.originalFileSizeBytes === 'number' && params.originalFileSizeBytes > 0
+            ? params.originalFileSizeBytes
+            : params.blob.size;
+        let fileRef = cleanKey ? uploadedByKey.get(cleanKey) : undefined;
+        if (!fileRef) {
+          fileRef = await clientUploadBlobToGeminiFilesApi(cleanKey, {
+            blob: params.blob,
+            mimeType: params.mimeType,
+            fileName: params.fileName,
+            operation: 'analyzeMediaFileUpload',
+            preferredModel: selectedModel,
+            sentPayloadMeta: {
+              mimeType: params.mimeType,
+              fileSizeMB: effectiveBytes / (1024 * 1024),
+              usedAudioExtraction: Boolean(params.usedAudioExtraction),
+              transport: 'files_api',
+            },
+            sleep: keyExecutionContext?.sleep,
+          });
+          uploadedByKey.set(fileRef.apiKey, fileRef);
+        }
+
+        return clientAnalyzeMediaWithFileRef(fileRef.apiKey, {
+          fileRef,
+          context: params.context,
+          analysisModel: selectedModel,
+          forcedSpeakerMode: params.forcedSpeakerMode,
+          usedAudioExtraction: params.usedAudioExtraction,
+          originalFileSizeBytes: params.originalFileSizeBytes,
+          blobSizeBytes: params.blob.size,
+          responseFormat: params.responseFormat,
+          clientManagedRescue: params.clientManagedRescue,
+          excludeModels: params.excludeModels,
+          preferStableFallbackModel: params.preferStableFallbackModel,
+          strictModel: true,
+        });
+      },
+      {
+        kind: 'analysis',
+        preferredModel: params.analysisModel,
+        excludeModels: params.excludeModels,
       }
-      if (Array.isArray(params.excludeModels) && params.excludeModels.length > 0) {
-        extraHeaders['X-Exclude-Models'] = params.excludeModels.join(',');
-      }
-      if (typeof params.originalFileSizeBytes === 'number') {
-        extraHeaders['X-Original-File-Size'] = String(params.originalFileSizeBytes);
-      }
-      if (selectedModel) {
-        extraHeaders['X-Analysis-Model'] = selectedModel;
-      }
-      if (params.forcedSpeakerMode) {
-        extraHeaders['X-Forced-Speaker-Mode'] = params.forcedSpeakerMode;
-      }
-      return rawPostBinary<MediaAnalysisApiResponse>(
-        '/api/analyze-media/upload',
-        params.blob,
-        extraHeaders,
-        candidate.apiKey?.trim() || null,
-        selectedModel
+    );
+  } finally {
+    if (uploadedByKey.size > 0) {
+      await Promise.allSettled(
+        Array.from(uploadedByKey.values()).map((ref) => clientDeleteUploadedFile(ref))
       );
-    },
-    {
-      kind: 'analysis',
-      preferredModel: params.analysisModel,
-      excludeModels: params.excludeModels,
     }
-  );
+  }
 }
 
 export function detectMediaSpeakersInline(params: {
@@ -1624,42 +1467,54 @@ export function detectMediaSpeakersInline(params: {
 }): Promise<SpeakerDetectionApiResponse> {
   return executeWithProPriorityAcrossKeys<SpeakerDetectionApiResponse>(
     (candidate, selectedModel) =>
-      rawPostJson<SpeakerDetectionApiResponse>(
-        '/api/detect-speakers',
-        { ...params, analysisModel: selectedModel, strictModel: true },
-        candidate.apiKey?.trim() || null,
-        { 'X-Client-Managed-Overload': '1', 'X-Strict-Model': '1' },
-        selectedModel
-      ),
+      clientDetectMediaSpeakersInline(candidate.apiKey?.trim() || null, {
+        ...params,
+        analysisModel: selectedModel,
+        strictModel: true,
+        sleep: keyExecutionContext?.sleep,
+      }),
     { kind: 'analysis', preferredModel: params.analysisModel }
   );
 }
 
-export function detectMediaSpeakersFileUpload(params: {
+export async function detectMediaSpeakersFileUpload(params: {
   blob: Blob;
   mimeType: string;
   fileName: string;
   analysisModel?: string;
 }): Promise<SpeakerDetectionApiResponse> {
-  return executeWithProPriorityAcrossKeys<SpeakerDetectionApiResponse>(
-    (candidate, selectedModel) => {
-      const extraHeaders: Record<string, string> = {
-        'X-Media-Mime-Type': params.mimeType,
-        'X-Media-Filename': encodeURIComponent(params.fileName),
-        'X-Client-Managed-Overload': '1',
-        'X-Strict-Model': '1',
-      };
-      if (selectedModel) {
-        extraHeaders['X-Analysis-Model'] = selectedModel;
-      }
-      return rawPostBinary<SpeakerDetectionApiResponse>(
-        '/api/detect-speakers/upload',
-        params.blob,
-        extraHeaders,
-        candidate.apiKey?.trim() || null,
-        selectedModel
+  const uploadedByKey = new Map<string, UploadedGeminiFileRef>();
+
+  try {
+    return await executeWithProPriorityAcrossKeys<SpeakerDetectionApiResponse>(
+      async (candidate, selectedModel) => {
+        const cleanKey = candidate.apiKey?.trim() || null;
+        let fileRef = cleanKey ? uploadedByKey.get(cleanKey) : undefined;
+        if (!fileRef) {
+          fileRef = await clientUploadBlobToGeminiFilesApi(cleanKey, {
+            blob: params.blob,
+            mimeType: params.mimeType,
+            fileName: params.fileName,
+            operation: 'detectMediaSpeakersFileUpload',
+            preferredModel: selectedModel,
+            sleep: keyExecutionContext?.sleep,
+          });
+          uploadedByKey.set(fileRef.apiKey, fileRef);
+        }
+
+        return clientDetectMediaSpeakersWithFileRef(fileRef.apiKey, {
+          fileRef,
+          analysisModel: selectedModel,
+          strictModel: true,
+        });
+      },
+      { kind: 'analysis', preferredModel: params.analysisModel }
+    );
+  } finally {
+    if (uploadedByKey.size > 0) {
+      await Promise.allSettled(
+        Array.from(uploadedByKey.values()).map((ref) => clientDeleteUploadedFile(ref))
       );
-    },
-    { kind: 'analysis', preferredModel: params.analysisModel }
-  );
+    }
+  }
 }
