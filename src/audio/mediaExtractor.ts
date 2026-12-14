@@ -20,9 +20,9 @@ export const MEDIA_ACCEPT_ATTRIBUTE =
   '.mp4,.mov,.webm,.mkv,.mp3,.wav,.m4a,.ogg,video/mp4,video/quicktime,video/webm,video/x-matroska,audio/mpeg,audio/wav,audio/mp4,audio/x-m4a,audio/ogg';
 
 export const MEDIA_EXTRACT_THRESHOLD_BYTES = 10 * 1024 * 1024; // 10 MB: large audio files auto-extract
-export const MAX_DIRECT_INLINE_BYTES = 15 * 1024 * 1024; // 15 MB ceiling for direct inlineData (avoids Files API polling & permission issues)
-export const WAV_ADAPTIVE_DOWNSAMPLE_CEILING_BYTES = 14 * 1024 * 1024; // 14 MB: auto-step WAV down 16kHz -> 12kHz -> 8kHz
-export const MAX_ORIGINAL_VIDEO_RETRY_BYTES = 15 * 1024 * 1024; // 15 MB ceiling for automatic original-video retry when extracted audio yields 0 lines
+export const MAX_DIRECT_INLINE_BYTES = 12 * 1024 * 1024; // 12 MB raw (~16 MB Base64, safely < 20 MB Gemini inlineData limit)
+export const WAV_ADAPTIVE_DOWNSAMPLE_CEILING_BYTES = Math.floor(11.5 * 1024 * 1024); // 11.5 MB: auto-step WAV down 16kHz -> 12kHz -> 8kHz
+export const MAX_ORIGINAL_VIDEO_RETRY_BYTES = 12 * 1024 * 1024; // 12 MB ceiling for automatic original-video retry when extracted audio yields 0 lines
 export const MAX_UPLOAD_MEDIA_BYTES = 60 * 1024 * 1024; // 60 MB ceiling for Files API fallback
 export const EXTRACT_TARGET_SAMPLE_RATE = 16000; // Primary 16kHz Mono 16-bit PCM WAV (~1.92 MB/min)
 export const WAV_FALLBACK_SAMPLE_RATES = [16000, 12000, 8000] as const;
@@ -233,7 +233,7 @@ export function isValidWavHeader(buffer: ArrayBuffer | Uint8Array): boolean {
 
 /**
  * Chooses the optimal WAV sample rate (16kHz -> 12kHz -> 8kHz) so Mono 16-bit PCM WAV
- * stays under `WAV_ADAPTIVE_DOWNSAMPLE_CEILING_BYTES` (14 MB) whenever possible.
+ * stays under `WAV_ADAPTIVE_DOWNSAMPLE_CEILING_BYTES` (11.5 MB) whenever possible.
  */
 export function selectAdaptiveWavSampleRate(durationSec: number): number {
   const safeDur = Math.max(0.1, Number.isFinite(durationSec) ? durationSec : 0.1);
@@ -248,7 +248,7 @@ export function selectAdaptiveWavSampleRate(durationSec: number): number {
 
 /**
  * Extracts audio from a video or audio File in-browser using Web Audio API,
- * resamples to compact Mono 16-bit PCM WAV (16kHz, automatically stepping down to 12kHz / 8kHz if > 14 MB),
+ * resamples to compact Mono 16-bit PCM WAV (16kHz, automatically stepping down to 12kHz / 8kHz if > 11.5 MB),
  * validates RMS/peak amplitude + RIFF/WAVE header so silent/corrupted audio never triggers HTTP 400.
  */
 export async function extractMono16kWavFromFile(file: File): Promise<ExtractedAudioResult> {
@@ -437,96 +437,128 @@ export async function prepareMediaPayloadForAnalysis(
     }
   }
 
-  // 1. Ultra-light FFmpeg WASM compressed MP3 extraction (`libmp3lame -b:a 32k -f mp3`)
-  // Strictly validates size > 1024 bytes + `ID3`/`0xFF` magic header; any failure falls back straight to OfflineAudioContext WAV.
-  if (validation.isVideo && isFfmpegWasmReady()) {
+  // Helper: FFmpeg WASM MP3 32kbps compression fallback — ONLY used when Web Audio decoding fails
+  // (e.g., unsupported container/codec) OR when even an 8kHz WAV still exceeds the 11.5 MB inline ceiling.
+  const tryFfmpegMp3Fallback = async (
+    cachedDurationSec?: number,
+    cachedMonoSamples?: Float32Array,
+    cachedSampleRate?: number
+  ): Promise<PreparedMediaPayload | null> => {
+    if (!validation.isVideo || !isFfmpegWasmReady()) return null;
     try {
       const ffmpegAudio = await extractCompressedAudioViaFfmpeg(file);
-      if (ffmpegAudio && ffmpegAudio.sizeBytes > 1024) {
-        const rawMp3Bytes = new Uint8Array(await ffmpegAudio.blob.arrayBuffer());
-        if (!isValidMp3Bytes(rawMp3Bytes)) {
-          throw new Error('Header MP3 tách ra không hợp lệ — chuyển sang WAV Mono 16kHz.');
-        }
+      if (!ffmpegAudio || ffmpegAudio.sizeBytes <= 1024) return null;
+      const rawMp3Bytes = new Uint8Array(await ffmpegAudio.blob.arrayBuffer());
+      if (!isValidMp3Bytes(rawMp3Bytes)) {
+        return null;
+      }
 
-        // Decode via Web Audio to verify audio is playable, non-silent, and get durationSec + monoSamples
-        let durationSec: number | undefined;
-        let monoSamples: Float32Array | undefined;
-        let sampleRate: number | undefined;
+      let durationSec = cachedDurationSec;
+      let monoSamples = cachedMonoSamples;
+      let sampleRate = cachedSampleRate;
 
-        if (hasBrowserAudioDecode) {
-          const AudioCtx =
-            window.AudioContext ||
-            (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-          const decodeCtx = new AudioCtx();
-          try {
-            const decoded = await decodeCtx.decodeAudioData(rawMp3Bytes.slice().buffer);
-            durationSec = decoded.duration;
-            const ch0 = decoded.getChannelData(0);
-            const metrics = computeAudioAmplitudeMetrics(ch0);
-            if (metrics.isSilent) {
-              throw new SilentMediaError('Video không có âm thanh để tách thoại.');
-            }
-            if (decoded.duration > 120) {
-              // Keep compact 16kHz mono PCM for RMS silence splitting
-              const targetRate = 16000;
-              const frames = Math.max(1, Math.ceil(decoded.duration * targetRate));
-              const off = new OfflineAudioContext(1, frames, targetRate);
-              const src = off.createBufferSource();
-              src.buffer = decoded;
-              src.connect(off.destination);
-              src.start(0);
-              const rendered = await off.startRendering();
-              monoSamples = rendered.getChannelData(0);
-              sampleRate = targetRate;
-            }
-          } finally {
-            await decodeCtx.close().catch(() => {});
+      if (durationSec === undefined && hasBrowserAudioDecode) {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        const decodeCtx = new AudioCtx();
+        try {
+          const decoded = await decodeCtx.decodeAudioData(rawMp3Bytes.slice().buffer);
+          durationSec = decoded.duration;
+          const ch0 = decoded.getChannelData(0);
+          const metrics = computeAudioAmplitudeMetrics(ch0);
+          if (metrics.isSilent) {
+            throw new SilentMediaError('Video không có âm thanh để tách thoại.');
           }
-        }
-
-        if (ffmpegAudio.sizeBytes <= MAX_DIRECT_INLINE_BYTES) {
-          const base64 = await blobToBase64(ffmpegAudio.blob);
-          return {
-            transport: 'inline',
-            base64,
-            mimeType: ffmpegAudio.mimeType,
-            extractedAudio: true,
-            originalSizeBytes: file.size,
-            payloadSizeBytes: ffmpegAudio.sizeBytes,
-            durationSec,
-            sampleRate,
-            monoSamples,
-            extractionMethod: 'ffmpeg_compressed',
-          };
-        }
-
-        if (ffmpegAudio.sizeBytes <= MAX_UPLOAD_MEDIA_BYTES) {
-          return {
-            transport: 'files_api',
-            blob: ffmpegAudio.blob,
-            mimeType: ffmpegAudio.mimeType,
-            fileName: ffmpegAudio.fileName,
-            extractedAudio: true,
-            originalSizeBytes: file.size,
-            payloadSizeBytes: ffmpegAudio.sizeBytes,
-            durationSec,
-            sampleRate,
-            monoSamples,
-            extractionMethod: 'ffmpeg_compressed',
-          };
+          if (decoded.duration > 120) {
+            const targetRate = 16000;
+            const frames = Math.max(1, Math.ceil(decoded.duration * targetRate));
+            const off = new OfflineAudioContext(1, frames, targetRate);
+            const src = off.createBufferSource();
+            src.buffer = decoded;
+            src.connect(off.destination);
+            src.start(0);
+            const rendered = await off.startRendering();
+            monoSamples = rendered.getChannelData(0);
+            sampleRate = targetRate;
+          }
+        } finally {
+          await decodeCtx.close().catch(() => {});
         }
       }
+
+      if (ffmpegAudio.sizeBytes <= MAX_DIRECT_INLINE_BYTES) {
+        const base64 = await blobToBase64(ffmpegAudio.blob);
+        return {
+          transport: 'inline',
+          base64,
+          mimeType: ffmpegAudio.mimeType,
+          extractedAudio: true,
+          originalSizeBytes: file.size,
+          payloadSizeBytes: ffmpegAudio.sizeBytes,
+          durationSec,
+          sampleRate,
+          monoSamples,
+          extractionMethod: 'ffmpeg_compressed',
+        };
+      }
+
+      if (ffmpegAudio.sizeBytes <= MAX_UPLOAD_MEDIA_BYTES) {
+        return {
+          transport: 'files_api',
+          blob: ffmpegAudio.blob,
+          mimeType: ffmpegAudio.mimeType,
+          fileName: ffmpegAudio.fileName,
+          extractedAudio: true,
+          originalSizeBytes: file.size,
+          payloadSizeBytes: ffmpegAudio.sizeBytes,
+          durationSec,
+          sampleRate,
+          monoSamples,
+          extractionMethod: 'ffmpeg_compressed',
+        };
+      }
+      return null;
     } catch (ffErr) {
       if (ffErr instanceof SilentMediaError) {
         throw ffErr;
       }
-      // Fall through cleanly to Web Audio OfflineAudioContext extraction
+      return null;
     }
-  }
+  };
 
-  // 2. Web Audio OfflineAudioContext fallback: Mono 16kHz (auto-steps down to 12kHz/8kHz if > 14 MB)
+  // 1. Native Web Audio OfflineAudioContext FIRST (C++ decoder is 5-10x faster than FFmpeg WASM,
+  //    rejects mute videos in <0.5s, produces monoSamples for RMS chunker, and seeds decoded audio cache for Step 3).
   try {
     const extracted = await extractMono16kWavFromFile(file);
+
+    // Fits comfortably under 11.5 MB WAV / 12 MB inline ceiling -> send directly via inlineData without touching FFmpeg!
+    if (extracted.sizeBytes <= WAV_ADAPTIVE_DOWNSAMPLE_CEILING_BYTES && extracted.sizeBytes <= MAX_DIRECT_INLINE_BYTES) {
+      const base64 = await blobToBase64(extracted.wavBlob);
+      return {
+        transport: 'inline',
+        base64,
+        mimeType: 'audio/wav',
+        extractedAudio: true,
+        originalSizeBytes: file.size,
+        payloadSizeBytes: extracted.sizeBytes,
+        durationSec: extracted.durationSec,
+        sampleRate: extracted.sampleRate,
+        monoSamples: extracted.monoSamples,
+        extractionMethod: 'webaudio_wav',
+      };
+    }
+
+    // Even 8kHz WAV exceeded 11.5 MB -> try FFmpeg 32kbps MP3 to keep payload compact & inline-eligible
+    const compressedFallback = await tryFfmpegMp3Fallback(
+      extracted.durationSec,
+      extracted.monoSamples,
+      extracted.sampleRate
+    );
+    if (compressedFallback) {
+      return compressedFallback;
+    }
+
     if (extracted.sizeBytes <= MAX_DIRECT_INLINE_BYTES) {
       const base64 = await blobToBase64(extracted.wavBlob);
       return {
@@ -542,6 +574,7 @@ export async function prepareMediaPayloadForAnalysis(
         extractionMethod: 'webaudio_wav',
       };
     }
+
     if (extracted.sizeBytes <= MAX_UPLOAD_MEDIA_BYTES) {
       return {
         transport: 'files_api',
@@ -565,7 +598,14 @@ export async function prepareMediaPayloadForAnalysis(
     if (extractErr instanceof SilentMediaError) {
       throw extractErr;
     }
-    // Automatic fallback: send original file cleanly when browser codec decoding fails (e.g., MKV AC-3)
+
+    // 2. Web Audio failed (e.g. MKV / AC-3 codec) -> try FFmpeg WASM MP3 compression if ready
+    const ffmpegRecovered = await tryFfmpegMp3Fallback();
+    if (ffmpegRecovered) {
+      return ffmpegRecovered;
+    }
+
+    // 3. Final fallback: send original file cleanly when browser codec decoding fails
     if (file.size <= MAX_DIRECT_INLINE_BYTES) {
       const base64 = await blobToBase64(file);
       return {

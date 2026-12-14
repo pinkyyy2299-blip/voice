@@ -380,8 +380,10 @@ export async function renderStudioMix(params: {
     src.start(vEv.startSec);
   }
 
-  // Render Pass 2: Clean Voice-Only track (identical timing & exact video duration, no BGM/SFX)
-  const voiceCtx = new OfflineAudioContext(2, totalSamples, MIX_SAMPLE_RATE);
+  // Render Pass 2: Clean Voice-Only track at 24kHz Mono (native Gemini TTS rate, saves ~60% RAM & speeds up render)
+  const VOICE_ONLY_SAMPLE_RATE = 24000;
+  const voiceTotalSamples = Math.max(1, Math.ceil(timeline.totalDurationSec * VOICE_ONLY_SAMPLE_RATE));
+  const voiceCtx = new OfflineAudioContext(1, voiceTotalSamples, VOICE_ONLY_SAMPLE_RATE);
   for (const vEv of timeline.voiceEvents) {
     const seg = voiceById.get(vEv.id);
     if (!seg) continue;

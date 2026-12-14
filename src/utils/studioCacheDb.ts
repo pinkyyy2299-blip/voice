@@ -26,6 +26,8 @@ export interface CachedTtsAudioRecord {
 // In-memory mirrors for non-IndexedDB environments (Node tests / private mode fallback)
 const memoryAnalysisCache = new Map<string, CachedAnalysisRecord>();
 const memoryTtsCache = new Map<string, CachedTtsAudioRecord>();
+const TTS_PRUNE_BATCH_INTERVAL = 20;
+let ttsWriteCount = 0;
 
 function hasIndexedDb(): boolean {
   return typeof indexedDB !== 'undefined' && indexedDB !== null;
@@ -367,10 +369,17 @@ export async function saveCachedTtsAudioToDb(
     }
   });
 
-  await pruneStoreLru(db, TTS_AUDIO_STORE, MAX_TTS_IDB_CACHE_ENTRIES);
+  ttsWriteCount += 1;
+  if (
+    ttsWriteCount % TTS_PRUNE_BATCH_INTERVAL === 0 ||
+    memoryTtsCache.size >= MAX_TTS_IDB_CACHE_ENTRIES
+  ) {
+    await pruneStoreLru(db, TTS_AUDIO_STORE, MAX_TTS_IDB_CACHE_ENTRIES);
+  }
 }
 
 export function clearMemoryStudioCacheForTesting(): void {
   memoryAnalysisCache.clear();
   memoryTtsCache.clear();
+  ttsWriteCount = 0;
 }

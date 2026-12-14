@@ -7,6 +7,7 @@ import {
   classifyCooldownSeconds,
   clearAllKeyModelQuotas,
   clearDiscoveredModelsCache,
+  clearKeyModelQuotasForKey,
   countTtsWords,
   DAILY_COOLDOWN_SEC,
   discoverProPriorityModelsForKey,
@@ -337,3 +338,25 @@ test('smart_auto purpose routing, 24h discovery cache TTL, short TTS detection, 
   assert.equal(typeof purgeLegacyModelDiscoveryCaches, 'function');
   purgeLegacyModelDiscoveryCaches();
 });
+
+test('clearKeyModelQuotasForKey clears ONLY target key 404/cooldown entries and preserves sibling keys', () => {
+  clearAllKeyModelQuotas();
+  const T0 = 1_770_300_000_000;
+
+  markKeyModelUnavailable('k1', 'gemini-2.5-pro', T0, '404 k1');
+  markKeyModelUnavailable('k2', 'gemini-2.5-pro', T0, '404 k2');
+  markKeyModelCooldown('k2', 'gemini-3.0-flash', 65, T0, '429 k2');
+
+  assert.equal(isKeyModelAvailable('k1', 'gemini-2.5-pro', T0 + 1000), false);
+  assert.equal(isKeyModelAvailable('k2', 'gemini-2.5-pro', T0 + 1000), false);
+  assert.equal(isKeyModelAvailable('k2', 'gemini-3.0-flash', T0 + 1000), false);
+
+  // Clear ONLY k1
+  clearKeyModelQuotasForKey('k1');
+
+  assert.equal(isKeyModelAvailable('k1', 'gemini-2.5-pro', T0 + 1000), true);
+  // k2's 404 and cooldown MUST remain intact!
+  assert.equal(isKeyModelAvailable('k2', 'gemini-2.5-pro', T0 + 1000), false);
+  assert.equal(isKeyModelAvailable('k2', 'gemini-3.0-flash', T0 + 1000), false);
+});
+

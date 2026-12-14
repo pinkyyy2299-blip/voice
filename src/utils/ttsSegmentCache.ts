@@ -41,41 +41,55 @@ export function normalizeSpeakingRateForCache(speakingRate?: number): string {
   return safe.toFixed(2);
 }
 
+function normalizeTtsStyleSignature(params: {
+  emotion?: string;
+  actingNote?: string;
+  voiceProfileStyle?: string;
+}): string {
+  const parts = [
+    (params.emotion || '').trim().toLowerCase(),
+    (params.actingNote || '').trim().toLowerCase(),
+    (params.voiceProfileStyle || '').trim().toLowerCase(),
+  ];
+  return parts.some(Boolean) ? parts.join('|') : '';
+}
+
 /**
  * Builds persistent IndexedDB cache key:
- * `${cleanKhmerText}::${voiceName}::${modelTier}`
- * Surviving page reloads (F5) and BGM/SFX edits with zero duplicate TTS API calls.
+ * `${cleanKhmerText}::${voiceName}::${modelTier}[::${emotion}|${actingNote}|${voiceProfileStyle}]`
+ * Surviving page reloads (F5) and BGM/SFX/speed edits while invalidating when emotion or acting style changes.
  */
 export function buildPersistentTtsCacheKey(params: {
   khmerText: string;
   voiceName: string;
   ttsModel?: string;
+  emotion?: string;
+  actingNote?: string;
+  voiceProfileStyle?: string;
 }): string {
   const cleanKhmerText = sanitizeTtsText(params.khmerText || '') || (params.khmerText || '').trim();
   const voiceName = (params.voiceName || '').trim();
   const modelTier = resolveTtsCacheModelTier(params.ttsModel);
-  return `${cleanKhmerText}::${voiceName}::${modelTier}`;
+  const baseKey = `${cleanKhmerText}::${voiceName}::${modelTier}`;
+  const styleSig = normalizeTtsStyleSignature(params);
+  return styleSig ? `${baseKey}::${styleSig}` : baseKey;
 }
 
 /**
  * Builds deterministic RAM cache key:
- * `${cleanKhmerText}::${voiceName}::${speakingRate}::${modelTier}`
- * (plus emotion/acting signature when explicitly customized).
+ * `${cleanKhmerText}::${voiceName}::${modelTier}[::${emotion}|${actingNote}|${voiceProfileStyle}]`
+ * Deliberately excludes `speakingRate` because playback speed is applied locally in `mixer.ts`,
+ * so adjusting speed reuses cached TTS AudioBuffers with 0 extra API calls.
  */
 export function buildTtsSegmentCacheKey(params: TtsSegmentCacheKeyParams): string {
   const cleanKhmerText = sanitizeTtsText(params.khmerText || '') || (params.khmerText || '').trim();
   const voiceName = (params.voiceName || '').trim();
-  const speakingRate = normalizeSpeakingRateForCache(params.speakingRate);
   const modelTier = resolveTtsCacheModelTier(params.ttsModel);
 
-  const baseKey = `${cleanKhmerText}::${voiceName}::${speakingRate}::${modelTier}`;
-  const extraParts = [
-    (params.emotion || '').trim(),
-    (params.actingNote || '').trim(),
-    (params.voiceProfileStyle || '').trim(),
-  ].filter(Boolean);
+  const baseKey = `${cleanKhmerText}::${voiceName}::${modelTier}`;
+  const styleSig = normalizeTtsStyleSignature(params);
 
-  return extraParts.length > 0 ? `${baseKey}::${extraParts.join('|')}` : baseKey;
+  return styleSig ? `${baseKey}::${styleSig}` : baseKey;
 }
 
 /**

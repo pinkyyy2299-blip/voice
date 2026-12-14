@@ -17,7 +17,7 @@ import {
   saveCachedAnalysisToDb,
   saveCachedTtsAudioToDb,
 } from './studioCacheDb';
-import { buildPersistentTtsCacheKey } from './ttsSegmentCache';
+import { buildPersistentTtsCacheKey, buildTtsSegmentCacheKey } from './ttsSegmentCache';
 import { formatPipelineTimingLine } from './pipelineTiming';
 import {
   formatMediaDiagnosticsRawError,
@@ -79,6 +79,23 @@ test('mergeAdjacentLinesForTts merges consecutive same-speaker lines (<0.7s gap,
   const unmerged = mergeAdjacentLinesForTts(lines, (l) => l.characterId, { enabled: false });
   assert.equal(unmerged.stats.mergedGroupCount, 4);
   assert.equal(unmerged.stats.savedByMergeCount, 0);
+
+  // Auto Khmer cadence punctuation on merge boundaries + deeper single-speaker merge (1.0s gap, <=15s span)
+  const singleSpeakerLines: DialogueLine[] = [
+    makeLine('s1', 'c1', '00:00.0', '00:04.0', 'សួស្តីបងប្អូនទាំងអស់គ្នា'), // no trailing punctuation
+    makeLine('s2', 'c1', '00:04.2', '00:08.0', 'ថ្ងៃនេះមកញ៉ាំគុយទាវ'), // gap 0.2s < 0.35s -> ', '
+    makeLine('s3', 'c1', '00:08.9', '00:13.5', 'ឆ្ងាញ់ខ្លាំងណាស់បង'), // gap 0.9s <= 1.0s & span 13.5s <= 15s -> '។ '
+  ];
+  const singlePlan = mergeAdjacentLinesForTts(singleSpeakerLines, (l) => l.characterId, {
+    enabled: true,
+    isSingleSpeaker: true,
+  });
+  assert.equal(singlePlan.stats.mergedGroupCount, 1);
+  assert.equal(singlePlan.stats.savedByMergeCount, 2);
+  assert.equal(
+    singlePlan.groups[0].mergedKhmerText,
+    'សួស្តីបងប្អូនទាំងអស់គ្នា, ថ្ងៃនេះមកញ៉ាំគុយទាវ។ ឆ្ងាញ់ខ្លាំងណាស់បង'
+  );
 });
 
 test('silenceChunker splits >120s mono audio at RMS silence points and stitches shifted timestamps cleanly', () => {
@@ -213,8 +230,38 @@ test('studioCacheDb persists Step 1 analysis (SHA-256) and Step 2 TTS ArrayBuffe
     khmerText: 'សួស្តីបង!',
     voiceName: 'Kore',
     ttsModel: 'gemini-2.5-pro-preview-tts',
+    emotion: 'Vui vẻ',
+    actingNote: 'Nhẹ nhàng',
+    voiceProfileStyle: 'Giọng ấm áp',
   });
-  assert.equal(ttsKey, 'សួស្តីបង!::Kore::pro');
+  assert.equal(ttsKey, 'សួស្តីបង!::Kore::pro::vui vẻ|nhẹ nhàng|giọng ấm áp');
+
+  const ttsKeyDifferentEmotion = buildPersistentTtsCacheKey({
+    khmerText: 'សួស្តីបង!',
+    voiceName: 'Kore',
+    ttsModel: 'gemini-2.5-pro-preview-tts',
+    emotion: 'Tức giận',
+    actingNote: 'Nhẹ nhàng',
+    voiceProfileStyle: 'Giọng ấm áp',
+  });
+  assert.notEqual(ttsKey, ttsKeyDifferentEmotion);
+
+  // Changing playbackSpeed (speakingRate) must NOT invalidate RAM TTS cache key
+  const ramKeySlow = buildTtsSegmentCacheKey({
+    khmerText: 'សួស្តីបង!',
+    voiceName: 'Kore',
+    speakingRate: 0.9,
+    ttsModel: 'gemini-2.5-pro-preview-tts',
+    emotion: 'Vui vẻ',
+  });
+  const ramKeyFast = buildTtsSegmentCacheKey({
+    khmerText: 'សួស្តីបង!',
+    voiceName: 'Kore',
+    speakingRate: 1.25,
+    ttsModel: 'gemini-2.5-pro-preview-tts',
+    emotion: 'Vui vẻ',
+  });
+  assert.equal(ramKeySlow, ramKeyFast);
 
   const rawBuf = base64ToArrayBuffer(Buffer.from([1, 2, 3, 4, 5, 6]).toString('base64'));
   await saveCachedTtsAudioToDb(ttsKey, rawBuf, 24000, 'gemini-2.5-pro-preview-tts');

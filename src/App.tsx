@@ -123,11 +123,13 @@ import {
   clearAllKeyModelQuotas,
   clearKeyModelQuotasForKey,
   DEFAULT_ANALYSIS_PRO_MODEL,
+  getCachedDiscoveredModelsForKey,
   isBlockedExperimentalAnalysisModel,
   isShortTtsExclamation,
   loadModelPriorityMode,
   purgeLegacyModelDiscoveryCaches,
   saveModelPriorityMode,
+  setCachedDiscoveredModelsForKey,
 } from './utils/geminiModelSelector';
 import { evaluateAccountAccess } from './utils/authCrypto';
 import {
@@ -180,8 +182,6 @@ import {
   DEFAULT_ANALYSIS_MODEL_OPTIONS,
   isRecoverableMediaFormatError,
   isRetiredDefaultModel,
-  loadCachedModelsForKey,
-  saveCachedModelsForKey,
   selectStableRescueModels,
   type AnalysisModelOption,
 } from './utils/modelSelector';
@@ -217,6 +217,7 @@ import {
 import {
   prewarmStudioBackgroundResources,
   prewarmWebAudioContext,
+  triggerDeferredFfmpegPrewarm,
 } from './audio/prewarm';
 import {
   getBuiltinBgmBuffer,
@@ -454,11 +455,11 @@ export default function App() {
   const [lastUsedAnalysisModel, setLastUsedAnalysisModel] = useState<string>(() => {
     const initial = loadInitialAnalysisModel();
     if (initial !== 'auto') return initial;
-    const cached = loadCachedModelsForKey(SYSTEM_KEY_ID);
+    const cached = getCachedDiscoveredModelsForKey(SYSTEM_KEY_ID)?.analysisModels ?? [];
     return cached[0] || DEFAULT_ANALYSIS_PRO_MODEL;
   });
-  const [discoveredModels, setDiscoveredModels] = useState<string[]>(() =>
-    loadCachedModelsForKey(SYSTEM_KEY_ID)
+  const [discoveredModels, setDiscoveredModels] = useState<string[]>(
+    () => getCachedDiscoveredModelsForKey(SYSTEM_KEY_ID)?.analysisModels ?? []
   );
   const discoveredModelsRef = useRef<string[]>(discoveredModels);
   discoveredModelsRef.current = discoveredModels;
@@ -775,12 +776,13 @@ export default function App() {
           message: `Đã nạp Kho API Key (${vault.apiKeyState.keys.length} Key · nguồn: ${vault.source})`,
         });
 
-        // Silently pre-warm AudioContext, default BGM/SFX buffers, available models, and FFmpeg WASM in idle frames
+        // Silently pre-warm AudioContext, default BGM/SFX buffers, and available models in idle frames.
+        // Defer ~31MB FFmpeg WASM download until Step 1 completes on a video (or 8s idle fallback).
         prewarmStudioBackgroundResources({
-          includeFfmpeg: true,
+          includeFfmpeg: false,
           onWarmModels: async () => {
             const activeKeyId = apiKeyStateRef.current.activeKeyId;
-            const cached = loadCachedModelsForKey(activeKeyId);
+            const cached = getCachedDiscoveredModelsForKey(activeKeyId)?.analysisModels ?? [];
             if (cached.length > 0) {
               setDiscoveredModels(cached);
               setLastUsedAnalysisModel((prev) => (analysisModel === 'auto' ? cached[0] : prev));
@@ -792,7 +794,8 @@ export default function App() {
             const models = Array.isArray(res.models) ? res.models : [];
             if (models.length > 0) {
               setDiscoveredModels(models);
-              saveCachedModelsForKey(activeKeyId, models);
+              const existingTts = getCachedDiscoveredModelsForKey(activeKeyId)?.ttsModels ?? [];
+              setCachedDiscoveredModelsForKey(activeKeyId, models, existingTts);
               setLastUsedAnalysisModel((prev) => (analysisModel === 'auto' ? models[0] : prev));
             }
           },
@@ -886,7 +889,7 @@ export default function App() {
   }, [modelPriorityMode]);
 
   useEffect(() => {
-    const cached = loadCachedModelsForKey(apiKeyState.activeKeyId);
+    const cached = getCachedDiscoveredModelsForKey(apiKeyState.activeKeyId)?.analysisModels ?? [];
     setDiscoveredModels((prev) =>
       prev.length === cached.length && prev.every((m, idx) => m === cached[idx])
         ? prev
@@ -1767,7 +1770,9 @@ export default function App() {
       setLastUsedAnalysisModel(modelUsed);
       setDiscoveredModels((prev) => {
         const next = prev.includes(modelUsed) ? prev : [modelUsed, ...prev];
-        saveCachedModelsForKey(apiKeyStateRef.current.activeKeyId, next);
+        const keyId = apiKeyStateRef.current.activeKeyId;
+        const existingTts = getCachedDiscoveredModelsForKey(keyId)?.ttsModels ?? [];
+        setCachedDiscoveredModelsForKey(keyId, next, existingTts);
         return next;
       });
     },
@@ -1885,7 +1890,8 @@ export default function App() {
       const models = Array.isArray(res.models) ? res.models : [];
       if (models.length > 0) {
         setDiscoveredModels(models);
-        saveCachedModelsForKey(activeKeyId, models);
+        const existingTts = getCachedDiscoveredModelsForKey(activeKeyId)?.ttsModels ?? [];
+        setCachedDiscoveredModelsForKey(activeKeyId, models, existingTts);
         if (analysisModel === 'auto') {
           setLastUsedAnalysisModel(models[0]);
         }
@@ -2999,7 +3005,10 @@ export default function App() {
             const resolved = resolveLineEffectiveVoice(line, builtChunk.voiceMode, visibleChunkChars);
             return `${resolved.character.id}::${resolved.voiceId}`;
           },
-          { enabled: mergeAdjacentTtsEnabled }
+          {
+            enabled: mergeAdjacentTtsEnabled,
+            isSingleSpeaker: builtChunk.voiceMode === 'single',
+          }
         );
         const groupsToWarm = mergedPreview.groups.filter((g) => !g.isSkippedEmpty).slice(0, 8);
         const activeTtsModel = mixerSettings.ttsModel;
@@ -3029,6 +3038,9 @@ export default function App() {
                 ttsModel: isShortTtsExclamation(grp.mergedKhmerText)
                   ? 'gemini-2.5-flash-preview-tts'
                   : activeTtsModel,
+                emotion: grp.primaryLine.emotion,
+                actingNote: grp.primaryLine.actingNote,
+                voiceProfileStyle,
               });
               if (synthesizedLineCacheRef.current.has(segKey)) continue;
               const existingIdb = await getCachedTtsAudioFromDb(persistentKey);
@@ -3593,6 +3605,10 @@ export default function App() {
         }.`
       );
       clearFailedAction();
+      // Now that Step 1 succeeded on a video file, warm FFmpeg WASM in background so Step 3 MP4 mux is instant
+      if (isVideoMedia(targetFile.name, targetFile.type)) {
+        triggerDeferredFfmpegPrewarm(true);
+      }
       setProgress({
         stage: 'idle',
         message: analysisCacheHit
@@ -4535,7 +4551,10 @@ export default function App() {
             );
             return `${resolved.character.id}::${resolved.voiceId}`;
           },
-          { enabled: mergeAdjacentTtsEnabled }
+          {
+            enabled: mergeAdjacentTtsEnabled,
+            isSingleSpeaker: effectiveVoiceMode === 'single',
+          }
         );
 
         const groups: MergedTtsGroup[] = mergePlan.groups;
@@ -4628,6 +4647,9 @@ export default function App() {
             khmerText: group.mergedKhmerText,
             voiceName: resolved.voiceId,
             ttsModel: effectiveTierModel,
+            emotion: primaryLine.emotion,
+            actingNote: primaryLine.actingNote,
+            voiceProfileStyle,
           });
 
           // 1) Fast RAM LRU Cache check
@@ -4760,6 +4782,9 @@ export default function App() {
                   khmerText: task.group.mergedKhmerText,
                   voiceName: task.voiceId,
                   ttsModel: res.modelUsed || activeTtsModel,
+                  emotion: task.group.primaryLine.emotion,
+                  actingNote: task.group.primaryLine.actingNote,
+                  voiceProfileStyle: task.voiceProfileStyle,
                 });
                 void saveCachedTtsAudioToDb(
                   task.persistentCacheKey,

@@ -304,6 +304,100 @@ export function pickRoundRobinKeyCandidate(
   return ready[safeIdx];
 }
 
+// =============================================================================
+// Lightweight In-RAM Least-Busy Key Leasing & 60s Sliding-Window RPM Tracker
+// =============================================================================
+
+const KEY_RPM_WINDOW_MS = 60_000;
+
+interface KeyLoadEntry {
+  inFlightCount: number;
+  recentRequestTimestamps: number[];
+}
+
+const keyLoadTracker = new Map<string, KeyLoadEntry>();
+
+function pruneKeyLoadTimestamps(entry: KeyLoadEntry, nowMs: number): void {
+  const cutoff = nowMs - KEY_RPM_WINDOW_MS;
+  while (entry.recentRequestTimestamps.length > 0 && entry.recentRequestTimestamps[0] < cutoff) {
+    entry.recentRequestTimestamps.shift();
+  }
+}
+
+export function getKeyLoadStats(
+  keyId: string,
+  nowMs: number = Date.now()
+): { inFlightCount: number; recentRpmCount: number } {
+  const entry = keyLoadTracker.get(keyId);
+  if (!entry) {
+    return { inFlightCount: 0, recentRpmCount: 0 };
+  }
+  pruneKeyLoadTimestamps(entry, nowMs);
+  return {
+    inFlightCount: Math.max(0, entry.inFlightCount),
+    recentRpmCount: entry.recentRequestTimestamps.length,
+  };
+}
+
+/**
+ * Acquires an in-flight execution lease for a key and records a timestamp in its 60s sliding RPM window.
+ * Must always be paired with `releaseKeyLease(keyId)` inside a `finally` block.
+ */
+export function acquireKeyLease(keyId: string, nowMs: number = Date.now()): void {
+  let entry = keyLoadTracker.get(keyId);
+  if (!entry) {
+    entry = { inFlightCount: 0, recentRequestTimestamps: [] };
+    keyLoadTracker.set(keyId, entry);
+  }
+  pruneKeyLoadTimestamps(entry, nowMs);
+  entry.inFlightCount += 1;
+  entry.recentRequestTimestamps.push(nowMs);
+}
+
+/**
+ * Releases an in-flight execution lease for a key (never drops below 0).
+ */
+export function releaseKeyLease(keyId: string): void {
+  const entry = keyLoadTracker.get(keyId);
+  if (!entry) return;
+  entry.inFlightCount = Math.max(0, entry.inFlightCount - 1);
+}
+
+/**
+ * Clears in-RAM key load tracking (used in unit tests).
+ */
+export function resetKeyLoadTracker(): void {
+  keyLoadTracker.clear();
+}
+
+/**
+ * Orders READY candidates by least-busy first:
+ * 1) Lowest `inFlightCount` (prefers idle keys with `inFlightCount === 0`),
+ * 2) Fewest requests fired in the last 60 seconds (proactive RPM balancing),
+ * 3) Preserves original rotation order on exact ties.
+ */
+export function rankCandidatesByLeastBusy(
+  candidates: KeyCandidate[],
+  nowMs: number = Date.now()
+): KeyCandidate[] {
+  if (candidates.length <= 1) return [...candidates];
+  return candidates
+    .map((candidate, index) => {
+      const stats = getKeyLoadStats(candidate.id, nowMs);
+      return { candidate, index, ...stats };
+    })
+    .sort((a, b) => {
+      if (a.inFlightCount !== b.inFlightCount) {
+        return a.inFlightCount - b.inFlightCount;
+      }
+      if (a.recentRpmCount !== b.recentRpmCount) {
+        return a.recentRpmCount - b.recentRpmCount;
+      }
+      return a.index - b.index;
+    })
+    .map((entry) => entry.candidate);
+}
+
 /**
  * Computes the earliest timestamp (epoch ms) when any cooling key in the pool recovers.
  */

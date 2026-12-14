@@ -12,16 +12,36 @@ import type {
 } from '../types';
 import type { RawTranslatedLine } from '../utils/scriptHelpers';
 import {
+  acquireKeyLease,
   DEFAULT_COOLDOWN_SEC,
   findNextAvailableKey,
   formatCountdownMs,
   getEarliestCooldownRecoveryMs,
+  getReadyPoolCandidates,
   pickInitialKeyCandidate,
   pickRoundRobinKeyCandidate,
+  rankCandidatesByLeastBusy,
+  releaseKeyLease,
+  resetKeyLoadTracker,
   SYSTEM_KEY_ID,
   updatePoolKeyStatus,
   type KeyCandidate,
 } from '../utils/apiKeyManager';
+import {
+  ClientGeminiEngineError,
+  clientAnalyzeMediaFileUpload,
+  clientAnalyzeMediaInline,
+  clientAutoCastCharacters,
+  clientDetectMediaSpeakersFileUpload,
+  clientDetectMediaSpeakersInline,
+  clientListAvailableAnalysisModels,
+  clientSynthesizeMultiSpeakerTts,
+  clientSynthesizeSingleLineTts,
+  clientTestGeminiApiKey,
+  clientTranscribeMediaAudioInline,
+  clientTranslateTranscriptToKhmer,
+  clientTranslateVietnameseToKhmer,
+} from './clientGeminiEngine';
 import {
   extractModelText,
   type MediaAnalysisAttemptDiagnostic,
@@ -39,6 +59,7 @@ import {
 import {
   buildTieredModelPlan,
   classifyCooldownSeconds,
+  classifyModelTier,
   clearDiscoveredModelsCache,
   clearKeyModelQuotasForKey,
   discoverProPriorityModelsForKey,
@@ -298,6 +319,7 @@ export function registerApiKeyExecutionContext(ctx: ApiKeyExecutionContext): voi
 
 export function resetRoundRobinKeyCursor(): void {
   roundRobinKeyCursor = 0;
+  resetKeyLoadTracker();
 }
 
 export function setServerHasSystemApiKey(hasKey: boolean): void {
@@ -324,6 +346,27 @@ function defaultSleep(ms: number): Promise<void> {
 function toStudioApiError(err: unknown, operation: string, modelAttempted?: string): StudioApiError {
   if (err instanceof StudioApiError) {
     return err;
+  }
+  if (err instanceof ClientGeminiEngineError) {
+    return new StudioApiError({
+      message: err.message,
+      status: err.status,
+      detail: err.detail,
+      rawError: err.rawError,
+      rawErrorMessage: err.rawErrorMessage,
+      isRateLimit: err.isRateLimit,
+      isInvalidKey: err.isInvalidKey,
+      isTransientOverload: err.isTransientOverload,
+      isTtsEmptyAudio: err.isTtsEmptyAudio,
+      isEmptyModelResponse: err.isEmptyModelResponse,
+      retryAfterSec: err.retryAfterSec,
+      modelAttempted: err.modelAttempted || modelAttempted,
+      apiFinishReason: err.apiFinishReason,
+      blockReason: err.blockReason,
+      candidatesCount: err.candidatesCount,
+      rawModelTextSnippet: err.rawModelTextSnippet,
+      attempts: err.attempts,
+    });
   }
   const fallbackRawMsg = err instanceof Error ? err.message : String(err ?? 'Unknown error');
   const status =
@@ -541,8 +584,17 @@ export async function executeWithKeyFailover<T>(
 
   if (workingState) {
     if (execOptions?.loadBalance === 'round_robin') {
-      const rrIdx = roundRobinKeyCursor++;
-      currentCandidate = pickRoundRobinKeyCandidate(workingState, rrIdx, getNow());
+      const nowInit = getNow();
+      const readyPool = getReadyPoolCandidates(workingState, nowInit);
+      if (workingState.autoRotateOn429 && readyPool.length > 1) {
+        const rrIdx = roundRobinKeyCursor++;
+        const safeStart = ((rrIdx % readyPool.length) + readyPool.length) % readyPool.length;
+        const rotatedReady = [...readyPool.slice(safeStart), ...readyPool.slice(0, safeStart)];
+        currentCandidate = rankCandidatesByLeastBusy(rotatedReady, nowInit)[0];
+      } else {
+        const rrIdx = roundRobinKeyCursor++;
+        currentCandidate = pickRoundRobinKeyCandidate(workingState, rrIdx, nowInit);
+      }
     } else {
       const initialPick = pickInitialKeyCandidate(workingState, getNow());
       currentCandidate = initialPick.candidate;
@@ -583,6 +635,8 @@ export async function executeWithKeyFailover<T>(
       triedModels.push(activeModel);
     }
 
+    const leaseKeyId = currentCandidate.id;
+    acquireKeyLease(leaseKeyId, getNow());
     try {
       const result = await apiTask(currentCandidate, activeModel, { pureTextOnly });
       ctx?.onMarkKeyStatus?.(currentCandidate.id, 'ready');
@@ -854,6 +908,8 @@ export async function executeWithKeyFailover<T>(
       }
 
       throw apiErr;
+    } finally {
+      releaseKeyLease(leaseKeyId);
     }
   }
 
@@ -868,7 +924,8 @@ export async function executeWithKeyFailover<T>(
 
 function buildOrderedPoolCandidates(
   state: ApiKeyState,
-  options?: KeyFailoverExecutionOptions
+  options?: KeyFailoverExecutionOptions,
+  nowMs: number = Date.now()
 ): KeyCandidate[] {
   const personalCandidates: KeyCandidate[] = state.keys.map((k) => ({
     id: k.id,
@@ -907,6 +964,8 @@ function buildOrderedPoolCandidates(
   if (options?.loadBalance === 'round_robin') {
     startIdx = roundRobinKeyCursor % allCandidates.length;
     roundRobinKeyCursor = (roundRobinKeyCursor + 1) % 1_000_000;
+    const rotated = [...allCandidates.slice(startIdx), ...allCandidates.slice(0, startIdx)];
+    return rankCandidatesByLeastBusy(rotated, nowMs);
   } else {
     const activeIdx = allCandidates.findIndex((c) => c.id === state.activeKeyId);
     if (activeIdx >= 0) {
@@ -936,7 +995,9 @@ export interface ProPriorityExecutionConfig {
 /**
  * Outer-Tier / Inner-Key Smart Purpose & Pro-Priority Failover Orchestrator:
  * - Outer loop: Model Tiers (routed dynamically by `smart_auto`, `pro_only`, `flash_first`, `pro_first`)
- * - Inner loop: ALL enabled API Keys (Key 1 -> Key 2 -> ... -> Key N)
+ * - Inner loop: ALL enabled API Keys (Key 1 -> Key 2 -> ... -> Key N, least-busy ranked when `round_robin`)
+ * - Lazy per-key discovery: calls `models.list` ONLY for the key about to execute if not cached (24h TTL),
+ *   skipping models absent from that specific key's discovered list without wasting 404 requests.
  * - Tracks 429 cooldowns & 404/403 model unavailability per composite `${keyId}::${model}`
  *   so exhausting Pro on Key 1 rotates to Key 2 on Pro FIRST, while Key 1's Flash stays Ready!
  */
@@ -958,8 +1019,9 @@ export async function executeWithProPriorityAcrossKeys<T>(
   const mode: ModelPriorityMode =
     config.modeOverride ?? ctx?.getModelPriorityMode?.() ?? 'smart_auto';
 
+  const nowStart = getNow();
   const orderedCandidates: KeyCandidate[] = workingState
-    ? buildOrderedPoolCandidates(workingState, options)
+    ? buildOrderedPoolCandidates(workingState, options, nowStart)
     : [{ id: SYSTEM_KEY_ID, label: 'Key mặc định hệ thống', apiKey: null, status: 'ready' }];
 
   if (
@@ -975,26 +1037,72 @@ export async function executeWithProPriorityAcrossKeys<T>(
     });
   }
 
-  // Auto-discover available live models (both Analysis & TTS) per key via server /api/models/list (cached 24 hours in localStorage)
+  // Lazy per-key discovery helper: ONLY queries `models.list` for the specific key about to execute
+  // if that key has no 24h cached discovery entry yet (NEVER scans the entire Key Vault upfront).
+  const perKeyDiscoveredCache = new Map<string, { analysisModels: string[]; ttsModels: string[] }>();
+
+  const ensureLazyDiscoveryForCandidate = async (
+    candidate: KeyCandidate,
+    nowMs: number
+  ): Promise<{ analysisModels: string[]; ttsModels: string[] } | null> => {
+    const existing = perKeyDiscoveredCache.get(candidate.id);
+    if (existing) return existing;
+
+    const cached = getCachedDiscoveredModelsForKey(candidate.id, nowMs);
+    if (cached) {
+      const entry = {
+        analysisModels: cached.analysisModels,
+        ttsModels: cached.ttsModels,
+      };
+      perKeyDiscoveredCache.set(candidate.id, entry);
+      return entry;
+    }
+
+    if (!candidate.apiKey?.trim() && !serverHasSystemApiKey) {
+      return null;
+    }
+    if (workingState && isKeyGloballyInvalid(workingState, candidate.id)) {
+      return null;
+    }
+
+    const discovered = await discoverProPriorityModelsForKey(
+      candidate.id,
+      () => discoverRawModelsForKey(candidate.apiKey),
+      nowMs
+    );
+    const entry = {
+      analysisModels: discovered.analysisModels,
+      ttsModels: discovered.ttsModels,
+    };
+    perKeyDiscoveredCache.set(candidate.id, entry);
+    return entry;
+  };
+
+  // Seed initial tier plan from any already-cached keys + lazy discovery of ONLY the first eligible key
   const mergedDiscoveredAnalysis: string[] = [...(ctx?.getDiscoveredModels?.() ?? [])];
   const mergedDiscoveredTts: string[] = [];
   if (config.kind === 'analysis' || config.kind === 'tts') {
-    const nowInit = getNow();
+    let firstEligibleCandidate: KeyCandidate | null = null;
     for (const candidate of orderedCandidates) {
-      if (!candidate.apiKey?.trim() && !serverHasSystemApiKey) continue;
       if (workingState && isKeyGloballyInvalid(workingState, candidate.id)) continue;
-      const cached = getCachedDiscoveredModelsForKey(candidate.id, nowInit);
+      const cached = getCachedDiscoveredModelsForKey(candidate.id, nowStart);
       if (cached) {
+        perKeyDiscoveredCache.set(candidate.id, {
+          analysisModels: cached.analysisModels,
+          ttsModels: cached.ttsModels,
+        });
         mergedDiscoveredAnalysis.push(...cached.analysisModels);
         mergedDiscoveredTts.push(...cached.ttsModels);
-      } else {
-        const discovered = await discoverProPriorityModelsForKey(
-          candidate.id,
-          () => discoverRawModelsFromServer(candidate.apiKey),
-          nowInit
-        );
-        mergedDiscoveredAnalysis.push(...discovered.analysisModels);
-        mergedDiscoveredTts.push(...discovered.ttsModels);
+      } else if (!firstEligibleCandidate && (candidate.apiKey?.trim() || serverHasSystemApiKey)) {
+        firstEligibleCandidate = candidate;
+      }
+    }
+    // Only lazily discover the very first uncached eligible key so we have live models before attempt #1
+    if (firstEligibleCandidate && !perKeyDiscoveredCache.has(firstEligibleCandidate.id)) {
+      const firstDiscovered = await ensureLazyDiscoveryForCandidate(firstEligibleCandidate, nowStart);
+      if (firstDiscovered) {
+        mergedDiscoveredAnalysis.push(...firstDiscovered.analysisModels);
+        mergedDiscoveredTts.push(...firstDiscovered.ttsModels);
       }
     }
   }
@@ -1037,6 +1145,21 @@ export async function executeWithProPriorityAcrossKeys<T>(
   let totalAttempts = 0;
 
   const allFlattenedPlannedModels = tierPlan.flatMap((g) => g.models);
+  const dynamicallySuggestedModels = new Set<string>();
+
+  const doesCandidateSupportModel = (
+    discovered: { analysisModels: string[]; ttsModels: string[] } | null,
+    candidateModel: string
+  ): boolean => {
+    const targetLower = normalizeModelId(candidateModel).toLowerCase();
+    // Always allow models explicitly suggested by a Google 404 replacement message
+    if (dynamicallySuggestedModels.has(targetLower)) return true;
+    if (!discovered) return true;
+    const keyModels = config.kind === 'tts' ? discovered.ttsModels : discovered.analysisModels;
+    // If models.list() returned empty (e.g. restricted key or mock), allow fallback defaults to proceed
+    if (keyModels.length === 0) return true;
+    return keyModels.some((m) => normalizeModelId(m).toLowerCase() === targetLower);
+  };
 
   tierLoop: for (let tierIdx = 0; tierIdx < tierPlan.length; tierIdx++) {
     const tierGroup = tierPlan[tierIdx];
@@ -1049,7 +1172,13 @@ export async function executeWithProPriorityAcrossKeys<T>(
       }
       let retriedEmptyOnModel = false;
 
-      for (const candidate of orderedCandidates) {
+      // Re-rank keys by least-busy right before each model pass when running in parallel round_robin mode
+      const passCandidates =
+        options?.loadBalance === 'round_robin'
+          ? rankCandidatesByLeastBusy(orderedCandidates, getNow())
+          : orderedCandidates;
+
+      for (const candidate of passCandidates) {
         if (totalAttempts >= maxTotalAttempts) {
           break tierLoop;
         }
@@ -1070,7 +1199,27 @@ export async function executeWithProPriorityAcrossKeys<T>(
           continue;
         }
 
-        // Emit Pro -> Flash tier downgrade notification exactly once when stepping down a tier
+        // Lazy per-key discovery right before executing with this key (only 1 call per key per 24h)
+        const keyDiscovered = await ensureLazyDiscoveryForCandidate(candidate, nowMs);
+        if (keyDiscovered) {
+          // Splice any newly discovered live models from this key into the matching tier if not already planned
+          const liveList =
+            config.kind === 'tts' ? keyDiscovered.ttsModels : keyDiscovered.analysisModels;
+          for (const liveModel of liveList) {
+            const liveTier = classifyModelTier(liveModel);
+            const targetGroup = tierPlan.find((g) => g.tier === liveTier);
+            if (targetGroup && !targetGroup.models.includes(liveModel)) {
+              targetGroup.models.push(liveModel);
+            }
+          }
+          // Skip immediately without wasting a 404 request if this key's own models.list() lacks candidateModel
+          if (!doesCandidateSupportModel(keyDiscovered, candidateModel)) {
+            sawModelUnavailable = true;
+            continue;
+          }
+        }
+
+        // Emit Pro -> Flash silent tier downgrade notification exactly once (NEVER emit fake 503 failover!)
         if (
           tierIdx > 0 &&
           !announcedDowngradeForThisTier &&
@@ -1095,13 +1244,6 @@ export async function executeWithProPriorityAcrossKeys<T>(
             toKeyId: candidate.id,
             toKeyLabel: candidate.label,
             exhaustedKeyCount: orderedCandidates.length,
-            message: downgradeMsg,
-          });
-          ctx?.onModelFailover?.({
-            kind: config.kind,
-            fromModel: tierPlan[tierIdx - 1].models[0] || fromLabel,
-            toModel: candidateModel,
-            status: 503,
             message: downgradeMsg,
           });
           pendingRotation = null;
@@ -1151,6 +1293,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
         while (totalAttempts < maxTotalAttempts) {
           totalAttempts += 1;
           const attemptStartMs = getNow();
+          acquireKeyLease(candidate.id, attemptStartMs);
           try {
             const result = await apiTask(candidate, candidateModel, {
               tier: tierGroup.tier,
@@ -1252,6 +1395,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
                   !triedModels.includes(suggestedModel) &&
                   !tierGroup.models.includes(suggestedModel)
                 ) {
+                  dynamicallySuggestedModels.add(normalizeModelId(suggestedModel).toLowerCase());
                   tierGroup.models.splice(modelIdx + 1, 0, suggestedModel);
                   if (!allFlattenedPlannedModels.includes(suggestedModel)) {
                     allFlattenedPlannedModels.splice(modelIdx + 1, 0, suggestedModel);
@@ -1365,6 +1509,8 @@ export async function executeWithProPriorityAcrossKeys<T>(
 
             // 6. Non-retryable error (e.g. 400 validation error) -> throw immediately
             throw apiErr;
+          } finally {
+            releaseKeyLease(candidate.id);
           }
         }
       }
@@ -1519,16 +1665,30 @@ export async function executeWithProPriorityAcrossKeys<T>(
   });
 }
 
-async function discoverRawModelsFromServer(
+async function discoverRawModelsForKey(
   customApiKey: string | null
 ): Promise<RawGeminiModelInfo[]> {
   const cleanKey = customApiKey?.trim() || null;
   if (!cleanKey && !serverHasSystemApiKey) return [];
   try {
+    // Hybrid Client-Side SDK: when user provides a personal API Key from the Key Vault,
+    // call @google/genai directly in the browser (ZERO /api/* calls on Vercel static builds!)
+    if (cleanKey) {
+      const data = await clientListAvailableAnalysisModels(cleanKey);
+      if (Array.isArray(data.rawModels) && data.rawModels.length > 0) {
+        return data.rawModels;
+      }
+      const combinedIds = [...data.models, ...data.ttsModels];
+      return Array.from(new Set(combinedIds)).map((id) => ({
+        name: id.startsWith('models/') ? id : `models/${id}`,
+        supportedActions: ['generateContent'],
+      }));
+    }
+
     const data = await postServerJson<AvailableModelsApiResponse>(
       '/api/models/list',
       {},
-      cleanKey
+      null
     );
     if (Array.isArray(data.rawModels) && data.rawModels.length > 0) {
       return data.rawModels;
@@ -1553,10 +1713,24 @@ export async function testGeminiApiKey(
   customApiKey: string | null
 ): Promise<TestKeyApiResponse> {
   const cleanKey = customApiKey?.trim() || null;
+  if (cleanKey) {
+    const direct = await clientTestGeminiApiKey(cleanKey);
+    return {
+      ok: direct.ok,
+      message: direct.message,
+      error: direct.error,
+      detail: direct.detail,
+      rawError: direct.rawError,
+      isRateLimit: direct.isRateLimit,
+      isInvalidKey: direct.isInvalidKey,
+      isTransientOverload: direct.isTransientOverload,
+      retryAfterSec: direct.retryAfterSec,
+    };
+  }
   try {
     const res = await fetch('/api/test-key', {
       method: 'POST',
-      headers: buildServerApiHeaders(cleanKey, { 'Content-Type': 'application/json' }),
+      headers: buildServerApiHeaders(null, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({}),
     });
     const data = (await res.json().catch(() => ({}))) as TestKeyApiResponse;
@@ -1595,11 +1769,10 @@ export function fetchAvailableAnalysisModels(options?: {
       clearDiscoveredModelsCache(candidate.id);
       clearKeyModelQuotasForKey(candidate.id);
     }
-    const res = await postServerJson<AvailableModelsApiResponse>(
-      '/api/models/list',
-      {},
-      candidate.apiKey?.trim() || null
-    );
+    const personalKey = candidate.apiKey?.trim() || null;
+    const res = personalKey
+      ? await clientListAvailableAnalysisModels(personalKey)
+      : await postServerJson<AvailableModelsApiResponse>('/api/models/list', {}, null);
     const models = Array.isArray(res.models) ? res.models.map(normalizeModelId).filter(Boolean) : [];
     const ttsModels = Array.isArray(res.ttsModels)
       ? res.ttsModels.map(normalizeModelId).filter(Boolean)
@@ -1622,8 +1795,19 @@ export function translateVietnameseToKhmer(
   analysisModel?: string
 ): Promise<TranslateApiResponse> {
   return executeWithProPriorityAcrossKeys<TranslateApiResponse>(
-    (candidate, selectedModel) =>
-      postServerJson<TranslateApiResponse>(
+    (candidate, selectedModel) => {
+      const personalKey = candidate.apiKey?.trim() || null;
+      if (personalKey) {
+        return clientTranslateVietnameseToKhmer(personalKey, {
+          inputText,
+          context,
+          voiceMode,
+          analysisModel: selectedModel,
+          strictModel: true,
+          clientManagedOverload: true,
+        }) as Promise<TranslateApiResponse>;
+      }
+      return postServerJson<TranslateApiResponse>(
         '/api/translate',
         {
           inputText,
@@ -1632,9 +1816,10 @@ export function translateVietnameseToKhmer(
           analysisModel: selectedModel,
           strictModel: true,
         },
-        candidate.apiKey?.trim() || null,
+        null,
         selectedModel
-      ),
+      );
+    },
     { kind: 'analysis', purpose: 'translate_khmer', preferredModel: analysisModel }
   );
 }
@@ -1654,8 +1839,20 @@ export function autoCastCharacters(
   }));
 
   return executeWithProPriorityAcrossKeys<AutoCastApiResponse>(
-    (candidate, selectedModel) =>
-      postServerJson<AutoCastApiResponse>(
+    (candidate, selectedModel) => {
+      const personalKey = candidate.apiKey?.trim() || null;
+      if (personalKey) {
+        return clientAutoCastCharacters(personalKey, {
+          lines: mappedLines,
+          context,
+          voiceMode,
+          characterNames,
+          analysisModel: selectedModel,
+          strictModel: true,
+          clientManagedOverload: true,
+        }) as Promise<AutoCastApiResponse>;
+      }
+      return postServerJson<AutoCastApiResponse>(
         '/api/auto-cast',
         {
           lines: mappedLines,
@@ -1665,9 +1862,10 @@ export function autoCastCharacters(
           analysisModel: selectedModel,
           strictModel: true,
         },
-        candidate.apiKey?.trim() || null,
+        null,
         selectedModel
-      ),
+      );
+    },
     { kind: 'analysis', purpose: 'general_analysis', preferredModel: analysisModel }
   );
 }
@@ -1687,8 +1885,23 @@ export function synthesizeSingleLineTts(params: {
     : 'tts_main';
 
   return executeWithProPriorityAcrossKeys<TtsApiResponse>(
-    (candidate, selectedModel, execMeta) =>
-      postServerJson<TtsApiResponse>(
+    (candidate, selectedModel, execMeta) => {
+      const personalKey = candidate.apiKey?.trim() || null;
+      const targetModel = selectedModel || TTS_PRO_MODEL;
+      if (personalKey) {
+        return clientSynthesizeSingleLineTts(personalKey, {
+          text: payload.text,
+          voiceName: payload.voiceName,
+          gender: payload.gender,
+          style: payload.style,
+          expressive: payload.expressive,
+          ttsModel: targetModel,
+          pureTextOnly: execMeta.pureTextOnly,
+          strictModel: true,
+          clientManagedOverload: true,
+        });
+      }
+      return postServerJson<TtsApiResponse>(
         '/api/tts/line',
         {
           text: payload.text,
@@ -1696,13 +1909,14 @@ export function synthesizeSingleLineTts(params: {
           gender: payload.gender,
           style: payload.style,
           expressive: payload.expressive,
-          ttsModel: selectedModel || TTS_PRO_MODEL,
+          ttsModel: targetModel,
           pureTextOnly: execMeta.pureTextOnly,
           strictModel: true,
         },
-        candidate.apiKey?.trim() || null,
-        selectedModel || TTS_PRO_MODEL
-      ),
+        null,
+        targetModel
+      );
+    },
     { kind: 'tts', purpose: ttsPurpose, preferredModel: payload.ttsModel },
     undefined,
     loadBalance ? { loadBalance } : undefined
@@ -1715,19 +1929,32 @@ export function synthesizeMultiSpeakerTts(params: {
   ttsModel?: TtsModelId;
 }): Promise<TtsApiResponse> {
   return executeWithProPriorityAcrossKeys<TtsApiResponse>(
-    (candidate, selectedModel, execMeta) =>
-      postServerJson<TtsApiResponse>(
+    (candidate, selectedModel, execMeta) => {
+      const personalKey = candidate.apiKey?.trim() || null;
+      const targetModel = selectedModel || TTS_PRO_MODEL;
+      if (personalKey) {
+        return clientSynthesizeMultiSpeakerTts(personalKey, {
+          lines: params.lines,
+          speakers: params.speakers,
+          ttsModel: targetModel,
+          pureTextOnly: execMeta.pureTextOnly,
+          strictModel: true,
+          clientManagedOverload: true,
+        });
+      }
+      return postServerJson<TtsApiResponse>(
         '/api/tts/multispeaker',
         {
           lines: params.lines,
           speakers: params.speakers,
-          ttsModel: selectedModel || TTS_PRO_MODEL,
+          ttsModel: targetModel,
           pureTextOnly: execMeta.pureTextOnly,
           strictModel: true,
         },
-        candidate.apiKey?.trim() || null,
-        selectedModel || TTS_PRO_MODEL
-      ),
+        null,
+        targetModel
+      );
+    },
     { kind: 'tts', purpose: 'tts_main', preferredModel: params.ttsModel }
   );
 }
@@ -1749,8 +1976,28 @@ export function analyzeMediaInline(params: {
   loadBalance?: 'round_robin';
 }): Promise<MediaAnalysisApiResponse> {
   return executeWithProPriorityAcrossKeys<MediaAnalysisApiResponse>(
-    (candidate, selectedModel) =>
-      postServerJson<MediaAnalysisApiResponse>(
+    (candidate, selectedModel) => {
+      const personalKey = candidate.apiKey?.trim() || null;
+      if (personalKey) {
+        return clientAnalyzeMediaInline(personalKey, {
+          mediaBase64: params.mediaBase64,
+          mimeType: params.mimeType,
+          context: params.context,
+          analysisModel: selectedModel,
+          forcedSpeakerMode: params.forcedSpeakerMode,
+          usedAudioExtraction: params.usedAudioExtraction,
+          originalFileSizeBytes: params.originalFileSizeBytes,
+          responseFormat: params.responseFormat,
+          clientManagedRescue: params.clientManagedRescue,
+          excludeModels: params.excludeModels,
+          preferStableFallbackModel: params.preferStableFallbackModel,
+          purpose: params.purpose ?? 'analyze_short_combined',
+          speakerContextHint: params.speakerContextHint,
+          strictModel: true,
+          clientManagedOverload: true,
+        });
+      }
+      return postServerJson<MediaAnalysisApiResponse>(
         '/api/analyze-media',
         {
           mediaBase64: params.mediaBase64,
@@ -1768,9 +2015,10 @@ export function analyzeMediaInline(params: {
           speakerContextHint: params.speakerContextHint,
           strictModel: true,
         },
-        candidate.apiKey?.trim() || null,
+        null,
         selectedModel
-      ),
+      );
+    },
     {
       kind: 'analysis',
       purpose: params.purpose ?? 'analyze_short_combined',
@@ -1800,6 +2048,26 @@ export function analyzeMediaFileUpload(params: {
 }): Promise<MediaAnalysisApiResponse> {
   return executeWithProPriorityAcrossKeys<MediaAnalysisApiResponse>(
     (candidate, selectedModel) => {
+      const personalKey = candidate.apiKey?.trim() || null;
+      if (personalKey) {
+        return clientAnalyzeMediaFileUpload(personalKey, {
+          blob: params.blob,
+          mimeType: params.mimeType,
+          context: params.context,
+          analysisModel: selectedModel,
+          forcedSpeakerMode: params.forcedSpeakerMode,
+          usedAudioExtraction: params.usedAudioExtraction,
+          originalFileSizeBytes: params.originalFileSizeBytes,
+          responseFormat: params.responseFormat,
+          clientManagedRescue: params.clientManagedRescue,
+          excludeModels: params.excludeModels,
+          preferStableFallbackModel: params.preferStableFallbackModel,
+          purpose: params.purpose ?? 'analyze_short_combined',
+          speakerContextHint: params.speakerContextHint,
+          strictModel: true,
+          clientManagedOverload: true,
+        });
+      }
       const headers: Record<string, string> = {
         'Content-Type': params.mimeType || 'application/octet-stream',
         'x-media-mime-type': params.mimeType,
@@ -1836,7 +2104,7 @@ export function analyzeMediaFileUpload(params: {
         '/api/analyze-media/upload',
         params.blob,
         headers,
-        candidate.apiKey?.trim() || null,
+        null,
         selectedModel
       );
     },
@@ -1850,8 +2118,7 @@ export function analyzeMediaFileUpload(params: {
 }
 
 /**
- * Stage 1A (Smart Auto > 60s): Fast Flash audio hearing, timestamps & speaker diarization
- * via server route `/api/transcribe-media` (`thinkingBudget: 0` on `gemini-2.5-flash`).
+ * Stage 1A (Smart Auto > 60s): Fast Flash audio hearing, timestamps & speaker diarization.
  */
 export function transcribeMediaAudioInline(params: {
   mediaBase64: string;
@@ -1862,8 +2129,20 @@ export function transcribeMediaAudioInline(params: {
   loadBalance?: 'round_robin';
 }): Promise<TranscribedMediaStageResult> {
   return executeWithProPriorityAcrossKeys<TranscribedMediaStageResult>(
-    (candidate, selectedModel) =>
-      postServerJson<TranscribedMediaStageResult>(
+    (candidate, selectedModel) => {
+      const personalKey = candidate.apiKey?.trim() || null;
+      if (personalKey) {
+        return clientTranscribeMediaAudioInline(personalKey, {
+          mediaBase64: params.mediaBase64,
+          mimeType: params.mimeType,
+          analysisModel: selectedModel,
+          forcedSpeakerMode: params.forcedSpeakerMode,
+          speakerContextHint: params.speakerContextHint,
+          strictModel: true,
+          clientManagedOverload: true,
+        });
+      }
+      return postServerJson<TranscribedMediaStageResult>(
         '/api/transcribe-media',
         {
           mediaBase64: params.mediaBase64,
@@ -1873,9 +2152,10 @@ export function transcribeMediaAudioInline(params: {
           speakerContextHint: params.speakerContextHint,
           strictModel: true,
         },
-        candidate.apiKey?.trim() || null,
+        null,
         selectedModel
-      ),
+      );
+    },
     {
       kind: 'analysis',
       purpose: 'transcribe_diarize',
@@ -1887,8 +2167,7 @@ export function transcribeMediaAudioInline(params: {
 }
 
 /**
- * Stage 1B (Smart Auto > 60s): Pro colloquial Khmer translation & editing
- * via server route `/api/translate-transcript` (`gemini-2.5-pro` default thinking).
+ * Stage 1B (Smart Auto > 60s): Pro colloquial Khmer translation & editing.
  */
 export function translateTranscriptToKhmer(params: {
   transcript: TranscribedMediaStageResult;
@@ -1898,8 +2177,19 @@ export function translateTranscriptToKhmer(params: {
   loadBalance?: 'round_robin';
 }): Promise<MediaAnalysisApiResponse> {
   return executeWithProPriorityAcrossKeys<MediaAnalysisApiResponse>(
-    (candidate, selectedModel) =>
-      postServerJson<MediaAnalysisApiResponse>(
+    (candidate, selectedModel) => {
+      const personalKey = candidate.apiKey?.trim() || null;
+      if (personalKey) {
+        return clientTranslateTranscriptToKhmer(personalKey, {
+          transcript: params.transcript,
+          context: params.context,
+          analysisModel: selectedModel,
+          speakerContextHint: params.speakerContextHint,
+          strictModel: true,
+          clientManagedOverload: true,
+        });
+      }
+      return postServerJson<MediaAnalysisApiResponse>(
         '/api/translate-transcript',
         {
           transcript: params.transcript,
@@ -1908,9 +2198,10 @@ export function translateTranscriptToKhmer(params: {
           speakerContextHint: params.speakerContextHint,
           strictModel: true,
         },
-        candidate.apiKey?.trim() || null,
+        null,
         selectedModel
-      ),
+      );
+    },
     {
       kind: 'analysis',
       purpose: 'translate_khmer',
@@ -1927,8 +2218,18 @@ export function detectMediaSpeakersInline(params: {
   analysisModel?: string;
 }): Promise<SpeakerDetectionApiResponse> {
   return executeWithProPriorityAcrossKeys<SpeakerDetectionApiResponse>(
-    (candidate, selectedModel) =>
-      postServerJson<SpeakerDetectionApiResponse>(
+    (candidate, selectedModel) => {
+      const personalKey = candidate.apiKey?.trim() || null;
+      if (personalKey) {
+        return clientDetectMediaSpeakersInline(personalKey, {
+          mediaBase64: params.mediaBase64,
+          mimeType: params.mimeType,
+          analysisModel: selectedModel,
+          strictModel: true,
+          clientManagedOverload: true,
+        });
+      }
+      return postServerJson<SpeakerDetectionApiResponse>(
         '/api/detect-speakers',
         {
           mediaBase64: params.mediaBase64,
@@ -1936,9 +2237,10 @@ export function detectMediaSpeakersInline(params: {
           analysisModel: selectedModel,
           strictModel: true,
         },
-        candidate.apiKey?.trim() || null,
+        null,
         selectedModel
-      ),
+      );
+    },
     { kind: 'analysis', purpose: 'transcribe_diarize', preferredModel: params.analysisModel }
   );
 }
@@ -1950,8 +2252,18 @@ export function detectMediaSpeakersFileUpload(params: {
   analysisModel?: string;
 }): Promise<SpeakerDetectionApiResponse> {
   return executeWithProPriorityAcrossKeys<SpeakerDetectionApiResponse>(
-    (candidate, selectedModel) =>
-      postServerBinary<SpeakerDetectionApiResponse>(
+    (candidate, selectedModel) => {
+      const personalKey = candidate.apiKey?.trim() || null;
+      if (personalKey) {
+        return clientDetectMediaSpeakersFileUpload(personalKey, {
+          blob: params.blob,
+          mimeType: params.mimeType,
+          analysisModel: selectedModel,
+          strictModel: true,
+          clientManagedOverload: true,
+        });
+      }
+      return postServerBinary<SpeakerDetectionApiResponse>(
         '/api/detect-speakers/upload',
         params.blob,
         {
@@ -1960,9 +2272,10 @@ export function detectMediaSpeakersFileUpload(params: {
           'x-media-filename': encodeURIComponent(params.fileName || 'media.bin'),
           'x-analysis-model': selectedModel,
         },
-        candidate.apiKey?.trim() || null,
+        null,
         selectedModel
-      ),
+      );
+    },
     { kind: 'analysis', purpose: 'transcribe_diarize', preferredModel: params.analysisModel }
   );
 }

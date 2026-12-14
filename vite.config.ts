@@ -66,6 +66,11 @@ export default defineConfig(({mode}) => {
                 priority: 30,
               },
               {
+                name: 'vendor-genai',
+                test: /node_modules[\\/]@google[\\/]genai[\\/]/,
+                priority: 28,
+              },
+              {
                 name: 'vendor-supabase',
                 test: /node_modules[\\/]@supabase[\\/]/,
                 priority: 25,

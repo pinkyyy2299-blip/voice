@@ -6,6 +6,10 @@ export const MERGE_ADJACENT_MAX_GAP_SEC = 0.7;
 export const MERGE_ADJACENT_MAX_DURATION_SEC = 12.0;
 export const MERGE_ADJACENT_MAX_CHARS = 260;
 
+export const SINGLE_SPEAKER_MERGE_MAX_GAP_SEC = 1.0;
+export const SINGLE_SPEAKER_MERGE_MAX_DURATION_SEC = 15.0;
+export const SINGLE_SPEAKER_MERGE_MAX_CHARS = 340;
+
 export interface MergedTtsGroup {
   id: string;
   sourceLineIds: string[];
@@ -42,11 +46,33 @@ export function isSkippableTtsLine(khmerText: string): boolean {
   return !hasPronounceableContent(sanitized);
 }
 
+const TRAILING_SENTENCE_PUNCT_RE = /[។.!?,;:!?…]$/;
+
+/**
+ * Joins two consecutive Khmer lines cleanly with natural pause punctuation
+ * (inserts `, ` or `។ ` when the preceding line does not end with `។`, `.`, `!`, `?`, or `,`).
+ */
+export function joinMergedKhmerLines(
+  prevText: string,
+  nextText: string,
+  gapSec?: number | null
+): string {
+  const left = (prevText || '').trim();
+  const right = (nextText || '').trim();
+  if (!left) return right;
+  if (!right) return left;
+  if (TRAILING_SENTENCE_PUNCT_RE.test(left)) {
+    return `${left} ${right}`;
+  }
+  const sep = typeof gapSec === 'number' && gapSec >= 0.45 ? '។ ' : ', ';
+  return `${left}${sep}${right}`;
+}
+
 function estimateSpeechDurationSec(text: string): number {
   const clean = (text || '').trim();
   if (!clean) return 0;
   // Approximate ~13 Khmer/Latin characters per second for natural conversational speech
-  return Math.max(0.8, Math.min(12, clean.length / 13));
+  return Math.max(0.8, Math.min(15, clean.length / 13));
 }
 
 function hasActiveSfx(sfxId?: string): boolean {
@@ -57,25 +83,33 @@ function hasActiveSfx(sfxId?: string): boolean {
  * Smart Adjacent Line Merger for Step 2 TTS:
  * - Skips empty / punctuation-only / stage-tag-only lines (`[nhạc]`, `[cười]`, `...`) with 0 API calls.
  * - When `enabled` is true (default), merges consecutive lines of the SAME character/voice
- *   whenever the gap between them is `< 0.7s` and combined duration is `<= 12s`
- *   (and no mid-group SFX interrupts the boundary).
- * - Typically reduces TTS API call count by 35%–60% while keeping dialogue natural and synced.
+ *   (and no mid-group SFX interrupts the boundary):
+ *   • Dual-speaker dialogues: gap `< 0.7s`, span `<= 12.0s`, length `<= 260 chars`
+ *   • Single-speaker scripts (`isSingleSpeaker: true`): gap `< 1.0s`, span `<= 15.0s`, length `<= 340 chars`
+ * - Automatically inserts natural Khmer cadence punctuation (`, ` or `។ `) when missing at merge boundaries.
  */
 export function mergeAdjacentLinesForTts(
   lines: DialogueLine[],
   resolveSpeakerKey: (line: DialogueLine) => string,
   options?: {
     enabled?: boolean;
+    isSingleSpeaker?: boolean;
     maxGapSec?: number;
     maxMergedDurationSec?: number;
     maxMergedChars?: number;
   }
 ): MergeAdjacentTtsResult {
   const enabled = options?.enabled !== false;
-  const maxGapSec = options?.maxGapSec ?? MERGE_ADJACENT_MAX_GAP_SEC;
+  const isSingleSpeaker = Boolean(options?.isSingleSpeaker);
+  const maxGapSec =
+    options?.maxGapSec ??
+    (isSingleSpeaker ? SINGLE_SPEAKER_MERGE_MAX_GAP_SEC : MERGE_ADJACENT_MAX_GAP_SEC);
   const maxMergedDurationSec =
-    options?.maxMergedDurationSec ?? MERGE_ADJACENT_MAX_DURATION_SEC;
-  const maxMergedChars = options?.maxMergedChars ?? MERGE_ADJACENT_MAX_CHARS;
+    options?.maxMergedDurationSec ??
+    (isSingleSpeaker ? SINGLE_SPEAKER_MERGE_MAX_DURATION_SEC : MERGE_ADJACENT_MAX_DURATION_SEC);
+  const maxMergedChars =
+    options?.maxMergedChars ??
+    (isSingleSpeaker ? SINGLE_SPEAKER_MERGE_MAX_CHARS : MERGE_ADJACENT_MAX_CHARS);
 
   const groups: MergedTtsGroup[] = [];
   let pronounceableLineCount = 0;
@@ -109,6 +143,8 @@ export function mergeAdjacentLinesForTts(
     const prev = groups.length > 0 ? groups[groups.length - 1] : null;
 
     let canMerge = false;
+    let computedGapSec: number | null = null;
+    let candidateCombinedText = '';
     if (
       enabled &&
       prev &&
@@ -117,15 +153,23 @@ export function mergeAdjacentLinesForTts(
       !hasActiveSfx(prev.sfxAfter) &&
       !hasActiveSfx(line.sfxBefore)
     ) {
-      const combinedText = `${prev.mergedKhmerText} ${cleanText}`;
-      if (combinedText.length <= maxMergedChars) {
+      if (
+        prev.targetStartSec !== null &&
+        prev.targetEndSec !== null &&
+        startSec !== null &&
+        endSec !== null
+      ) {
+        computedGapSec = startSec - prev.targetEndSec;
+      }
+      candidateCombinedText = joinMergedKhmerLines(prev.mergedKhmerText, cleanText, computedGapSec);
+      if (candidateCombinedText.length <= maxMergedChars) {
         if (
           prev.targetStartSec !== null &&
           prev.targetEndSec !== null &&
           startSec !== null &&
           endSec !== null
         ) {
-          const gapSec = startSec - prev.targetEndSec;
+          const gapSec = computedGapSec ?? 0;
           const combinedSpanSec = Math.max(endSec, prev.targetEndSec) - prev.targetStartSec;
           if (gapSec >= -0.25 && gapSec < maxGapSec && combinedSpanSec <= maxMergedDurationSec) {
             canMerge = true;
@@ -136,8 +180,8 @@ export function mergeAdjacentLinesForTts(
           startSec === null &&
           endSec === null
         ) {
-          // Non-timestamped script: merge consecutive same-speaker lines up to 12s estimated speech
-          const estDur = estimateSpeechDurationSec(combinedText);
+          // Non-timestamped script: merge consecutive same-speaker lines up to duration cap
+          const estDur = estimateSpeechDurationSec(candidateCombinedText);
           if (estDur <= maxMergedDurationSec) {
             canMerge = true;
           }
@@ -147,7 +191,7 @@ export function mergeAdjacentLinesForTts(
 
     if (canMerge && prev) {
       prev.sourceLineIds.push(line.id);
-      prev.mergedKhmerText = `${prev.mergedKhmerText} ${cleanText}`;
+      prev.mergedKhmerText = candidateCombinedText;
       if (endSec !== null) {
         prev.targetEndSec =
           prev.targetEndSec !== null ? Math.max(prev.targetEndSec, endSec) : endSec;

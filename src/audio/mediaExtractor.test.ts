@@ -164,8 +164,8 @@ test('buildCastAndLinesFromMediaAnalysis builds clean single-speaker state', () 
   assert.equal(res.lines[0].endTime, '00:08.3');
 });
 
-test('prepareMediaPayloadForAnalysis supports direct inlineData up to 15MB and routes >15MB to Files API', async () => {
-  assert.equal(MAX_DIRECT_INLINE_BYTES, 15 * 1024 * 1024);
+test('prepareMediaPayloadForAnalysis supports direct inlineData up to 12MB and routes >12MB to Files API', async () => {
+  assert.equal(MAX_DIRECT_INLINE_BYTES, 12 * 1024 * 1024);
 
   const smallBytes = new Uint8Array(64 * 1024);
   const smallFile = new File([smallBytes], 'clip_small.wav', { type: 'audio/wav' });
@@ -177,15 +177,15 @@ test('prepareMediaPayloadForAnalysis supports direct inlineData up to 15MB and r
   const mediumPrepared = await prepareMediaPayloadForAnalysis(mediumFile);
   assert.equal(mediumPrepared.transport, 'inline');
 
-  const hugeWavBytes = new Uint8Array(16 * 1024 * 1024);
-  const hugeWavFile = new File([hugeWavBytes], 'clip_16mb.wav', { type: 'audio/wav' });
+  const hugeWavBytes = new Uint8Array(13 * 1024 * 1024);
+  const hugeWavFile = new File([hugeWavBytes], 'clip_13mb.wav', { type: 'audio/wav' });
   const hugeWavPrepared = await prepareMediaPayloadForAnalysis(hugeWavFile);
   assert.equal(hugeWavPrepared.transport, 'files_api');
 
-  // Adaptive WAV sample-rate step-down keeps WAV <= 14 MB (16kHz -> 12kHz -> 8kHz)
+  // Adaptive WAV sample-rate step-down keeps WAV <= 11.5 MB (16kHz -> 12kHz -> 8kHz)
   assert.equal(selectAdaptiveWavSampleRate(180), 16000);
-  assert.equal(selectAdaptiveWavSampleRate(500), 12000);
-  assert.equal(selectAdaptiveWavSampleRate(750), 8000);
+  assert.equal(selectAdaptiveWavSampleRate(420), 12000);
+  assert.equal(selectAdaptiveWavSampleRate(600), 8000);
 });
 
 test('encodeWav16BitPcm outputs valid 44-byte RIFF/WAVE 16kHz mono 16-bit PCM header and handles NaN safely', () => {

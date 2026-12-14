@@ -837,6 +837,35 @@ function removePersistedUnavailableEntry(pairId: string): void {
   }
 }
 
+function clearPersistedUnavailableEntriesForKey(keyId: string): boolean {
+  if (typeof window === 'undefined') return false;
+  let removed = false;
+  try {
+    const toRemove: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const k = window.localStorage.key(i);
+      if (!k || !k.startsWith(UNAVAILABLE_STORAGE_KEY_PREFIX)) continue;
+      try {
+        const raw = window.localStorage.getItem(k);
+        if (!raw) continue;
+        const parsed = JSON.parse(raw) as Partial<KeyModelQuotaEntry>;
+        if (parsed.keyId === keyId) {
+          toRemove.push(k);
+        }
+      } catch {
+        // Ignore malformed localStorage entry
+      }
+    }
+    for (const k of toRemove) {
+      window.localStorage.removeItem(k);
+      removed = true;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return removed;
+}
+
 function clearAllPersistedUnavailableEntries(): void {
   if (typeof window === 'undefined') return;
   try {
@@ -1093,7 +1122,9 @@ export function clearKeyModelQuotasForKey(keyId: string): void {
       changed = true;
     }
   }
-  clearAllPersistedUnavailableEntries();
+  if (clearPersistedUnavailableEntriesForKey(keyId)) {
+    changed = true;
+  }
   if (changed) notifyQuotaListeners();
 }
 
