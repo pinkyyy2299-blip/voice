@@ -121,6 +121,7 @@ import {
 import {
   clearAllKeyModelQuotas,
   clearKeyModelQuotasForKey,
+  clearSessionZeroQuotaDeprioritizedModels,
   DEFAULT_ANALYSIS_PRO_MODEL,
   getCachedDiscoveredModelsForKey,
   isShortTtsExclamation,
@@ -163,13 +164,13 @@ import {
   detectMediaSpeakersFileUpload,
   detectMediaSpeakersInline,
   fetchAvailableAnalysisModels,
+  isAbortError,
   registerApiKeyExecutionContext,
   setServerHasSystemApiKey,
   StudioApiError,
   synthesizeMultiSpeakerTts,
   synthesizeSingleLineTts,
-  transcribeMediaAudioInline,
-  translateTranscriptToKhmer,
+  TIMEOUT_MEDIA_CHUNK_MS,
   translateVietnameseToKhmer,
 } from './services/studioApi';
 import {
@@ -199,7 +200,17 @@ import {
   saveCachedAnalysisToDb,
   saveCachedTtsAudioToDb,
 } from './utils/studioCacheDb';
-import { mergeAdjacentLinesForTts, type MergedTtsGroup } from './utils/ttsLineMerger';
+import {
+  isSkippableTtsLine,
+  mergeAdjacentLinesForTts,
+} from './utils/ttsLineMerger';
+import {
+  buildSpeakerBatchPlans,
+  splitBatchAudioBufferIntoLineBuffers,
+  type SpeakerBatchPlan,
+} from './audio/ttsBatchSplitter';
+import { trimAudioBufferSilence } from './audio/silenceTrimmer';
+import { encodeWav16BitPcm } from './audio/wavEncoder';
 import {
   LONG_MEDIA_CHUNK_THRESHOLD_SEC,
   mergeChunkedMediaResponses,
@@ -454,6 +465,8 @@ export default function App() {
   const lastFailedActionRef = useRef<(() => void) | null>(null);
   const lastMediaActionRef = useRef<(() => void) | null>(null);
   const isAnalyzingMediaRef = useRef(false);
+  const analysisAbortRef = useRef<AbortController | null>(null);
+  const [analysisStartedAtMs, setAnalysisStartedAtMs] = useState<number | null>(null);
   const mediaJobSeqRef = useRef(0);
   const manualModeOverrideForMediaRef = useRef(false);
   const preparedMediaCacheRef = useRef<{
@@ -1103,6 +1116,7 @@ export default function App() {
         cachedKeys: cachedLineKeys,
         ttsModel: mixerSettings.ttsModel,
         speakingRate: mixerSettings.playbackSpeed,
+        mergeAdjacentTtsEnabled,
       }),
     [
       voiceMode,
@@ -1113,6 +1127,7 @@ export default function App() {
       validLines,
       visibleCharacters,
       cachedLineKeys,
+      mergeAdjacentTtsEnabled,
     ]
   );
 
@@ -1791,6 +1806,7 @@ export default function App() {
     try {
       const activeKeyId = apiKeyStateRef.current.activeKeyId;
       clearKeyModelQuotasForKey(activeKeyId);
+      clearSessionZeroQuotaDeprioritizedModels();
       const res = await fetchAvailableAnalysisModels({ forceRefresh: true });
       const models = Array.isArray(res.models) ? res.models : [];
       if (models.length > 0) {
@@ -1821,6 +1837,7 @@ export default function App() {
 
   // API Key Pool CRUD & Bulk Import handlers (sync ref immediately for concurrent API calls)
   const handleAddApiKey = (label: string, key: string) => {
+    clearSessionZeroQuotaDeprioritizedModels();
     const newItem: StoredApiKey = {
       id: `key_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       label,
@@ -1845,6 +1862,7 @@ export default function App() {
     options?: { autoRotateOn429?: boolean; activateFirstIfSystemInactive?: boolean }
   ) => {
     if (added.length === 0) return;
+    clearSessionZeroQuotaDeprioritizedModels();
     updateApiKeyStateSync((prev) => {
       const shouldActivateNew =
         Boolean(options?.activateFirstIfSystemInactive) ||
@@ -2191,6 +2209,7 @@ export default function App() {
 
   const handleResetAllStatuses = () => {
     clearAllKeyModelQuotas();
+    clearSessionZeroQuotaDeprioritizedModels();
     updateApiKeyStateSync((prev) => ({
       ...prev,
       systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
@@ -2554,6 +2573,22 @@ export default function App() {
     setMediaRawError(null);
   };
 
+  const handleCancelAnalysis = useCallback(() => {
+    analysisAbortRef.current?.abort();
+    analysisAbortRef.current = null;
+    isAnalyzingMediaRef.current = false;
+    isRunningAutoPilotRef.current = false;
+    setIsRunningAutoPilot(false);
+    setMediaStepIndex(null);
+    setMediaStepLabel('');
+    setAnalysisStartedAtMs(null);
+    setProgress({
+      stage: 'idle',
+      message: 'Sẵn sàng biên kịch, phân vai và lồng tiếng Khmer bản xứ.',
+    });
+    pushToast('info', 'Đã hủy quá trình phân tích video');
+  }, [pushToast]);
+
   const handleAnalyzeMedia = async (
     fileOverride?: File,
     options?: { autoTriggered?: boolean; suppressScroll?: boolean }
@@ -2587,6 +2622,10 @@ export default function App() {
     mediaJobSeqRef.current += 1;
     setIsDetectingSpeakers(false);
     isAnalyzingMediaRef.current = true;
+    const abortController = new AbortController();
+    analysisAbortRef.current = abortController;
+    const signal = abortController.signal;
+    setAnalysisStartedAtMs(Date.now());
     setMediaError(null);
     setMediaRawError(null);
     previewPlayer.stop();
@@ -2642,6 +2681,7 @@ export default function App() {
           clientManagedRescue: opts?.clientManagedRescue,
           excludeModels: opts?.excludeModels,
           preferStableFallbackModel: opts?.preferStableFallbackModel,
+          signal,
         });
       }
       return analyzeMediaInline({
@@ -2656,6 +2696,8 @@ export default function App() {
         clientManagedRescue: opts?.clientManagedRescue,
         excludeModels: opts?.excludeModels,
         preferStableFallbackModel: opts?.preferStableFallbackModel,
+        purpose: 'analyze_short_combined',
+        signal,
       });
     };
 
@@ -2795,8 +2837,16 @@ export default function App() {
         totalSteps: 3,
       });
 
+      const prepStartedAt = performance.now();
       const prepared = await getOrPrepareMediaPayload(targetFile);
+      if (signal.aborted) return { ok: false };
       activePayloadUsed = prepared;
+      addDiagnosticLog({
+        level: 'info',
+        category: 'media',
+        message: `Bước 1/3 tách audio xong (${prepared.extractedAudio ? 'WAV 16kHz Mono' : prepared.mimeType} · ${(prepared.originalSizeBytes / (1024 * 1024)).toFixed(2)} MB)`,
+        durationMs: Math.max(0, performance.now() - prepStartedAt),
+      });
 
       // Enforce Free Trial 60s ceiling using extracted/detected/probed media duration before calling Gemini
       let detectedSec = prepared.durationSec ?? (fileOverride ? null : mediaDurationSec);
@@ -2806,6 +2856,7 @@ export default function App() {
         evaluateCommercialAccess(currentUserRef.current).maxVideoDurationSec !== null
       ) {
         detectedSec = await probeMediaFileDurationSec(targetFile);
+        if (signal.aborted) return { ok: false };
         if (detectedSec && detectedSec > 0) {
           setMediaDurationSec(detectedSec);
         }
@@ -2849,6 +2900,7 @@ export default function App() {
       } catch {
         analysisCacheKey = '';
       }
+      if (signal.aborted) return { ok: false };
 
       let result: MediaAnalysisApiResponse | null = null;
       let built: ReturnType<typeof buildCastAndLinesFromMediaAnalysis> | null = null;
@@ -2858,6 +2910,7 @@ export default function App() {
 
       if (analysisCacheKey) {
         const cachedAnalysis = await getCachedAnalysisFromDb(analysisCacheKey);
+        if (signal.aborted) return { ok: false };
         if (cachedAnalysis) {
           const builtFromCache = buildCastAndLinesFromMediaAnalysis(cachedAnalysis);
           if (builtFromCache.lines.length > 0) {
@@ -2877,19 +2930,15 @@ export default function App() {
 
       const resolvedDurationForStrategy = detectedSec ?? prepared.durationSec ?? 0;
 
-      const buildSpeakerHint = (res: MediaAnalysisApiResponse): string => {
-        const chars = (res.characters || [])
-          .map((c) => `${c.id || 'spk'}=${c.name}(${c.gender || '?'},${c.socialRole || c.ageGroup || ''})`)
-          .join('; ');
-        const rel = res.relationship ? ` | Quan hệ: ${res.relationship}` : '';
-        return `${chars}${rel}`.trim();
-      };
-
-      const prewarmChunkLinesTtsInBackground = (chunkRes: MediaAnalysisApiResponse) => {
-        // Pipeline Overlap: Only overlap TTS synthesis while Chunks 2..N run when >= 2 keys are ready
-        // so single-key accounts never get concurrent 429 collisions.
+      const prewarmChunkLinesTtsInBackground = (
+        chunkRes: MediaAnalysisApiResponse,
+        prewarmSignal?: AbortSignal
+      ) => {
+        // Pipeline Overlap: Only overlap TTS synthesis while remaining chunks finish when >= 4 keys are ready
+        // so parallel Step 1 chunk workers never collide with background TTS pre-warming.
+        if (prewarmSignal?.aborted) return;
         const poolHealth = summarizePoolHealth(apiKeyStateRef.current, Date.now());
-        if (poolHealth.ready < 2) return;
+        if (poolHealth.ready < 4) return;
         const builtChunk = buildCastAndLinesFromMediaAnalysis(chunkRes);
         if (builtChunk.lines.length === 0) return;
 
@@ -2914,6 +2963,7 @@ export default function App() {
 
         void (async () => {
           for (const grp of groupsToWarm) {
+            if (prewarmSignal?.aborted) break;
             try {
               const resolved = resolveLineEffectiveVoice(
                 grp.primaryLine,
@@ -2942,6 +2992,7 @@ export default function App() {
               });
               if (synthesizedLineCacheRef.current.has(segKey)) continue;
               const existingIdb = await getCachedTtsAudioFromDb(persistentKey);
+              if (prewarmSignal?.aborted) break;
               if (existingIdb) {
                 const buf = decodeArrayBufferGeminiAudio(
                   existingIdb.audioBufferBytes,
@@ -2961,7 +3012,9 @@ export default function App() {
                 ),
                 ttsModel: activeTtsModel,
                 loadBalance: 'round_robin',
+                signal: prewarmSignal,
               });
+              if (prewarmSignal?.aborted) break;
               const buf = decodeBase64GeminiAudio(ttsRes.audioBase64, ttsRes.sampleRate);
               synthesizedLineCacheRef.current.set(segKey, buf, ttsRes.modelUsed);
               await saveCachedTtsAudioToDb(
@@ -2978,56 +3031,9 @@ export default function App() {
         })();
       };
 
-      const runTwoStageOrCombinedOnInline = async (
-        inlineBase64: string,
-        inlineMimeType: string,
-        opts: {
-          useTwoStage: boolean;
-          speakerContextHint?: string;
-          loadBalance?: 'round_robin';
-        }
-      ): Promise<MediaAnalysisApiResponse> => {
-        if (opts.useTwoStage) {
-          // Stage 1A: Flash hears audio + exact timestamps + diarization (thinkingBudget: 0)
-          analysisApiCallsUsed += 1;
-          const transcribed = await transcribeMediaAudioInline({
-            mediaBase64: inlineBase64,
-            mimeType: inlineMimeType,
-            analysisModel: 'auto',
-            forcedSpeakerMode,
-            speakerContextHint: opts.speakerContextHint,
-            loadBalance: opts.loadBalance,
-          });
-          if (transcribed.segments.length > 0) {
-            // Stage 1B: Pro translates & edits native colloquial Khmer (thinkingBudget: 256)
-            analysisApiCallsUsed += 1;
-            return translateTranscriptToKhmer({
-              transcript: transcribed,
-              context: selectedContext,
-              analysisModel: 'auto',
-              speakerContextHint: opts.speakerContextHint,
-              loadBalance: opts.loadBalance,
-            });
-          }
-        }
-        // Combined 1-request hear + translate (used for short <= 60s or fallback)
-        analysisApiCallsUsed += 1;
-        return analyzeMediaInline({
-          mediaBase64: inlineBase64,
-          mimeType: inlineMimeType,
-          context: selectedContext,
-          analysisModel: 'auto',
-          forcedSpeakerMode,
-          usedAudioExtraction: true,
-          responseFormat: 'json_markdown',
-          purpose: 'analyze_short_combined',
-          speakerContextHint: opts.speakerContextHint,
-          loadBalance: opts.loadBalance,
-        });
-      };
-
-      // Progress Step 2/3: Long-video silence chunking (>120s) OR 2-stage Smart Auto (60s..120s) OR 1-call Short (<=60s)
+      // Progress Step 2/3: Long-video 100% parallel silence chunking (>90s) OR 1-call Combined Analysis (<=90s)
       if (!built) {
+        if (signal.aborted) return { ok: false };
         setMediaStepIndex(2);
         const isLongChunkable =
           resolvedDurationForStrategy > LONG_MEDIA_CHUNK_THRESHOLD_SEC &&
@@ -3039,61 +3045,83 @@ export default function App() {
             prepared.sampleRate
           );
           if (chunks.length >= 2) {
+            const livePool = summarizePoolHealth(apiKeyStateRef.current, Date.now());
+            const chunkConcurrency = Math.min(4, chunks.length, Math.max(1, livePool.ready));
+            const chunkStaggerMs = computeTtsLaunchStaggerMs(livePool.ready);
+
             setMediaStepLabel(
-              `2/3: Video dài (${Math.round(resolvedDurationForStrategy)}s) -> Đang chia ${chunks.length} đoạn tại điểm lặng & xử lý song song...`
+              `2/3: Video dài (${Math.round(resolvedDurationForStrategy)}s) -> Chia ${chunks.length} đoạn & xử lý song song ${chunkConcurrency} luồng...`
             );
             setProgress({
               stage: 'translating',
-              message: `2/3: Đang nghe & dịch song song ${chunks.length} đoạn âm thanh (tự ghép timestamp)...`,
+              message: `2/3: Đang nghe & dịch song song ${chunks.length} đoạn (${chunkConcurrency} luồng)...`,
               currentStep: 2,
               totalSteps: 3,
             });
 
             try {
-              const useTwoStagePerChunk = true;
-              const chunk0Base64 = await blobToBase64(chunks[0].wavBlob);
-              const chunk0Res = await runTwoStageOrCombinedOnInline(chunk0Base64, chunks[0].mimeType, {
-                useTwoStage: useTwoStagePerChunk,
-              });
-              const speakerHintFromChunk0 = buildSpeakerHint(chunk0Res);
-
-              // Pipeline Overlap: Pre-synthesize Chunk 0 lines in background while Chunks 1..N translate!
-              prewarmChunkLinesTtsInBackground(chunk0Res);
-
-              const livePool = summarizePoolHealth(apiKeyStateRef.current, Date.now());
-              const chunkConcurrency = computeTtsConcurrency(livePool.ready);
-              const chunkStaggerMs = computeTtsLaunchStaggerMs(livePool.ready);
-              const remainingChunks = chunks.slice(1);
-
-              const remainingOutcome = await runAdaptiveParallelPool(
-                remainingChunks,
-                async (slice) => {
+              const allChunksOutcome = await runAdaptiveParallelPool(
+                chunks,
+                async (slice, _idx, workerSignal) => {
+                  const sliceStartedAt = performance.now();
                   const sliceBase64 = await blobToBase64(slice.wavBlob);
-                  const sliceRes = await runTwoStageOrCombinedOnInline(sliceBase64, slice.mimeType, {
-                    useTwoStage: useTwoStagePerChunk,
-                    speakerContextHint: speakerHintFromChunk0,
+                  analysisApiCallsUsed += 1;
+                  const sliceRes = await analyzeMediaInline({
+                    mediaBase64: sliceBase64,
+                    mimeType: slice.mimeType,
+                    context: selectedContext,
+                    analysisModel: 'auto',
+                    forcedSpeakerMode,
+                    usedAudioExtraction: true,
+                    responseFormat: 'json_markdown',
+                    purpose: 'analyze_short_combined',
                     loadBalance: 'round_robin',
+                    signal: workerSignal,
+                    timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
                   });
+                  addDiagnosticLog({
+                    level: 'success',
+                    category: 'media',
+                    message: `Đoạn ${slice.chunkIndex + 1}/${chunks.length} hoàn tất bằng ${sliceRes.modelUsed || 'auto'}`,
+                    durationMs: Math.max(0, performance.now() - sliceStartedAt),
+                  });
+                  // Pipeline Overlap: Only prewarm Chunk 0 TTS when >= 4 keys are ready so Step 1 workers stay uncontested
+                  if (slice.chunkIndex === 0 && !workerSignal.aborted && !signal.aborted) {
+                    prewarmChunkLinesTtsInBackground(sliceRes, signal);
+                  }
                   return { offsetSeconds: slice.offsetSeconds, response: sliceRes };
                 },
                 {
                   initialConcurrency: chunkConcurrency,
                   launchStaggerMs: chunkStaggerMs,
+                  signal,
+                  getDynamicConcurrencyCap: () =>
+                    summarizePoolHealth(apiKeyStateRef.current, Date.now()).ready,
                   isRateLimitError: (err) =>
                     err instanceof StudioApiError ? err.isRateLimit || err.status === 429 : false,
+                  onItemComplete: (doneCount, totalCount) => {
+                    if (signal.aborted) return;
+                    setProgress({
+                      stage: 'translating',
+                      message: `2/3: Đã dịch song song ${doneCount}/${totalCount} đoạn âm thanh...`,
+                      currentStep: 2,
+                      totalSteps: 3,
+                    });
+                  },
                 }
               );
 
-              const stitched = mergeChunkedMediaResponses([
-                { offsetSeconds: chunks[0].offsetSeconds, response: chunk0Res },
-                ...remainingOutcome.results,
-              ]);
+              if (signal.aborted) return { ok: false };
+              const stitched = mergeChunkedMediaResponses(allChunksOutcome.results);
               const builtStitched = buildCastAndLinesFromMediaAnalysis(stitched);
               if (builtStitched.lines.length > 0) {
                 result = stitched;
                 built = builtStitched;
               }
             } catch (chunkErr) {
+              if (isAbortError(chunkErr) || signal.aborted) {
+                throw chunkErr;
+              }
               if (!isRecoverableEmptyOrZeroError(chunkErr)) {
                 throw chunkErr;
               }
@@ -3108,47 +3136,9 @@ export default function App() {
         }
       }
 
-      // Medium video (60s < duration <= 120s): 2-stage Flash hearing -> Pro Khmer translation
-      if (
-        !built &&
-        prepared.transport === 'inline' &&
-        resolvedDurationForStrategy > 60 &&
-        resolvedDurationForStrategy <= LONG_MEDIA_CHUNK_THRESHOLD_SEC
-      ) {
-        setMediaStepIndex(2);
-        setMediaStepLabel('2/3: Flash đang nghe & bắt timestamp, sau đó Pro biên tập khẩu ngữ Khmer...');
-        setProgress({
-          stage: 'translating',
-          message: '2/3: Tách lời thoại nhanh (Flash) → Biên tập khẩu ngữ Khmer (Pro)...',
-          currentStep: 2,
-          totalSteps: 3,
-        });
-        try {
-          const twoStageRes = await runTwoStageOrCombinedOnInline(
-            prepared.base64,
-            prepared.mimeType,
-            { useTwoStage: true }
-          );
-          const builtTwoStage = buildCastAndLinesFromMediaAnalysis(twoStageRes);
-          if (builtTwoStage.lines.length > 0) {
-            result = twoStageRes;
-            built = builtTwoStage;
-          }
-        } catch (twoStageErr) {
-          if (!isRecoverableEmptyOrZeroError(twoStageErr)) {
-            throw twoStageErr;
-          }
-          appendAttemptDiagnosticsFromError(
-            '2-Stage Smart Auto (Flash nghe -> Pro dịch Khmer)',
-            twoStageErr,
-            prepared,
-            activeAnalysisModelLabel
-          );
-        }
-      }
-
-      // --- ATTEMPT 1: Combined 1-Call Short Video (<= 60s) or Standard Fallback ---
+      // --- ATTEMPT 1: Combined 1-Call Analysis (<= 90s) or Standard Fallback ---
       if (!built) {
+        if (signal.aborted) return { ok: false };
         setMediaStepIndex(2);
         setMediaStepLabel('2/3: AI đang nhận diện người nói, nghe & dịch tiếng Khmer (1 lượt gọn)...');
         setProgress({
@@ -3200,6 +3190,7 @@ export default function App() {
 
       // --- BƯỚC CỨU 1 (BẮT BUỘC): Chuyển sang âm thanh WAV Mono 16kHz chuẩn PCM nếu Lần 1 dùng audio/mpeg hoặc video gốc ---
       if (!built || built.lines.length === 0) {
+        if (signal.aborted) return { ok: false };
         const attempt1UsedNonWavAudio =
           prepared.mimeType === 'audio/mpeg' ||
           (prepared.extractedAudio && prepared.mimeType !== 'audio/wav');
@@ -3304,6 +3295,7 @@ export default function App() {
 
       // --- BƯỚC CỨU 2 (BẮT BUỘC): Tự đổi sang Model Flash ổn định khác + tải file qua Gemini Files API (ai.files.upload) ---
       if (!built || built.lines.length === 0) {
+        if (signal.aborted) return { ok: false };
         const excludedList = Array.from(modelsTriedForEmpty);
         const stableCandidates = selectStableRescueModels(
           discoveredModels,
@@ -3563,6 +3555,9 @@ export default function App() {
         analysisCacheHit,
       };
     } catch (err) {
+      if (isAbortError(err) || signal.aborted) {
+        return { ok: false };
+      }
       const msg =
         err instanceof SilentMediaError
           ? err.message
@@ -3624,9 +3619,13 @@ export default function App() {
       reportApiError('Phân tích Video / Âm thanh thất bại', err, retryAnalyze);
       return { ok: false };
     } finally {
-      isAnalyzingMediaRef.current = false;
-      setMediaStepIndex(null);
-      setMediaStepLabel('');
+      if (analysisAbortRef.current === abortController) {
+        analysisAbortRef.current = null;
+        isAnalyzingMediaRef.current = false;
+        setMediaStepIndex(null);
+        setMediaStepLabel('');
+        setAnalysisStartedAtMs(null);
+      }
     }
   };
 
@@ -4171,6 +4170,7 @@ export default function App() {
       cachedKeys: cachedLineKeys,
       ttsModel: effectiveMixerSettings.ttsModel,
       speakingRate: effectiveMixerSettings.playbackSpeed,
+      mergeAdjacentTtsEnabled,
     });
     let modelUsed = '';
     let cacheHits = 0;
@@ -4378,37 +4378,22 @@ export default function App() {
         });
       } else {
         // Segmented / Video Time-Sync mode:
-        // Smart Adjacent Line Merger (<0.7s gap, <=12s span) + RAM & IndexedDB LRU 300 Cache + Anti-429 Multi-Key Pool
+        // Per-line RAM & IndexedDB Cache check FIRST -> Smart Batch TTS + Guided RMS Silence Auto-Split ->
+        // Write back individual trimmed WAV slices to per-line cache + automatic Batch Fallback.
         const activeTtsModel: TtsModelId = effectiveMixerSettings.ttsModel;
         const activeSpeakingRate = effectiveMixerSettings.playbackSpeed;
 
-        const mergePlan = mergeAdjacentLinesForTts(
-          effectiveValidLines,
-          (line) => {
-            const resolved = resolveLineEffectiveVoice(
-              line,
-              effectiveVoiceMode,
-              effectiveVisibleChars
-            );
-            return `${resolved.character.id}::${resolved.voiceId}`;
-          },
-          {
-            enabled: mergeAdjacentTtsEnabled,
-            isSingleSpeaker: effectiveVoiceMode === 'single',
-          }
-        );
+        const totalLinesCount = effectiveValidLines.length;
+        const orderedSegments = new Array<MixVoiceSegment>(totalLinesCount);
 
-        const groups: MergedTtsGroup[] = mergePlan.groups;
-        savedByMerge = mergePlan.stats.savedByMergeCount;
-        savedBySkipEmpty = mergePlan.stats.skippedEmptyCount;
-        mergedTtsGroupsCount = mergePlan.stats.mergedGroupCount;
-
-        const totalGroups = groups.length;
-        const orderedSegments = new Array<MixVoiceSegment>(totalGroups);
-
-        interface PendingTtsTask {
-          groupIndex: number;
-          group: MergedTtsGroup;
+        interface UncachedLineTtsTask {
+          lineIndex: number;
+          lineId: string;
+          line: DialogueLine;
+          speakerKey: string;
+          khmerText: string;
+          isShortExclamation: boolean;
+          character: CharacterProfile;
           voiceId: CharacterProfile['voiceId'];
           gender: string;
           characterName: string;
@@ -4420,9 +4405,17 @@ export default function App() {
           targetEndSec?: number;
         }
 
-        const pendingTasks: PendingTtsTask[] = [];
-        const skippedSilentGroupNumbers: number[] = [];
+        interface SynthesizedLineOutcome {
+          task: UncachedLineTtsTask;
+          buffer: AudioBuffer;
+          modelUsed: string;
+          alreadyTrimmed: boolean;
+        }
+
+        const uncachedTasks: UncachedLineTtsTask[] = [];
+        const skippedSilentLineNumbers: number[] = [];
         let reusedFromCache = 0;
+        let pronounceableLineCount = 0;
 
         const computeFallbackSilenceSec = (
           startSec?: number | null,
@@ -4438,72 +4431,74 @@ export default function App() {
           return 1.2;
         };
 
-        for (let i = 0; i < totalGroups; i++) {
-          const group = groups[i];
-          const primaryLine = group.primaryLine;
-          groupLineIdsBySegmentId.set(group.id, group.sourceLineIds);
-
-          const targetStartSec = group.targetStartSec ?? undefined;
-          const targetEndSec = group.targetEndSec ?? undefined;
+        // 1. Check per-line Cache (RAM + IndexedDB) FIRST for every line in effectiveValidLines
+        for (let i = 0; i < totalLinesCount; i++) {
+          const line = effectiveValidLines[i];
+          const targetStartSec = parseTimestampToSeconds(line.startTime);
+          const targetEndSec = parseTimestampToSeconds(line.endTime);
+          groupLineIdsBySegmentId.set(line.id, [line.id]);
 
           // Skip unpronounceable lines (stage notes like [nhạc], [cười], punctuation-only) with 0 API calls
-          if (group.isSkippedEmpty || !hasPronounceableContent(sanitizeTtsText(group.mergedKhmerText))) {
+          if (isSkippableTtsLine(line.khmerText) || !hasPronounceableContent(sanitizeTtsText(line.khmerText))) {
+            savedBySkipEmpty += 1;
             orderedSegments[i] = {
-              id: group.id,
+              id: line.id,
               buffer: createSilentAudioBuffer(
                 computeFallbackSilenceSec(targetStartSec, targetEndSec),
                 24000
               ),
-              targetStartSec: group.targetStartSec,
-              targetEndSec: group.targetEndSec,
+              targetStartSec,
+              targetEndSec,
               alreadyTrimmed: true,
             };
             continue;
           }
 
+          pronounceableLineCount += 1;
           const resolved = resolveLineEffectiveVoice(
-            primaryLine,
+            line,
             effectiveVoiceMode,
             effectiveVisibleChars
           );
           const voiceProfileStyle = resolveCharacterLiveActingPrompt(resolved.character);
-          const effectiveTierModel = isShortTtsExclamation(group.mergedKhmerText)
+          const isShortLine = isShortTtsExclamation(line.khmerText);
+          const effectiveTierModel = isShortLine
             ? 'gemini-2.5-flash-preview-tts'
             : activeTtsModel;
 
           const segCacheKey = buildTtsSegmentCacheKey({
-            khmerText: group.mergedKhmerText,
+            khmerText: line.khmerText,
             voiceName: resolved.voiceId,
             speakingRate: activeSpeakingRate,
             ttsModel: effectiveTierModel,
-            emotion: primaryLine.emotion,
-            actingNote: primaryLine.actingNote,
+            emotion: line.emotion,
+            actingNote: line.actingNote,
             voiceProfileStyle,
           });
           const persistentCacheKey = buildPersistentTtsCacheKey({
-            khmerText: group.mergedKhmerText,
+            khmerText: line.khmerText,
             voiceName: resolved.voiceId,
             ttsModel: effectiveTierModel,
-            emotion: primaryLine.emotion,
-            actingNote: primaryLine.actingNote,
+            emotion: line.emotion,
+            actingNote: line.actingNote,
             voiceProfileStyle,
           });
 
-          // 1) Fast RAM LRU Cache check
+          // 1a) Fast RAM LRU Cache check
           const cachedSegment = synthesizedLineCacheRef.current.get(segCacheKey);
           if (cachedSegment) {
             reusedFromCache++;
             modelUsed = cachedSegment.modelUsed || modelUsed;
             orderedSegments[i] = {
-              id: group.id,
+              id: line.id,
               buffer: cachedSegment.buffer,
-              targetStartSec: group.targetStartSec,
-              targetEndSec: group.targetEndSec,
+              targetStartSec,
+              targetEndSec,
             };
             continue;
           }
 
-          // 2) Persistent IndexedDB LRU 300 Cache check (survives page reloads & BGM edits!)
+          // 1b) Persistent IndexedDB LRU 300 Cache check (survives page reloads & BGM edits!)
           const cachedIdb = await getCachedTtsAudioFromDb(persistentCacheKey);
           if (cachedIdb) {
             try {
@@ -4515,10 +4510,10 @@ export default function App() {
               reusedFromCache++;
               modelUsed = cachedIdb.modelUsed || modelUsed;
               orderedSegments[i] = {
-                id: group.id,
+                id: line.id,
                 buffer: decodedBuf,
-                targetStartSec: group.targetStartSec,
-                targetEndSec: group.targetEndSec,
+                targetStartSec,
+                targetEndSec,
               };
               continue;
             } catch {
@@ -4526,158 +4521,318 @@ export default function App() {
             }
           }
 
-          pendingTasks.push({
-            groupIndex: i,
-            group,
+          uncachedTasks.push({
+            lineIndex: i,
+            lineId: line.id,
+            line,
+            speakerKey: `${resolved.character.id}::${resolved.voiceId}`,
+            khmerText: line.khmerText.trim(),
+            isShortExclamation: isShortLine,
+            character: resolved.character,
             voiceId: resolved.voiceId,
             gender: resolved.character.gender,
             characterName: resolved.character.name,
             voiceProfileStyle,
             style: buildSpeechStylePrompt(
               resolved.character,
-              primaryLine.emotion,
-              primaryLine.actingNote
+              line.emotion,
+              line.actingNote
             ),
             segCacheKey,
             persistentCacheKey,
-            targetStartSec,
-            targetEndSec,
+            targetStartSec: targetStartSec ?? undefined,
+            targetEndSec: targetEndSec ?? undefined,
           });
         }
 
         cacheHits = reusedFromCache;
-        const activeGroupTotal = Math.max(1, mergedTtsGroupsCount);
+        const activeLineTotal = Math.max(1, pronounceableLineCount);
 
-        if (pendingTasks.length === 0) {
+        if (uncachedTasks.length === 0) {
           concurrencyUsed = 0;
+          mergedTtsGroupsCount = reusedFromCache;
           setProgress({
             stage: 'synthesizing',
-            message: `Tái sử dụng 100% Cache (${reusedFromCache}/${activeGroupTotal} cụm thoại) — 0 lượt API...`,
-            currentStep: activeGroupTotal,
-            totalSteps: activeGroupTotal,
+            message: `Tái sử dụng 100% Cache (${reusedFromCache}/${activeLineTotal} câu thoại) — 0 lượt API...`,
+            currentStep: activeLineTotal,
+            totalSteps: activeLineTotal,
           });
         } else {
+          // 2. Group remaining uncached lines into speaker batches (up to 8 lines / 550 chars) when enabled
+          const batchPlans: SpeakerBatchPlan<UncachedLineTtsTask>[] = mergeAdjacentTtsEnabled
+            ? buildSpeakerBatchPlans(uncachedTasks)
+            : uncachedTasks.map((task, idx) => ({
+                batchId: `tts_single_${idx + 1}_${task.lineId}`,
+                speakerKey: task.speakerKey,
+                tasks: [task],
+                lineTexts: [task.khmerText],
+                mergedBatchText: task.khmerText,
+                isAllShortExclamations: task.isShortExclamation,
+                savedCallsCount: 0,
+              }));
+
+          mergedTtsGroupsCount = batchPlans.length;
+
           const liveHealth = summarizePoolHealth(apiKeyStateRef.current, Date.now());
           const concurrency = computeTtsConcurrency(liveHealth.ready);
           const launchStaggerMs = computeTtsLaunchStaggerMs(liveHealth.ready);
           concurrencyUsed = concurrency;
           sawRateLimitInRenderRef.current = false;
-          let completedTotal = reusedFromCache;
+          let completedLines = reusedFromCache;
+          let completedBatches = 0;
           const newlyCachedKeys: string[] = [];
 
-          const mergeHint =
-            savedByMerge > 0 ? ` (đã gộp tiết kiệm ${savedByMerge} lượt)` : '';
+          const storeSliceToPerLineCache = (
+            task: UncachedLineTtsTask,
+            sliceBuffer: AudioBuffer,
+            usedModel: string
+          ) => {
+            const effectiveModelName = usedModel || activeTtsModel;
+            const resolvedCacheKey = buildTtsSegmentCacheKey({
+              khmerText: task.khmerText,
+              voiceName: task.voiceId,
+              speakingRate: activeSpeakingRate,
+              ttsModel: effectiveModelName,
+              emotion: task.line.emotion,
+              actingNote: task.line.actingNote,
+              voiceProfileStyle: task.voiceProfileStyle,
+            });
+            const ramKeys =
+              resolvedCacheKey === task.segCacheKey
+                ? [task.segCacheKey]
+                : [task.segCacheKey, resolvedCacheKey];
+
+            for (const k of ramKeys) {
+              synthesizedLineCacheRef.current.set(k, sliceBuffer, effectiveModelName);
+              newlyCachedKeys.push(k);
+            }
+
+            // Encode trimmed individual mono channel to 16-bit WAV for persistent IndexedDB per-line cache
+            const wavBytes = encodeWav16BitPcm(
+              [sliceBuffer.getChannelData(0)],
+              sliceBuffer.sampleRate
+            );
+            const resolvedPersistentKey = buildPersistentTtsCacheKey({
+              khmerText: task.khmerText,
+              voiceName: task.voiceId,
+              ttsModel: effectiveModelName,
+              emotion: task.line.emotion,
+              actingNote: task.line.actingNote,
+              voiceProfileStyle: task.voiceProfileStyle,
+            });
+            void saveCachedTtsAudioToDb(
+              task.persistentCacheKey,
+              wavBytes,
+              sliceBuffer.sampleRate,
+              effectiveModelName
+            );
+            if (resolvedPersistentKey !== task.persistentCacheKey) {
+              void saveCachedTtsAudioToDb(
+                resolvedPersistentKey,
+                wavBytes,
+                sliceBuffer.sampleRate,
+                effectiveModelName
+              );
+            }
+          };
+
+          const synthesizeIndividualLine = async (
+            task: UncachedLineTtsTask
+          ): Promise<SynthesizedLineOutcome> => {
+            try {
+              const res = await synthesizeSingleLineTts({
+                text: task.khmerText,
+                voiceName: task.voiceId,
+                gender: task.gender,
+                style: task.style,
+                ttsModel: activeTtsModel,
+                preferFlashTts: task.isShortExclamation,
+                loadBalance: 'round_robin',
+              });
+              ttsApiCallsUsed += 1;
+              recordUsedTtsModel(res.modelUsed, res.autoFallbackUsed, res.fallbackReason);
+              const decoded = decodeBase64GeminiAudio(res.audioBase64, res.sampleRate);
+              const trimmed = trimAudioBufferSilence(decoded, { threshold: 0.01 });
+              storeSliceToPerLineCache(task, trimmed, res.modelUsed);
+
+              return {
+                task,
+                buffer: trimmed,
+                modelUsed: res.modelUsed,
+                alreadyTrimmed: true,
+              };
+            } catch (lineErr) {
+              const isNonFatalEmptyTts =
+                lineErr instanceof StudioApiError &&
+                !lineErr.isRateLimit &&
+                !lineErr.isInvalidKey &&
+                !lineErr.isTransientOverload &&
+                (lineErr.isTtsEmptyAudio || lineErr.status === 502);
+
+              if (isNonFatalEmptyTts && activeLineTotal > 1) {
+                skippedSilentLineNumbers.push(task.lineIndex + 1);
+                return {
+                  task,
+                  buffer: createSilentAudioBuffer(
+                    computeFallbackSilenceSec(task.targetStartSec, task.targetEndSec),
+                    24000
+                  ),
+                  modelUsed: modelUsed || activeTtsModel,
+                  alreadyTrimmed: true,
+                };
+              }
+              throw lineErr;
+            }
+          };
+
+          const plannedSavedByBatch = Math.max(0, uncachedTasks.length - batchPlans.length);
+          const batchHint =
+            mergeAdjacentTtsEnabled && plannedSavedByBatch > 0
+              ? ` (${batchPlans.length} cụm gộp · dự kiến tiết kiệm ${plannedSavedByBatch} lượt)`
+              : '';
+
           setProgress({
             stage: 'synthesizing',
-            message: `Đã tạo ${completedTotal} / ${activeGroupTotal} cụm thoại${mergeHint} · ${concurrency} luồng`,
-            currentStep: completedTotal,
-            totalSteps: activeGroupTotal,
+            message: `Đã tạo ${completedLines} / ${activeLineTotal} câu${batchHint} · ${concurrency} luồng`,
+            currentStep: completedLines,
+            totalSteps: activeLineTotal,
           });
 
+          // 3. Execute speaker batches in parallel through runAdaptiveParallelPool
           const poolOutcome = await runAdaptiveParallelPool(
-            pendingTasks,
-            async (task) => {
+            batchPlans,
+            async (batch): Promise<SynthesizedLineOutcome[]> => {
+              // Single-line batch -> synthesize directly without splitting overhead
+              if (batch.tasks.length <= 1) {
+                const singleOut = await synthesizeIndividualLine(batch.tasks[0]);
+                return [singleOut];
+              }
+
+              const leadTask = batch.tasks[0];
+              const batchStyle = buildCombinedSingleSpeakerStyle(
+                leadTask.character,
+                batch.tasks.map((t) => t.line)
+              );
+
+              let shouldFallbackToPerLine = false;
+              let fallbackReason = '';
+
               try {
+                const batchStartMs = performance.now();
                 const res = await synthesizeSingleLineTts({
-                  text: task.group.mergedKhmerText,
-                  voiceName: task.voiceId,
-                  gender: task.gender,
-                  style: task.style,
+                  text: batch.mergedBatchText,
+                  voiceName: leadTask.voiceId,
+                  gender: leadTask.gender,
+                  style: batchStyle,
                   ttsModel: activeTtsModel,
+                  preferFlashTts: batch.isAllShortExclamations,
                   loadBalance: 'round_robin',
                 });
                 ttsApiCallsUsed += 1;
                 recordUsedTtsModel(res.modelUsed, res.autoFallbackUsed, res.fallbackReason);
-                const buffer = decodeBase64GeminiAudio(res.audioBase64, res.sampleRate);
 
-                const resolvedCacheKey = buildTtsSegmentCacheKey({
-                  khmerText: task.group.mergedKhmerText,
-                  voiceName: task.voiceId,
-                  speakingRate: activeSpeakingRate,
-                  ttsModel: res.modelUsed || activeTtsModel,
-                  emotion: task.group.primaryLine.emotion,
-                  actingNote: task.group.primaryLine.actingNote,
-                  voiceProfileStyle: task.voiceProfileStyle,
-                });
-                const keysToStore =
-                  resolvedCacheKey === task.segCacheKey
-                    ? [task.segCacheKey]
-                    : [task.segCacheKey, resolvedCacheKey];
-
-                for (const k of keysToStore) {
-                  synthesizedLineCacheRef.current.set(k, buffer, res.modelUsed);
-                  newlyCachedKeys.push(k);
-                }
-
-                // Write-through to persistent IndexedDB LRU 300 cache
-                const rawBytes = base64ToArrayBuffer(res.audioBase64);
-                const resolvedPersistentKey = buildPersistentTtsCacheKey({
-                  khmerText: task.group.mergedKhmerText,
-                  voiceName: task.voiceId,
-                  ttsModel: res.modelUsed || activeTtsModel,
-                  emotion: task.group.primaryLine.emotion,
-                  actingNote: task.group.primaryLine.actingNote,
-                  voiceProfileStyle: task.voiceProfileStyle,
-                });
-                void saveCachedTtsAudioToDb(
-                  task.persistentCacheKey,
-                  rawBytes,
-                  res.sampleRate,
-                  res.modelUsed
+                const batchBuffer = decodeBase64GeminiAudio(res.audioBase64, res.sampleRate);
+                const splitResult = splitBatchAudioBufferIntoLineBuffers(
+                  batchBuffer,
+                  batch.lineTexts
                 );
-                if (resolvedPersistentKey !== task.persistentCacheKey) {
-                  void saveCachedTtsAudioToDb(
-                    resolvedPersistentKey,
-                    rawBytes,
-                    res.sampleRate,
-                    res.modelUsed
-                  );
+
+                if (
+                  splitResult.splitValid &&
+                  splitResult.buffers.length === batch.tasks.length
+                ) {
+                  const savedForThisBatch = batch.tasks.length - 1;
+                  savedByMerge += savedForThisBatch;
+
+                  addDiagnosticLog({
+                    level: 'info',
+                    category: 'tts',
+                    message: `Đọc gộp & tự cắt cụm ${batch.tasks.length} câu (${leadTask.characterName}) thành công — tiết kiệm ${savedForThisBatch} lượt API`,
+                    durationMs: Math.max(0, Math.round(performance.now() - batchStartMs)),
+                    detail: `model=${res.modelUsed}, splitPoints=[${splitResult.splitPointsSec.join('s, ')}s]`,
+                  });
+
+                  const outcomes: SynthesizedLineOutcome[] = [];
+                  for (let idx = 0; idx < batch.tasks.length; idx++) {
+                    const memberTask = batch.tasks[idx];
+                    const sliceBuffer = splitResult.buffers[idx];
+                    storeSliceToPerLineCache(memberTask, sliceBuffer, res.modelUsed);
+                    outcomes.push({
+                      task: memberTask,
+                      buffer: sliceBuffer,
+                      modelUsed: res.modelUsed,
+                      alreadyTrimmed: true,
+                    });
+                  }
+                  return outcomes;
                 }
 
-                return {
-                  task,
-                  buffer,
-                  modelUsed: res.modelUsed,
-                  alreadyTrimmed: false,
-                };
-              } catch (lineErr) {
-                const isNonFatalEmptyTts =
-                  lineErr instanceof StudioApiError &&
-                  !lineErr.isRateLimit &&
-                  !lineErr.isInvalidKey &&
-                  !lineErr.isTransientOverload &&
-                  (lineErr.isTtsEmptyAudio || lineErr.status === 502);
+                shouldFallbackToPerLine = true;
+                fallbackReason = splitResult.reason || 'split_validation_failed';
+              } catch (batchErr) {
+                const isNonFatalBatchEmpty =
+                  batchErr instanceof StudioApiError &&
+                  !batchErr.isRateLimit &&
+                  !batchErr.isInvalidKey &&
+                  !batchErr.isTransientOverload &&
+                  (batchErr.isTtsEmptyAudio || batchErr.status === 502);
 
-                if (isNonFatalEmptyTts && totalGroups > 1) {
-                  skippedSilentGroupNumbers.push(task.groupIndex + 1);
-                  return {
-                    task,
-                    buffer: createSilentAudioBuffer(
-                      computeFallbackSilenceSec(task.targetStartSec, task.targetEndSec),
-                      24000
-                    ),
-                    modelUsed: modelUsed || activeTtsModel,
-                    alreadyTrimmed: true,
-                  };
+                if (isNonFatalBatchEmpty) {
+                  shouldFallbackToPerLine = true;
+                  fallbackReason = batchErr.message || `HTTP ${batchErr.status}`;
+                } else {
+                  throw batchErr;
                 }
-                throw lineErr;
               }
+
+              // 4. Safe Batch Fallback: synthesize each member line individually so no dialogue is lost
+              if (shouldFallbackToPerLine) {
+                addDiagnosticLog({
+                  level: 'warn',
+                  category: 'tts',
+                  message: `Cụm ${batch.tasks.length} câu (${leadTask.characterName}) chuyển sang đọc lẻ từng câu dự phòng`,
+                  detail: `reason=${fallbackReason}`,
+                });
+
+                const fallbackOutcomes: SynthesizedLineOutcome[] = [];
+                for (const memberTask of batch.tasks) {
+                  const itemOut = await synthesizeIndividualLine(memberTask);
+                  fallbackOutcomes.push(itemOut);
+                }
+                return fallbackOutcomes;
+              }
+
+              return [];
             },
             {
               initialConcurrency: concurrency,
               launchStaggerMs,
-              shouldThrottle: () => sawRateLimitInRenderRef.current,
+              getDynamicConcurrencyCap: () =>
+                summarizePoolHealth(apiKeyStateRef.current, Date.now()).ready,
+              shouldThrottle: () => {
+                if (sawRateLimitInRenderRef.current) {
+                  sawRateLimitInRenderRef.current = false;
+                  return true;
+                }
+                return false;
+              },
               isRateLimitError: (err) =>
                 err instanceof StudioApiError
                   ? err.isRateLimit || err.status === 429
                   : false,
-              onItemComplete: (doneInPool, _totalInPool, _idx, _res, activeConcurrency) => {
-                completedTotal = reusedFromCache + doneInPool;
+              onItemComplete: (_doneInPool, totalInPool, _idx, batchResult, activeConcurrency) => {
+                completedBatches += 1;
+                completedLines = Math.min(
+                  activeLineTotal,
+                  completedLines + (batchResult?.length ?? 0)
+                );
+                const liveSavedHint =
+                  savedByMerge > 0 ? ` (đã tiết kiệm ${savedByMerge} lượt)` : '';
                 setProgress({
                   stage: 'synthesizing',
-                  message: `Đã tạo ${completedTotal} / ${activeGroupTotal} cụm thoại${mergeHint} · ${activeConcurrency} luồng`,
-                  currentStep: completedTotal,
-                  totalSteps: activeGroupTotal,
+                  message: `Đã tạo ${completedLines} / ${activeLineTotal} câu · ${completedBatches}/${totalInPool} cụm${liveSavedHint} · ${activeConcurrency} luồng`,
+                  currentStep: completedLines,
+                  totalSteps: activeLineTotal,
                 });
               },
               onThrottleDown: () => {
@@ -4688,15 +4843,17 @@ export default function App() {
 
           concurrencyUsed = Math.max(1, poolOutcome.maxConcurrentObserved);
 
-          for (const item of poolOutcome.results) {
-            modelUsed = item.modelUsed || modelUsed;
-            orderedSegments[item.task.groupIndex] = {
-              id: item.task.group.id,
-              buffer: item.buffer,
-              targetStartSec: item.task.group.targetStartSec,
-              targetEndSec: item.task.group.targetEndSec,
-              alreadyTrimmed: item.alreadyTrimmed,
-            };
+          for (const batchItems of poolOutcome.results) {
+            for (const item of batchItems) {
+              modelUsed = item.modelUsed || modelUsed;
+              orderedSegments[item.task.lineIndex] = {
+                id: item.task.lineId,
+                buffer: item.buffer,
+                targetStartSec: item.task.targetStartSec ?? null,
+                targetEndSec: item.task.targetEndSec ?? null,
+                alreadyTrimmed: item.alreadyTrimmed,
+              };
+            }
           }
 
           if (newlyCachedKeys.length > 0) {
@@ -4708,12 +4865,12 @@ export default function App() {
             });
           }
 
-          if (skippedSilentGroupNumbers.length > 0) {
-            skippedSilentGroupNumbers.sort((a, b) => a - b);
+          if (skippedSilentLineNumbers.length > 0) {
+            skippedSilentLineNumbers.sort((a, b) => a - b);
             pushToast(
               'warning',
-              `Đã chèn khoảng lặng cho ${skippedSilentGroupNumbers.length} cụm thoại bị Gemini từ chối đọc`,
-              `Cụm số ${skippedSilentGroupNumbers.join(', ')} trả về trống sau 3 tầng thử lại nên được giữ nhịp bằng khoảng lặng để không gián đoạn toàn bộ video.`
+              `Đã chèn khoảng lặng cho ${skippedSilentLineNumbers.length} câu thoại bị Gemini từ chối đọc`,
+              `Câu số ${skippedSilentLineNumbers.join(', ')} trả về trống sau 3 tầng thử lại nên được giữ nhịp bằng khoảng lặng để không gián đoạn toàn bộ video.`
             );
           }
         }
@@ -5641,6 +5798,8 @@ export default function App() {
           <aside className="space-y-4 lg:sticky lg:top-[72px] lg:max-h-[calc(100vh-88px)] lg:overflow-y-auto studio-scroll lg:pr-0.5 min-w-0">
             <PipelineStatusBar
               progress={progress}
+              analysisStartedAtMs={analysisStartedAtMs}
+              onCancelAnalysis={mediaStepIndex !== null ? handleCancelAnalysis : undefined}
               onDismissError={() => {
                 clearFailedAction();
                 setProgress({

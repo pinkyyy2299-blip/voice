@@ -2,7 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { DialogueLine } from '../types';
 import {
+  DEFAULT_MAX_CHUNK_SEC,
+  DEFAULT_MIN_CHUNK_SEC,
   findSilenceSplitPoints,
+  LONG_MEDIA_CHUNK_THRESHOLD_SEC,
   mergeChunkedMediaResponses,
   shiftTimecodeByOffset,
   splitMonoSamplesIntoWavChunks,
@@ -95,14 +98,18 @@ test('mergeAdjacentLinesForTts merges consecutive same-speaker lines (<0.7s gap,
   );
 });
 
-test('silenceChunker splits >120s mono audio at RMS silence points and stitches shifted timestamps cleanly', () => {
+test('silenceChunker splits >90s mono audio into 45-65s chunks at RMS silence points and stitches shifted timestamps cleanly', () => {
+  assert.equal(LONG_MEDIA_CHUNK_THRESHOLD_SEC, 90);
+  assert.equal(DEFAULT_MIN_CHUNK_SEC, 45);
+  assert.equal(DEFAULT_MAX_CHUNK_SEC, 65);
+
   const sampleRate = 8000;
-  const totalSec = 210;
+  const totalSec = 165;
   const samples = new Float32Array(sampleRate * totalSec);
-  // Fill with steady speech-like amplitude except a clear 2-second silence pocket at 105..107s
+  // Fill with steady speech-like amplitude except two clear 2-second silence pockets at 54..56s and 110..112s
   for (let i = 0; i < samples.length; i++) {
     const t = i / sampleRate;
-    if (t >= 105 && t <= 107) {
+    if ((t >= 54 && t <= 56) || (t >= 110 && t <= 112)) {
       samples[i] = 0;
     } else {
       samples[i] = Math.sin(i * 0.1) * 0.25;
@@ -110,15 +117,18 @@ test('silenceChunker splits >120s mono audio at RMS silence points and stitches 
   }
 
   const splitPoints = findSilenceSplitPoints(samples, sampleRate);
-  assert.equal(splitPoints.length, 1);
-  assert.ok(splitPoints[0] >= 104.5 && splitPoints[0] <= 107.5);
+  assert.equal(splitPoints.length, 2);
+  assert.ok(splitPoints[0] >= 53.5 && splitPoints[0] <= 56.5);
+  assert.ok(splitPoints[1] >= 109.5 && splitPoints[1] <= 112.5);
 
   const chunks = splitMonoSamplesIntoWavChunks(samples, sampleRate);
-  assert.equal(chunks.length, 2);
+  assert.equal(chunks.length, 3);
   assert.equal(chunks[0].offsetSeconds, 0);
-  assert.ok(chunks[1].offsetSeconds >= 104.5 && chunks[1].offsetSeconds <= 107.5);
+  assert.ok(chunks[1].offsetSeconds >= 53.5 && chunks[1].offsetSeconds <= 56.5);
+  assert.ok(chunks[2].offsetSeconds >= 109.5 && chunks[2].offsetSeconds <= 112.5);
   assert.ok(chunks[0].sizeBytes > 44);
   assert.ok(chunks[1].sizeBytes > 44);
+  assert.ok(chunks[2].sizeBytes > 44);
 
   assert.equal(shiftTimecodeByOffset('00:05.5', 106), '01:51.5');
 
@@ -141,7 +151,7 @@ test('silenceChunker splits >120s mono audio at RMS silence points and stitches 
       },
     },
     {
-      offsetSeconds: 106,
+      offsetSeconds: 55,
       response: {
         detectedMode: 'single',
         characters: [{ id: 'spk_1', name: 'MC', gender: 'female', ageGroup: 'young', voiceId: 'Kore' }],
@@ -161,8 +171,80 @@ test('silenceChunker splits >120s mono audio at RMS silence points and stitches 
 
   assert.equal(stitched.segments?.length, 2);
   assert.equal(stitched.segments?.[0].startTime, '00:01.0');
-  assert.equal(stitched.segments?.[1].startTime, '01:48.0');
-  assert.equal(stitched.segments?.[1].endTime, '01:51.5');
+  assert.equal(stitched.segments?.[1].startTime, '00:57.0');
+  assert.equal(stitched.segments?.[1].endTime, '01:00.5');
+});
+
+test('mergeChunkedMediaResponses prevents Male/Female speaker swap when parallel chunks invert spk_1 and spk_2', () => {
+  const stitched = mergeChunkedMediaResponses([
+    {
+      offsetSeconds: 0,
+      response: {
+        detectedMode: 'duo',
+        speakerCount: 2,
+        characters: [
+          { id: 'spk_1', name: 'Anh Nam', gender: 'male', ageGroup: 'young', voiceId: 'Puck' },
+          { id: 'spk_2', name: 'Chị Lan', gender: 'female', ageGroup: 'young', voiceId: 'Kore' },
+        ],
+        segments: [
+          {
+            speakerId: 'spk_1',
+            characterName: 'Anh Nam',
+            startTime: '00:01.0',
+            endTime: '00:04.0',
+            khmerText: 'សួស្តីអូន!',
+            vietnameseText: 'Chào em!',
+          },
+          {
+            speakerId: 'spk_2',
+            characterName: 'Chị Lan',
+            startTime: '00:04.5',
+            endTime: '00:07.0',
+            khmerText: 'ចាស៎ សួស្តីបង!',
+            vietnameseText: 'Dạ chào anh!',
+          },
+        ],
+      },
+    },
+    {
+      // Chunk 1 ran in parallel and assigned female -> spk_1 and male -> spk_2!
+      offsetSeconds: 55,
+      response: {
+        detectedMode: 'duo',
+        speakerCount: 2,
+        characters: [
+          { id: 'spk_1', name: 'Người nữ', gender: 'female', ageGroup: 'young', voiceId: 'Aoede' },
+          { id: 'spk_2', name: 'Người nam', gender: 'male', ageGroup: 'young', voiceId: 'Fenrir' },
+        ],
+        segments: [
+          {
+            speakerId: 'spk_1',
+            characterName: 'Người nữ',
+            startTime: '00:02.0',
+            endTime: '00:05.0',
+            khmerText: 'បងទិញអី?',
+            vietnameseText: 'Anh mua gì?',
+          },
+          {
+            speakerId: 'spk_2',
+            characterName: 'Người nam',
+            startTime: '00:05.5',
+            endTime: '00:08.5',
+            khmerText: 'បងទិញកាហ្វេ!',
+            vietnameseText: 'Anh mua cà phê!',
+          },
+        ],
+      },
+    },
+  ]);
+
+  assert.equal(stitched.segments?.length, 4);
+  // Chunk 1's female line (local spk_1) MUST map to canonical spk_2 (Chị Lan, female)!
+  assert.equal(stitched.segments?.[2].speakerId, 'spk_2');
+  assert.equal(stitched.segments?.[2].characterName, 'Chị Lan');
+  // Chunk 1's male line (local spk_2) MUST map to canonical spk_1 (Anh Nam, male)!
+  assert.equal(stitched.segments?.[3].speakerId, 'spk_1');
+  assert.equal(stitched.segments?.[3].characterName, 'Anh Nam');
 });
 
 test('compact JSON keys (s, e, p, k, v, m, n, seg, ch) decode cleanly in normalizeMediaAnalysisPayload', () => {

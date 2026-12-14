@@ -19,6 +19,8 @@ interface PipelineStatusBarProps {
   onDismissError: () => void;
   onOpenApiKeyModal: (tab?: 'single' | 'bulk') => void;
   onRetry?: () => void;
+  analysisStartedAtMs?: number | null;
+  onCancelAnalysis?: () => void;
 }
 
 const STEPS: Array<{ key: PipelineStage; label: string }> = [
@@ -54,6 +56,8 @@ export const PipelineStatusBar: React.FC<PipelineStatusBarProps> = ({
   onDismissError,
   onOpenApiKeyModal,
   onRetry,
+  analysisStartedAtMs,
+  onCancelAnalysis,
 }) => {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [showRawError, setShowRawError] = useState(false);
@@ -63,11 +67,14 @@ export const PipelineStatusBar: React.FC<PipelineStatusBarProps> = ({
   }, [progress.message, progress.rawError, progress.stage]);
 
   useEffect(() => {
-    if (progress.stage !== 'error' || !progress.earliestRecoveryMs) return;
+    const needsRecoveryTick = progress.stage === 'error' && Boolean(progress.earliestRecoveryMs);
+    const needsAnalysisElapsedTick =
+      progress.stage === 'translating' && Boolean(analysisStartedAtMs);
+    if (!needsRecoveryTick && !needsAnalysisElapsedTick) return;
     setNowMs(Date.now());
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [progress.stage, progress.earliestRecoveryMs]);
+  }, [progress.stage, progress.earliestRecoveryMs, analysisStartedAtMs]);
 
   const isBusy =
     progress.stage === 'translating' ||
@@ -79,6 +86,11 @@ export const PipelineStatusBar: React.FC<PipelineStatusBarProps> = ({
     progress.earliestRecoveryMs && progress.earliestRecoveryMs > nowMs
       ? progress.earliestRecoveryMs - nowMs
       : 0;
+
+  const analysisElapsedSec =
+    progress.stage === 'translating' && analysisStartedAtMs
+      ? Math.max(0, Math.floor((nowMs - analysisStartedAtMs) / 1000))
+      : null;
 
   return (
     <section
@@ -267,12 +279,34 @@ export const PipelineStatusBar: React.FC<PipelineStatusBarProps> = ({
               />
             ) : null}
             <span className="truncate">{progress.message}</span>
+            {analysisElapsedSec !== null ? (
+              <span
+                data-testid="pipeline-analysis-elapsed"
+                className="font-mono tabular-nums text-[11px] font-semibold text-cyan-700 dark:text-amber-300 shrink-0"
+              >
+                · {analysisElapsedSec}s
+              </span>
+            ) : null}
           </div>
-          {progress.totalSteps && progress.totalSteps > 0 ? (
-            <span className="font-mono tabular-nums text-[11px] font-semibold text-cyan-700 dark:text-amber-300 shrink-0">
-              {progress.currentStep ?? 0}/{progress.totalSteps}
-            </span>
-          ) : null}
+          <div className="flex items-center gap-2 shrink-0">
+            {progress.totalSteps && progress.totalSteps > 0 ? (
+              <span className="font-mono tabular-nums text-[11px] font-semibold text-cyan-700 dark:text-amber-300">
+                {progress.currentStep ?? 0}/{progress.totalSteps}
+              </span>
+            ) : null}
+            {progress.stage === 'translating' && onCancelAnalysis ? (
+              <button
+                type="button"
+                data-testid="cancel-analysis-button"
+                onClick={onCancelAnalysis}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100 hover:bg-red-50 dark:bg-slate-800 dark:hover:bg-red-500/20 border border-slate-200 hover:border-red-300 dark:border-white/10 dark:hover:border-red-500/40 text-slate-700 hover:text-red-700 dark:text-slate-200 dark:hover:text-red-300 text-[11px] font-semibold transition-colors"
+                title="Hủy quá trình phân tích video hiện tại"
+              >
+                <X className="w-3 h-3" aria-hidden="true" />
+                Hủy
+              </button>
+            ) : null}
+          </div>
         </div>
       )}
 

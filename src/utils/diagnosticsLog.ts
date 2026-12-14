@@ -21,7 +21,7 @@ export interface DiagnosticEntry {
   detail?: string;
 }
 
-export const MAX_DIAGNOSTIC_ENTRIES = 50;
+export const MAX_DIAGNOSTIC_ENTRIES = 250;
 
 let entries: DiagnosticEntry[] = [];
 let entryCounter = 0;

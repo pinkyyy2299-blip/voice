@@ -16,6 +16,9 @@ import { GEMINI_VOICES, LINE_EMOTIONS } from '../data/presets';
 import { normalizeSpeakerDetectionResult } from './speakerDetection';
 import { normalizeMediaAnalysisPayload } from './mediaResponseParser';
 import { buildTtsSegmentCacheKey } from './ttsSegmentCache';
+import { isShortTtsExclamation } from './geminiModelSelector';
+import { buildSpeakerBatchPlans } from '../audio/ttsBatchSplitter';
+import { hasPronounceableContent, sanitizeTtsText } from './ttsHelpers';
 import {
   ageGroupCodeToVietnamese,
   buildTtsActingPrompt,
@@ -569,6 +572,7 @@ export function estimateTtsApiCalls(params: {
   cachedKeys?: Set<string>;
   ttsModel?: string;
   speakingRate?: number;
+  mergeAdjacentTtsEnabled?: boolean;
 }): TtsApiCallEstimate {
   const {
     voiceMode,
@@ -579,6 +583,7 @@ export function estimateTtsApiCalls(params: {
     cachedKeys,
     ttsModel,
     speakingRate,
+    mergeAdjacentTtsEnabled,
   } = params;
   const strategy = selectTtsDispatchStrategy({
     voiceMode,
@@ -595,29 +600,72 @@ export function estimateTtsApiCalls(params: {
 
   let cachedLineCount = 0;
   let isMasterCached = false;
-  if (strategy === 'segmented' && cachedKeys && cachedKeys.size > 0) {
+  const uncachedBatchInputs: Array<{
+    lineId: string;
+    speakerKey: string;
+    khmerText: string;
+    isShortExclamation: boolean;
+  }> = [];
+
+  if (strategy === 'segmented') {
     for (const line of validLines) {
       const resolved = resolveLineEffectiveVoice(line, voiceMode, visibleCharacters);
       const voiceProfileStyle = resolveCharacterLiveActingPrompt(resolved.character);
-      const segmentKey = buildTtsSegmentCacheKey({
-        khmerText: line.khmerText,
-        voiceName: resolved.voiceId,
-        speakingRate,
-        ttsModel,
-        emotion: line.emotion,
-        actingNote: line.actingNote,
-        voiceProfileStyle,
-      });
-      const legacyKey = buildLineAudioCacheKey({
-        khmerText: line.khmerText,
-        voiceId: resolved.voiceId,
-        emotion: line.emotion,
-        actingNote: line.actingNote,
-        ttsModel,
-        voiceProfileStyle,
-      });
-      if (cachedKeys.has(segmentKey) || cachedKeys.has(legacyKey)) {
-        cachedLineCount++;
+      const isShort = isShortTtsExclamation(line.khmerText);
+      const effectiveTierModel = isShort ? 'gemini-2.5-flash-preview-tts' : ttsModel;
+
+      let isCached = false;
+      if (cachedKeys && cachedKeys.size > 0) {
+        const segmentKey = buildTtsSegmentCacheKey({
+          khmerText: line.khmerText,
+          voiceName: resolved.voiceId,
+          speakingRate,
+          ttsModel,
+          emotion: line.emotion,
+          actingNote: line.actingNote,
+          voiceProfileStyle,
+        });
+        const tierSegmentKey =
+          effectiveTierModel !== ttsModel
+            ? buildTtsSegmentCacheKey({
+                khmerText: line.khmerText,
+                voiceName: resolved.voiceId,
+                speakingRate,
+                ttsModel: effectiveTierModel,
+                emotion: line.emotion,
+                actingNote: line.actingNote,
+                voiceProfileStyle,
+              })
+            : segmentKey;
+        const legacyKey = buildLineAudioCacheKey({
+          khmerText: line.khmerText,
+          voiceId: resolved.voiceId,
+          emotion: line.emotion,
+          actingNote: line.actingNote,
+          ttsModel,
+          voiceProfileStyle,
+        });
+        if (
+          cachedKeys.has(segmentKey) ||
+          cachedKeys.has(tierSegmentKey) ||
+          cachedKeys.has(legacyKey)
+        ) {
+          cachedLineCount++;
+          isCached = true;
+        }
+      }
+
+      if (
+        !isCached &&
+        mergeAdjacentTtsEnabled &&
+        hasPronounceableContent(sanitizeTtsText(line.khmerText))
+      ) {
+        uncachedBatchInputs.push({
+          lineId: line.id,
+          speakerKey: `${resolved.character.id}::${resolved.voiceId}`,
+          khmerText: line.khmerText.trim(),
+          isShortExclamation: isShort,
+        });
       }
     }
   } else if (
@@ -639,14 +687,18 @@ export function estimateTtsApiCalls(params: {
     }
   }
 
-  const requestCount =
-    validLines.length === 0
-      ? 0
-      : strategy === 'segmented'
-        ? Math.max(0, validLines.length - cachedLineCount)
-        : isMasterCached
-          ? 0
-          : 1;
+  let requestCount = 0;
+  if (validLines.length === 0) {
+    requestCount = 0;
+  } else if (strategy === 'segmented') {
+    if (mergeAdjacentTtsEnabled) {
+      requestCount = buildSpeakerBatchPlans(uncachedBatchInputs).length;
+    } else {
+      requestCount = Math.max(0, validLines.length - cachedLineCount);
+    }
+  } else {
+    requestCount = isMasterCached ? 0 : 1;
+  }
 
   return {
     requestCount,

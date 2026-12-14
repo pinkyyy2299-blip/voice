@@ -312,10 +312,10 @@ app.post('/api/translate-transcript', async (req: Request, res: Response) => {
   }
 });
 
-// 1C. Multimodal Media Analysis via Gemini Files API (Raw binary upload up to 60MB)
+// 1C. Multimodal Media Analysis via Gemini Files API (Raw binary upload up to 65MB)
 app.post(
   '/api/analyze-media/upload',
-  express.raw({ type: '*/*', limit: '60mb' }),
+  express.raw({ type: '*/*', limit: '65mb' }),
   async (req: Request, res: Response) => {
     const customApiKey = extractRequestApiKey(req);
     try {
@@ -415,10 +415,10 @@ app.post('/api/detect-speakers', async (req: Request, res: Response) => {
   }
 });
 
-// 1E. Quick Audio+Visual Speaker Detection via Gemini Files API (Raw binary upload up to 60MB)
+// 1E. Quick Audio+Visual Speaker Detection via Gemini Files API (Raw binary upload up to 65MB)
 app.post(
   '/api/detect-speakers/upload',
-  express.raw({ type: '*/*', limit: '60mb' }),
+  express.raw({ type: '*/*', limit: '65mb' }),
   async (req: Request, res: Response) => {
     const customApiKey = extractRequestApiKey(req);
     try {

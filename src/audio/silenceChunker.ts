@@ -2,9 +2,9 @@ import type { MediaAnalysisApiResponse } from '../types';
 import { encodeWav16BitPcm } from './wavEncoder';
 import { normalizeMediaAnalysisPayload } from '../utils/mediaResponseParser';
 
-export const LONG_MEDIA_CHUNK_THRESHOLD_SEC = 120; // Auto-split videos > 2 minutes
-export const DEFAULT_MIN_CHUNK_SEC = 90;
-export const DEFAULT_MAX_CHUNK_SEC = 120;
+export const LONG_MEDIA_CHUNK_THRESHOLD_SEC = 90; // Auto-split videos > 90 seconds into parallel ~55s slices
+export const DEFAULT_MIN_CHUNK_SEC = 45;
+export const DEFAULT_MAX_CHUNK_SEC = 65;
 
 export interface AudioChunkSlice {
   chunkIndex: number;
@@ -19,7 +19,7 @@ export interface AudioChunkSlice {
 
 /**
  * Scans mono PCM samples with 50ms RMS energy frames to locate natural silence boundaries
- * inside each [minChunkSec, maxChunkSec] window (default 90–120 seconds) so long videos
+ * inside each [minChunkSec, maxChunkSec] window (default 45–65 seconds) so long videos
  * split cleanly without cutting mid-sentence.
  */
 export function findSilenceSplitPoints(
@@ -126,7 +126,7 @@ export function findSilenceSplitPoints(
 }
 
 /**
- * Splits a mono PCM Float32Array at RMS silence boundaries (90–120s per chunk)
+ * Splits a mono PCM Float32Array at RMS silence boundaries (45–65s per chunk)
  * and encodes each slice into a compact 16-bit PCM WAV Blob ready for inlineData.
  */
 export function splitMonoSamplesIntoWavChunks(
@@ -211,10 +211,50 @@ export function shiftTimecodeByOffset(
   return formatSecondsToTimecode(baseSec + offsetSeconds);
 }
 
+function normalizeSpeakerGender(raw?: string): 'male' | 'female' | '' {
+  const s = (raw || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s === 'male' || s === 'm' || s.includes('nam') || s.includes('man') || s.includes('boy')) {
+    return 'male';
+  }
+  if (
+    s === 'female' ||
+    s === 'f' ||
+    s.includes('nữ') ||
+    s.includes('nu') ||
+    s.includes('woman') ||
+    s.includes('girl')
+  ) {
+    return 'female';
+  }
+  return '';
+}
+
+function normalizeSpeakerAgeGroup(raw?: string): 'child' | 'young' | 'middle' | 'elder' | '' {
+  const s = (raw || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s.includes('child') || s.includes('kid') || s.includes('trẻ em') || s.includes('bé')) {
+    return 'child';
+  }
+  if (s.includes('elder') || s.includes('old') || s.includes('senior') || s.includes('lớn tuổi') || s.includes('già')) {
+    return 'elder';
+  }
+  if (s.includes('middle') || s.includes('trung niên')) {
+    return 'middle';
+  }
+  if (s.includes('young') || s.includes('thanh niên') || s.includes('trẻ')) {
+    return 'young';
+  }
+  return '';
+}
+
 /**
  * Merges chunked parallel media analysis results in chronological order:
  * - Shifts every chunk segment's `startTime`/`endTime` by `offsetSeconds`.
- * - Preserves unified speaker roster & pronoun/relationship context established in earlier chunks.
+ * - Prevents Male/Female speaker inversion across parallel chunks by building a per-chunk
+ *   `localSpeakerId -> canonicalChar` map prioritized by:
+ *   (a) exact gender + ageGroup, (b) gender (when canonical speakers have distinct genders),
+ *   (c) voiceId or name, (d) unused canonical speaker / index fallback.
  */
 export function mergeChunkedMediaResponses(
   chunkResults: Array<{ offsetSeconds: number; response: MediaAnalysisApiResponse }>
@@ -235,31 +275,152 @@ export function mergeChunkedMediaResponses(
   const canonicalChars = [...firstNorm.characters];
   const mergedSegments: NonNullable<MediaAnalysisApiResponse['segments']> = [];
 
-  for (const item of ordered) {
+  for (let chunkIdx = 0; chunkIdx < ordered.length; chunkIdx++) {
+    const item = ordered[chunkIdx];
     const norm = normalizeMediaAnalysisPayload(item.response);
+
     // Adopt second speaker if chunk 2+ introduces a second voice not present in chunk 1
     if (canonicalChars.length < 2 && norm.characters.length > canonicalChars.length) {
       for (const ch of norm.characters) {
-        if (
-          canonicalChars.length < 2 &&
-          !canonicalChars.some(
-            (existing) =>
-              existing.id.toLowerCase() === ch.id.toLowerCase() ||
-              existing.name.toLowerCase() === ch.name.toLowerCase()
-          )
-        ) {
-          canonicalChars.push(ch);
+        if (canonicalChars.length >= 2) break;
+        const chGender = normalizeSpeakerGender(ch.gender);
+        const chAge = normalizeSpeakerAgeGroup(ch.ageGroup);
+        const alreadyPresent = canonicalChars.some((existing) => {
+          const exGender = normalizeSpeakerGender(existing.gender);
+          const exAge = normalizeSpeakerAgeGroup(existing.ageGroup);
+          if (chGender && exGender && chGender !== exGender) return false;
+          if (existing.name.toLowerCase() === ch.name.toLowerCase()) return true;
+          if (chGender && exGender && chGender === exGender && (!chAge || !exAge || chAge === exAge)) {
+            return existing.id.toLowerCase() === ch.id.toLowerCase();
+          }
+          return existing.id.toLowerCase() === ch.id.toLowerCase();
+        });
+        if (!alreadyPresent) {
+          // Ensure adopted canonical speaker has a distinct ID
+          const adoptedId = canonicalChars.some((c) => c.id.toLowerCase() === ch.id.toLowerCase())
+            ? `spk_${canonicalChars.length + 1}`
+            : ch.id;
+          canonicalChars.push({ ...ch, id: adoptedId });
+        }
+      }
+    }
+
+    // Build per-chunk semantic speaker mapping (localSpeakerId / localName -> canonicalChar)
+    // so parallel chunks that invert spk_1/spk_2 NEVER swap Male/Female voices!
+    const localIdToCanonical = new Map<string, (typeof canonicalChars)[number]>();
+    const localNameToCanonical = new Map<string, (typeof canonicalChars)[number]>();
+
+    if (chunkIdx > 0 && canonicalChars.length > 0 && norm.characters.length > 0) {
+      const usedCanonicalIds = new Set<string>();
+      const canonicalGenders = canonicalChars.map((c) => normalizeSpeakerGender(c.gender));
+      const hasDistinctCanonicalGenders =
+        canonicalChars.length >= 2 &&
+        Boolean(canonicalGenders[0]) &&
+        Boolean(canonicalGenders[1]) &&
+        canonicalGenders[0] !== canonicalGenders[1];
+
+      const pickMatch = (
+        localChar: (typeof norm.characters)[number],
+        localIdx: number
+      ): (typeof canonicalChars)[number] | undefined => {
+        const poolUnused = canonicalChars.filter((c) => !usedCanonicalIds.has(c.id));
+        const searchPool = poolUnused.length > 0 ? poolUnused : canonicalChars;
+        const localGender = normalizeSpeakerGender(localChar.gender);
+        const localAge = normalizeSpeakerAgeGroup(localChar.ageGroup);
+        const localVoice = (localChar.voiceId || '').trim().toLowerCase();
+        const localName = (localChar.name || '').trim().toLowerCase();
+
+        // (a) Exact normalized gender + ageGroup
+        if (localGender && localAge) {
+          const exactGA = searchPool.find(
+            (c) =>
+              normalizeSpeakerGender(c.gender) === localGender &&
+              normalizeSpeakerAgeGroup(c.ageGroup) === localAge
+          );
+          if (exactGA) return exactGA;
+        }
+
+        // (b) Exact gender match (decisive whenever canonical speakers have distinct genders)
+        if (localGender) {
+          const genderMatches = searchPool.filter(
+            (c) => normalizeSpeakerGender(c.gender) === localGender
+          );
+          if (genderMatches.length === 1 || (hasDistinctCanonicalGenders && genderMatches.length > 0)) {
+            return genderMatches[0];
+          }
+        }
+
+        // (c) Exact voiceId or name match
+        if (localVoice) {
+          const byVoice = searchPool.find(
+            (c) => (c.voiceId || '').trim().toLowerCase() === localVoice
+          );
+          if (byVoice) return byVoice;
+        }
+        if (localName) {
+          const byName = searchPool.find(
+            (c) => (c.name || '').trim().toLowerCase() === localName
+          );
+          if (byName) return byName;
+        }
+
+        // (d) Any remaining gender match, else unused canonical or index fallback
+        if (localGender) {
+          const anyGender = searchPool.find(
+            (c) => normalizeSpeakerGender(c.gender) === localGender
+          );
+          if (anyGender) return anyGender;
+        }
+        if (poolUnused.length > 0) {
+          return poolUnused[0];
+        }
+        return canonicalChars[Math.min(localIdx, canonicalChars.length - 1)];
+      };
+
+      // Two-pass assignment: assign high-confidence gender/age/voice matches first
+      // so an ambiguous local speaker cannot steal a clear gender match from another speaker.
+      const unassigned: Array<{ ch: (typeof norm.characters)[number]; idx: number }> = [];
+      for (let i = 0; i < norm.characters.length; i++) {
+        const localChar = norm.characters[i];
+        const localGender = normalizeSpeakerGender(localChar.gender);
+        const localAge = normalizeSpeakerAgeGroup(localChar.ageGroup);
+        if (localGender && (localAge || hasDistinctCanonicalGenders)) {
+          const matched = pickMatch(localChar, i);
+          if (matched) {
+            usedCanonicalIds.add(matched.id);
+            if (localChar.id) localIdToCanonical.set(localChar.id.toLowerCase(), matched);
+            if (localChar.name) localNameToCanonical.set(localChar.name.toLowerCase(), matched);
+            continue;
+          }
+        }
+        unassigned.push({ ch: localChar, idx: i });
+      }
+
+      for (const { ch: localChar, idx } of unassigned) {
+        const matched = pickMatch(localChar, idx);
+        if (matched) {
+          usedCanonicalIds.add(matched.id);
+          if (localChar.id) localIdToCanonical.set(localChar.id.toLowerCase(), matched);
+          if (localChar.name) localNameToCanonical.set(localChar.name.toLowerCase(), matched);
         }
       }
     }
 
     for (const seg of norm.segments) {
       // Map chunk speaker cleanly onto canonical character roster
-      let matched = canonicalChars.find(
-        (c) =>
-          c.id.toLowerCase() === seg.speakerId.toLowerCase() ||
-          c.name.toLowerCase() === seg.characterName.toLowerCase()
-      );
+      let matched: (typeof canonicalChars)[number] | undefined =
+        chunkIdx > 0
+          ? localIdToCanonical.get(seg.speakerId.toLowerCase()) ??
+            localNameToCanonical.get(seg.characterName.toLowerCase())
+          : undefined;
+
+      if (!matched) {
+        matched = canonicalChars.find(
+          (c) =>
+            c.id.toLowerCase() === seg.speakerId.toLowerCase() ||
+            c.name.toLowerCase() === seg.characterName.toLowerCase()
+        );
+      }
       if (!matched && canonicalChars.length > 0) {
         const spkNumMatch = seg.speakerId.match(/(\d+)/);
         const idx = spkNumMatch ? Math.max(0, Number(spkNumMatch[1]) - 1) : 0;

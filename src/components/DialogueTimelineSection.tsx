@@ -85,15 +85,18 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = (
               type="button"
               data-testid="toggle-merge-adjacent-tts"
               onClick={() => onToggleMergeAdjacentTts(!mergeAdjacentTtsEnabled)}
-              title="Tự động gộp các câu thoại ngắn liên tiếp cùng 1 nhân vật (nghỉ < 0.7s, tổng ≤ 12s) thành 1 lượt gọi TTS — tiết kiệm 50%-70% lượt API"
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold transition-colors whitespace-nowrap ${
+              title="Đọc gộp cụm dài & tự cắt câu (Tiết kiệm 70%–85% lượt API TTS)"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold transition-colors text-left ${
                 mergeAdjacentTtsEnabled
                   ? 'bg-emerald-500/12 border-emerald-500/40 text-emerald-700 dark:text-emerald-300'
                   : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-white/10 text-slate-500 dark:text-slate-400'
               }`}
             >
-              <Layers className="w-3.5 h-3.5" aria-hidden="true" />
-              Gộp câu liền kề: {mergeAdjacentTtsEnabled ? 'BẬT' : 'TẮT'}
+              <Layers className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>
+                Đọc gộp cụm dài &amp; tự cắt câu (Tiết kiệm 70%–85% lượt API TTS):{' '}
+                {mergeAdjacentTtsEnabled ? 'BẬT' : 'TẮT'}
+              </span>
             </button>
           ) : null}
           <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">

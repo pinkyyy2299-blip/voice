@@ -615,13 +615,45 @@ function extractResponseMeta(response: Awaited<ReturnType<GenerateContentFn>>): 
   };
 }
 
-async function discoverAvailableModelsForClient(client: GoogleGenAI): Promise<RawGeminiModelInfo[]> {
+function isClientAbortError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: unknown; code?: unknown; message?: unknown };
+  if (e.name === 'AbortError' || e.code === 'ABORT_ERR') return true;
+  if (typeof e.message === 'string' && /\bAbortError\b|This operation was aborted|signal is aborted/i.test(e.message)) {
+    return true;
+  }
+  return false;
+}
+
+function createAbortError(message = 'The operation was aborted.'): Error {
+  if (typeof DOMException !== 'undefined') {
+    return new DOMException(message, 'AbortError');
+  }
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+}
+
+async function discoverAvailableModelsForClient(
+  client: GoogleGenAI,
+  signal?: AbortSignal
+): Promise<RawGeminiModelInfo[]> {
+  throwIfAborted(signal);
   if (!client?.models || typeof client.models.list !== 'function') {
     return [];
   }
   const collected: RawGeminiModelInfo[] = [];
-  const pager = await client.models.list({ config: { pageSize: 100 } });
+  const pager = await client.models.list({
+    config: { pageSize: 100, ...(signal ? { abortSignal: signal } : {}) },
+  });
   for await (const item of pager) {
+    throwIfAborted(signal);
     collected.push({
       name: item.name,
       supportedActions: item.supportedActions,
@@ -631,11 +663,12 @@ async function discoverAvailableModelsForClient(client: GoogleGenAI): Promise<Ra
   return collected;
 }
 
-function sanitizeConfigForModel(
+export function sanitizeConfigForModel(
   candidateModel: string,
   config: Record<string, unknown> | undefined
 ): Record<string, unknown> | undefined {
   if (!config) return undefined;
+  // ALWAYS preserve `abortSignal` across ALL model families (TTS, Gemini 2.0, 2.5, 3.x, 4.x).
   const lower = normalizeModelId(candidateModel).toLowerCase();
 
   // TTS models: NEVER pass thinkingConfig, systemInstruction, or responseMimeType
@@ -649,7 +682,13 @@ function sanitizeConfigForModel(
     return Object.keys(rest).length > 0 ? rest : undefined;
   }
 
-  // Gemini 4.x: omit sampling overrides and legacy thinkingBudget
+  // Gemini 2.0-* or ANY Pro model: strip thinkingConfig completely
+  if (lower.startsWith('gemini-2.0-') || lower.includes('-pro') || lower.endsWith('pro')) {
+    const { thinkingConfig: _tc, ...rest } = config;
+    return Object.keys(rest).length > 0 ? rest : undefined;
+  }
+
+  // Gemini 4.x: omit sampling overrides and legacy thinkingBudget (keep thinkingLevel if present)
   if (lower.startsWith('gemini-4')) {
     const {
       temperature: _t,
@@ -668,13 +707,124 @@ function sanitizeConfigForModel(
     return Object.keys(rest).length > 0 ? rest : undefined;
   }
 
-  // Gemini 3.x and ANY Pro model: NEVER pass thinkingConfig
-  if (lower.startsWith('gemini-3') || lower.includes('-pro')) {
+  // Gemini 3.*-flash: keep ONLY thinkingLevel inside thinkingConfig (strip thinkingBudget)
+  if (lower.startsWith('gemini-3') && lower.includes('flash')) {
+    const { thinkingConfig, ...rest } = config;
+    if (thinkingConfig && typeof thinkingConfig === 'object' && !Array.isArray(thinkingConfig)) {
+      const rawTc = thinkingConfig as Record<string, unknown>;
+      if (typeof rawTc.thinkingLevel === 'string' && rawTc.thinkingLevel.trim()) {
+        rest.thinkingConfig = {
+          thinkingLevel: rawTc.thinkingLevel.trim().toUpperCase(),
+        };
+      }
+    }
+    return Object.keys(rest).length > 0 ? rest : undefined;
+  }
+
+  // Other Gemini 3.* (non-flash): strip thinkingConfig
+  if (lower.startsWith('gemini-3')) {
     const { thinkingConfig: _tc, ...rest } = config;
     return Object.keys(rest).length > 0 ? rest : undefined;
   }
 
+  // Gemini 2.5-flash: strip thinkingLevel (prevent HTTP 400 on fallback 3.* -> 2.5);
+  // if thinkingLevel was set without thinkingBudget, auto-convert to { thinkingBudget: 0 }.
+  if (lower.startsWith('gemini-2.5-') && lower.includes('flash')) {
+    const { thinkingConfig, ...rest } = config;
+    if (thinkingConfig && typeof thinkingConfig === 'object' && !Array.isArray(thinkingConfig)) {
+      const rawTc = thinkingConfig as Record<string, unknown>;
+      const hadThinkingLevel = rawTc.thinkingLevel !== undefined;
+      const { thinkingLevel: _tl, ...cleanThinking } = rawTc;
+      if (hadThinkingLevel && cleanThinking.thinkingBudget === undefined) {
+        cleanThinking.thinkingBudget = 0;
+      }
+      if (Object.keys(cleanThinking).length > 0) {
+        rest.thinkingConfig = cleanThinking;
+      }
+    }
+    return Object.keys(rest).length > 0 ? rest : undefined;
+  }
+
+  // Safe default for any other model: strip thinkingLevel
+  if (config.thinkingConfig && typeof config.thinkingConfig === 'object' && !Array.isArray(config.thinkingConfig)) {
+    const { thinkingConfig, ...rest } = config;
+    const { thinkingLevel: _tl, ...cleanThinking } = thinkingConfig as Record<string, unknown>;
+    if (Object.keys(cleanThinking).length > 0) {
+      rest.thinkingConfig = cleanThinking;
+    }
+    return Object.keys(rest).length > 0 ? rest : undefined;
+  }
+
   return config;
+}
+
+function isClientThinkingConfigBadRequestError(err: unknown): boolean {
+  if (isClientAbortError(err)) return false;
+  if (!err || typeof err !== 'object') return false;
+  const e = err as Record<string, unknown>;
+  const status =
+    typeof e.status === 'number'
+      ? e.status
+      : typeof e.statusCode === 'number'
+        ? e.statusCode
+        : typeof (e.error as Record<string, unknown> | undefined)?.code === 'number'
+          ? ((e.error as Record<string, unknown>).code as number)
+          : 0;
+  let msg = '';
+  if (typeof e.message === 'string') msg += ` ${e.message}`;
+  if (typeof e.detail === 'string') msg += ` ${e.detail}`;
+  try {
+    if (!msg.trim()) msg = JSON.stringify(err);
+  } catch {
+    // Ignore circular stringify error
+  }
+  if (/API_KEY_INVALID|API key not valid|PROXY_GENERATION_DISABLED|generateContent is not supported/i.test(msg)) {
+    return false;
+  }
+  const isHttp400 = status === 400 || /\b400\b|INVALID_ARGUMENT/i.test(msg);
+  if (!isHttp400) return false;
+  return /thinking|thinkingLevel|thinkingBudget/i.test(msg);
+}
+
+/**
+ * Executes `client.models.generateContent` with an automatic single-shot HTTP 400 thinkingConfig strip-and-retry
+ * on the exact same model (works even when `strictModel: true` / `MAX_MODEL_ATTEMPTS = 1`).
+ */
+export async function callGenerateContentWithThinkingFallback(
+  client: GoogleGenAI,
+  requestParams: {
+    model: string;
+    contents: unknown;
+    config?: Record<string, unknown>;
+  }
+): Promise<Awaited<ReturnType<GenerateContentFn>>> {
+  const safeConfig = sanitizeConfigForModel(requestParams.model, requestParams.config);
+  const firstPayload = {
+    model: requestParams.model,
+    contents: requestParams.contents,
+    ...(safeConfig ? { config: safeConfig } : {}),
+  } as Parameters<GenerateContentFn>[0];
+
+  try {
+    return await client.models.generateContent(firstPayload);
+  } catch (err: unknown) {
+    if (isClientAbortError(err)) {
+      throw err;
+    }
+    const hadThinkingConfig = Boolean(
+      safeConfig && typeof safeConfig === 'object' && 'thinkingConfig' in safeConfig && safeConfig.thinkingConfig
+    );
+    if (hadThinkingConfig && isClientThinkingConfigBadRequestError(err)) {
+      const { thinkingConfig: _removed, ...restConfig } = safeConfig!;
+      const retryPayload = {
+        model: requestParams.model,
+        contents: requestParams.contents,
+        ...(Object.keys(restConfig).length > 0 ? { config: restConfig } : {}),
+      } as Parameters<GenerateContentFn>[0];
+      return await client.models.generateContent(retryPayload);
+    }
+    throw err;
+  }
 }
 
 interface ModelFallbackResult {
@@ -727,10 +877,10 @@ async function generateWithModelFallback(
         candidateModel,
         params.config as Record<string, unknown> | undefined
       );
-      const response = await client.models.generateContent({
-        ...params,
-        ...(safeConfig ? { config: safeConfig } : { config: undefined }),
+      const response = await callGenerateContentWithThinkingFallback(client, {
         model: candidateModel,
+        contents: params.contents,
+        config: safeConfig,
       });
       const switched = candidateModel !== initialModel;
       return {
@@ -746,6 +896,9 @@ async function generateWithModelFallback(
           : undefined,
       };
     } catch (err: unknown) {
+      if (isClientAbortError(err)) {
+        throw err;
+      }
       lastError = attachModelAttempted(err, candidateModel);
 
       if (isModelNotFoundError(err)) {
@@ -842,10 +995,10 @@ async function generateTtsWithModelFallback(
         candidateModel,
         requestPayload.config as Record<string, unknown> | undefined
       );
-      const response = await client.models.generateContent({
-        ...requestPayload,
-        ...(sanitizedTtsConfig ? { config: sanitizedTtsConfig } : {}),
+      const response = await callGenerateContentWithThinkingFallback(client, {
         model: candidateModel,
+        contents: requestPayload.contents,
+        config: sanitizedTtsConfig,
       });
       const switched = candidateModel !== initialModel;
       return {
@@ -861,6 +1014,9 @@ async function generateTtsWithModelFallback(
           : undefined,
       };
     } catch (err: unknown) {
+      if (isClientAbortError(err)) {
+        throw err;
+      }
       lastError = attachModelAttempted(err, candidateModel);
 
       if (isModelNotFoundError(err)) {
@@ -1031,73 +1187,26 @@ QUY TẮC BẮT BUỘC KHI TÁCH THOẠI & ĐỒNG BỘ VAI VẾ TIẾNG KHMER:
 - Dịch khớp thời lượng (Isochronous Translation): độ dài câu tiếng Khmer (khmerText) cô đọng vừa khít khoảng thời gian (endTime - startTime), văn nói đời thường tự nhiên Campuchia có từ đệm mềm mại (ណា, ហ្នឹង, ទៅ, ម៉េចដែរ, តើ, ហ្មង, ចាស៎, បាទ, អញ្ចឹង...) đúng vai vế theo bối cảnh (${contextDesc}).`;
 
   const promptText = `Hãy nghe kỹ toàn bộ lời nói trong file đính kèm VÀ đọc cả chữ phụ đề trên màn hình (nếu là video) theo bối cảnh "${contextDesc}":
-1. Phân tích đồng thời 3 nguồn tín hiệu (Âm sắc giọng nói + Hình ảnh nhân vật đang nói trên khung hình + Ngữ cảnh xưng hô như ครับ/ค่ะ, anh/chú/cô/cháu...) để xác định 1 người nói ("single") hay 2 người nói ("duo"), mô tả mối quan hệ vai vế (relationship) và tạo danh sách characters đầy đủ: gender ("male"|"female"), ageGroup ("child"|"young"|"middle"|"elder"), ageRange, socialRole, relationship, toneStyle, analysisReason, voiceId khớp cứng giới tính & tuổi tác.
-2. Tách ĐẦY ĐỦ tất cả các câu thoại theo thứ tự thời gian vào mảng segments (startTime & endTime chính xác dạng MM:SS.s, đối chiếu chuẩn từng câu theo đúng giọng để không gán nhầm speakerId, khmerText khẩu ngữ Campuchia đồng bộ chuẩn đại từ xưng hô/kính ngữ & đuôi បាទ/ចាស៎ cô đọng vừa khít thời lượng, vietnameseText sát nghĩa gốc, emotion trong [Tự nhiên, Vui vẻ, Thân thiện, Ngạc nhiên, Trầm lắng, Cười nhẹ, Hào hứng, Ấm áp, Hài hước], actingNote ngắn gọn).
+1. Phân tích đồng thời 3 nguồn tín hiệu (Âm sắc giọng nói + Hình ảnh nhân vật trên khung hình + Ngữ cảnh xưng hô như ครับ/ค่ะ, anh/chú/cô/cháu...) để xác định 1 người nói ("single") hay 2 người nói ("duo"), mô tả mối quan hệ vai vế (relationship) và tạo danh sách nhân vật gọn trong mảng "ch" (id, n, g, a, ar, r, v, t khớp cứng giới tính & tuổi tác).
+2. Tách ĐẦY ĐỦ tất cả các câu thoại theo thứ tự thời gian vào mảng "seg" với khóa siêu gọn: s (startTime dạng MM:SS.s), e (endTime dạng MM:SS.s), p (speakerId "spk_1"|"spk_2" đối chiếu chuẩn theo đúng giọng để không gán nhầm), k (câu tiếng Khmer khẩu ngữ Campuchia đồng bộ chuẩn đại từ xưng hô/kính ngữ & đuôi បាទ/ចាស៎ cô đọng vừa khít thời lượng), v (nghĩa tiếng Việt ngắn gọn sát ý), m (cảm xúc 1 từ trong [Tự nhiên, Vui vẻ, Thân thiện, Ngạc nhiên, Trầm lắng, Cười nhẹ, Hào hứng, Ấm áp, Hài hước]).
 
-TRẢ VỀ ĐÚNG 1 KHỐI JSON TRONG \`\`\`json ... \`\`\` THEO ĐÚNG MẪU SAU (tuyệt đối không trả về {} hay segments rỗng nếu có tiếng nói/phụ đề):
+TRẢ VỀ DUY NHẤT 1 OBJECT JSON SIÊU GỌN THEO ĐÚNG MẪU SAU (KHÔNG thêm giải thích thừa, KHÔNG trả về {} hay seg rỗng nếu có tiếng nói/phụ đề):
 \`\`\`json
 {
   "detectedMode": "duo",
   "speakerCount": 2,
-  "speakersSummary": "Nam 55–65 tuổi (Chú khách hàng) & Nữ 22–28 tuổi (Cô bán hàng)",
-  "relationship": "Chú lớn tuổi (bề trên) nói chuyện với Cô bán hàng trẻ (bề dưới, lễ phép)",
-  "reason": "Nghe rõ 2 tông giọng đối đáp luân phiên: giọng nam trầm khàn lớn tuổi và giọng nữ trẻ tươi sáng lễ phép.",
-  "title": "Chú khách lớn tuổi hỏi mua hàng",
+  "speakersSummary": "Nam 55–65 tuổi (Chú khách) & Nữ 22–28 tuổi (Cô bán hàng)",
+  "relationship": "Chú lớn tuổi (bề trên) nói chuyện với Cô bán hàng trẻ (lễ phép)",
+  "title": "Chú khách hỏi mua hàng",
   "detectedLanguage": "Tiếng Việt",
-  "contextSummary": "Chú lớn tuổi gọi ក្មួយ/អូន, cô bán hàng trẻ xưng ខ្ញុំ gọi លោកពូ và dùng đuôi ចាស៎ lễ phép.",
-  "characters": [
-    {
-      "id": "spk_1",
-      "name": "Chú khách hàng",
-      "gender": "male",
-      "ageGroup": "elder",
-      "ageRange": "55–65 tuổi",
-      "socialRole": "Ông/Chú lớn tuổi (Khách hàng)",
-      "relationship": "Chú lớn tuổi (bề trên) nói chuyện với Cô bán hàng trẻ (bề dưới, lễ phép)",
-      "toneStyle": "Trầm chậm, hiền hậu, hơi khàn ấm",
-      "analysisReason": "Giọng nam trầm ấm hơi khàn, tốc độ chậm rãi và xưng hô bề trên trong lời thoại.",
-      "voiceId": "Charon",
-      "defaultTone": "Trầm chậm, hiền hậu",
-      "actingDirection": "Đọc chậm rãi, trầm ấm và hiền hậu kiểu chú lớn tuổi",
-      "previewGreetingKhmer": "សួស្តីក្មួយ! ថ្ងៃនេះមានអ្វីល្អៗលក់ដែរហ្នឹង?",
-      "previewGreetingVi": "Chào cháu! Hôm nay có món gì ngon bán thế cháu?"
-    },
-    {
-      "id": "spk_2",
-      "name": "Cô bán hàng",
-      "gender": "female",
-      "ageGroup": "young",
-      "ageRange": "22–28 tuổi",
-      "socialRole": "Cô nhân viên bán hàng",
-      "relationship": "Chú lớn tuổi (bề trên) nói chuyện với Cô bán hàng trẻ (bề dưới, lễ phép)",
-      "toneStyle": "Tươi sáng, lễ phép, niềm nở, nhịp nhanh vừa",
-      "analysisReason": "Giọng nữ trẻ sáng, nhiệt tình mời chào và xưng hô lễ phép với khách lớn tuổi.",
-      "voiceId": "Zephyr",
-      "defaultTone": "Tươi sáng, lễ phép, niềm nở",
-      "actingDirection": "Niềm nở, lễ phép, nhịp nhanh vừa phải",
-      "previewGreetingKhmer": "ចាស៎ សួស្តីលោកពូ! សូមអញ្ជើញមើលខាងនេះណាលោកពូ!",
-      "previewGreetingVi": "Dạ chào chú ạ! Mời chú xem bên này nha chú!"
-    }
+  "contextSummary": "Chú gọi ក្មួយ/អូន, cô bán hàng xưng ខ្ញុំ gọi លោកពូ và dùng đuôi ចាស៎.",
+  "ch": [
+    {"id":"spk_1","n":"Chú khách hàng","g":"male","a":"elder","ar":"55-65 tuổi","r":"Chú lớn tuổi (Khách)","v":"Charon","t":"Trầm chậm, hiền hậu"},
+    {"id":"spk_2","n":"Cô bán hàng","g":"female","a":"young","ar":"22-28 tuổi","r":"Cô bán hàng","v":"Zephyr","t":"Tươi sáng, lễ phép"}
   ],
-  "segments": [
-    {
-      "speakerId": "spk_1",
-      "startTime": "00:00.2",
-      "endTime": "00:03.6",
-      "khmerText": "សួស្តីក្មួយ! របស់នេះលក់យ៉ាងម៉េចដែរហ្នឹង?",
-      "vietnameseText": "Chào cháu! Món này bán sao vậy cháu?",
-      "emotion": "Thân thiện",
-      "actingNote": "Trầm ấm, hỏi nhẹ nhàng hiền hậu"
-    },
-    {
-      "speakerId": "spk_2",
-      "startTime": "00:03.8",
-      "endTime": "00:07.2",
-      "khmerText": "ចាស៎ លោកពូ! មួយនេះតម្លៃធូរណាស់ ខ្ញុំជូនលោកពូមើលណា។",
-      "vietnameseText": "Dạ chú ơi! Cái này giá mềm lắm, cháu đưa chú xem nha.",
-      "emotion": "Vui vẻ",
-      "actingNote": "Lễ phép, tươi sáng và niềm nở"
-    }
+  "seg": [
+    {"s":"00:00.2","e":"00:03.6","p":"spk_1","k":"សួស្តីក្មួយ! របស់នេះលក់យ៉ាងម៉េចដែរហ្នឹង?","v":"Chào cháu! Món này bán sao vậy cháu?","m":"Thân thiện"},
+    {"s":"00:03.8","e":"00:07.2","p":"spk_2","k":"ចាស៎ លោកពូ! មួយនេះតម្លៃធូរណាស់ ខ្ញុំជូនលោកពូមើលណា។","v":"Dạ chú ơi! Cái này giá mềm lắm, cháu đưa chú xem nha.","m":"Vui vẻ"}
   ]
 }
 \`\`\``;
@@ -1120,7 +1229,8 @@ async function runPlainTextMediaRescueFallback(
   forcedSpeakerMode?: 'single' | 'duo',
   clientManagedOverload = true,
   excludeModels: string[] = [],
-  strictModel = false
+  strictModel = false,
+  signal?: AbortSignal
 ): Promise<ModelFallbackResult> {
   const contextDesc =
     CONTEXT_DESCRIPTIONS[context || 'daily_family'] || CONTEXT_DESCRIPTIONS.daily_family;
@@ -1155,6 +1265,7 @@ Hãy liệt kê ĐẦY ĐỦ mọi câu thoại từ đầu đến cuối file, 
       ],
       config: {
         temperature: 0.2,
+        ...(signal ? { abortSignal: signal } : {}),
       },
     },
     preferredModel,
@@ -1197,7 +1308,8 @@ async function uploadBlobToGeminiFilesApi(
   mimeInfo: { mimeType: string; ext: string },
   operation: string,
   sentPayloadMeta?: MediaDiagnosticPayload['sentPayload'],
-  preferredModel?: string
+  preferredModel?: string,
+  signal?: AbortSignal
 ): Promise<{
   fileName: string;
   fileUri: string;
@@ -1207,13 +1319,14 @@ async function uploadBlobToGeminiFilesApi(
   let alreadyDeletedRemote = false;
 
   try {
+    throwIfAborted(signal);
     const typedBlob =
       blob.type === mimeInfo.mimeType
         ? blob
         : new Blob([blob], { type: mimeInfo.mimeType });
     const uploaded = await client.files.upload({
       file: typedBlob,
-      config: { mimeType: mimeInfo.mimeType },
+      config: { mimeType: mimeInfo.mimeType, ...(signal ? { abortSignal: signal } : {}) },
     });
 
     uploadedFileName = uploaded.name || '';
@@ -1222,6 +1335,7 @@ async function uploadBlobToGeminiFilesApi(
     const pollDeadline = Date.now() + 60_000;
     let pollAttempt = 0;
     while (fileMeta.state && fileMeta.state !== 'ACTIVE' && fileMeta.state !== 'FAILED') {
+      throwIfAborted(signal);
       if (Date.now() > pollDeadline) {
         if (uploadedFileName) {
           alreadyDeletedRemote = true;
@@ -1249,8 +1363,12 @@ async function uploadBlobToGeminiFilesApi(
       }
       const delayMs = computeFilesApiPollDelayMs(pollAttempt++);
       await new Promise((resolve) => setTimeout(resolve, delayMs));
+      throwIfAborted(signal);
       if (!uploadedFileName) break;
-      fileMeta = await client.files.get({ name: uploadedFileName });
+      fileMeta = await client.files.get({
+        name: uploadedFileName,
+        ...(signal ? { config: { abortSignal: signal } } : {}),
+      });
     }
 
     if (fileMeta.state === 'FAILED' || !fileMeta.uri) {
@@ -1308,7 +1426,9 @@ async function executeClientMediaAnalysisPipeline(params: {
   strictModel?: boolean;
   purpose?: ModelTaskPurpose;
   speakerContextHint?: string;
+  signal?: AbortSignal;
 }): Promise<MediaAnalysisApiResponse> {
+  throwIfAborted(params.signal);
   const attempts: MediaAnalysisAttemptDiagnostic[] = [];
   const excludedModels = [...(params.excludeModels ?? [])];
   const responseFormat = params.responseFormat === 'plain_text' ? 'plain_text' : 'json_markdown';
@@ -1338,7 +1458,8 @@ async function executeClientMediaAnalysisPipeline(params: {
       params.forcedSpeakerMode,
       params.clientManagedOverload,
       excludedModels,
-      Boolean(params.strictModel)
+      Boolean(params.strictModel),
+      params.signal
     );
     const meta = extractResponseMeta(plainRun.response);
     const parsedFromPlain = parsePlainTextDialogueFallback(meta.rawModelText);
@@ -1444,6 +1565,7 @@ async function executeClientMediaAnalysisPipeline(params: {
     ...baseConfig,
     maxOutputTokens: 8192,
     ...(safeThinking ? { thinkingConfig: safeThinking } : {}),
+    ...(params.signal ? { abortSignal: params.signal } : {}),
   };
 
   const primary = await generateWithModelFallback(
@@ -1552,7 +1674,8 @@ async function executeClientMediaAnalysisPipeline(params: {
       params.forcedSpeakerMode,
       params.clientManagedOverload,
       [],
-      Boolean(params.strictModel)
+      Boolean(params.strictModel),
+      params.signal
     );
     const meta1 = extractResponseMeta(rescue1.response);
     const rescued1 = parsePlainTextDialogueFallback(meta1.rawModelText);
@@ -1628,7 +1751,10 @@ async function executeClientMediaAnalysisPipeline(params: {
 // PUBLIC BROWSER-SAFE DIRECT @google/genai OPERATIONS (Zero /api/* calls on Vercel)
 // =============================================================================
 
-export async function clientTestGeminiApiKey(apiKey: string): Promise<{
+export async function clientTestGeminiApiKey(
+  apiKey: string,
+  signal?: AbortSignal
+): Promise<{
   ok: boolean;
   status: number;
   message?: string;
@@ -1643,12 +1769,19 @@ export async function clientTestGeminiApiKey(apiKey: string): Promise<{
 }> {
   const probeModel = ANALYSIS_FLASH_MODEL;
   try {
+    throwIfAborted(signal);
     const client = getClient(apiKey, 'text', 'testGeminiApiKey');
     try {
-      await client.models.get({ model: probeModel });
+      await client.models.get({
+        model: probeModel,
+        ...(signal ? { config: { abortSignal: signal } } : {}),
+      });
     } catch (getErr) {
+      if (isClientAbortError(getErr)) throw getErr;
       if (isModelNotFoundError(getErr)) {
-        const pager = await client.models.list({ config: { pageSize: 1 } });
+        const pager = await client.models.list({
+          config: { pageSize: 1, ...(signal ? { abortSignal: signal } : {}) },
+        });
         for await (const _item of pager) {
           break;
         }
@@ -1662,6 +1795,7 @@ export async function clientTestGeminiApiKey(apiKey: string): Promise<{
       message: 'API Key hợp lệ và kết nối thành công trực tiếp tới Google Gemini.',
     };
   } catch (err) {
+    if (isClientAbortError(err)) throw err;
     const formatted = formatClientGeminiError(err, {
       operation: 'testGeminiApiKey',
       modelAttempted: probeModel,
@@ -1683,11 +1817,13 @@ export async function clientTestGeminiApiKey(apiKey: string): Promise<{
 }
 
 export async function clientListAvailableAnalysisModels(
-  apiKey: string
+  apiKey: string,
+  signal?: AbortSignal
 ): Promise<{ models: string[]; ttsModels: string[]; rawModels: RawGeminiModelInfo[] }> {
   try {
+    throwIfAborted(signal);
     const client = getClient(apiKey, 'text', 'listAvailableModels');
-    const rawModels = await discoverAvailableModelsForClient(client);
+    const rawModels = await discoverAvailableModelsForClient(client, signal);
     const ranked = rankProPriorityAnalysisModels(rawModels);
     const ttsModels = rankProPriorityTtsModels(rawModels);
     return {
@@ -1696,6 +1832,7 @@ export async function clientListAvailableAnalysisModels(
       rawModels,
     };
   } catch (err) {
+    if (isClientAbortError(err)) throw err;
     throw new ClientGeminiEngineError(
       formatClientGeminiError(err, {
         operation: 'listAvailableModels',
@@ -1714,6 +1851,7 @@ export async function clientTranslateVietnameseToKhmer(
     analysisModel?: string;
     strictModel?: boolean;
     clientManagedOverload?: boolean;
+    signal?: AbortSignal;
   }
 ) {
   const preferredTranslateModel =
@@ -1808,6 +1946,7 @@ CHỈ TRẢ VỀ 1 OBJECT JSON HỢP LỆ (không kèm lời giải thích ngoà
           systemInstruction,
           responseMimeType: 'application/json',
           temperature: 0.2,
+          ...(params.signal ? { abortSignal: params.signal } : {}),
         },
       },
       preferredTranslateModel,
@@ -1854,6 +1993,7 @@ CHỈ TRẢ VỀ 1 OBJECT JSON HỢP LỆ (không kèm lời giải thích ngoà
       fallbackReason,
     };
   } catch (err) {
+    if (isClientAbortError(err)) throw err;
     throw new ClientGeminiEngineError(
       formatClientGeminiError(err, {
         operation: 'translateVietnameseToKhmer',
@@ -1879,6 +2019,7 @@ export async function clientAutoCastCharacters(
     analysisModel?: string;
     strictModel?: boolean;
     clientManagedOverload?: boolean;
+    signal?: AbortSignal;
   }
 ) {
   const preferredModel =
@@ -1965,6 +2106,7 @@ CHỈ TRẢ VỀ 1 OBJECT JSON HỢP LỆ gồm đúng các trường:
           systemInstruction,
           responseMimeType: 'application/json',
           temperature: 0.2,
+          ...(params.signal ? { abortSignal: params.signal } : {}),
         },
       },
       preferredModel,
@@ -1983,6 +2125,7 @@ CHỈ TRẢ VỀ 1 OBJECT JSON HỢP LỆ gồm đúng các trường:
       fallbackReason,
     };
   } catch (err) {
+    if (isClientAbortError(err)) throw err;
     throw new ClientGeminiEngineError(
       formatClientGeminiError(err, {
         operation: 'autoCastCharacters',
@@ -2001,6 +2144,7 @@ export async function clientDetectMediaSpeakersInline(
     analysisModel?: string;
     strictModel?: boolean;
     clientManagedOverload?: boolean;
+    signal?: AbortSignal;
   }
 ): Promise<SpeakerDetectionApiResponse> {
   const preferredModel =
@@ -2042,6 +2186,7 @@ export async function clientDetectMediaSpeakersInline(
         analysisModel: params.analysisModel,
         strictModel: params.strictModel,
         clientManagedOverload: params.clientManagedOverload,
+        signal: params.signal,
       });
     }
 
@@ -2064,7 +2209,7 @@ export async function clientDetectMediaSpeakersInline(
             ],
           },
         ],
-        config,
+        config: params.signal ? { ...config, abortSignal: params.signal } : config,
       },
       preferredModel,
       params.clientManagedOverload ?? true,
@@ -2090,6 +2235,7 @@ export async function clientDetectMediaSpeakersInline(
       fallbackReason,
     } as SpeakerDetectionApiResponse;
   } catch (err) {
+    if (isClientAbortError(err)) throw err;
     throw new ClientGeminiEngineError(
       formatClientGeminiError(err, {
         operation: 'detectMediaSpeakersInline',
@@ -2108,6 +2254,7 @@ export async function clientDetectMediaSpeakersFileUpload(
     analysisModel?: string;
     strictModel?: boolean;
     clientManagedOverload?: boolean;
+    signal?: AbortSignal;
   }
 ): Promise<SpeakerDetectionApiResponse> {
   const preferredModel =
@@ -2141,7 +2288,8 @@ export async function clientDetectMediaSpeakersFileUpload(
       mimeInfo,
       'detectMediaSpeakersFileUpload',
       undefined,
-      preferredModel
+      preferredModel,
+      params.signal
     );
     uploadedFileName = uploaded.fileName;
 
@@ -2163,7 +2311,7 @@ export async function clientDetectMediaSpeakersFileUpload(
             ],
           },
         ],
-        config,
+        config: params.signal ? { ...config, abortSignal: params.signal } : config,
       },
       preferredModel,
       params.clientManagedOverload ?? true,
@@ -2190,6 +2338,7 @@ export async function clientDetectMediaSpeakersFileUpload(
     } as SpeakerDetectionApiResponse;
   } catch (err) {
     hadError = true;
+    if (isClientAbortError(err)) throw err;
     throw new ClientGeminiEngineError(
       formatClientGeminiError(err, {
         operation: 'detectMediaSpeakersFileUpload',
@@ -2227,6 +2376,7 @@ export async function clientAnalyzeMediaInline(
     clientManagedOverload?: boolean;
     purpose?: ModelTaskPurpose;
     speakerContextHint?: string;
+    signal?: AbortSignal;
   }
 ): Promise<MediaAnalysisApiResponse> {
   const preferredModel =
@@ -2286,6 +2436,7 @@ export async function clientAnalyzeMediaInline(
         clientManagedOverload: params.clientManagedOverload,
         purpose: params.purpose,
         speakerContextHint: params.speakerContextHint,
+        signal: params.signal,
       });
     }
 
@@ -2325,8 +2476,12 @@ export async function clientAnalyzeMediaInline(
       strictModel: Boolean(params.strictModel),
       purpose: params.purpose,
       speakerContextHint: params.speakerContextHint,
+      signal: params.signal,
     });
   } catch (err) {
+    if (isClientAbortError(err)) {
+      throw err;
+    }
     if (err instanceof ClientGeminiEngineError) {
       throw err;
     }
@@ -2368,6 +2523,7 @@ export async function clientAnalyzeMediaFileUpload(
     clientManagedOverload?: boolean;
     purpose?: ModelTaskPurpose;
     speakerContextHint?: string;
+    signal?: AbortSignal;
   }
 ): Promise<MediaAnalysisApiResponse> {
   const preferredModel =
@@ -2417,7 +2573,8 @@ export async function clientAnalyzeMediaFileUpload(
       mimeInfo,
       'analyzeMediaFileUpload',
       sentPayloadMeta,
-      preferredModel
+      preferredModel,
+      params.signal
     );
     uploadedFileName = uploaded.fileName;
 
@@ -2444,9 +2601,13 @@ export async function clientAnalyzeMediaFileUpload(
       strictModel: Boolean(params.strictModel),
       purpose: params.purpose,
       speakerContextHint: params.speakerContextHint,
+      signal: params.signal,
     });
   } catch (err) {
     hadError = true;
+    if (isClientAbortError(err)) {
+      throw err;
+    }
     if (err instanceof ClientGeminiEngineError) {
       throw err;
     }
@@ -2491,6 +2652,7 @@ export async function clientSynthesizeSingleLineTts(
     pureTextOnly?: boolean;
     strictModel?: boolean;
     clientManagedOverload?: boolean;
+    signal?: AbortSignal;
   }
 ): Promise<{
   audioBase64: string;
@@ -2555,6 +2717,7 @@ export async function clientSynthesizeSingleLineTts(
               },
             },
           },
+          ...(params.signal ? { abortSignal: params.signal } : {}),
         },
       };
     };
@@ -2581,7 +2744,7 @@ export async function clientSynthesizeSingleLineTts(
           .replace(/\s+/g, ' ')
           .trim() || cleanedText;
 
-      activeResponse = await client.models.generateContent({
+      activeResponse = await callGenerateContentWithThinkingFallback(client, {
         model: modelUsed,
         contents: [{ role: 'user', parts: [{ text: ultraPureText }] }],
         config: {
@@ -2593,8 +2756,9 @@ export async function clientSynthesizeSingleLineTts(
               },
             },
           },
+          ...(params.signal ? { abortSignal: params.signal } : {}),
         },
-      } as Parameters<GenerateContentFn>[0]);
+      });
 
       part = activeResponse.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
       base64Audio = part?.inlineData?.data;
@@ -2641,6 +2805,7 @@ export async function clientSynthesizeSingleLineTts(
       fallbackReason,
     };
   } catch (err) {
+    if (isClientAbortError(err)) throw err;
     throw new ClientGeminiEngineError(
       formatClientGeminiError(err, {
         operation: 'synthesizeSingleLineTts',
@@ -2660,6 +2825,7 @@ export async function clientSynthesizeMultiSpeakerTts(
     pureTextOnly?: boolean;
     strictModel?: boolean;
     clientManagedOverload?: boolean;
+    signal?: AbortSignal;
   }
 ): Promise<{
   audioBase64: string;
@@ -2807,6 +2973,7 @@ export async function clientSynthesizeMultiSpeakerTts(
                 speakerVoiceConfigs,
               },
             },
+            ...(params.signal ? { abortSignal: params.signal } : {}),
           },
         };
       },
@@ -2830,7 +2997,7 @@ export async function clientSynthesizeMultiSpeakerTts(
         )
         .join('\n');
 
-      activeResponse = await client.models.generateContent({
+      activeResponse = await callGenerateContentWithThinkingFallback(client, {
         model: modelUsed,
         contents: [{ role: 'user', parts: [{ text: strippedScript }] }],
         config: {
@@ -2840,8 +3007,9 @@ export async function clientSynthesizeMultiSpeakerTts(
               speakerVoiceConfigs,
             },
           },
+          ...(params.signal ? { abortSignal: params.signal } : {}),
         },
-      } as Parameters<GenerateContentFn>[0]);
+      });
 
       part = activeResponse.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
       base64Audio = part?.inlineData?.data;
@@ -2888,6 +3056,7 @@ export async function clientSynthesizeMultiSpeakerTts(
       fallbackReason,
     };
   } catch (err) {
+    if (isClientAbortError(err)) throw err;
     throw new ClientGeminiEngineError(
       formatClientGeminiError(err, {
         operation: 'synthesizeMultiSpeakerTts',
@@ -2928,6 +3097,7 @@ export async function clientTranscribeMediaAudioInline(
     speakerContextHint?: string;
     strictModel?: boolean;
     clientManagedOverload?: boolean;
+    signal?: AbortSignal;
   }
 ): Promise<ClientTranscribedMediaStageResult> {
   const model =
@@ -2985,7 +3155,8 @@ export async function clientTranscribeMediaAudioInline(
           usedAudioExtraction: true,
           transport: 'files_api',
         },
-        model
+        model,
+        params.signal
       );
       uploadedFileName = uploaded.fileName;
       mediaPart = {
@@ -3037,9 +3208,10 @@ Chỉ ghi lời người nói thật (bỏ qua nhạc nền/im lặng).`;
       responseMimeType: 'application/json',
       maxOutputTokens: 8192,
       ...(safeThinking ? { thinkingConfig: safeThinking } : {}),
+      ...(params.signal ? { abortSignal: params.signal } : {}),
     });
 
-    const response = await client.models.generateContent({
+    const response = await callGenerateContentWithThinkingFallback(client, {
       model,
       contents: [
         {
@@ -3116,6 +3288,9 @@ Chỉ ghi lời người nói thật (bỏ qua nhạc nền/im lặng).`;
       modelUsed: model,
     };
   } catch (err) {
+    if (isClientAbortError(err)) {
+      throw err;
+    }
     if (err instanceof ClientGeminiEngineError) {
       throw err;
     }
@@ -3142,6 +3317,7 @@ export async function clientTranslateTranscriptToKhmer(
     speakerContextHint?: string;
     strictModel?: boolean;
     clientManagedOverload?: boolean;
+    signal?: AbortSignal;
   }
 ): Promise<MediaAnalysisApiResponse> {
   const model =
@@ -3204,9 +3380,10 @@ ${JSON.stringify(params.transcript.segments)}`;
       responseMimeType: 'application/json',
       maxOutputTokens: 8192,
       ...(safeThinking ? { thinkingConfig: safeThinking } : {}),
+      ...(params.signal ? { abortSignal: params.signal } : {}),
     });
 
-    const response = await client.models.generateContent({
+    const response = await callGenerateContentWithThinkingFallback(client, {
       model,
       contents: [{ role: 'user', parts: [{ text: prompt }] }],
       config: safeTranslateConfig,
@@ -3266,6 +3443,9 @@ ${JSON.stringify(params.transcript.segments)}`;
       modelUsed: model,
     };
   } catch (err) {
+    if (isClientAbortError(err)) {
+      throw err;
+    }
     if (err instanceof ClientGeminiEngineError) {
       throw err;
     }

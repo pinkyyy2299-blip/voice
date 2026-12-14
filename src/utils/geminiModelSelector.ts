@@ -217,31 +217,39 @@ export function isShortTtsExclamation(text: string): boolean {
   return words > 0 && words <= SHORT_TTS_WORD_THRESHOLD;
 }
 
+export interface SafeThinkingConfig {
+  thinkingBudget?: number;
+  thinkingLevel?: 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH';
+}
+
 /**
  * HTTP 400-safe `thinkingConfig` builder:
- * - NEVER passes `thinkingConfig` (`thinkingBudget`) on `gemini-3.*`, `gemini-4.*`, any `Pro` model, or any `*-tts` model.
- * - ONLY returns `{ thinkingBudget: 0 }` on `gemini-2.5-flash` for audio hearing/diarization/short-combined passes.
+ * - `gemini-2.5-flash` (when `purpose !== 'translate_khmer'`): `{ thinkingBudget: 0 }`
+ * - `gemini-3.*-flash`: `{ thinkingLevel: 'MINIMAL' }` (disables deep reasoning latency on Gemini 3 Flash)
+ * - ALL `Pro`, `gemini-2.0-*`, `gemini-4.*`, and `*-tts` models: `undefined`
  */
 export function buildSafeThinkingConfig(
   modelName: string,
   purpose?: ModelTaskPurpose
-): { thinkingBudget: number } | undefined {
+): SafeThinkingConfig | undefined {
   const lower = normalizeModelId(modelName).toLowerCase();
   if (!lower) return undefined;
 
-  // Strict guard: NEVER attach thinkingConfig to gemini-3.*, gemini-4.*, TTS, or Pro models
   if (
     lower.includes('tts') ||
-    lower.startsWith('gemini-3') ||
-    lower.startsWith('gemini-4') ||
     lower.includes('-pro') ||
     lower.endsWith('pro') ||
-    !lower.startsWith('gemini-2.5-')
+    lower.startsWith('gemini-2.0-') ||
+    lower.startsWith('gemini-4')
   ) {
     return undefined;
   }
 
-  if (lower.includes('flash')) {
+  if (lower.startsWith('gemini-3') && lower.includes('flash')) {
+    return { thinkingLevel: 'MINIMAL' };
+  }
+
+  if (lower.startsWith('gemini-2.5-') && lower.includes('flash')) {
     if (purpose === 'translate_khmer') {
       return undefined;
     }
@@ -945,6 +953,82 @@ export function isModelSpecificUnavailableError(err: {
   return false;
 }
 
+/**
+ * Returns true ONLY when a 429 rate-limit error explicitly reports Free-Tier `limit: 0`
+ * (model has 0 quota on Free Tier keys, e.g. `gemini-2.5-pro-preview-tts`).
+ */
+export function isZeroQuotaFreeTierModelError(err: {
+  status?: number;
+  isRateLimit?: boolean;
+  message?: string;
+  detail?: string;
+  rawError?: string;
+  rawErrorMessage?: string;
+}): boolean {
+  if (!(err.status === 429 || err.isRateLimit)) return false;
+  const combined = `${err.message ?? ''} ${err.detail ?? ''} ${err.rawErrorMessage ?? ''} ${err.rawError ?? ''}`;
+  return /\blimit:\s*0\b/i.test(combined);
+}
+
+/** Number of distinct keys returning `429 limit: 0` on a model before deprioritizing it for this RAM session only. */
+export const ZERO_QUOTA_SESSION_SKIP_THRESHOLD = 3;
+
+const sessionZeroQuotaKeysByModel = new Map<string, Set<string>>();
+const sessionDeprioritizedZeroQuotaModels = new Set<string>();
+
+function normalizeSessionModelKey(modelName: string): string {
+  return normalizeModelId(modelName).toLowerCase() || modelName.trim().toLowerCase();
+}
+
+/**
+ * Records a `429 limit: 0` hit for `(keyId, modelName)`:
+ * - Marks ONLY that specific `(keyId, modelName)` pair as `unavailable` (24h).
+ * - Tracks distinct failing keys in RAM ONLY (never persists `unavailable` to localStorage for untested keys).
+ * - Once >= 3 distinct keys return `limit: 0` for the same model, adds it to `sessionDeprioritizedZeroQuotaModels`
+ *   so subsequent calls in this session skip straight to Flash without wasting 35+ 429 round-trips.
+ */
+export function recordZeroQuotaHitForModel(
+  keyId: string,
+  modelName: string,
+  nowMs = Date.now(),
+  reason?: string
+): { distinctKeyCount: number; deprioritizedForSession: boolean } {
+  const cleanModel = normalizeSessionModelKey(modelName);
+  markKeyModelUnavailable(
+    keyId,
+    modelName,
+    nowMs,
+    reason || '429 limit: 0 (Free Tier quota unavailable)'
+  );
+  if (!cleanModel) {
+    return { distinctKeyCount: 0, deprioritizedForSession: false };
+  }
+  let keysSet = sessionZeroQuotaKeysByModel.get(cleanModel);
+  if (!keysSet) {
+    keysSet = new Set<string>();
+    sessionZeroQuotaKeysByModel.set(cleanModel, keysSet);
+  }
+  keysSet.add(keyId);
+  if (keysSet.size >= ZERO_QUOTA_SESSION_SKIP_THRESHOLD) {
+    sessionDeprioritizedZeroQuotaModels.add(cleanModel);
+  }
+  return {
+    distinctKeyCount: keysSet.size,
+    deprioritizedForSession: sessionDeprioritizedZeroQuotaModels.has(cleanModel),
+  };
+}
+
+export function isModelDeprioritizedForZeroQuotaSession(modelName: string): boolean {
+  const cleanModel = normalizeSessionModelKey(modelName);
+  if (!cleanModel) return false;
+  return sessionDeprioritizedZeroQuotaModels.has(cleanModel);
+}
+
+export function clearSessionZeroQuotaDeprioritizedModels(): void {
+  sessionZeroQuotaKeysByModel.clear();
+  sessionDeprioritizedZeroQuotaModels.clear();
+}
+
 export function markKeyModelCooldown(
   keyId: string,
   modelName: string,
@@ -1062,6 +1146,7 @@ export function clearKeyModelQuotasForKey(keyId: string): void {
 
 export function clearAllKeyModelQuotas(): void {
   clearAllPersistedUnavailableEntries();
+  clearSessionZeroQuotaDeprioritizedModels();
   if (keyModelQuotaStore.size > 0) {
     keyModelQuotaStore.clear();
     notifyQuotaListeners();

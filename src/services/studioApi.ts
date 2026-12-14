@@ -68,11 +68,14 @@ import {
   isAccountInvalidKeyError,
   isGlobalModelEndpointUnsupportedError,
   isKeyModelAvailable,
+  isModelDeprioritizedForZeroQuotaSession,
   isModelSpecificUnavailableError,
   isShortTtsExclamation,
+  isZeroQuotaFreeTierModelError,
   markKeyModelCooldown,
   markKeyModelReady,
   markKeyModelUnavailable,
+  recordZeroQuotaHitForModel,
   RPM_COOLDOWN_SEC,
   setCachedDiscoveredModelsForKey,
   TTS_PRO_MODEL,
@@ -173,6 +176,7 @@ export class StudioApiError extends Error {
   isRateLimit: boolean;
   isInvalidKey: boolean;
   isTransientOverload: boolean;
+  isTimeout: boolean;
   isTtsEmptyAudio: boolean;
   isEmptyModelResponse: boolean;
   isVercelEndpointNotFound: boolean;
@@ -198,6 +202,7 @@ export class StudioApiError extends Error {
     isRateLimit?: boolean;
     isInvalidKey?: boolean;
     isTransientOverload?: boolean;
+    isTimeout?: boolean;
     isTtsEmptyAudio?: boolean;
     isEmptyModelResponse?: boolean;
     isVercelEndpointNotFound?: boolean;
@@ -223,6 +228,7 @@ export class StudioApiError extends Error {
     this.isRateLimit = Boolean(params.isRateLimit);
     this.isInvalidKey = Boolean(params.isInvalidKey);
     this.isTransientOverload = Boolean(params.isTransientOverload);
+    this.isTimeout = Boolean(params.isTimeout);
     this.isTtsEmptyAudio = Boolean(params.isTtsEmptyAudio);
     this.isEmptyModelResponse = Boolean(params.isEmptyModelResponse);
     this.isVercelEndpointNotFound = Boolean(params.isVercelEndpointNotFound);
@@ -351,6 +357,132 @@ export function getServerHasSystemApiKey(): boolean {
 
 export interface KeyFailoverExecutionOptions {
   loadBalance?: 'round_robin';
+  signal?: AbortSignal;
+}
+
+export const TIMEOUT_LIST_TEST_MS = 10_000;
+export const TIMEOUT_MEDIA_CHUNK_MS = 35_000;
+export const TIMEOUT_MEDIA_ANALYSIS_MS = 55_000;
+export const TIMEOUT_TEXT_MS = 35_000;
+export const TIMEOUT_TTS_MS = 30_000;
+export const FAST_OVERLOAD_RETRY_DELAY_MS = 300;
+export const MAX_OVERLOAD_KEYS_PER_MODEL = 2;
+export const MAX_NETWORK_FAILURES_PER_MODEL = 4;
+
+export function createStudioAbortError(message = 'The operation was aborted.'): Error {
+  if (typeof DOMException !== 'undefined') {
+    return new DOMException(message, 'AbortError');
+  }
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+export function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: unknown; code?: unknown; message?: unknown };
+  if (e.name === 'AbortError' || e.code === 'ABORT_ERR') return true;
+  if (
+    typeof e.message === 'string' &&
+    /\bAbortError\b|This operation was aborted|signal is aborted|The user aborted a request/i.test(
+      e.message
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Enforces a hard wall-clock timeout with AbortController and optional external user-cancel signal.
+ * - On timeout (when externalSignal is NOT aborted): aborts the request and throws StudioApiError(504, isTransientOverload: true).
+ * - On externalSignal abort: aborts immediately and throws AbortError (never treated as timeout or key failure).
+ * - Always clears timers and event listeners in `finally`, with zero unhandled promise rejections.
+ */
+export async function withTimeout<T>(
+  fn: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+  externalSignal?: AbortSignal,
+  timeoutLabel = 'Gemini API'
+): Promise<T> {
+  if (externalSignal?.aborted) {
+    throw createStudioAbortError();
+  }
+
+  const controller = new AbortController();
+  let timedOut = false;
+  let rejectRace!: (reason?: unknown) => void;
+  const raceGuardPromise = new Promise<never>((_resolve, reject) => {
+    rejectRace = reject;
+  });
+  // Prevent unhandled rejection if fn settles before timeout/abort
+  raceGuardPromise.catch(() => {});
+
+  const onExternalAbort = () => {
+    if (!controller.signal.aborted) {
+      controller.abort();
+    }
+    rejectRace(createStudioAbortError());
+  };
+
+  if (externalSignal) {
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    timerId = setTimeout(() => {
+      if (externalSignal?.aborted) return;
+      timedOut = true;
+      if (!controller.signal.aborted) {
+        controller.abort();
+      }
+      rejectRace(
+        new StudioApiError({
+          message: `Yêu cầu ${timeoutLabel} quá thời gian chờ (${Math.round(timeoutMs / 1000)}s) — đang tự động chuyển Model/Key khác...`,
+          status: 504,
+          detail: `Client hard timeout after ${timeoutMs}ms (${timeoutLabel})`,
+          rawError: `[504] (${timeoutLabel}) Request timed out after ${timeoutMs}ms`,
+          rawErrorMessage: `TIMEOUT_${timeoutMs}ms`,
+          isTransientOverload: true,
+          isTimeout: true,
+        })
+      );
+    }, timeoutMs);
+  }
+
+  try {
+    const taskPromise = Promise.resolve().then(() => fn(controller.signal));
+    taskPromise.catch(() => {});
+    return await Promise.race([taskPromise, raceGuardPromise]);
+  } catch (err) {
+    // Strictly distinguish user cancellation from internal timeout
+    if (externalSignal?.aborted) {
+      throw isAbortError(err) ? err : createStudioAbortError();
+    }
+    if (timedOut) {
+      if (err instanceof StudioApiError && err.isTimeout) {
+        throw err;
+      }
+      throw new StudioApiError({
+        message: `Yêu cầu ${timeoutLabel} quá thời gian chờ (${Math.round(timeoutMs / 1000)}s) — đang tự động chuyển Model/Key khác...`,
+        status: 504,
+        detail: `Client hard timeout after ${timeoutMs}ms (${timeoutLabel})`,
+        rawError: `[504] (${timeoutLabel}) Request timed out after ${timeoutMs}ms`,
+        rawErrorMessage: `TIMEOUT_${timeoutMs}ms`,
+        isTransientOverload: true,
+        isTimeout: true,
+      });
+    }
+    throw err;
+  } finally {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+    }
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
 }
 
 export function buildAllModelsOverloadedMessage(statusCode: 503 | 500 | 504 = 503): string {
@@ -393,18 +525,32 @@ function isVercelApiRoute404Error(err: unknown): boolean {
 
 async function runAdaptivePersonalOrServer<T>(
   personalKey: string | null,
-  callDirectClient: (apiKey: string) => Promise<T>,
-  callServerProxy: (apiKey: string | null) => Promise<T>,
-  operationLabel: string
+  callDirectClient: (apiKey: string, signal: AbortSignal) => Promise<T>,
+  callServerProxy: (apiKey: string | null, signal: AbortSignal) => Promise<T>,
+  operationLabel: string,
+  timeoutMs: number,
+  externalSignal?: AbortSignal
 ): Promise<T> {
+  if (externalSignal?.aborted) {
+    throw createStudioAbortError();
+  }
+
   if (!personalKey) {
-    return callServerProxy(null);
+    return withTimeout((sig) => callServerProxy(null, sig), timeoutMs, externalSignal, operationLabel);
   }
 
   if (isBrowserProxyGenerationBlocked) {
     try {
-      return await callServerProxy(personalKey);
+      return await withTimeout(
+        (sig) => callServerProxy(personalKey, sig),
+        timeoutMs,
+        externalSignal,
+        operationLabel
+      );
     } catch (proxyErr) {
+      if (externalSignal?.aborted || isAbortError(proxyErr)) {
+        throw proxyErr;
+      }
       if (isVercelApiRoute404Error(proxyErr)) {
         isBrowserProxyGenerationBlocked = false;
         addDiagnosticLog({
@@ -412,15 +558,28 @@ async function runAdaptivePersonalOrServer<T>(
           category: 'model',
           message: `Endpoint /api/* trả về 404 tĩnh (${operationLabel}) -> Chuyển về gọi trực tiếp SDK trình duyệt`,
         });
-        return await callDirectClient(personalKey);
+        return await withTimeout(
+          (sig) => callDirectClient(personalKey, sig),
+          timeoutMs,
+          externalSignal,
+          operationLabel
+        );
       }
       throw proxyErr;
     }
   }
 
   try {
-    return await callDirectClient(personalKey);
+    return await withTimeout(
+      (sig) => callDirectClient(personalKey, sig),
+      timeoutMs,
+      externalSignal,
+      operationLabel
+    );
   } catch (directErr) {
+    if (externalSignal?.aborted || isAbortError(directErr)) {
+      throw directErr;
+    }
     if (isProxyGenerationDisabledError(directErr)) {
       isBrowserProxyGenerationBlocked = true;
       addDiagnosticLog({
@@ -429,8 +588,16 @@ async function runAdaptivePersonalOrServer<T>(
         message: `Sandbox trình duyệt chặn gọi trực tiếp (PROXY_GENERATION_DISABLED) -> Tự động chuyển sang /api/* nội bộ kèm API Key cá nhân (${operationLabel})`,
       });
       try {
-        return await callServerProxy(personalKey);
+        return await withTimeout(
+          (sig) => callServerProxy(personalKey, sig),
+          timeoutMs,
+          externalSignal,
+          operationLabel
+        );
       } catch (proxyErr) {
+        if (externalSignal?.aborted || isAbortError(proxyErr)) {
+          throw proxyErr;
+        }
         if (isVercelApiRoute404Error(proxyErr)) {
           isBrowserProxyGenerationBlocked = false;
           throw directErr;
@@ -618,12 +785,14 @@ async function postServerJson<T>(
   endpoint: string,
   payload: Record<string, unknown>,
   customApiKey: string | null,
-  fallbackModel?: string
+  fallbackModel?: string,
+  signal?: AbortSignal
 ): Promise<T> {
   const res = await fetch(endpoint, {
     method: 'POST',
     headers: buildServerApiHeaders(customApiKey, { 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
+    ...(signal ? { signal } : {}),
   });
   if (!res.ok) {
     throw await parseServerApiError(res, endpoint, fallbackModel);
@@ -636,12 +805,14 @@ async function postServerBinary<T>(
   blob: Blob,
   extraHeaders: Record<string, string>,
   customApiKey: string | null,
-  fallbackModel?: string
+  fallbackModel?: string,
+  signal?: AbortSignal
 ): Promise<T> {
   const res = await fetch(endpoint, {
     method: 'POST',
     headers: buildServerApiHeaders(customApiKey, extraHeaders),
     body: blob,
+    ...(signal ? { signal } : {}),
   });
   if (!res.ok) {
     throw await parseServerApiError(res, endpoint, fallbackModel);
@@ -754,6 +925,9 @@ export async function executeWithKeyFailover<T>(
   const maxAttempts = keyCap * modelCap + 4;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (execOptions?.signal?.aborted) {
+      throw createStudioAbortError();
+    }
     triedIds.add(currentCandidate.id);
     if (activeModel && !triedModels.includes(activeModel)) {
       triedModels.push(activeModel);
@@ -766,6 +940,10 @@ export async function executeWithKeyFailover<T>(
       ctx?.onMarkKeyStatus?.(currentCandidate.id, 'ready');
       return result;
     } catch (err) {
+      // User cancellation (AbortError) MUST exit immediately with ZERO retries and ZERO key penalties!
+      if (isAbortError(err) || execOptions?.signal?.aborted) {
+        throw isAbortError(err) ? err : createStudioAbortError();
+      }
       const nowMs = getNow();
       const apiErr = toStudioApiError(err, 'geminiApiTask', activeModel);
 
@@ -1158,25 +1336,53 @@ export async function executeWithProPriorityAcrossKeys<T>(
     });
   }
 
-  // Lazy per-key discovery helper: ONLY queries `models.list` for the specific key about to execute
-  // if that key has no 24h cached discovery entry yet (NEVER scans the entire Key Vault upfront).
-  const perKeyDiscoveredCache = new Map<string, { analysisModels: string[]; ttsModels: string[] }>();
+  if (options?.signal?.aborted) {
+    throw createStudioAbortError();
+  }
 
-  const ensureLazyDiscoveryForCandidate = async (
+  // Shared live model discovery reuse:
+  // If any key already has a 24h `model_discovery_v5_` cache entry, reuse it across the pool
+  // without calling `models.list()` for every key during rotation across 38+ keys!
+  // Only calls `models.list()` once for the first eligible key when no cache exists (or if a key hits 404 / user refreshes).
+  const perKeyDiscoveredCache = new Map<string, { analysisModels: string[]; ttsModels: string[] }>();
+  let sharedDiscoveredEntry: { analysisModels: string[]; ttsModels: string[] } | null = null;
+
+  const ensureDiscoveryForCandidate = async (
     candidate: KeyCandidate,
-    nowMs: number
+    nowMs: number,
+    forceIndividual = false
   ): Promise<{ analysisModels: string[]; ttsModels: string[] } | null> => {
+    if (options?.signal?.aborted) {
+      throw createStudioAbortError();
+    }
     const existing = perKeyDiscoveredCache.get(candidate.id);
-    if (existing) return existing;
+    if (existing && !forceIndividual) return existing;
 
     const cached = getCachedDiscoveredModelsForKey(candidate.id, nowMs);
-    if (cached) {
+    if (cached && !forceIndividual) {
       const entry = {
         analysisModels: cached.analysisModels,
         ttsModels: cached.ttsModels,
       };
       perKeyDiscoveredCache.set(candidate.id, entry);
+      if (
+        !sharedDiscoveredEntry &&
+        (entry.analysisModels.length > 0 || entry.ttsModels.length > 0)
+      ) {
+        sharedDiscoveredEntry = entry;
+      }
       return entry;
+    }
+
+    // Reuse shared live model list discovered from the first key across remaining keys during rotation
+    if (
+      !forceIndividual &&
+      sharedDiscoveredEntry &&
+      (sharedDiscoveredEntry.analysisModels.length > 0 ||
+        sharedDiscoveredEntry.ttsModels.length > 0)
+    ) {
+      perKeyDiscoveredCache.set(candidate.id, sharedDiscoveredEntry);
+      return sharedDiscoveredEntry;
     }
 
     if (!candidate.apiKey?.trim() && !serverHasSystemApiKey) {
@@ -1188,7 +1394,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
 
     const discovered = await discoverProPriorityModelsForKey(
       candidate.id,
-      () => discoverRawModelsForKey(candidate.apiKey),
+      () => discoverRawModelsForKey(candidate.apiKey, options?.signal),
       nowMs
     );
     const entry = {
@@ -1196,10 +1402,13 @@ export async function executeWithProPriorityAcrossKeys<T>(
       ttsModels: discovered.ttsModels,
     };
     perKeyDiscoveredCache.set(candidate.id, entry);
+    if (entry.analysisModels.length > 0 || entry.ttsModels.length > 0) {
+      sharedDiscoveredEntry = entry;
+    }
     return entry;
   };
 
-  // Seed initial tier plan from any already-cached keys + lazy discovery of ONLY the first eligible key
+  // Seed initial tier plan from any already-cached keys + lazy discovery of ONLY the first eligible key when no cache exists
   const mergedDiscoveredAnalysis: string[] = [...(ctx?.getDiscoveredModels?.() ?? [])];
   const mergedDiscoveredTts: string[] = [];
   if (config.kind === 'analysis' || config.kind === 'tts') {
@@ -1208,19 +1417,26 @@ export async function executeWithProPriorityAcrossKeys<T>(
       if (workingState && isKeyGloballyInvalid(workingState, candidate.id)) continue;
       const cached = getCachedDiscoveredModelsForKey(candidate.id, nowStart);
       if (cached) {
-        perKeyDiscoveredCache.set(candidate.id, {
+        const entry = {
           analysisModels: cached.analysisModels,
           ttsModels: cached.ttsModels,
-        });
+        };
+        perKeyDiscoveredCache.set(candidate.id, entry);
+        if (
+          !sharedDiscoveredEntry &&
+          (entry.analysisModels.length > 0 || entry.ttsModels.length > 0)
+        ) {
+          sharedDiscoveredEntry = entry;
+        }
         mergedDiscoveredAnalysis.push(...cached.analysisModels);
         mergedDiscoveredTts.push(...cached.ttsModels);
       } else if (!firstEligibleCandidate && (candidate.apiKey?.trim() || serverHasSystemApiKey)) {
         firstEligibleCandidate = candidate;
       }
     }
-    // Only lazily discover the very first uncached eligible key so we have live models before attempt #1
-    if (firstEligibleCandidate && !perKeyDiscoveredCache.has(firstEligibleCandidate.id)) {
-      const firstDiscovered = await ensureLazyDiscoveryForCandidate(firstEligibleCandidate, nowStart);
+    // Discover ONCE on the first eligible key only when no shared cache exists yet
+    if (!sharedDiscoveredEntry && firstEligibleCandidate) {
+      const firstDiscovered = await ensureDiscoveryForCandidate(firstEligibleCandidate, nowStart);
       if (firstDiscovered) {
         mergedDiscoveredAnalysis.push(...firstDiscovered.analysisModels);
         mergedDiscoveredTts.push(...firstDiscovered.ttsModels);
@@ -1259,10 +1475,8 @@ export async function executeWithProPriorityAcrossKeys<T>(
   let pureTextOnly = false;
   let lastTierName: ModelTier | null = null;
   const orchestratorStartedAt = getNow();
-  const maxTotalAttempts = Math.max(
-    12,
-    tierPlan.reduce((sum, g) => sum + g.models.length, 0) * Math.max(1, orderedCandidates.length) * 2 + 4
-  );
+  // Overall hard ceiling prevents infinite/multi-minute loops across large 38+ key pools
+  const maxTotalAttempts = Math.max(20, tierPlan.length * 8);
   let totalAttempts = 0;
 
   const allFlattenedPlannedModels = tierPlan.flatMap((g) => g.models);
@@ -1282,16 +1496,54 @@ export async function executeWithProPriorityAcrossKeys<T>(
     return keyModels.some((m) => normalizeModelId(m).toLowerCase() === targetLower);
   };
 
+  const hasViableRemainingModelsAfter = (
+    currentTierIdx: number,
+    currentModelIdx: number,
+    discoveredContext: { analysisModels: string[]; ttsModels: string[] } | null
+  ): boolean => {
+    const remaining: string[] = [
+      ...tierPlan[currentTierIdx].models.slice(currentModelIdx + 1),
+      ...tierPlan.slice(currentTierIdx + 1).flatMap((g) => g.models),
+    ];
+    return remaining.some(
+      (m) =>
+        !isModelDeprioritizedForZeroQuotaSession(m) &&
+        doesCandidateSupportModel(discoveredContext, m)
+    );
+  };
+
   tierLoop: for (let tierIdx = 0; tierIdx < tierPlan.length; tierIdx++) {
     const tierGroup = tierPlan[tierIdx];
     let announcedDowngradeForThisTier = false;
 
     modelLoop: for (let modelIdx = 0; modelIdx < tierGroup.models.length; modelIdx++) {
+      if (options?.signal?.aborted) {
+        throw createStudioAbortError();
+      }
       const candidateModel = tierGroup.models[modelIdx];
+
+      // RAM session fast-skip: if >=3 distinct keys already hit `429 limit: 0` on this model in this session
+      // (and another viable fallback model exists), skip straight to the next model without wasting 35+ 429 calls.
+      if (
+        isModelDeprioritizedForZeroQuotaSession(candidateModel) &&
+        hasViableRemainingModelsAfter(tierIdx, modelIdx, sharedDiscoveredEntry)
+      ) {
+        sawRateLimit = true;
+        addDiagnosticLog({
+          level: 'info',
+          category: 'rotation',
+          message: `Bỏ qua nhanh ${candidateModel} trong phiên (đã phát hiện 429 limit: 0 trên nhiều Key)`,
+        });
+        continue modelLoop;
+      }
+
       if (!triedModels.includes(candidateModel)) {
         triedModels.push(candidateModel);
       }
       let retriedEmptyOnModel = false;
+      // Per-model failure caps (count ONLY real network attempts, NEVER skipped cooldown/unavailable keys)
+      let networkFailuresForModel = 0;
+      const overloadKeysForModel = new Set<string>();
 
       // Re-rank keys by least-busy right before each model pass when running in parallel round_robin mode
       const passCandidates =
@@ -1300,8 +1552,14 @@ export async function executeWithProPriorityAcrossKeys<T>(
           : orderedCandidates;
 
       for (const candidate of passCandidates) {
+        if (options?.signal?.aborted) {
+          throw createStudioAbortError();
+        }
         if (totalAttempts >= maxTotalAttempts) {
           break tierLoop;
+        }
+        if (networkFailuresForModel >= MAX_NETWORK_FAILURES_PER_MODEL) {
+          continue modelLoop;
         }
         const nowMs = getNow();
         if (ctx) {
@@ -1320,8 +1578,8 @@ export async function executeWithProPriorityAcrossKeys<T>(
           continue;
         }
 
-        // Lazy per-key discovery right before executing with this key (only 1 call per key per 24h)
-        const keyDiscovered = await ensureLazyDiscoveryForCandidate(candidate, nowMs);
+        // Reuse shared live discovery list across keys without extra models.list() calls during rotation
+        const keyDiscovered = await ensureDiscoveryForCandidate(candidate, nowMs);
         if (keyDiscovered) {
           // Splice any newly discovered live models from this key into the matching tier if not already planned
           const liveList =
@@ -1333,7 +1591,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
               targetGroup.models.push(liveModel);
             }
           }
-          // Skip immediately without wasting a 404 request if this key's own models.list() lacks candidateModel
+          // Skip immediately without wasting a 404 request if this key's list lacks candidateModel
           if (!doesCandidateSupportModel(keyDiscovered, candidateModel)) {
             sawModelUnavailable = true;
             continue;
@@ -1409,9 +1667,10 @@ export async function executeWithProPriorityAcrossKeys<T>(
           kind: config.kind,
         });
 
-        let retriedTransientOnPair = false;
-
         while (totalAttempts < maxTotalAttempts) {
+          if (options?.signal?.aborted) {
+            throw createStudioAbortError();
+          }
           totalAttempts += 1;
           const attemptStartMs = getNow();
           acquireKeyLease(candidate.id, attemptStartMs);
@@ -1446,6 +1705,12 @@ export async function executeWithProPriorityAcrossKeys<T>(
 
             return result;
           } catch (err) {
+            // 0. User cancellation (AbortError) MUST exit immediately: NO retry, NO rotation, NO key penalty!
+            if (isAbortError(err) || options?.signal?.aborted) {
+              throw isAbortError(err) ? err : createStudioAbortError();
+            }
+
+            networkFailuresForModel += 1;
             const apiErr = toStudioApiError(err, config.kind, candidateModel);
             lastError = apiErr;
             const errNowMs = getNow();
@@ -1473,12 +1738,48 @@ export async function executeWithProPriorityAcrossKeys<T>(
                 fromCandidate: candidate,
                 reason: 'invalid_key',
               };
+              if (networkFailuresForModel >= MAX_NETWORK_FAILURES_PER_MODEL) {
+                pendingRotation = null;
+                continue modelLoop;
+              }
               break;
             }
 
-            // 2. 429 Rate Limit -> cooldown ONLY for `${keyId}::${candidateModel}` (NEVER lock Flash!)
+            // 2. 429 Rate Limit -> distinguish Free-Tier `limit: 0` from standard RPM/RPD cooldown
             if (apiErr.isRateLimit || apiErr.status === 429) {
               sawRateLimit = true;
+
+              if (isZeroQuotaFreeTierModelError(apiErr)) {
+                const zq = recordZeroQuotaHitForModel(
+                  candidate.id,
+                  candidateModel,
+                  errNowMs,
+                  apiErr.rawErrorMessage || apiErr.message
+                );
+                if (
+                  zq.deprioritizedForSession &&
+                  hasViableRemainingModelsAfter(tierIdx, modelIdx, keyDiscovered ?? sharedDiscoveredEntry)
+                ) {
+                  addDiagnosticLog({
+                    level: 'warn',
+                    category: 'rotation',
+                    message: `Bỏ qua nhanh ${candidateModel} cho cả phiên (${zq.distinctKeyCount} Key liên tiếp trả 429 limit: 0) → chuyển thẳng tầng dự phòng`,
+                    detail: apiErr.rawErrorMessage || apiErr.message,
+                  });
+                  pendingRotation = null;
+                  continue modelLoop;
+                }
+                pendingRotation = {
+                  fromCandidate: candidate,
+                  reason: 'skip_unavailable',
+                };
+                if (networkFailuresForModel >= MAX_NETWORK_FAILURES_PER_MODEL) {
+                  pendingRotation = null;
+                  continue modelLoop;
+                }
+                break;
+              }
+
               const cooldownSec = classifyCooldownSeconds(
                 `${apiErr.message} ${apiErr.detail} ${apiErr.rawError ?? ''}`,
                 apiErr.retryAfterSec
@@ -1495,12 +1796,16 @@ export async function executeWithProPriorityAcrossKeys<T>(
                 reason: 'rate_limit',
                 cooldownSec,
               };
+              if (networkFailuresForModel >= MAX_NETWORK_FAILURES_PER_MODEL) {
+                pendingRotation = null;
+                continue modelLoop;
+              }
               break;
             }
 
             // 3. 404 / "no longer available" / "not found" / model-scoped 403 /
             //    400 PROXY_GENERATION_DISABLED / "generateContent is not supported" ->
-            // Permanently mark model unavailable (across ALL keys when the endpoint itself rejects generateContent),
+            // Permanently mark model unavailable, re-discover only if key-specific 404,
             // inject any Google-suggested replacement model at the front of the queue,
             // and jump immediately to the next model / key without halting.
             if (isModelSpecificUnavailableError(apiErr)) {
@@ -1514,6 +1819,10 @@ export async function executeWithProPriorityAcrossKeys<T>(
                 }
               } else {
                 markKeyModelUnavailable(candidate.id, candidateModel, errNowMs, reasonText);
+                // Re-discover models ONLY for this specific key if it unexpectedly hit HTTP 404
+                if (apiErr.status === 404) {
+                  perKeyDiscoveredCache.delete(candidate.id);
+                }
               }
 
               const suggestedModel = extractSuggestedReplacementModel(apiErr, candidateModel);
@@ -1540,11 +1849,11 @@ export async function executeWithProPriorityAcrossKeys<T>(
                 }
               }
 
-              if (isGlobalUnsupported) {
+              if (isGlobalUnsupported || networkFailuresForModel >= MAX_NETWORK_FAILURES_PER_MODEL) {
                 addDiagnosticLog({
                   level: 'warn',
                   category: 'rotation',
-                  message: `Bỏ qua ngay ${candidateModel} trên toàn bộ ${orderedCandidates.length} Key (endpoint không hỗ trợ generateContent)`,
+                  message: `Bỏ qua ngay ${candidateModel} (${isGlobalUnsupported ? 'endpoint không hỗ trợ generateContent' : 'đạt giới hạn thử cho model'})`,
                   detail: apiErr.rawErrorMessage || apiErr.rawError || apiErr.message,
                 });
                 pendingRotation = null;
@@ -1558,34 +1867,96 @@ export async function executeWithProPriorityAcrossKeys<T>(
               break;
             }
 
-            // 4. Transient 503/500/504 -> retry ONCE on same (Key, Model), then rotate to next Key in same tier
+            // 4. Client hard timeout (`apiErr.isTimeout`) vs transient 503/500/504:
+            // - On client timeout: if another fallback model remains in tierPlan, immediately jump to next model
+            //   (do NOT waste another 35s retrying Key #2 on a hung model); if this IS the last model in tierPlan,
+            //   allow at most 1 retry on another healthy key so we don't give up prematurely.
+            // - On non-timeout 503/500/504: try at most 2 distinct keys (300ms delay), then advance to next model.
             const isTransient =
-              apiErr.isTransientOverload || isTransientUnavailableError(apiErr);
+              apiErr.isTimeout ||
+              apiErr.isTransientOverload ||
+              isTransientUnavailableError(apiErr);
             if (isTransient) {
               sawTransientOverload = true;
-              const transientCode = extractTransientStatusCode(apiErr);
-              if (!retriedTransientOnPair) {
-                retriedTransientOnPair = true;
+              const transientCode = apiErr.isTimeout ? 504 : extractTransientStatusCode(apiErr);
+              overloadKeysForModel.add(candidate.id);
+
+              const currentModelIdx = allFlattenedPlannedModels.indexOf(candidateModel);
+              const nextModel =
+                currentModelIdx >= 0
+                  ? allFlattenedPlannedModels[currentModelIdx + 1]
+                  : undefined;
+
+              if (
+                apiErr.isTimeout &&
+                hasViableRemainingModelsAfter(tierIdx, modelIdx, keyDiscovered ?? sharedDiscoveredEntry)
+              ) {
+                addDiagnosticLog({
+                  level: 'warn',
+                  category: 'rotation',
+                  message: `${candidateModel} quá thời gian chờ (${candidate.label}) → chuyển ngay sang model kế tiếp${nextModel ? ` (${nextModel})` : ''}`,
+                  detail: apiErr.detail || apiErr.message,
+                });
+                if (nextModel) {
+                  ctx?.onModelFailover?.({
+                    kind: config.kind,
+                    fromModel: candidateModel,
+                    toModel: nextModel,
+                    status: 504,
+                    message: `${candidateModel} quá thời gian chờ → chuyển ngay sang ${nextModel}`,
+                  });
+                }
+                pendingRotation = null;
+                continue modelLoop;
+              }
+
+              const maxKeysForThisTransient = apiErr.isTimeout ? 2 : MAX_OVERLOAD_KEYS_PER_MODEL;
+              const hasAnotherKeyToTry =
+                overloadKeysForModel.size < maxKeysForThisTransient &&
+                networkFailuresForModel < MAX_NETWORK_FAILURES_PER_MODEL &&
+                passCandidates.some(
+                  (c) =>
+                    c.id !== candidate.id &&
+                    !overloadKeysForModel.has(c.id) &&
+                    !(workingState && isKeyGloballyInvalid(workingState, c.id)) &&
+                    isKeyModelAvailable(c.id, candidateModel, errNowMs)
+                );
+
+              if (hasAnotherKeyToTry) {
                 ctx?.onTransientStatus?.({
                   kind: config.kind,
                   model: candidateModel,
                   status: transientCode,
-                  message: `${candidate.label} · ${candidateModel} đang quá tải (${transientCode}), đang thử lại...`,
+                  message: `${candidate.label} · ${candidateModel} quá tải/timeout (${transientCode}), chuyển nhanh sang Key khác...`,
                 });
-                await sleepFn(TRANSIENT_RETRY_DELAY_MS);
-                continue;
+                await sleepFn(FAST_OVERLOAD_RETRY_DELAY_MS);
+                if (options?.signal?.aborted) {
+                  throw createStudioAbortError();
+                }
+                pendingRotation = {
+                  fromCandidate: candidate,
+                  reason: 'overload',
+                };
+                break;
               }
-              pendingRotation = {
-                fromCandidate: candidate,
-                reason: 'overload',
-              };
-              break;
+
+              // Reached overload/timeout retry cap -> jump straight to next stable model!
+              if (nextModel) {
+                ctx?.onModelFailover?.({
+                  kind: config.kind,
+                  fromModel: candidateModel,
+                  toModel: nextModel,
+                  status: transientCode,
+                  message: `${candidateModel} quá tải/timeout (${transientCode}) trên ${overloadKeysForModel.size} Key -> Chuyển ngay sang ${nextModel}`,
+                });
+              }
+              pendingRotation = null;
+              continue modelLoop;
             }
 
             // 4b. Analysis EMPTY_RESPONSE / finishReason === UNKNOWN / HTTP 502 / JSON parse error:
             // Retry AT MOST ONCE on the current model (unless finishReason === UNKNOWN or blocked),
-            // then IMMEDIATELY switch to the next stable model (gemini-2.5-flash <-> gemini-2.5-pro <-> gemini-2.0-flash)
-            // instead of looping on the same failing model.
+            // then IMMEDIATELY switch to the next stable model instead of looping on the same failing model.
             const isEmptyOrMalformedAnalysis =
               config.kind === 'analysis' &&
               (apiErr.isEmptyModelResponse ||
@@ -1602,6 +1973,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
                   : undefined;
               const shouldSwitchImmediately =
                 retriedEmptyOnModel ||
+                networkFailuresForModel >= MAX_NETWORK_FAILURES_PER_MODEL ||
                 apiErr.apiFinishReason === 'UNKNOWN' ||
                 Boolean(apiErr.blockReason);
 
@@ -1613,7 +1985,10 @@ export async function executeWithProPriorityAcrossKeys<T>(
                   message: `${candidateModel} trả rỗng/lỗi JSON (${apiErr.apiFinishReason ?? `HTTP ${apiErr.status}`}) — thử lại 1 lần trước khi đổi model`,
                   detail: apiErr.rawErrorMessage || apiErr.rawError || apiErr.message,
                 });
-                await sleepFn(500);
+                await sleepFn(300);
+                if (options?.signal?.aborted) {
+                  throw createStudioAbortError();
+                }
                 continue;
               }
 
@@ -1646,6 +2021,10 @@ export async function executeWithProPriorityAcrossKeys<T>(
                 fromCandidate: candidate,
                 reason: 'tts_fallback',
               };
+              if (networkFailuresForModel >= MAX_NETWORK_FAILURES_PER_MODEL) {
+                pendingRotation = null;
+                continue modelLoop;
+              }
               break;
             }
 
@@ -1774,16 +2153,22 @@ export async function executeWithProPriorityAcrossKeys<T>(
 }
 
 async function discoverRawModelsForKey(
-  customApiKey: string | null
+  customApiKey: string | null,
+  signal?: AbortSignal
 ): Promise<RawGeminiModelInfo[]> {
+  if (signal?.aborted) {
+    throw createStudioAbortError();
+  }
   const cleanKey = customApiKey?.trim() || null;
   if (!cleanKey && !serverHasSystemApiKey) return [];
   try {
     const data = await runAdaptivePersonalOrServer<AvailableModelsApiResponse>(
       cleanKey,
-      (apiKey) => clientListAvailableAnalysisModels(apiKey),
-      (apiKey) => postServerJson<AvailableModelsApiResponse>('/api/models/list', {}, apiKey),
-      'models.list'
+      (apiKey, sig) => clientListAvailableAnalysisModels(apiKey, sig),
+      (apiKey, sig) => postServerJson<AvailableModelsApiResponse>('/api/models/list', {}, apiKey, undefined, sig),
+      'models.list',
+      TIMEOUT_LIST_TEST_MS,
+      signal
     );
     if (Array.isArray(data.rawModels) && data.rawModels.length > 0) {
       return data.rawModels;
@@ -1799,106 +2184,148 @@ async function discoverRawModelsForKey(
       }));
     }
     return [];
-  } catch {
+  } catch (err) {
+    if (isAbortError(err) || signal?.aborted) {
+      throw isAbortError(err) ? err : createStudioAbortError();
+    }
     return [];
   }
 }
 
 async function testGeminiApiKeyViaServerProxy(
-  customApiKey: string | null
+  customApiKey: string | null,
+  signal?: AbortSignal
 ): Promise<{ result: TestKeyApiResponse; isVercel404: boolean }> {
   try {
-    const res = await fetch('/api/test-key', {
-      method: 'POST',
-      headers: buildServerApiHeaders(customApiKey, { 'Content-Type': 'application/json' }),
-      body: JSON.stringify({}),
-    });
-    const rawText = await res.text().catch(() => '');
-    let data: TestKeyApiResponse = { ok: false };
-    let parsedJson = false;
-    try {
-      if (rawText.trim()) {
-        data = JSON.parse(rawText) as TestKeyApiResponse;
-        parsedJson = true;
-      }
-    } catch {
-      parsedJson = false;
-    }
+    return await withTimeout(
+      async (sig) => {
+        const res = await fetch('/api/test-key', {
+          method: 'POST',
+          headers: buildServerApiHeaders(customApiKey, { 'Content-Type': 'application/json' }),
+          body: JSON.stringify({}),
+          signal: sig,
+        });
+        const rawText = await res.text().catch(() => '');
+        let data: TestKeyApiResponse = { ok: false };
+        let parsedJson = false;
+        try {
+          if (rawText.trim()) {
+            data = JSON.parse(rawText) as TestKeyApiResponse;
+            parsedJson = true;
+          }
+        } catch {
+          parsedJson = false;
+        }
 
-    const isVercel404 =
-      res.status === 404 &&
-      (!parsedJson ||
-        /The page could not be found|<!doctype html|<html|Cannot POST \/api\//i.test(rawText));
+        const isVercel404 =
+          res.status === 404 &&
+          (!parsedJson ||
+            /The page could not be found|<!doctype html|<html|Cannot POST \/api\//i.test(rawText));
 
-    if (res.ok && data.ok) {
-      return {
-        isVercel404: false,
-        result: {
-          ok: true,
-          message: data.message || 'API Key hoạt động tốt!',
-        },
-      };
-    }
+        if (res.ok && data.ok) {
+          return {
+            isVercel404: false,
+            result: {
+              ok: true,
+              message: data.message || 'API Key hoạt động tốt!',
+            },
+          };
+        }
 
-    const combinedErr = `${data.error ?? ''} ${data.detail ?? ''} ${data.rawError ?? ''}`;
-    const isUnsupportedEndpoint =
-      res.status === 404 ||
-      /PROXY_GENERATION_DISABLED|generateContent is not supported/i.test(combinedErr);
+        const combinedErr = `${data.error ?? ''} ${data.detail ?? ''} ${data.rawError ?? ''}`;
+        const isUnsupportedEndpoint =
+          res.status === 404 ||
+          /PROXY_GENERATION_DISABLED|generateContent is not supported/i.test(combinedErr);
 
-    return {
-      isVercel404,
-      result: {
-        ok: false,
-        error: data.error || `Kiểm tra API Key thất bại (HTTP ${res.status}).`,
-        detail: data.detail,
-        rawError: data.rawError,
-        isRateLimit: Boolean(data.isRateLimit) || res.status === 429,
-        isInvalidKey:
-          !isUnsupportedEndpoint &&
-          (Boolean(data.isInvalidKey) || res.status === 401 || res.status === 403),
-        isTransientOverload: Boolean(data.isTransientOverload) || res.status === 503,
-        retryAfterSec: data.retryAfterSec,
+        return {
+          isVercel404,
+          result: {
+            ok: false,
+            error: data.error || `Kiểm tra API Key thất bại (HTTP ${res.status}).`,
+            detail: data.detail,
+            rawError: data.rawError,
+            isRateLimit: Boolean(data.isRateLimit) || res.status === 429,
+            isInvalidKey:
+              !isUnsupportedEndpoint &&
+              (Boolean(data.isInvalidKey) || res.status === 401 || res.status === 403),
+            isTransientOverload: Boolean(data.isTransientOverload) || res.status === 503,
+            retryAfterSec: data.retryAfterSec,
+          },
+        };
       },
-    };
+      TIMEOUT_LIST_TEST_MS,
+      signal,
+      'test-key'
+    );
   } catch (err) {
+    if (isAbortError(err) || signal?.aborted) {
+      throw isAbortError(err) ? err : createStudioAbortError();
+    }
+    const isTimeout = err instanceof StudioApiError && err.status === 504;
     const msg = err instanceof Error ? err.message : String(err);
     return {
       isVercel404: false,
       result: {
         ok: false,
-        error: 'Không thể kết nối máy chủ để kiểm tra API Key.',
+        error: isTimeout
+          ? 'Kiểm tra API Key quá thời gian chờ (10s).'
+          : 'Không thể kết nối máy chủ để kiểm tra API Key.',
         detail: msg,
         rawError: sanitizeRawApiError(msg),
+        isTransientOverload: isTimeout,
       },
     };
   }
 }
 
 export async function testGeminiApiKey(
-  customApiKey: string | null
+  customApiKey: string | null,
+  signal?: AbortSignal
 ): Promise<TestKeyApiResponse> {
   const cleanKey = customApiKey?.trim() || null;
   if (!cleanKey) {
-    return (await testGeminiApiKeyViaServerProxy(null)).result;
+    return (await testGeminiApiKeyViaServerProxy(null, signal)).result;
   }
 
   const runDirectTest = async (): Promise<TestKeyApiResponse> => {
-    const direct = await clientTestGeminiApiKey(cleanKey);
-    return {
-      ok: direct.ok,
-      message: direct.message,
-      error: direct.error,
-      detail: direct.detail,
-      rawError: direct.rawError,
-      isRateLimit: direct.isRateLimit,
-      isInvalidKey: direct.isInvalidKey,
-      isTransientOverload: direct.isTransientOverload,
-      retryAfterSec: direct.retryAfterSec,
-    };
+    try {
+      const direct = await withTimeout(
+        (sig) => clientTestGeminiApiKey(cleanKey, sig),
+        TIMEOUT_LIST_TEST_MS,
+        signal,
+        'test-key'
+      );
+      return {
+        ok: direct.ok,
+        message: direct.message,
+        error: direct.error,
+        detail: direct.detail,
+        rawError: direct.rawError,
+        isRateLimit: direct.isRateLimit,
+        isInvalidKey: direct.isInvalidKey,
+        isTransientOverload: direct.isTransientOverload,
+        retryAfterSec: direct.retryAfterSec,
+      };
+    } catch (err) {
+      if (isAbortError(err) || signal?.aborted) {
+        throw isAbortError(err) ? err : createStudioAbortError();
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        error:
+          err instanceof StudioApiError && err.status === 504
+            ? 'Kiểm tra API Key quá thời gian chờ (10s).'
+            : msg,
+        detail: err instanceof StudioApiError ? err.detail : msg,
+        rawError: sanitizeRawApiError(msg),
+        isTransientOverload: err instanceof StudioApiError ? err.isTransientOverload : false,
+      };
+    }
   };
 
   if (isBrowserProxyGenerationBlocked) {
-    const proxied = await testGeminiApiKeyViaServerProxy(cleanKey);
+    const proxied = await testGeminiApiKeyViaServerProxy(cleanKey, signal);
     if (proxied.isVercel404) {
       isBrowserProxyGenerationBlocked = false;
       return runDirectTest();
@@ -1912,7 +2339,7 @@ export async function testGeminiApiKey(
     /PROXY_GENERATION_DISABLED/i.test(`${direct.error ?? ''} ${direct.detail ?? ''} ${direct.rawError ?? ''}`)
   ) {
     isBrowserProxyGenerationBlocked = true;
-    const proxied = await testGeminiApiKeyViaServerProxy(cleanKey);
+    const proxied = await testGeminiApiKeyViaServerProxy(cleanKey, signal);
     if (proxied.isVercel404) {
       isBrowserProxyGenerationBlocked = false;
       return direct;
@@ -1924,46 +2351,56 @@ export async function testGeminiApiKey(
 
 export function fetchAvailableAnalysisModels(options?: {
   forceRefresh?: boolean;
+  signal?: AbortSignal;
 }): Promise<AvailableModelsApiResponse> {
-  return executeWithKeyFailover<AvailableModelsApiResponse>(async (candidate) => {
-    if (options?.forceRefresh) {
-      clearDiscoveredModelsCache(candidate.id);
-      clearKeyModelQuotasForKey(candidate.id);
-    }
-    const personalKey = candidate.apiKey?.trim() || null;
-    const res = await runAdaptivePersonalOrServer<AvailableModelsApiResponse>(
-      personalKey,
-      (apiKey) => clientListAvailableAnalysisModels(apiKey),
-      (apiKey) => postServerJson<AvailableModelsApiResponse>('/api/models/list', {}, apiKey),
-      'fetchAvailableAnalysisModels'
-    );
-    const models = Array.isArray(res.models) ? res.models.map(normalizeModelId).filter(Boolean) : [];
-    const ttsModels = Array.isArray(res.ttsModels)
-      ? res.ttsModels.map(normalizeModelId).filter(Boolean)
-      : [];
-    if (models.length > 0 || ttsModels.length > 0) {
-      setCachedDiscoveredModelsForKey(candidate.id, models, ttsModels);
-    }
-    return {
-      models,
-      ttsModels,
-      rawModels: res.rawModels,
-    };
-  });
+  return executeWithKeyFailover<AvailableModelsApiResponse>(
+    async (candidate) => {
+      if (options?.forceRefresh) {
+        clearDiscoveredModelsCache(candidate.id);
+        clearKeyModelQuotasForKey(candidate.id);
+      }
+      const personalKey = candidate.apiKey?.trim() || null;
+      const res = await runAdaptivePersonalOrServer<AvailableModelsApiResponse>(
+        personalKey,
+        (apiKey, sig) => clientListAvailableAnalysisModels(apiKey, sig),
+        (apiKey, sig) =>
+          postServerJson<AvailableModelsApiResponse>('/api/models/list', {}, apiKey, undefined, sig),
+        'fetchAvailableAnalysisModels',
+        TIMEOUT_LIST_TEST_MS,
+        options?.signal
+      );
+      const models = Array.isArray(res.models) ? res.models.map(normalizeModelId).filter(Boolean) : [];
+      const ttsModels = Array.isArray(res.ttsModels)
+        ? res.ttsModels.map(normalizeModelId).filter(Boolean)
+        : [];
+      if (models.length > 0 || ttsModels.length > 0) {
+        setCachedDiscoveredModelsForKey(candidate.id, models, ttsModels);
+      }
+      return {
+        models,
+        ttsModels,
+        rawModels: res.rawModels,
+      };
+    },
+    undefined,
+    undefined,
+    options?.signal ? { signal: options.signal } : undefined
+  );
 }
 
 export function translateVietnameseToKhmer(
   inputText: string,
   context: ScriptContextId,
   voiceMode: 'single' | 'dual',
-  analysisModel?: string
+  analysisModel?: string,
+  signal?: AbortSignal
 ): Promise<TranslateApiResponse> {
   return executeWithProPriorityAcrossKeys<TranslateApiResponse>(
     (candidate, selectedModel) => {
       const personalKey = candidate.apiKey?.trim() || null;
       return runAdaptivePersonalOrServer<TranslateApiResponse>(
         personalKey,
-        (apiKey) =>
+        (apiKey, sig) =>
           clientTranslateVietnameseToKhmer(apiKey, {
             inputText,
             context,
@@ -1971,8 +2408,9 @@ export function translateVietnameseToKhmer(
             analysisModel: selectedModel,
             strictModel: true,
             clientManagedOverload: true,
+            signal: sig,
           }) as Promise<TranslateApiResponse>,
-        (apiKey) =>
+        (apiKey, sig) =>
           postServerJson<TranslateApiResponse>(
             '/api/translate',
             {
@@ -1983,12 +2421,17 @@ export function translateVietnameseToKhmer(
               strictModel: true,
             },
             apiKey,
-            selectedModel
+            selectedModel,
+            sig
           ),
-        'translate'
+        'translate',
+        TIMEOUT_TEXT_MS,
+        signal
       );
     },
-    { kind: 'analysis', purpose: 'translate_khmer', preferredModel: analysisModel }
+    { kind: 'analysis', purpose: 'translate_khmer', preferredModel: analysisModel },
+    undefined,
+    signal ? { signal } : undefined
   );
 }
 
@@ -1997,7 +2440,8 @@ export function autoCastCharacters(
   context: ScriptContextId,
   voiceMode: 'single' | 'dual',
   characterNames: string[],
-  analysisModel?: string
+  analysisModel?: string,
+  signal?: AbortSignal
 ): Promise<AutoCastApiResponse> {
   const mappedLines = lines.map((l) => ({
     characterName: l.characterName,
@@ -2011,7 +2455,7 @@ export function autoCastCharacters(
       const personalKey = candidate.apiKey?.trim() || null;
       return runAdaptivePersonalOrServer<AutoCastApiResponse>(
         personalKey,
-        (apiKey) =>
+        (apiKey, sig) =>
           clientAutoCastCharacters(apiKey, {
             lines: mappedLines,
             context,
@@ -2020,8 +2464,9 @@ export function autoCastCharacters(
             analysisModel: selectedModel,
             strictModel: true,
             clientManagedOverload: true,
+            signal: sig,
           }) as Promise<AutoCastApiResponse>,
-        (apiKey) =>
+        (apiKey, sig) =>
           postServerJson<AutoCastApiResponse>(
             '/api/auto-cast',
             {
@@ -2033,12 +2478,17 @@ export function autoCastCharacters(
               strictModel: true,
             },
             apiKey,
-            selectedModel
+            selectedModel,
+            sig
           ),
-        'auto-cast'
+        'auto-cast',
+        TIMEOUT_TEXT_MS,
+        signal
       );
     },
-    { kind: 'analysis', purpose: 'general_analysis', preferredModel: analysisModel }
+    { kind: 'analysis', purpose: 'general_analysis', preferredModel: analysisModel },
+    undefined,
+    signal ? { signal } : undefined
   );
 }
 
@@ -2049,12 +2499,15 @@ export function synthesizeSingleLineTts(params: {
   style?: string;
   expressive?: boolean;
   ttsModel?: TtsModelId;
+  preferFlashTts?: boolean;
   loadBalance?: 'round_robin';
+  signal?: AbortSignal;
 }): Promise<TtsApiResponse> {
-  const { loadBalance, ...payload } = params;
-  const ttsPurpose: ModelTaskPurpose = isShortTtsExclamation(payload.text)
-    ? 'tts_short'
-    : 'tts_main';
+  const { loadBalance, signal, preferFlashTts, ...payload } = params;
+  const ttsPurpose: ModelTaskPurpose =
+    preferFlashTts || isShortTtsExclamation(payload.text)
+      ? 'tts_short'
+      : 'tts_main';
 
   return executeWithProPriorityAcrossKeys<TtsApiResponse>(
     (candidate, selectedModel, execMeta) => {
@@ -2062,7 +2515,7 @@ export function synthesizeSingleLineTts(params: {
       const targetModel = selectedModel || TTS_PRO_MODEL;
       return runAdaptivePersonalOrServer<TtsApiResponse>(
         personalKey,
-        (apiKey) =>
+        (apiKey, sig) =>
           clientSynthesizeSingleLineTts(apiKey, {
             text: payload.text,
             voiceName: payload.voiceName,
@@ -2073,8 +2526,9 @@ export function synthesizeSingleLineTts(params: {
             pureTextOnly: execMeta.pureTextOnly,
             strictModel: true,
             clientManagedOverload: true,
+            signal: sig,
           }),
-        (apiKey) =>
+        (apiKey, sig) =>
           postServerJson<TtsApiResponse>(
             '/api/tts/line',
             {
@@ -2088,14 +2542,17 @@ export function synthesizeSingleLineTts(params: {
               strictModel: true,
             },
             apiKey,
-            targetModel
+            targetModel,
+            sig
           ),
-        'tts/line'
+        'tts/line',
+        TIMEOUT_TTS_MS,
+        signal
       );
     },
     { kind: 'tts', purpose: ttsPurpose, preferredModel: payload.ttsModel },
     undefined,
-    loadBalance ? { loadBalance } : undefined
+    loadBalance || signal ? { loadBalance, signal } : undefined
   );
 }
 
@@ -2103,6 +2560,7 @@ export function synthesizeMultiSpeakerTts(params: {
   lines: Array<{ speaker: string; text: string; style?: string }>;
   speakers: Array<{ speaker: string; voiceName: string; gender?: string }>;
   ttsModel?: TtsModelId;
+  signal?: AbortSignal;
 }): Promise<TtsApiResponse> {
   return executeWithProPriorityAcrossKeys<TtsApiResponse>(
     (candidate, selectedModel, execMeta) => {
@@ -2110,7 +2568,7 @@ export function synthesizeMultiSpeakerTts(params: {
       const targetModel = selectedModel || TTS_PRO_MODEL;
       return runAdaptivePersonalOrServer<TtsApiResponse>(
         personalKey,
-        (apiKey) =>
+        (apiKey, sig) =>
           clientSynthesizeMultiSpeakerTts(apiKey, {
             lines: params.lines,
             speakers: params.speakers,
@@ -2118,8 +2576,9 @@ export function synthesizeMultiSpeakerTts(params: {
             pureTextOnly: execMeta.pureTextOnly,
             strictModel: true,
             clientManagedOverload: true,
+            signal: sig,
           }),
-        (apiKey) =>
+        (apiKey, sig) =>
           postServerJson<TtsApiResponse>(
             '/api/tts/multispeaker',
             {
@@ -2130,12 +2589,17 @@ export function synthesizeMultiSpeakerTts(params: {
               strictModel: true,
             },
             apiKey,
-            targetModel
+            targetModel,
+            sig
           ),
-        'tts/multispeaker'
+        'tts/multispeaker',
+        TIMEOUT_TTS_MS,
+        params.signal
       );
     },
-    { kind: 'tts', purpose: 'tts_main', preferredModel: params.ttsModel }
+    { kind: 'tts', purpose: 'tts_main', preferredModel: params.ttsModel },
+    undefined,
+    params.signal ? { signal: params.signal } : undefined
   );
 }
 
@@ -2154,13 +2618,15 @@ export function analyzeMediaInline(params: {
   purpose?: ModelTaskPurpose;
   speakerContextHint?: string;
   loadBalance?: 'round_robin';
+  signal?: AbortSignal;
+  timeoutMs?: number;
 }): Promise<MediaAnalysisApiResponse> {
   return executeWithProPriorityAcrossKeys<MediaAnalysisApiResponse>(
     (candidate, selectedModel) => {
       const personalKey = candidate.apiKey?.trim() || null;
       return runAdaptivePersonalOrServer<MediaAnalysisApiResponse>(
         personalKey,
-        (apiKey) =>
+        (apiKey, sig) =>
           clientAnalyzeMediaInline(apiKey, {
             mediaBase64: params.mediaBase64,
             mimeType: params.mimeType,
@@ -2177,8 +2643,9 @@ export function analyzeMediaInline(params: {
             speakerContextHint: params.speakerContextHint,
             strictModel: true,
             clientManagedOverload: true,
+            signal: sig,
           }),
-        (apiKey) =>
+        (apiKey, sig) =>
           postServerJson<MediaAnalysisApiResponse>(
             '/api/analyze-media',
             {
@@ -2198,9 +2665,12 @@ export function analyzeMediaInline(params: {
               strictModel: true,
             },
             apiKey,
-            selectedModel
+            selectedModel,
+            sig
           ),
-        'analyze-media'
+        'analyze-media',
+        params.timeoutMs ?? TIMEOUT_MEDIA_ANALYSIS_MS,
+        params.signal
       );
     },
     {
@@ -2210,7 +2680,9 @@ export function analyzeMediaInline(params: {
       excludeModels: params.excludeModels,
     },
     undefined,
-    params.loadBalance ? { loadBalance: params.loadBalance } : undefined
+    params.loadBalance || params.signal
+      ? { loadBalance: params.loadBalance, signal: params.signal }
+      : undefined
   );
 }
 
@@ -2229,13 +2701,14 @@ export function analyzeMediaFileUpload(params: {
   preferStableFallbackModel?: boolean;
   purpose?: ModelTaskPurpose;
   speakerContextHint?: string;
+  signal?: AbortSignal;
 }): Promise<MediaAnalysisApiResponse> {
   return executeWithProPriorityAcrossKeys<MediaAnalysisApiResponse>(
     (candidate, selectedModel) => {
       const personalKey = candidate.apiKey?.trim() || null;
       return runAdaptivePersonalOrServer<MediaAnalysisApiResponse>(
         personalKey,
-        (apiKey) =>
+        (apiKey, sig) =>
           clientAnalyzeMediaFileUpload(apiKey, {
             blob: params.blob,
             mimeType: params.mimeType,
@@ -2252,8 +2725,9 @@ export function analyzeMediaFileUpload(params: {
             speakerContextHint: params.speakerContextHint,
             strictModel: true,
             clientManagedOverload: true,
+            signal: sig,
           }),
-        (apiKey) => {
+        (apiKey, sig) => {
           const headers: Record<string, string> = {
             'Content-Type': params.mimeType || 'application/octet-stream',
             'x-media-mime-type': params.mimeType,
@@ -2291,10 +2765,13 @@ export function analyzeMediaFileUpload(params: {
             params.blob,
             headers,
             apiKey,
-            selectedModel
+            selectedModel,
+            sig
           );
         },
-        'analyze-media/upload'
+        'analyze-media/upload',
+        TIMEOUT_MEDIA_ANALYSIS_MS,
+        params.signal
       );
     },
     {
@@ -2302,12 +2779,14 @@ export function analyzeMediaFileUpload(params: {
       purpose: params.purpose ?? 'analyze_short_combined',
       preferredModel: params.analysisModel,
       excludeModels: params.excludeModels,
-    }
+    },
+    undefined,
+    params.signal ? { signal: params.signal } : undefined
   );
 }
 
 /**
- * Stage 1A (Smart Auto > 60s): Fast Flash audio hearing, timestamps & speaker diarization.
+ * Stage 1A: Fast Flash audio hearing, timestamps & speaker diarization.
  */
 export function transcribeMediaAudioInline(params: {
   mediaBase64: string;
@@ -2316,13 +2795,15 @@ export function transcribeMediaAudioInline(params: {
   forcedSpeakerMode?: SpeakerDetectionMode;
   speakerContextHint?: string;
   loadBalance?: 'round_robin';
+  signal?: AbortSignal;
+  timeoutMs?: number;
 }): Promise<TranscribedMediaStageResult> {
   return executeWithProPriorityAcrossKeys<TranscribedMediaStageResult>(
     (candidate, selectedModel) => {
       const personalKey = candidate.apiKey?.trim() || null;
       return runAdaptivePersonalOrServer<TranscribedMediaStageResult>(
         personalKey,
-        (apiKey) =>
+        (apiKey, sig) =>
           clientTranscribeMediaAudioInline(apiKey, {
             mediaBase64: params.mediaBase64,
             mimeType: params.mimeType,
@@ -2331,8 +2812,9 @@ export function transcribeMediaAudioInline(params: {
             speakerContextHint: params.speakerContextHint,
             strictModel: true,
             clientManagedOverload: true,
+            signal: sig,
           }),
-        (apiKey) =>
+        (apiKey, sig) =>
           postServerJson<TranscribedMediaStageResult>(
             '/api/transcribe-media',
             {
@@ -2344,9 +2826,12 @@ export function transcribeMediaAudioInline(params: {
               strictModel: true,
             },
             apiKey,
-            selectedModel
+            selectedModel,
+            sig
           ),
-        'transcribe-media'
+        'transcribe-media',
+        params.timeoutMs ?? TIMEOUT_MEDIA_ANALYSIS_MS,
+        params.signal
       );
     },
     {
@@ -2355,12 +2840,14 @@ export function transcribeMediaAudioInline(params: {
       preferredModel: params.analysisModel,
     },
     undefined,
-    params.loadBalance ? { loadBalance: params.loadBalance } : undefined
+    params.loadBalance || params.signal
+      ? { loadBalance: params.loadBalance, signal: params.signal }
+      : undefined
   );
 }
 
 /**
- * Stage 1B (Smart Auto > 60s): Pro colloquial Khmer translation & editing.
+ * Stage 1B: Colloquial Khmer translation & editing.
  */
 export function translateTranscriptToKhmer(params: {
   transcript: TranscribedMediaStageResult;
@@ -2368,13 +2855,14 @@ export function translateTranscriptToKhmer(params: {
   analysisModel?: string;
   speakerContextHint?: string;
   loadBalance?: 'round_robin';
+  signal?: AbortSignal;
 }): Promise<MediaAnalysisApiResponse> {
   return executeWithProPriorityAcrossKeys<MediaAnalysisApiResponse>(
     (candidate, selectedModel) => {
       const personalKey = candidate.apiKey?.trim() || null;
       return runAdaptivePersonalOrServer<MediaAnalysisApiResponse>(
         personalKey,
-        (apiKey) =>
+        (apiKey, sig) =>
           clientTranslateTranscriptToKhmer(apiKey, {
             transcript: params.transcript,
             context: params.context,
@@ -2382,8 +2870,9 @@ export function translateTranscriptToKhmer(params: {
             speakerContextHint: params.speakerContextHint,
             strictModel: true,
             clientManagedOverload: true,
+            signal: sig,
           }),
-        (apiKey) =>
+        (apiKey, sig) =>
           postServerJson<MediaAnalysisApiResponse>(
             '/api/translate-transcript',
             {
@@ -2394,9 +2883,12 @@ export function translateTranscriptToKhmer(params: {
               strictModel: true,
             },
             apiKey,
-            selectedModel
+            selectedModel,
+            sig
           ),
-        'translate-transcript'
+        'translate-transcript',
+        TIMEOUT_TEXT_MS,
+        params.signal
       );
     },
     {
@@ -2405,7 +2897,9 @@ export function translateTranscriptToKhmer(params: {
       preferredModel: params.analysisModel,
     },
     undefined,
-    params.loadBalance ? { loadBalance: params.loadBalance } : undefined
+    params.loadBalance || params.signal
+      ? { loadBalance: params.loadBalance, signal: params.signal }
+      : undefined
   );
 }
 
@@ -2413,21 +2907,23 @@ export function detectMediaSpeakersInline(params: {
   mediaBase64: string;
   mimeType: string;
   analysisModel?: string;
+  signal?: AbortSignal;
 }): Promise<SpeakerDetectionApiResponse> {
   return executeWithProPriorityAcrossKeys<SpeakerDetectionApiResponse>(
     (candidate, selectedModel) => {
       const personalKey = candidate.apiKey?.trim() || null;
       return runAdaptivePersonalOrServer<SpeakerDetectionApiResponse>(
         personalKey,
-        (apiKey) =>
+        (apiKey, sig) =>
           clientDetectMediaSpeakersInline(apiKey, {
             mediaBase64: params.mediaBase64,
             mimeType: params.mimeType,
             analysisModel: selectedModel,
             strictModel: true,
             clientManagedOverload: true,
+            signal: sig,
           }),
-        (apiKey) =>
+        (apiKey, sig) =>
           postServerJson<SpeakerDetectionApiResponse>(
             '/api/detect-speakers',
             {
@@ -2437,12 +2933,17 @@ export function detectMediaSpeakersInline(params: {
               strictModel: true,
             },
             apiKey,
-            selectedModel
+            selectedModel,
+            sig
           ),
-        'detect-speakers'
+        'detect-speakers',
+        TIMEOUT_MEDIA_ANALYSIS_MS,
+        params.signal
       );
     },
-    { kind: 'analysis', purpose: 'transcribe_diarize', preferredModel: params.analysisModel }
+    { kind: 'analysis', purpose: 'transcribe_diarize', preferredModel: params.analysisModel },
+    undefined,
+    params.signal ? { signal: params.signal } : undefined
   );
 }
 
@@ -2451,21 +2952,23 @@ export function detectMediaSpeakersFileUpload(params: {
   mimeType: string;
   fileName: string;
   analysisModel?: string;
+  signal?: AbortSignal;
 }): Promise<SpeakerDetectionApiResponse> {
   return executeWithProPriorityAcrossKeys<SpeakerDetectionApiResponse>(
     (candidate, selectedModel) => {
       const personalKey = candidate.apiKey?.trim() || null;
       return runAdaptivePersonalOrServer<SpeakerDetectionApiResponse>(
         personalKey,
-        (apiKey) =>
+        (apiKey, sig) =>
           clientDetectMediaSpeakersFileUpload(apiKey, {
             blob: params.blob,
             mimeType: params.mimeType,
             analysisModel: selectedModel,
             strictModel: true,
             clientManagedOverload: true,
+            signal: sig,
           }),
-        (apiKey) =>
+        (apiKey, sig) =>
           postServerBinary<SpeakerDetectionApiResponse>(
             '/api/detect-speakers/upload',
             params.blob,
@@ -2476,11 +2979,16 @@ export function detectMediaSpeakersFileUpload(params: {
               'x-analysis-model': selectedModel,
             },
             apiKey,
-            selectedModel
+            selectedModel,
+            sig
           ),
-        'detect-speakers/upload'
+        'detect-speakers/upload',
+        TIMEOUT_MEDIA_ANALYSIS_MS,
+        params.signal
       );
     },
-    { kind: 'analysis', purpose: 'transcribe_diarize', preferredModel: params.analysisModel }
+    { kind: 'analysis', purpose: 'transcribe_diarize', preferredModel: params.analysisModel },
+    undefined,
+    params.signal ? { signal: params.signal } : undefined
   );
 }

@@ -10,7 +10,8 @@ import {
   subscribeDiagnosticLogs,
 } from './diagnosticsLog';
 
-test('diagnosticsLog enforces 50-entry ring buffer cap and newest-first order', () => {
+test('diagnosticsLog enforces 250-entry ring buffer cap and newest-first order', () => {
+  assert.equal(MAX_DIAGNOSTIC_ENTRIES, 250);
   clearDiagnosticLogs();
   let notifications = 0;
   const unsubscribe = subscribeDiagnosticLogs(() => {

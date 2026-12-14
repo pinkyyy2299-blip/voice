@@ -373,3 +373,40 @@ test('estimateTtsApiCalls reports 0 API calls when seamless single or dual maste
   assert.equal(cachedDual.cachedLineCount, INITIAL_LINES.length);
 });
 
+test('estimateTtsApiCalls reflects Smart Batch TTS speaker batch count when mergeAdjacentTtsEnabled is true', () => {
+  const dualCast = getVisibleCharactersForMode(INITIAL_CHARACTERS, 'dual');
+  // 14 alternating lines (7 speaker A, 7 speaker B) -> 2 speaker batches when mergeAdjacentTtsEnabled=true
+  const fourteenLines = Array.from({ length: 14 }, (_, idx) => {
+    const ch = dualCast[idx % 2];
+    return {
+      ...INITIAL_LINES[0],
+      id: `batch_est_${idx + 1}`,
+      characterId: ch.id,
+      characterName: ch.name,
+      khmerText: `សួស្តីបងប្អូនទាំងអស់គ្នា ថ្ងៃនេះយើងមានផលិតផលល្អណាស់ លេខ ${idx + 1}`,
+    };
+  });
+
+  const batched = estimateTtsApiCalls({
+    voiceMode: 'dual',
+    synthesisMode: 'segmented',
+    validLines: fourteenLines,
+    visibleCharacters: dualCast,
+    videoTimeSync: true,
+    mergeAdjacentTtsEnabled: true,
+  });
+  assert.equal(batched.strategy, 'segmented');
+  assert.equal(batched.requestCount, 2);
+
+  const unbatched = estimateTtsApiCalls({
+    voiceMode: 'dual',
+    synthesisMode: 'segmented',
+    validLines: fourteenLines,
+    visibleCharacters: dualCast,
+    videoTimeSync: true,
+    mergeAdjacentTtsEnabled: false,
+  });
+  assert.equal(unbatched.requestCount, 14);
+});
+
+

@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   AISTUDIO_BUILD_HTTP_OPTIONS,
+  callGenerateContentWithThinkingFallback,
   formatServerGeminiError,
+  sanitizeConfigForModel,
   SERVER_MAX_INLINE_BYTES,
   serverAnalyzeMediaFileUpload,
   serverAnalyzeMediaInline,
@@ -285,8 +287,8 @@ test('serverAnalyzeMediaFileUpload uploads buffer to Gemini Files API, runs anal
   }
 });
 
-test('serverAnalyzeMediaInline auto-promotes payloads > 1.5MB to Files API, polls until ACTIVE, uses clean config, and deletes remote file', async () => {
-  assert.equal(SERVER_MAX_INLINE_BYTES, Math.floor(1.5 * 1024 * 1024));
+test('serverAnalyzeMediaInline auto-promotes payloads > 12MB to Files API, polls until ACTIVE, uses clean config, and deletes remote file', async () => {
+  assert.equal(SERVER_MAX_INLINE_BYTES, 12 * 1024 * 1024);
   const events: string[] = [];
   let getCount = 0;
   let capturedConfig: Record<string, unknown> | undefined;
@@ -774,3 +776,106 @@ test('serverSynthesizeSingleLineTts accepts newly discovered dynamic *-tts model
     setServerGeminiClientFactoryForTesting(null);
   }
 });
+
+test('sanitizeConfigForModel prevents thinkingLevel/thinkingBudget cross-model 400 errors and preserves abortSignal everywhere', () => {
+  const controller = new AbortController();
+  const baseCfg = {
+    temperature: 0.2,
+    responseMimeType: 'application/json',
+    maxOutputTokens: 8192,
+    abortSignal: controller.signal,
+  };
+
+  // gemini-3.*-flash: keeps ONLY thinkingLevel, strips thinkingBudget, keeps abortSignal
+  const g3Flash = sanitizeConfigForModel('gemini-3.6-flash', {
+    ...baseCfg,
+    thinkingConfig: { thinkingLevel: 'MINIMAL', thinkingBudget: 0 },
+  });
+  assert.deepEqual(g3Flash?.thinkingConfig, { thinkingLevel: 'MINIMAL' });
+  assert.equal(g3Flash?.abortSignal, controller.signal);
+
+  // gemini-2.5-flash: strips thinkingLevel and auto-converts to { thinkingBudget: 0 } on fallback from 3.* -> 2.5
+  const g25FlashFrom3 = sanitizeConfigForModel('gemini-2.5-flash', {
+    ...baseCfg,
+    thinkingConfig: { thinkingLevel: 'MINIMAL' },
+  });
+  assert.deepEqual(g25FlashFrom3?.thinkingConfig, { thinkingBudget: 0 });
+  assert.equal(g25FlashFrom3?.abortSignal, controller.signal);
+
+  // gemini-2.5-pro, gemini-2.0-flash, *-tts: strips thinkingConfig completely while preserving abortSignal
+  const g25Pro = sanitizeConfigForModel('gemini-2.5-pro', {
+    ...baseCfg,
+    thinkingConfig: { thinkingLevel: 'MINIMAL' },
+  });
+  assert.equal('thinkingConfig' in (g25Pro || {}), false);
+  assert.equal(g25Pro?.abortSignal, controller.signal);
+
+  const g20Flash = sanitizeConfigForModel('gemini-2.0-flash', {
+    ...baseCfg,
+    thinkingConfig: { thinkingBudget: 0 },
+  });
+  assert.equal('thinkingConfig' in (g20Flash || {}), false);
+  assert.equal(g20Flash?.abortSignal, controller.signal);
+
+  const gTts = sanitizeConfigForModel('gemini-2.5-pro-preview-tts', {
+    ...baseCfg,
+    thinkingConfig: { thinkingLevel: 'MINIMAL' },
+    responseModalities: ['AUDIO'],
+  });
+  assert.equal('thinkingConfig' in (gTts || {}), false);
+  assert.equal('responseMimeType' in (gTts || {}), false);
+  assert.equal(gTts?.abortSignal, controller.signal);
+});
+
+test('callGenerateContentWithThinkingFallback retries once without thinkingConfig on HTTP 400 thinking error (even under strictModel) and does NOT retry API_KEY_INVALID', async () => {
+  const seenConfigs: Array<Record<string, unknown> | undefined> = [];
+  const fakeClient = {
+    models: {
+      generateContent: async (req: { model: string; config?: Record<string, unknown> }) => {
+        seenConfigs.push(req.config);
+        if (seenConfigs.length === 1) {
+          throw Object.assign(
+            new Error('INVALID_ARGUMENT: thinkingLevel is not supported for this model'),
+            { status: 400 }
+          );
+        }
+        return { text: '{"ok":true}' };
+      },
+    },
+  } as never;
+
+  const res = await callGenerateContentWithThinkingFallback(fakeClient, {
+    model: 'gemini-3.6-flash',
+    contents: 'hello',
+    config: {
+      maxOutputTokens: 8192,
+      thinkingConfig: { thinkingLevel: 'MINIMAL' },
+    },
+  });
+
+  assert.equal((res as unknown as { text: string }).text, '{"ok":true}');
+  assert.equal(seenConfigs.length, 2);
+  assert.deepEqual(seenConfigs[0]?.thinkingConfig, { thinkingLevel: 'MINIMAL' });
+  assert.equal('thinkingConfig' in (seenConfigs[1] || {}), false);
+  assert.equal(seenConfigs[1]?.maxOutputTokens, 8192);
+
+  // Must NOT retry when HTTP 400 is API_KEY_INVALID or PROXY_GENERATION_DISABLED
+  let invalidKeyCalls = 0;
+  const fakeInvalidClient = {
+    models: {
+      generateContent: async () => {
+        invalidKeyCalls += 1;
+        throw Object.assign(new Error('API_KEY_INVALID: thinking'), { status: 400 });
+      },
+    },
+  } as never;
+  await assert.rejects(() =>
+    callGenerateContentWithThinkingFallback(fakeInvalidClient, {
+      model: 'gemini-3.6-flash',
+      contents: 'hello',
+      config: { thinkingConfig: { thinkingLevel: 'MINIMAL' } },
+    })
+  );
+  assert.equal(invalidKeyCalls, 1);
+});
+

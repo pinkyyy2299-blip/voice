@@ -8,6 +8,7 @@ import {
   clearAllKeyModelQuotas,
   clearDiscoveredModelsCache,
   clearKeyModelQuotasForKey,
+  clearSessionZeroQuotaDeprioritizedModels,
   countTtsWords,
   DAILY_COOLDOWN_SEC,
   DISCOVERY_STORAGE_KEY_PREFIX,
@@ -23,17 +24,21 @@ import {
   isBlockedExperimentalAnalysisModel,
   isGlobalModelEndpointUnsupportedError,
   isKeyModelAvailable,
+  isModelDeprioritizedForZeroQuotaSession,
   isModelSpecificUnavailableError,
   isShortTtsExclamation,
+  isZeroQuotaFreeTierModelError,
   markKeyModelCooldown,
   markKeyModelUnavailable,
   MODEL_DISCOVERY_CACHE_TTL_MS,
   purgeLegacyModelDiscoveryCaches,
   rankProPriorityAnalysisModels,
   rankProPriorityTtsModels,
+  recordZeroQuotaHitForModel,
   RPM_COOLDOWN_SEC,
   TTS_FLASH_MODEL,
   TTS_PRO_MODEL,
+  ZERO_QUOTA_SESSION_SKIP_THRESHOLD,
 } from './geminiModelSelector';
 
 test('rankProPriorityAnalysisModels unblocks gemini-3.* / previews and sorts highest version first (3.5 > 3.1 > 3.0 > 2.5, stable before preview)', () => {
@@ -443,11 +448,15 @@ test('unified purpose routing, 24h discovery cache TTL, short TTS detection, and
   assert.equal(mainTtsPlan[1].models[0], TTS_FLASH_MODEL);
 
   // Strict thinkingConfig guard:
-  // - gemini-3.* (Flash & Pro) -> NEVER send thinkingConfig (undefined)
+  // - gemini-3.*-flash -> { thinkingLevel: 'MINIMAL' } (prevents deep reasoning latency)
   // - gemini-2.5-flash hearing/short_combined -> { thinkingBudget: 0 }
-  // - gemini-2.5-pro, gemini-2.0-flash, *-tts -> undefined
-  assert.equal(buildSafeThinkingConfig('gemini-3.0-flash', 'transcribe_diarize'), undefined);
-  assert.equal(buildSafeThinkingConfig('gemini-3.0-flash', 'analyze_short_combined'), undefined);
+  // - gemini-3.*-pro, gemini-2.5-pro, gemini-2.0-flash, *-tts -> undefined
+  assert.deepEqual(buildSafeThinkingConfig('gemini-3.0-flash', 'transcribe_diarize'), {
+    thinkingLevel: 'MINIMAL',
+  });
+  assert.deepEqual(buildSafeThinkingConfig('gemini-3.6-flash', 'analyze_short_combined'), {
+    thinkingLevel: 'MINIMAL',
+  });
   assert.equal(buildSafeThinkingConfig('gemini-3.1-pro-preview', 'translate_khmer'), undefined);
   assert.equal(buildSafeThinkingConfig('gemini-3.5-pro', 'translate_khmer'), undefined);
   assert.deepEqual(buildSafeThinkingConfig('gemini-2.5-flash', 'transcribe_diarize'), {
@@ -456,6 +465,7 @@ test('unified purpose routing, 24h discovery cache TTL, short TTS detection, and
   assert.deepEqual(buildSafeThinkingConfig('gemini-2.5-flash', 'analyze_short_combined'), {
     thinkingBudget: 0,
   });
+  assert.equal(buildSafeThinkingConfig('gemini-2.5-flash', 'translate_khmer'), undefined);
   assert.equal(buildSafeThinkingConfig('gemini-2.5-pro', 'translate_khmer'), undefined);
   assert.equal(buildSafeThinkingConfig('gemini-2.5-pro', 'transcribe_diarize'), undefined);
   assert.equal(buildSafeThinkingConfig('gemini-2.0-flash', 'transcribe_diarize'), undefined);
@@ -487,4 +497,61 @@ test('clearKeyModelQuotasForKey clears ONLY target key 404/cooldown entries and 
   assert.equal(isKeyModelAvailable('k2', 'gemini-2.5-pro', T0 + 1000), false);
   assert.equal(isKeyModelAvailable('k2', 'gemini-3.0-flash', T0 + 1000), false);
 });
+
+test('isZeroQuotaFreeTierModelError and RAM-only session fast-skip trigger after 3 distinct keys without locking untested keys', () => {
+  clearAllKeyModelQuotas();
+  clearSessionZeroQuotaDeprioritizedModels();
+  assert.equal(ZERO_QUOTA_SESSION_SKIP_THRESHOLD, 3);
+
+  assert.equal(
+    isZeroQuotaFreeTierModelError({
+      status: 429,
+      rawError: 'Quota exceeded for metric: generate_content_free_tier_requests, limit: 0',
+    }),
+    true
+  );
+  assert.equal(
+    isZeroQuotaFreeTierModelError({
+      status: 429,
+      rawError: 'Quota exceeded for metric: generate_content_free_tier_requests, limit: 10',
+    }),
+    false
+  );
+  assert.equal(
+    isZeroQuotaFreeTierModelError({
+      status: 500,
+      rawError: 'limit: 0',
+    }),
+    false
+  );
+
+  const T0 = 1_770_400_000_000;
+  const r1 = recordZeroQuotaHitForModel('k1', TTS_PRO_MODEL, T0);
+  assert.equal(r1.distinctKeyCount, 1);
+  assert.equal(r1.deprioritizedForSession, false);
+  assert.equal(isModelDeprioritizedForZeroQuotaSession(TTS_PRO_MODEL), false);
+
+  // Duplicate hit on same key k1 does not increment distinct key count
+  const r1Dup = recordZeroQuotaHitForModel('k1', TTS_PRO_MODEL, T0);
+  assert.equal(r1Dup.distinctKeyCount, 1);
+  assert.equal(r1Dup.deprioritizedForSession, false);
+
+  const r2 = recordZeroQuotaHitForModel('k2', TTS_PRO_MODEL, T0);
+  assert.equal(r2.distinctKeyCount, 2);
+  assert.equal(r2.deprioritizedForSession, false);
+
+  const r3 = recordZeroQuotaHitForModel('k3', TTS_PRO_MODEL, T0);
+  assert.equal(r3.distinctKeyCount, 3);
+  assert.equal(r3.deprioritizedForSession, true);
+  assert.equal(isModelDeprioritizedForZeroQuotaSession(TTS_PRO_MODEL), true);
+
+  // ONLY tested failing keys (k1, k2, k3) are marked unavailable; untested k4 remains ready!
+  assert.equal(isKeyModelAvailable('k1', TTS_PRO_MODEL, T0 + 1000), false);
+  assert.equal(isKeyModelAvailable('k4', TTS_PRO_MODEL, T0 + 1000), true);
+
+  // Clearing session cache immediately re-enables the model for newly added / paid keys
+  clearSessionZeroQuotaDeprioritizedModels();
+  assert.equal(isModelDeprioritizedForZeroQuotaSession(TTS_PRO_MODEL), false);
+});
+
 
