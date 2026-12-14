@@ -87,11 +87,30 @@ function getStorages(adapters?: AuthStorageAdapters): {
   }
 }
 
+function shouldUseIsolatedSessionTokenStorage(adapters?: AuthStorageAdapters): boolean {
+  return Boolean(adapters?.forceMode === 'local' && adapters?.session);
+}
+
 export function getStoredSessionToken(adapters?: AuthStorageAdapters): string | null {
-  const { session } = getStorages(adapters);
+  const { local, session } = getStorages(adapters);
+  const preferSessionOnly = shouldUseIsolatedSessionTokenStorage(adapters);
   try {
-    const val = session?.getItem(ACTIVE_SESSION_TOKEN_KEY)?.trim();
-    return val || null;
+    if (preferSessionOnly) {
+      const val = session?.getItem(ACTIVE_SESSION_TOKEN_KEY)?.trim();
+      return val || null;
+    }
+    const localVal = local?.getItem(ACTIVE_SESSION_TOKEN_KEY)?.trim();
+    if (localVal) return localVal;
+    const sessionVal = session?.getItem(ACTIVE_SESSION_TOKEN_KEY)?.trim();
+    if (sessionVal) {
+      try {
+        local?.setItem(ACTIVE_SESSION_TOKEN_KEY, sessionVal);
+      } catch {
+        // Ignore storage quota errors
+      }
+      return sessionVal;
+    }
+    return null;
   } catch {
     return null;
   }
@@ -101,15 +120,40 @@ export function setStoredSessionToken(
   token: string | null,
   adapters?: AuthStorageAdapters
 ): void {
-  const { session } = getStorages(adapters);
+  const { local, session } = getStorages(adapters);
+  const preferSessionOnly = shouldUseIsolatedSessionTokenStorage(adapters);
   try {
     if (!token) {
       session?.removeItem(ACTIVE_SESSION_TOKEN_KEY);
-    } else {
-      session?.setItem(ACTIVE_SESSION_TOKEN_KEY, token);
+      if (!preferSessionOnly) {
+        local?.removeItem(ACTIVE_SESSION_TOKEN_KEY);
+      }
+      return;
     }
+    if (preferSessionOnly) {
+      session?.setItem(ACTIVE_SESSION_TOKEN_KEY, token);
+      return;
+    }
+    if (local) {
+      local.setItem(ACTIVE_SESSION_TOKEN_KEY, token);
+      try {
+        session?.setItem(ACTIVE_SESSION_TOKEN_KEY, token);
+      } catch {
+        // Ignore
+      }
+      return;
+    }
+    session?.setItem(ACTIVE_SESSION_TOKEN_KEY, token);
   } catch {
-    // Ignore storage quota errors
+    try {
+      if (!token) {
+        session?.removeItem(ACTIVE_SESSION_TOKEN_KEY);
+      } else {
+        session?.setItem(ACTIVE_SESSION_TOKEN_KEY, token);
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
   }
 }
 
@@ -685,17 +729,17 @@ export async function logUsageEvent(
   },
   adapters?: AuthStorageAdapters
 ): Promise<void> {
-  const mode = adapters?.forceMode ?? params.authMode ?? resolveActiveAuthMode(adapters);
-  const cleanDuration =
-    typeof params.videoDurationSec === 'number' && Number.isFinite(params.videoDurationSec)
-      ? Math.round(params.videoDurationSec * 10) / 10
-      : null;
-  const cleanDetail = params.detail ? params.detail.trim().slice(0, 160) : undefined;
+  try {
+    const mode = adapters?.forceMode ?? params.authMode ?? resolveActiveAuthMode(adapters);
+    const cleanDuration =
+      typeof params.videoDurationSec === 'number' && Number.isFinite(params.videoDurationSec)
+        ? Math.round(params.videoDurationSec * 10) / 10
+        : null;
+    const cleanDetail = params.detail ? params.detail.trim().slice(0, 160) : undefined;
 
-  if (mode === 'supabase') {
-    const supabase = getSupabaseClient();
-    if (!supabase) return;
-    try {
+    if (mode === 'supabase') {
+      const supabase = getSupabaseClient();
+      if (!supabase) return;
       await supabase.from('usage_logs').insert({
         user_id: params.userId,
         user_email: params.userEmail,
@@ -703,24 +747,24 @@ export async function logUsageEvent(
         video_duration_sec: cleanDuration,
         detail: cleanDetail ?? null,
       });
-    } catch {
-      // Usage telemetry must never block core studio features
+      return;
     }
-    return;
-  }
 
-  const { local } = getStorages(adapters);
-  const existing = readLocalUsageLogs(local);
-  const entry: UsageLogEntry = {
-    id: `log_${Date.now()}_${generateRandomHex(3)}`,
-    userId: params.userId,
-    userEmail: params.userEmail,
-    action: params.action,
-    videoDurationSec: cleanDuration,
-    detail: cleanDetail,
-    createdAt: new Date().toISOString(),
-  };
-  writeLocalUsageLogs(local, [entry, ...existing]);
+    const { local } = getStorages(adapters);
+    const existing = readLocalUsageLogs(local);
+    const entry: UsageLogEntry = {
+      id: `log_${Date.now()}_${generateRandomHex(3)}`,
+      userId: params.userId,
+      userEmail: params.userEmail,
+      action: params.action,
+      videoDurationSec: cleanDuration,
+      detail: cleanDetail,
+      createdAt: new Date().toISOString(),
+    };
+    writeLocalUsageLogs(local, [entry, ...existing]);
+  } catch {
+    // Usage telemetry must never block core studio features
+  }
 }
 
 // ============================================================================

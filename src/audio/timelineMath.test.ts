@@ -140,7 +140,7 @@ test('computeVideoSyncedTimeline places lines at exact video timestamps, keeps s
   assert.ok(midGap && midGap.gain === 0.4);
 });
 
-test('computeVideoSyncedTimeline auto-fits playbackRate up to 1.35x and prevents overlap with >= 0.08s gap', () => {
+test('computeVideoSyncedTimeline auto-fits playbackRate up to 1.3x and prevents overlap with >= 0.08s gap', () => {
   const result = computeVideoSyncedTimeline(
     [
       {
@@ -155,7 +155,7 @@ test('computeVideoSyncedTimeline auto-fits playbackRate up to 1.35x and prevents
         sfxAfterDurationSec: 0,
       },
       {
-        // Slot is 1.5s, speech is 3.0s -> caps at 1.35x -> ends at 4.1 + 2.2222 = 6.3222s
+        // Slot is 1.5s, speech is 3.0s -> caps safely at 1.3x -> ends at 4.1 + 2.3077 = 6.4077s
         id: 'overflow_cap',
         voiceDurationSec: 3.0,
         targetStartSec: 4.1,
@@ -166,7 +166,7 @@ test('computeVideoSyncedTimeline auto-fits playbackRate up to 1.35x and prevents
         sfxAfterDurationSec: 0,
       },
       {
-        // Target start 5.8s would overlap previous line ending at 6.3222s -> must be nudged >= 0.08s after
+        // Target start 5.8s would overlap previous line ending at 6.4077s -> must be nudged >= 0.08s after
         id: 'nudged_next',
         voiceDurationSec: 1.0,
         targetStartSec: 5.8,
@@ -195,9 +195,9 @@ test('computeVideoSyncedTimeline auto-fits playbackRate up to 1.35x and prevents
   assert.equal(result.voiceEvents[0].playbackRate, 1.2);
   assert.equal(result.voiceEvents[0].endSec, 4.0);
 
-  // Line 2 starts right on time at 4.1s, capped at 1.35x
+  // Line 2 starts right on time at 4.1s, capped safely at 1.3x (anti-distortion)
   assert.equal(result.voiceEvents[1].startSec, 4.1);
-  assert.equal(result.voiceEvents[1].playbackRate, 1.35);
+  assert.equal(result.voiceEvents[1].playbackRate, 1.3);
 
   // Line 3 is pushed so there is zero overlap and at least 0.08s gap
   assert.equal(result.voiceEvents[2].wasPushed, true);
@@ -205,6 +205,37 @@ test('computeVideoSyncedTimeline auto-fits playbackRate up to 1.35x and prevents
 
   // Total duration extends past short videoDurationSec (6.0s) to >= lastVoiceEnd + 0.5s
   assert.ok(result.totalDurationSec >= result.voiceEvents[2].endSec + 0.49);
+});
+
+test('computeVideoSyncedTimeline compresses final Khmer line within <= 1.25x so FFmpeg -shortest never chops its ending', () => {
+  const result = computeVideoSyncedTimeline(
+    [
+      {
+        // Starts at 6.0s in a 10.0s video, speech is 4.7s (overflows by 0.7s) with no targetEndSec
+        id: 'final_line',
+        voiceDurationSec: 4.7,
+        targetStartSec: 6.0,
+        targetEndSec: null,
+        sfxBeforeId: 'none',
+        sfxBeforeDurationSec: 0,
+        sfxAfterId: 'none',
+        sfxAfterDurationSec: 0,
+      },
+    ],
+    {
+      playbackSpeed: 1.0,
+      autoFitToSlot: true,
+      videoDurationSec: 10.0,
+      bgmBaseGain: 0,
+      autoDucking: false,
+      fadeInOut: false,
+      hasBgm: false,
+    }
+  );
+
+  const ev = result.voiceEvents[0];
+  assert.ok(ev.playbackRate > 1.0 && ev.playbackRate <= 1.25);
+  assert.ok(ev.endSec <= 10.0);
 });
 
 test('computeVideoSyncedTimeline starts BGM already ducked at 00:00.0 when speech begins immediately (no pop)', () => {

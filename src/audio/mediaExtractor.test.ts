@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import {
   formatFileSize,
   inferMediaMimeType,
+  isValidMp3Bytes,
   isValidWavHeader,
   isVideoMedia,
   MAX_DIRECT_INLINE_BYTES,
   MEDIA_EXTRACT_THRESHOLD_BYTES,
   prepareMediaPayloadForAnalysis,
+  selectAdaptiveWavSampleRate,
   SilentMediaError,
   stripBase64DataUrlPrefix,
   uint8ArrayToBase64,
@@ -162,8 +164,8 @@ test('buildCastAndLinesFromMediaAnalysis builds clean single-speaker state', () 
   assert.equal(res.lines[0].endTime, '00:08.3');
 });
 
-test('prepareMediaPayloadForAnalysis enforces strict 1.5MB inline ceiling and routes larger media to Files API', async () => {
-  assert.equal(MAX_DIRECT_INLINE_BYTES, Math.floor(1.5 * 1024 * 1024));
+test('prepareMediaPayloadForAnalysis supports direct inlineData up to 15MB and routes >15MB to Files API', async () => {
+  assert.equal(MAX_DIRECT_INLINE_BYTES, 15 * 1024 * 1024);
 
   const smallBytes = new Uint8Array(64 * 1024);
   const smallFile = new File([smallBytes], 'clip_small.wav', { type: 'audio/wav' });
@@ -173,12 +175,17 @@ test('prepareMediaPayloadForAnalysis enforces strict 1.5MB inline ceiling and ro
   const mediumBytes = new Uint8Array(2 * 1024 * 1024);
   const mediumFile = new File([mediumBytes], 'clip_2mb.wav', { type: 'audio/wav' });
   const mediumPrepared = await prepareMediaPayloadForAnalysis(mediumFile);
-  assert.equal(mediumPrepared.transport, 'files_api');
+  assert.equal(mediumPrepared.transport, 'inline');
 
-  const largeWavBytes = new Uint8Array(Math.floor(6.664 * 1024 * 1024));
-  const largeWavFile = new File([largeWavBytes], 'clip_6_6mb.wav', { type: 'audio/wav' });
-  const largeWavPrepared = await prepareMediaPayloadForAnalysis(largeWavFile);
-  assert.equal(largeWavPrepared.transport, 'files_api');
+  const hugeWavBytes = new Uint8Array(16 * 1024 * 1024);
+  const hugeWavFile = new File([hugeWavBytes], 'clip_16mb.wav', { type: 'audio/wav' });
+  const hugeWavPrepared = await prepareMediaPayloadForAnalysis(hugeWavFile);
+  assert.equal(hugeWavPrepared.transport, 'files_api');
+
+  // Adaptive WAV sample-rate step-down keeps WAV <= 14 MB (16kHz -> 12kHz -> 8kHz)
+  assert.equal(selectAdaptiveWavSampleRate(180), 16000);
+  assert.equal(selectAdaptiveWavSampleRate(500), 12000);
+  assert.equal(selectAdaptiveWavSampleRate(750), 8000);
 });
 
 test('encodeWav16BitPcm outputs valid 44-byte RIFF/WAVE 16kHz mono 16-bit PCM header and handles NaN safely', () => {
@@ -224,6 +231,25 @@ test('isValidWavHeader validates RIFF/WAVE headers > 44 bytes and rejects trunca
   const silentErr = new SilentMediaError();
   assert.equal(silentErr.name, 'SilentMediaError');
   assert.equal(silentErr.message, 'Video không có âm thanh để tách thoại.');
+});
+
+test('isValidMp3Bytes requires > 1024 bytes and valid ID3 or 0xFF MPEG frame sync header (rejects MP4/AAC copy)', () => {
+  const validId3 = new Uint8Array(2048);
+  validId3.set([0x49, 0x44, 0x33, 0x03], 0); // ID3
+  assert.equal(isValidMp3Bytes(validId3), true);
+
+  const validFrameSync = new Uint8Array(2048);
+  validFrameSync.set([0xff, 0xfb, 0x90, 0x00], 0); // 0xFF MPEG frame sync
+  assert.equal(isValidMp3Bytes(validFrameSync), true);
+
+  const tooSmall = new Uint8Array(512);
+  tooSmall.set([0x49, 0x44, 0x33, 0x03], 0);
+  assert.equal(isValidMp3Bytes(tooSmall), false);
+
+  // Fake MP4/M4A stream copied as audio/mpeg must be rejected immediately
+  const fakeMp4 = new Uint8Array(2048);
+  fakeMp4.set([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70], 0); // ftyp
+  assert.equal(isValidMp3Bytes(fakeMp4), false);
 });
 
 

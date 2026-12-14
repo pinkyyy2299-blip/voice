@@ -279,6 +279,13 @@ export interface PipelineTimingSummary {
   concurrencyUsed?: number;
   muxMode?: 'stream_copy' | 'ultrafast_transcode' | 'browser_recorder';
   isAutoPilot?: boolean;
+  apiCallsUsed?: number;
+  apiCallsSaved?: number;
+  savedByCache?: number;
+  savedByMerge?: number;
+  savedBySkipEmpty?: number;
+  analysisCacheHit?: boolean;
+  mergedTtsGroups?: number;
 }
 
 export interface PipelineProgress {
@@ -372,7 +379,7 @@ export interface UserProfile {
 
 export type AccountSyncState = 'idle' | 'syncing' | 'synced' | 'error';
 
-export type ModelPriorityMode = 'pro_first' | 'pro_only' | 'flash_first';
+export type ModelPriorityMode = 'smart_auto' | 'pro_first' | 'pro_only' | 'flash_first';
 
 export interface AccountSettingsSnapshot {
   analysisModel?: string;

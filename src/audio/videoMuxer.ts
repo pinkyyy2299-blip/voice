@@ -170,8 +170,15 @@ async function getSingleThreadedFfmpeg(
 }
 
 /**
+ * Returns true when single-threaded FFmpeg WASM is already warm in memory.
+ */
+export function isFfmpegWasmReady(): boolean {
+  return Boolean(cachedFfmpeg && cachedFfmpeg.loaded);
+}
+
+/**
  * Quietly pre-loads single-threaded FFmpeg WASM in the background during idle frames
- * so Step 4 MP4 export starts immediately with zero cold-load wait.
+ * so Step 1 audio compression and Step 4 MP4 export start immediately with zero cold-load wait.
  */
 export async function prewarmFfmpegWasm(): Promise<boolean> {
   if (typeof window === 'undefined') return false;
@@ -181,6 +188,111 @@ export async function prewarmFfmpegWasm(): Promise<boolean> {
     return true;
   } catch {
     return false;
+  }
+}
+
+export interface FfmpegExtractedAudioResult {
+  blob: Blob;
+  mimeType: string;
+  fileName: string;
+  sizeBytes: number;
+  codecLabel: string;
+}
+
+/**
+ * Validates that extracted bytes are genuine MP3 audio:
+ * - Size strictly > 1024 bytes
+ * - Valid MP3 leading magic bytes: `ID3` (0x49 0x44 0x33) or MPEG frame sync `0xFF`
+ */
+export function isValidMp3Bytes(bytes: Uint8Array): boolean {
+  if (!bytes || bytes.byteLength <= 1024) return false;
+  const isId3 = bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33;
+  const isMpegSync = bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0;
+  return isId3 || isMpegSync;
+}
+
+/**
+ * Extracts a genuine 32kbps Mono 16kHz MP3 audio track via warm FFmpeg WASM (`libmp3lame -f mp3`).
+ * NEVER uses `-c:a copy` labeled as `audio/mpeg`.
+ * Strictly validates size > 1024 bytes and leading MP3 header (`ID3` or `0xFF`).
+ * Returns null if FFmpeg WASM is not ready, lacks `libmp3lame`, or validation fails,
+ * immediately falling back to standard 44-byte RIFF/WAVE Mono WAV via `OfflineAudioContext`.
+ */
+export async function extractCompressedAudioViaFfmpeg(
+  file: File
+): Promise<FfmpegExtractedAudioResult | null> {
+  if (typeof window === 'undefined') return null;
+  if (!cachedFfmpeg || !cachedFfmpeg.loaded) return null;
+
+  const ffmpeg = cachedFfmpeg;
+  const runId = ++runCounter;
+  const inputExt = inferVideoInputExtension(file.name, file.type);
+  const inputPath = `in_ext_${runId}.${inputExt}`;
+  const outMp3Path = `out_ext_${runId}.mp3`;
+
+  let wroteInput = false;
+  let wroteMp3 = false;
+
+  try {
+    const inputBytes = new Uint8Array(await file.arrayBuffer());
+    await ffmpeg.writeFile(inputPath, inputBytes);
+    wroteInput = true;
+
+    // Genuine MP3 re-encode: -vn -ac 1 -ar 16000 -c:a libmp3lame -b:a 32k -f mp3
+    const exitCode = await ffmpeg.exec([
+      '-y',
+      '-i',
+      inputPath,
+      '-vn',
+      '-ac',
+      '1',
+      '-ar',
+      '16000',
+      '-c:a',
+      'libmp3lame',
+      '-b:a',
+      '32k',
+      '-f',
+      'mp3',
+      outMp3Path,
+    ]);
+
+    if (exitCode === 0) {
+      wroteMp3 = true;
+      const raw = await ffmpeg.readFile(outMp3Path);
+      if (typeof raw !== 'string' && isValidMp3Bytes(raw)) {
+        const copy = new Uint8Array(raw.byteLength);
+        copy.set(raw);
+        const blob = new Blob([copy.buffer], { type: 'audio/mpeg' });
+        return {
+          blob,
+          mimeType: 'audio/mpeg',
+          fileName: 'extracted-audio.mp3',
+          sizeBytes: blob.size,
+          codecLabel: 'MP3 32kbps Mono (libmp3lame)',
+        };
+      }
+    }
+
+    // Do NOT fall back to `-c:a copy` (AAC mislabeled as MP3/corrupt container):
+    // return null so caller immediately uses OfflineAudioContext 44-byte RIFF/WAVE Mono WAV.
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (cachedFfmpeg === ffmpeg && ffmpeg.loaded) {
+      const toDelete: string[] = [];
+      if (wroteMp3) toDelete.push(outMp3Path);
+      else toDelete.push(outMp3Path);
+      if (wroteInput) toDelete.push(inputPath);
+      for (const p of Array.from(new Set(toDelete))) {
+        try {
+          await ffmpeg.deleteFile(p);
+        } catch {
+          // Ignore missing temp files
+        }
+      }
+    }
   }
 }
 
@@ -304,7 +416,7 @@ async function muxVideoViaFfmpegWasm(options: MuxVideoOptions): Promise<MuxVideo
     // retry cleanly with direct stream-copy audio replacement.
     if (exitCode !== 0 && origVolClamped > 0.001) {
       const noOrigAudio = isMissingAudioStreamFfmpegLog(logBuffer);
-      if (noOrigAudio || exitCode !== 0) {
+      if (noOrigAudio) {
         effectiveHasOrigAudio = false;
         onProgress?.(35, 'Video gốc không có track âm thanh — đang ghép thẳng giọng Khmer (-c:v copy)...');
         args = buildFfmpegRemuxArgs({
@@ -341,6 +453,21 @@ async function muxVideoViaFfmpegWasm(options: MuxVideoOptions): Promise<MuxVideo
       });
       logBuffer = '';
       exitCode = await ffmpeg.exec(args);
+
+      // If ultrafast transcode failed because a WebM/MKV source also has no audio stream, retry transcode without original audio
+      if (exitCode !== 0 && effectiveHasOrigAudio && isMissingAudioStreamFfmpegLog(logBuffer)) {
+        effectiveHasOrigAudio = false;
+        args = buildFfmpegUltrafastTranscodeArgs({
+          videoInputPath,
+          audioInputPath,
+          outputPath,
+          originalVolume: 0,
+          dubbedVolume,
+          hasOriginalAudioTrack: false,
+        });
+        logBuffer = '';
+        exitCode = await ffmpeg.exec(args);
+      }
     }
 
     if (signal?.aborted) {

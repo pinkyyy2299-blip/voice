@@ -16,9 +16,13 @@ import {
   serverSynthesizeMultiSpeakerTts,
   serverSynthesizeSingleLineTts,
   serverTestGeminiApiKey,
+  serverTranscribeMediaAudioInline,
+  serverTranslateTranscriptToKhmer,
   serverTranslateVietnameseToKhmer,
+  type TranscribedMediaStageResult,
 } from './server/geminiEngine.ts';
 import type { SpeakerDetectionMode } from './src/types.ts';
+import type { ModelTaskPurpose } from './src/utils/geminiModelSelector.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -59,14 +63,18 @@ function sendEngineError(
     error: formatted.message,
     detail: formatted.detail,
     rawError: formatted.rawError,
+    rawErrorMessage: formatted.rawErrorMessage,
     isRateLimit: formatted.isRateLimit,
     isInvalidKey: formatted.isInvalidKey,
     isTransientOverload: formatted.isTransientOverload,
     isTtsEmptyAudio: Boolean(formatted.isTtsEmptyAudio),
+    isEmptyModelResponse: Boolean(formatted.isEmptyModelResponse),
     modelAttempted: formatted.modelAttempted,
     retryAfterSec: formatted.retryAfterSec,
     apiFinishReason: formatted.apiFinishReason ?? undefined,
     blockReason: formatted.blockReason ?? undefined,
+    candidatesCount: formatted.candidatesCount ?? undefined,
+    rawModelTextSnippet: formatted.rawModelTextSnippet ?? undefined,
     attempts: formatted.attempts,
   });
 }
@@ -179,6 +187,8 @@ app.post('/api/analyze-media', async (req: Request, res: Response) => {
       excludeModels,
       preferStableFallbackModel,
       strictModel,
+      purpose,
+      speakerContextHint,
     } = (req.body ?? {}) as {
       mediaBase64?: string;
       mimeType?: string;
@@ -192,6 +202,8 @@ app.post('/api/analyze-media', async (req: Request, res: Response) => {
       excludeModels?: string[];
       preferStableFallbackModel?: boolean;
       strictModel?: boolean;
+      purpose?: ModelTaskPurpose;
+      speakerContextHint?: string;
     };
 
     const safeExcludeModels = Array.isArray(excludeModels)
@@ -212,11 +224,88 @@ app.post('/api/analyze-media', async (req: Request, res: Response) => {
       preferStableFallbackModel,
       strictModel: Boolean(strictModel || isStrictModelHeader(req)),
       clientManagedOverload: isClientManagedOverloadRequest(req),
+      purpose,
+      speakerContextHint: typeof speakerContextHint === 'string' ? speakerContextHint : undefined,
     });
     res.json(result);
   } catch (err) {
     sendEngineError(res, err, {
       operation: 'analyzeMediaInline',
+      contextKind: 'analysis',
+      usedCustomKey: Boolean(customApiKey),
+    });
+  }
+});
+
+// 1B-2. Stage 1A (Smart Auto > 60s): Fast Audio Transcription & Speaker Diarization
+app.post('/api/transcribe-media', async (req: Request, res: Response) => {
+  const customApiKey = extractRequestApiKey(req);
+  try {
+    const {
+      mediaBase64,
+      mimeType,
+      analysisModel,
+      forcedSpeakerMode,
+      speakerContextHint,
+      strictModel,
+    } = (req.body ?? {}) as {
+      mediaBase64?: string;
+      mimeType?: string;
+      analysisModel?: string;
+      forcedSpeakerMode?: SpeakerDetectionMode;
+      speakerContextHint?: string;
+      strictModel?: boolean;
+    };
+
+    const result = await serverTranscribeMediaAudioInline(customApiKey, {
+      mediaBase64: typeof mediaBase64 === 'string' ? mediaBase64 : '',
+      mimeType,
+      analysisModel,
+      forcedSpeakerMode,
+      speakerContextHint: typeof speakerContextHint === 'string' ? speakerContextHint : undefined,
+      strictModel: Boolean(strictModel || isStrictModelHeader(req)),
+      clientManagedOverload: isClientManagedOverloadRequest(req),
+    });
+    res.json(result);
+  } catch (err) {
+    sendEngineError(res, err, {
+      operation: 'transcribeMediaAudioInline',
+      contextKind: 'analysis',
+      usedCustomKey: Boolean(customApiKey),
+    });
+  }
+});
+
+// 1B-3. Stage 1B (Smart Auto > 60s): Pro Colloquial Khmer Translation from Transcript
+app.post('/api/translate-transcript', async (req: Request, res: Response) => {
+  const customApiKey = extractRequestApiKey(req);
+  try {
+    const {
+      transcript,
+      context,
+      analysisModel,
+      speakerContextHint,
+      strictModel,
+    } = (req.body ?? {}) as {
+      transcript?: TranscribedMediaStageResult;
+      context?: string;
+      analysisModel?: string;
+      speakerContextHint?: string;
+      strictModel?: boolean;
+    };
+
+    const result = await serverTranslateTranscriptToKhmer(customApiKey, {
+      transcript: transcript as TranscribedMediaStageResult,
+      context,
+      analysisModel,
+      speakerContextHint: typeof speakerContextHint === 'string' ? speakerContextHint : undefined,
+      strictModel: Boolean(strictModel || isStrictModelHeader(req)),
+      clientManagedOverload: isClientManagedOverloadRequest(req),
+    });
+    res.json(result);
+  } catch (err) {
+    sendEngineError(res, err, {
+      operation: 'translateTranscriptToKhmer',
       contextKind: 'analysis',
       usedCustomKey: Boolean(customApiKey),
     });
@@ -257,6 +346,17 @@ app.post(
         .map((m) => m.trim())
         .filter(Boolean);
 
+      const rawPurpose = req.header('x-task-purpose')?.trim() || undefined;
+      const rawSpeakerHintHeader = req.header('x-speaker-context-hint');
+      let decodedSpeakerHint: string | undefined;
+      if (rawSpeakerHintHeader) {
+        try {
+          decodedSpeakerHint = decodeURIComponent(rawSpeakerHintHeader);
+        } catch {
+          decodedSpeakerHint = rawSpeakerHintHeader;
+        }
+      }
+
       const result = await serverAnalyzeMediaFileUpload(customApiKey, {
         buffer: bodyBuffer,
         mimeInfo,
@@ -273,6 +373,8 @@ app.post(
         preferStableFallbackModel: req.header('x-prefer-stable-model') === '1',
         strictModel: isStrictModelHeader(req),
         clientManagedOverload: isClientManagedOverloadRequest(req),
+        purpose: rawPurpose as ModelTaskPurpose | undefined,
+        speakerContextHint: decodedSpeakerHint,
       });
       res.json(result);
     } catch (err) {

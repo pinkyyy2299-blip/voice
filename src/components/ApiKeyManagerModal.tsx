@@ -144,7 +144,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   onToggleAutoRotate,
   onUpdateKeyStatus,
   onResetAllStatuses,
-  modelPriorityMode = 'pro_first',
+  modelPriorityMode = 'smart_auto',
   onChangeModelPriorityMode,
   syncState = 'synced',
   authMode = 'local',
@@ -347,11 +347,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     );
   };
 
-  const handleRestoreFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-
+  const processRestoreFile = async (file: File) => {
     try {
       const text = await file.text();
       const parsed = parseApiKeysBackupJson(text, apiKeyState.keys);
@@ -383,6 +379,26 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     } catch {
       onNotify('error', 'Đọc file sao lưu thất bại', 'Vui lòng chọn file .json hợp lệ.');
     }
+  };
+
+  const handleRestoreFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const inputEl = e.currentTarget;
+    const file = inputEl.files?.[0] ?? null;
+    inputEl.blur();
+    inputEl.value = '';
+    if (typeof window !== 'undefined') {
+      window.focus();
+    }
+    if (!file) return;
+    const scheduleFrame =
+      typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
+        ? window.requestAnimationFrame.bind(window)
+        : (cb: FrameRequestCallback) => window.setTimeout(cb, 0);
+    scheduleFrame(() => {
+      window.setTimeout(() => {
+        void processRestoreFile(file);
+      }, 60);
+    });
   };
 
   const handleTestKey = async (
@@ -787,7 +803,11 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => restoreInputRef.current?.click()}
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  restoreInputRef.current?.click();
+                }}
                 title="Khôi phục danh sách API Key từ file .json"
                 className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 transition-colors"
               >
@@ -798,6 +818,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 ref={restoreInputRef}
                 type="file"
                 accept=".json,application/json"
+                onClick={(e) => e.stopPropagation()}
                 onChange={handleRestoreFileChange}
                 aria-label="Chọn file JSON sao lưu API Key"
                 className="hidden"

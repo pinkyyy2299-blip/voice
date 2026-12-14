@@ -72,6 +72,27 @@ export function base64GeminiAudioToWavBlob(
  * Decodes Gemini TTS Base64 output (either RIFF WAV or raw 16-bit L16 PCM)
  * directly into a Web Audio AudioBuffer without external fetches.
  */
+export function decodeArrayBufferGeminiAudio(
+  buffer: ArrayBuffer,
+  defaultSampleRate = 24000
+): AudioBuffer {
+  const bytes = new Uint8Array(buffer);
+  if (bytes.byteLength < 2) {
+    throw new Error('Dữ liệu âm thanh trong cache bị rỗng hoặc quá ngắn.');
+  }
+  const parsed = parseGeminiAudioBytes(bytes, defaultSampleRate);
+  const numChannels = Math.max(1, parsed.channels.length);
+  const frameCount = parsed.channels[0]?.length ?? 0;
+  if (frameCount === 0) {
+    throw new Error('Không thể giải mã khung âm thanh PCM từ cache.');
+  }
+  const audioBuffer = allocateAudioBuffer(numChannels, frameCount, parsed.sampleRate);
+  for (let ch = 0; ch < numChannels; ch++) {
+    audioBuffer.getChannelData(ch).set(parsed.channels[ch]);
+  }
+  return audioBuffer;
+}
+
 export function decodeBase64GeminiAudio(
   base64: string,
   defaultSampleRate = 24000
@@ -94,7 +115,7 @@ export function decodeBase64GeminiAudio(
   return audioBuffer;
 }
 
-const MAX_DECODED_AUDIO_CACHE = 24;
+const MAX_DECODED_AUDIO_CACHE = 6;
 const decodedAudioFileCache = new Map<string, AudioBuffer>();
 
 export function buildAudioFileCacheKey(file: Pick<File, 'name' | 'size' | 'lastModified'>): string {
@@ -263,7 +284,7 @@ export async function renderStudioMix(params: {
         {
           playbackSpeed: settings.playbackSpeed,
           autoFitToSlot: settings.autoFitToSlot,
-          maxAutoFitRate: 1.35,
+          maxAutoFitRate: 1.3,
           minGapSec: 0.08,
           slotSafetyMarginSec: 0.1,
           videoDurationSec: videoDurationSec ?? 0,

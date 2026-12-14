@@ -208,6 +208,7 @@ export function extractRawSegmentEntries(parsed: unknown): unknown[] {
   }
   const rec = parsed as Record<string, unknown>;
   const candidates = [
+    rec.seg,
     rec.segments,
     rec.dialogues,
     rec.lines,
@@ -246,42 +247,44 @@ export function normalizeMediaAnalysisPayload(
       : {};
 
   const rawEntries = extractRawSegmentEntries(parsed);
-  const rawChars = Array.isArray(rec.characters)
-    ? rec.characters
-    : Array.isArray(rec.speakers)
-      ? rec.speakers
-      : [];
+  const rawChars = Array.isArray(rec.ch)
+    ? rec.ch
+    : Array.isArray(rec.characters)
+      ? rec.characters
+      : Array.isArray(rec.speakers)
+        ? rec.speakers
+        : [];
 
   const characters: NormalizedMediaCharacter[] = [];
   const charById = new Map<string, NormalizedMediaCharacter>();
   const charByLowerName = new Map<string, NormalizedMediaCharacter>();
 
   const topLevelRelationship =
-    readFirstNonEmptyString(rec, ['relationship', 'relationshipSummary', 'socialRelationship']) ||
+    readFirstNonEmptyString(rec, ['rel', 'relationship', 'relationshipSummary', 'socialRelationship']) ||
     undefined;
 
   rawChars.forEach((rawItem, idx) => {
     if (!rawItem || typeof rawItem !== 'object') return;
     const item = rawItem as Record<string, unknown>;
-    const id = readFirstNonEmptyString(item, ['id', 'speakerId', 'characterId']) || `spk_${idx + 1}`;
+    const id = readFirstNonEmptyString(item, ['id', 'p', 'speakerId', 'characterId']) || `spk_${idx + 1}`;
     const name =
-      readFirstNonEmptyString(item, ['name', 'characterName', 'speaker', 'label']) ||
+      readFirstNonEmptyString(item, ['name', 'n', 'characterName', 'speaker', 'label']) ||
       `Nhân vật ${idx + 1}`;
     const voiceId =
-      readFirstNonEmptyString(item, ['voiceId', 'voiceName', 'voice']) ||
+      readFirstNonEmptyString(item, ['voiceId', 'voiceName', 'v', 'voice']) ||
       (idx % 2 === 0 ? 'Zephyr' : 'Fenrir');
     const toneStyle =
-      readFirstNonEmptyString(item, ['toneStyle', 'defaultTone', 'tone', 'voiceTone']) || undefined;
+      readFirstNonEmptyString(item, ['toneStyle', 't', 'defaultTone', 'tone', 'voiceTone']) || undefined;
     const normalizedChar: NormalizedMediaCharacter = {
       id,
       name,
-      gender: readFirstNonEmptyString(item, ['gender', 'sex']) || (idx % 2 === 0 ? 'female' : 'male'),
-      ageGroup: readFirstNonEmptyString(item, ['ageGroup', 'age']) || 'young',
-      ageRange: readFirstNonEmptyString(item, ['ageRange', 'estimatedAge', 'ageSpan']) || undefined,
+      gender: readFirstNonEmptyString(item, ['gender', 'g', 'sex']) || (idx % 2 === 0 ? 'female' : 'male'),
+      ageGroup: readFirstNonEmptyString(item, ['ageGroup', 'a', 'age']) || 'young',
+      ageRange: readFirstNonEmptyString(item, ['ageRange', 'ar', 'estimatedAge', 'ageSpan']) || undefined,
       socialRole:
-        readFirstNonEmptyString(item, ['socialRole', 'role', 'position', 'status']) || undefined,
+        readFirstNonEmptyString(item, ['socialRole', 'r', 'role', 'position', 'status']) || undefined,
       relationship:
-        readFirstNonEmptyString(item, ['relationship', 'relation']) || topLevelRelationship,
+        readFirstNonEmptyString(item, ['relationship', 'rel', 'relation']) || topLevelRelationship,
       toneStyle,
       analysisReason:
         readFirstNonEmptyString(item, ['analysisReason', 'reason', 'detectionReason']) || undefined,
@@ -324,11 +327,14 @@ export function normalizeMediaAnalysisPayload(
     if (!rawItem || typeof rawItem !== 'object') return;
     const item = rawItem as Record<string, unknown>;
 
-    // Flexible text aliases: NEVER drop a segment just because Gemini named it `text`/`khmer`/`content`/`vietnameseText`
+    // Flexible text aliases + compact keys (`k`, `v`, `p`, `s`, `e`, `m`, `n`) + full/snake_case keys
     const primaryText = readFirstNonEmptyString(item, [
+      'k',
       'khmerText',
+      'khmer_text',
       'khmer',
       'khmerTranslation',
+      'khmer_translation',
       'text',
       'content',
       'dialogue',
@@ -339,25 +345,37 @@ export function normalizeMediaAnalysisPayload(
       'utterance',
     ]);
     const vietnameseText = readFirstNonEmptyString(item, [
+      'v',
       'vietnameseText',
+      'vietnamese_text',
       'vietnameseMeaning',
+      'vietnamese_meaning',
       'vietnamese',
       'vi',
       'meaning',
       'translation',
       'sourceText',
+      'source_text',
       'originalText',
+      'original_text',
       'source',
+      't',
     ]);
 
-    // ONLY filter out elements with zero text at all; keep any item with khmerText OR vietnameseText OR text
+    // ONLY filter out elements with zero text at all; keep any item with khmerText OR vietnameseText OR text OR translation
     const khmerText = primaryText || vietnameseText;
     if (!khmerText) return;
 
     const rawSpeakerRef = readFirstNonEmptyString(item, [
+      'p',
       'speakerId',
+      'speaker_id',
       'characterId',
+      'character_id',
       'characterName',
+      'character_name',
+      'speakerName',
+      'speaker_name',
       'speaker',
       'character',
       'name',
@@ -399,16 +417,32 @@ export function normalizeMediaAnalysisPayload(
     }
 
     const fallbackStartSec = segments.length * 3.5;
-    const rawStartTime = readFirstNonEmptyString(item, ['startTime', 'start', 'from', 'timestampStart']);
-    const rawEndTime = readFirstNonEmptyString(item, ['endTime', 'end', 'to', 'timestampEnd']);
+    const rawStartTime = readFirstNonEmptyString(item, [
+      's',
+      'startTime',
+      'start_time',
+      'start',
+      'from',
+      'timestampStart',
+      'timestamp_start',
+    ]);
+    const rawEndTime = readFirstNonEmptyString(item, [
+      'e',
+      'endTime',
+      'end_time',
+      'end',
+      'to',
+      'timestampEnd',
+      'timestamp_end',
+    ]);
     const { startTime, endTime } = normalizeSegmentTimeRange(
       rawStartTime || undefined,
       rawEndTime || undefined,
       fallbackStartSec
     );
     const emotion =
-      readFirstNonEmptyString(item, ['emotion', 'tone', 'mood']) || 'Tự nhiên';
-    const actingNote = readFirstNonEmptyString(item, ['actingNote', 'note', 'style']);
+      readFirstNonEmptyString(item, ['m', 'emotion', 'tone', 'mood']) || 'Tự nhiên';
+    const actingNote = readFirstNonEmptyString(item, ['n', 'actingNote', 'acting_note', 'note', 'style']);
 
     segments.push({
       speakerId,
@@ -799,21 +833,27 @@ export function parsePlainTextDialogueFallback(
 export interface MediaAnalysisAttemptDiagnostic {
   step: string;
   model: string;
+  httpStatus?: number | null;
   transport?: 'inline' | 'files_api';
   mimeType?: string;
   usedAudioExtraction?: boolean;
   fileSizeMB?: number;
   base64Chars?: number;
   apiFinishReason?: string | null;
+  finishReason?: string | null;
   blockReason?: string | null;
+  candidatesCount?: number | null;
   parsedSegmentCount?: number;
   rawModelText?: string;
+  rawModelTextSnippet?: string;
   rawApiError?: string;
+  rawErrorMessage?: string;
   error?: string;
 }
 
 export interface MediaDiagnosticPayload {
   model: string;
+  httpStatus?: number | null;
   sentPayload: {
     mimeType: string;
     fileSizeMB: number;
@@ -824,8 +864,11 @@ export interface MediaDiagnosticPayload {
   apiFinishReason?: string | null;
   finishReason?: string | null;
   blockReason?: string | null;
+  candidatesCount?: number | null;
   rawModelText?: string;
+  rawModelTextSnippet?: string;
   rawApiError?: string;
+  rawErrorMessage?: string;
   fallbackFinishReason?: string;
   fallbackRawModelText?: string;
   attempts?: MediaAnalysisAttemptDiagnostic[];
@@ -833,10 +876,9 @@ export interface MediaDiagnosticPayload {
 }
 
 /**
- * Formats genuine technical diagnostics for "Xem chi tiết lỗi gốc" — NEVER echoes Vietnamese UI banners
- * and NEVER overwrites real `apiFinishReason` with synthetic client labels.
- * Includes exact `model`, `apiFinishReason`, `blockReason` (if present), `sentPayload`, `rawModelText`,
- * full verbatim `rawApiError` from Google API, and full `attempts[]` array covering every recovery step attempted.
+ * Formats genuine technical diagnostics for "Xem chi tiết lỗi gốc" — NEVER echoes vague "UNKNOWN" without root cause.
+ * Always exposes `rawErrorMessage`, `httpStatus`, `model`, `finishReason`, `blockReason`, `candidatesCount`,
+ * `rawModelTextSnippet` (first 300 chars), `sentPayload`, and full `attempts[]`.
  */
 export function formatMediaDiagnosticsRawError(
   diag: MediaDiagnosticPayload
@@ -848,13 +890,32 @@ export function formatMediaDiagnosticsRawError(
         ? diag.finishReason
         : null;
 
-  const verbatimRawApiError = (diag.rawApiError || diag.sdkError || '').trim();
+  const verbatimRawApiError = (
+    diag.rawErrorMessage ||
+    diag.rawApiError ||
+    diag.sdkError ||
+    ''
+  ).trim();
+  const rawTextFull = typeof diag.rawModelText === 'string' ? diag.rawModelText : '';
+  const rawSnippet = (
+    diag.rawModelTextSnippet ||
+    (rawTextFull.length > 0 ? rawTextFull.slice(0, 300) : '')
+  ).trim();
 
   const payloadObj: Record<string, unknown> = {
     model: diag.model || 'unknown',
-    apiFinishReason: realApiFinishReason ?? 'UNKNOWN',
-    finishReason: realApiFinishReason ?? 'UNKNOWN',
-    ...(diag.blockReason ? { blockReason: diag.blockReason } : {}),
+    httpStatus: typeof diag.httpStatus === 'number' ? diag.httpStatus : 502,
+    rawErrorMessage:
+      verbatimRawApiError.slice(0, 2000) ||
+      (rawSnippet
+        ? 'Model returned text but JSON/dialogue parsing yielded 0 segments.'
+        : 'Empty response from Gemini SDK (no non-thought text parts returned).'),
+    finishReason: realApiFinishReason ?? 'NONE',
+    apiFinishReason: realApiFinishReason ?? 'NONE',
+    blockReason: diag.blockReason ?? null,
+    candidatesCount:
+      typeof diag.candidatesCount === 'number' ? diag.candidatesCount : null,
+    rawModelTextSnippet: rawSnippet ? rawSnippet.slice(0, 300) : '(empty)',
     sentPayload: {
       mimeType: diag.sentPayload.mimeType || 'unknown',
       fileSizeMB: Number(diag.sentPayload.fileSizeMB.toFixed(3)),
@@ -866,41 +927,55 @@ export function formatMediaDiagnosticsRawError(
     },
     ...(verbatimRawApiError ? { rawApiError: verbatimRawApiError.slice(0, 2000) } : {}),
     rawModelText:
-      typeof diag.rawModelText === 'string' && diag.rawModelText.length > 0
-        ? diag.rawModelText.slice(0, 1000)
+      rawTextFull.length > 0
+        ? rawTextFull.slice(0, 1000)
         : '(empty response.text)',
   };
 
   if (Array.isArray(diag.attempts) && diag.attempts.length > 0) {
-    payloadObj.attempts = diag.attempts.map((a) => ({
-      step: a.step,
-      model: a.model || 'unknown',
-      ...(a.transport ? { transport: a.transport } : {}),
-      ...(a.mimeType ? { mimeType: a.mimeType } : {}),
-      ...(typeof a.usedAudioExtraction === 'boolean'
-        ? { usedAudioExtraction: a.usedAudioExtraction }
-        : {}),
-      ...(typeof a.fileSizeMB === 'number'
-        ? { fileSizeMB: Number(a.fileSizeMB.toFixed(3)) }
-        : {}),
-      ...(typeof a.base64Chars === 'number' ? { base64Chars: a.base64Chars } : {}),
-      apiFinishReason: a.apiFinishReason ?? 'UNKNOWN',
-      ...(a.blockReason ? { blockReason: a.blockReason } : {}),
-      ...(typeof a.parsedSegmentCount === 'number'
-        ? { parsedSegmentCount: a.parsedSegmentCount }
-        : {}),
-      ...(a.rawApiError ? { rawApiError: a.rawApiError.slice(0, 1200) } : {}),
-      rawModelText:
-        typeof a.rawModelText === 'string' && a.rawModelText.length > 0
-          ? a.rawModelText.slice(0, 600)
-          : '(empty response.text)',
-      ...(a.error ? { error: a.error.slice(0, 600) } : {}),
-    }));
+    payloadObj.attempts = diag.attempts.map((a) => {
+      const aSnippet = (
+        a.rawModelTextSnippet ||
+        (typeof a.rawModelText === 'string' ? a.rawModelText.slice(0, 300) : '')
+      ).trim();
+      const aErrMsg = (a.rawErrorMessage || a.rawApiError || a.error || '').trim();
+      return {
+        step: a.step,
+        model: a.model || 'unknown',
+        ...(typeof a.httpStatus === 'number' ? { httpStatus: a.httpStatus } : {}),
+        ...(a.transport ? { transport: a.transport } : {}),
+        ...(a.mimeType ? { mimeType: a.mimeType } : {}),
+        ...(typeof a.usedAudioExtraction === 'boolean'
+          ? { usedAudioExtraction: a.usedAudioExtraction }
+          : {}),
+        ...(typeof a.fileSizeMB === 'number'
+          ? { fileSizeMB: Number(a.fileSizeMB.toFixed(3)) }
+          : {}),
+        ...(typeof a.base64Chars === 'number' ? { base64Chars: a.base64Chars } : {}),
+        finishReason: a.finishReason ?? a.apiFinishReason ?? 'NONE',
+        apiFinishReason: a.apiFinishReason ?? a.finishReason ?? 'NONE',
+        blockReason: a.blockReason ?? null,
+        ...(typeof a.candidatesCount === 'number'
+          ? { candidatesCount: a.candidatesCount }
+          : {}),
+        ...(typeof a.parsedSegmentCount === 'number'
+          ? { parsedSegmentCount: a.parsedSegmentCount }
+          : {}),
+        ...(aErrMsg ? { rawErrorMessage: aErrMsg.slice(0, 1200) } : {}),
+        ...(a.rawApiError ? { rawApiError: a.rawApiError.slice(0, 1200) } : {}),
+        rawModelTextSnippet: aSnippet ? aSnippet.slice(0, 300) : '(empty)',
+        rawModelText:
+          typeof a.rawModelText === 'string' && a.rawModelText.length > 0
+            ? a.rawModelText.slice(0, 600)
+            : '(empty response.text)',
+        ...(a.error ? { error: a.error.slice(0, 600) } : {}),
+      };
+    });
   }
 
   if (diag.fallbackFinishReason || diag.fallbackRawModelText) {
     payloadObj.plainTextFallback = {
-      apiFinishReason: diag.fallbackFinishReason || 'UNKNOWN',
+      apiFinishReason: diag.fallbackFinishReason || 'NONE',
       rawModelText:
         typeof diag.fallbackRawModelText === 'string' && diag.fallbackRawModelText.length > 0
           ? diag.fallbackRawModelText.slice(0, 600)
@@ -914,4 +989,77 @@ export function formatMediaDiagnosticsRawError(
 
   return sanitizeRawApiError(JSON.stringify(payloadObj, null, 2));
 }
+
+export interface ExtractedModelResponse {
+  text: string;
+  finishReason: string | null;
+  blockReason: string | null;
+  candidatesCount: number;
+  thoughtPartsCount: number;
+}
+
+/**
+ * Safely extracts text & diagnostic metadata from a `@google/genai` `GenerateContentResponse`:
+ * - Reads directly from `response.candidates?.[0]?.content?.parts`, filtering out `part.thought === true`
+ * - Falls back to `response.text` ONLY if `parts` yields no non-thought text
+ * - Captures exact `finishReason`, `blockReason`, and `candidatesCount` for transparent diagnostics
+ */
+export function extractModelText(response: unknown): ExtractedModelResponse {
+  const res = response as {
+    text?: string;
+    candidates?: Array<{
+      finishReason?: string;
+      content?: {
+        parts?: Array<{
+          text?: string;
+          thought?: boolean;
+        }>;
+      };
+    }>;
+    promptFeedback?: { blockReason?: string };
+  } | null;
+
+  const candidates = Array.isArray(res?.candidates) ? res.candidates : [];
+  const candidatesCount = candidates.length;
+  const firstCandidate = candidates[0];
+  const finishReason =
+    typeof firstCandidate?.finishReason === 'string' && firstCandidate.finishReason.trim()
+      ? firstCandidate.finishReason.trim()
+      : null;
+  const blockReason =
+    typeof res?.promptFeedback?.blockReason === 'string' && res.promptFeedback.blockReason.trim()
+      ? res.promptFeedback.blockReason.trim()
+      : null;
+
+  const parts = Array.isArray(firstCandidate?.content?.parts)
+    ? firstCandidate.content.parts
+    : [];
+  let thoughtPartsCount = 0;
+  const visibleTexts: string[] = [];
+
+  for (const part of parts) {
+    if (!part || typeof part !== 'object') continue;
+    if (part.thought === true) {
+      thoughtPartsCount += 1;
+      continue;
+    }
+    if (typeof part.text === 'string' && part.text.length > 0) {
+      visibleTexts.push(part.text);
+    }
+  }
+
+  let text = visibleTexts.join('').trim();
+  if (!text && typeof res?.text === 'string' && res.text.trim().length > 0) {
+    text = res.text.trim();
+  }
+
+  return {
+    text,
+    finishReason,
+    blockReason,
+    candidatesCount,
+    thoughtPartsCount,
+  };
+}
+
 

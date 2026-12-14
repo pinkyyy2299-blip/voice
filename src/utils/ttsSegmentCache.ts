@@ -42,6 +42,22 @@ export function normalizeSpeakingRateForCache(speakingRate?: number): string {
 }
 
 /**
+ * Builds persistent IndexedDB cache key:
+ * `${cleanKhmerText}::${voiceName}::${modelTier}`
+ * Surviving page reloads (F5) and BGM/SFX edits with zero duplicate TTS API calls.
+ */
+export function buildPersistentTtsCacheKey(params: {
+  khmerText: string;
+  voiceName: string;
+  ttsModel?: string;
+}): string {
+  const cleanKhmerText = sanitizeTtsText(params.khmerText || '') || (params.khmerText || '').trim();
+  const voiceName = (params.voiceName || '').trim();
+  const modelTier = resolveTtsCacheModelTier(params.ttsModel);
+  return `${cleanKhmerText}::${voiceName}::${modelTier}`;
+}
+
+/**
  * Builds deterministic RAM cache key:
  * `${cleanKhmerText}::${voiceName}::${speakingRate}::${modelTier}`
  * (plus emotion/acting signature when explicitly customized).
@@ -63,14 +79,14 @@ export function buildTtsSegmentCacheKey(params: TtsSegmentCacheKeyParams): strin
 }
 
 /**
- * Bounded LRU RAM cache for synthesized per-line AudioBuffers so editing 1 line,
+ * Bounded LRU RAM cache for synthesized per-line AudioBuffers (300 segments) so editing 1 line,
  * changing 1 character voice, or tweaking BGM/SFX reuses all unchanged lines in 0ms.
  */
 export class TtsSegmentCache<TBuffer = AudioBuffer> {
   private readonly maxEntries: number;
   private readonly store = new Map<string, CachedTtsSegmentEntry<TBuffer>>();
 
-  constructor(maxEntries = 180) {
+  constructor(maxEntries = 300) {
     this.maxEntries = Math.max(10, Math.floor(maxEntries));
   }
 

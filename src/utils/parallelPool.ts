@@ -1,20 +1,20 @@
 /**
  * Pure adaptive concurrency pool for parallel per-line Gemini TTS synthesis.
- * - Multi-key mode (>= 2 ready keys): runs `Math.min(readyKeyCount, 4)` concurrent workers (0ms stagger)
- *   so each worker rotates onto a distinct API key without tripping per-key RPM limits.
- * - Single-key mode (1 ready key): runs 2 gentle concurrent workers with a 150ms launch stagger.
+ * - Strict anti-429 policy: at most 1 concurrent stream per distinct active API Key (`Math.min(readyKeyCount, 4)`).
+ * - Single-key mode (1 ready key): runs strictly sequential (concurrency = 1) with 250ms spacing
+ *   so 1 key never spams RPM and wastes retries.
  * - Preserves exact item order in the returned array.
  * - Fires real-time progress callbacks with active worker count as each item finishes.
  * - Automatically throttles concurrency down to 1 worker if any task hits HTTP 429.
  */
 
-export const SINGLE_KEY_LAUNCH_STAGGER_MS = 150;
+export const SINGLE_KEY_LAUNCH_STAGGER_MS = 250;
 
 export function computeTtsConcurrency(readyKeyCount: number): number {
   const safeCount =
     Number.isFinite(readyKeyCount) && readyKeyCount > 0 ? Math.floor(readyKeyCount) : 1;
   if (safeCount <= 1) {
-    return 2;
+    return 1;
   }
   return Math.min(4, safeCount);
 }

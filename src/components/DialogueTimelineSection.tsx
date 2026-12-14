@@ -5,6 +5,7 @@ import {
   ArrowUp,
   CheckCircle2,
   Clock,
+  Layers,
   Plus,
   Trash2,
   Volume2,
@@ -32,6 +33,8 @@ interface DialogueTimelineSectionProps {
   customSfxList: CustomAudioAsset[];
   videoTimeSync: boolean;
   lineTimingMetrics: Record<string, LineTimingMetrics>;
+  mergeAdjacentTtsEnabled?: boolean;
+  onToggleMergeAdjacentTts?: (enabled: boolean) => void;
   onAddLine: () => void;
   onUpdateLine: (id: string, patch: Partial<DialogueLine>) => void;
   onDeleteLine: (id: string) => void;
@@ -46,6 +49,8 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = (
   customSfxList,
   videoTimeSync,
   lineTimingMetrics,
+  mergeAdjacentTtsEnabled = true,
+  onToggleMergeAdjacentTts,
   onAddLine,
   onUpdateLine,
   onDeleteLine,
@@ -85,7 +90,23 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = (
           </div>
         </div>
 
-        <div className="flex items-center justify-between sm:justify-end gap-2.5 shrink-0">
+        <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2 shrink-0">
+          {onToggleMergeAdjacentTts ? (
+            <button
+              type="button"
+              data-testid="toggle-merge-adjacent-tts"
+              onClick={() => onToggleMergeAdjacentTts(!mergeAdjacentTtsEnabled)}
+              title="Tự động gộp các câu thoại ngắn liên tiếp cùng 1 nhân vật (nghỉ < 0.7s, tổng ≤ 12s) thành 1 lượt gọi TTS — tiết kiệm 50%-70% lượt API"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                mergeAdjacentTtsEnabled
+                  ? 'bg-emerald-500/12 border-emerald-500/40 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-white/10 text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5" aria-hidden="true" />
+              Gộp câu liền kề: {mergeAdjacentTtsEnabled ? 'BẬT' : 'TẮT'}
+            </button>
+          ) : null}
           <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
             {lines.length} đoạn
           </span>

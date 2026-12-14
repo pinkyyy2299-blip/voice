@@ -19,9 +19,11 @@ import {
   adminToggleUserLock,
   fetchActiveAnnouncement,
   fetchAdminDashboardData,
+  getStoredSessionToken,
   logUsageEvent,
   redeemLicenseKey,
   saveSystemAnnouncement,
+  setStoredSessionToken,
   validateActiveSession,
 } from './commercialService';
 
@@ -268,4 +270,38 @@ test('commercialService: Admin extend plan, system announcement broadcast, and 5
   assert.equal(bundle.data?.usageLogs.length, 1);
   assert.equal(bundle.data?.usageLogs[0].action, 'analyze_video');
   assert.equal(bundle.data?.usageLogs[0].videoDurationSec, 42.5);
+});
+
+test('same-browser 2 tabs share active_session_token via localStorage so Tab 2 never kicks Tab 1 out', () => {
+  const sharedBrowserLocal = createMemoryStorage();
+  const tab1Session = createMemoryStorage();
+  const tab2Session = createMemoryStorage();
+
+  // Tab 1 signs in under Supabase mode and stores session token
+  setStoredSessionToken('token-browser-tab1', {
+    local: sharedBrowserLocal,
+    session: tab1Session,
+    forceMode: 'supabase',
+  });
+
+  // Tab 2 opens in the SAME browser (fresh empty sessionStorage, same localStorage)
+  const tokenInTab2 = getStoredSessionToken({
+    local: sharedBrowserLocal,
+    session: tab2Session,
+    forceMode: 'supabase',
+  });
+  assert.equal(tokenInTab2, 'token-browser-tab1');
+
+  // If Tab 2 refreshes login with a new token, Tab 1 immediately reads the shared token too
+  setStoredSessionToken('token-browser-tab2', {
+    local: sharedBrowserLocal,
+    session: tab2Session,
+    forceMode: 'supabase',
+  });
+  const tokenInTab1 = getStoredSessionToken({
+    local: sharedBrowserLocal,
+    session: tab1Session,
+    forceMode: 'supabase',
+  });
+  assert.equal(tokenInTab1, 'token-browser-tab2');
 });

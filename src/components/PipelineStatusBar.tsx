@@ -281,11 +281,16 @@ export const PipelineStatusBar: React.FC<PipelineStatusBarProps> = ({
           data-testid="pipeline-timing-summary"
           className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-emerald-500/8 dark:bg-emerald-500/12 border border-emerald-500/30 px-3 py-2 text-[11px] text-emerald-800 dark:text-emerald-200"
         >
-          <span className="inline-flex items-center gap-1.5 font-mono tabular-nums font-medium">
-            <Gauge className="w-3.5 h-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+          <span className="inline-flex items-start gap-1.5 font-mono tabular-nums font-medium leading-relaxed">
+            <Gauge className="w-3.5 h-3.5 mt-0.5 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
             <span>{formatPipelineTimingLine(progress.timingSummary)}</span>
           </span>
           <span className="flex flex-wrap items-center gap-1.5 text-[10px] font-semibold">
+            {progress.timingSummary.apiCallsSaved && progress.timingSummary.apiCallsSaved > 0 ? (
+              <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-800 dark:text-emerald-200">
+                Tiết kiệm {progress.timingSummary.apiCallsSaved} lượt API
+              </span>
+            ) : null}
             {progress.timingSummary.cacheHits && progress.timingSummary.cacheHits > 0 ? (
               <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
                 Cache {progress.timingSummary.cacheHits}

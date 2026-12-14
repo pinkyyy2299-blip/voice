@@ -43,6 +43,45 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
 }) => {
   const bgmInputRef = useRef<HTMLInputElement | null>(null);
   const sfxInputRef = useRef<HTMLInputElement | null>(null);
+  const lastPickerOpenRef = useRef<number>(0);
+
+  const openPickerSafely = (
+    ref: React.RefObject<HTMLInputElement | null>,
+    e?: React.MouseEvent
+  ) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    const now = Date.now();
+    if (now - lastPickerOpenRef.current < 450) return;
+    lastPickerOpenRef.current = now;
+    ref.current?.click();
+  };
+
+  const handleDeferredFileChange = (
+    e: React.ChangeEvent<HTMLInputElement>,
+    onFile: (file: File) => void
+  ) => {
+    const inputEl = e.currentTarget;
+    const file = inputEl.files?.[0] ?? null;
+    inputEl.blur();
+    inputEl.value = '';
+    lastPickerOpenRef.current = Date.now();
+    if (typeof window !== 'undefined') {
+      window.focus();
+    }
+    if (!file) return;
+    const scheduleFrame =
+      typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
+        ? window.requestAnimationFrame.bind(window)
+        : (cb: FrameRequestCallback) => window.setTimeout(cb, 0);
+    scheduleFrame(() => {
+      window.setTimeout(() => {
+        onFile(file);
+      }, 60);
+    });
+  };
 
   const selectedModelMeta =
     TTS_MODEL_OPTIONS.find((m) => m.id === settings.ttsModel) ?? TTS_MODEL_OPTIONS[0];
@@ -92,15 +131,12 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
             type="file"
             accept=".mp3,.wav,audio/mpeg,audio/wav"
             className="hidden"
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              if (file) onUploadBgm(file);
-              e.target.value = '';
-            }}
+            onClick={(e) => e.stopPropagation()}
+            onChange={(e) => handleDeferredFileChange(e, onUploadBgm)}
           />
           <button
             type="button"
-            onClick={() => bgmInputRef.current?.click()}
+            onClick={(e) => openPickerSafely(bgmInputRef, e)}
             title="Tải file nhạc nền MP3 hoặc WAV từ máy"
             className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-200 dark:border-white/10 text-[11px] font-medium text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap"
           >
@@ -214,15 +250,12 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
             type="file"
             accept=".mp3,.wav,audio/mpeg,audio/wav"
             className="hidden"
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              if (file) onUploadSfx(file);
-              e.target.value = '';
-            }}
+            onClick={(e) => e.stopPropagation()}
+            onChange={(e) => handleDeferredFileChange(e, onUploadSfx)}
           />
           <button
             type="button"
-            onClick={() => sfxInputRef.current?.click()}
+            onClick={(e) => openPickerSafely(sfxInputRef, e)}
             title="Tải thêm file SFX MP3 hoặc WAV"
             className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-200 dark:border-white/10 text-[11px] font-medium text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap"
           >

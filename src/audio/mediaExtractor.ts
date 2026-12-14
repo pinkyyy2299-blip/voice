@@ -1,6 +1,9 @@
 import { encodeWav16BitPcm } from './wavEncoder';
 import { computeAudioAmplitudeMetrics } from '../utils/mediaResponseParser';
 import { seedDecodedAudioCache } from './mixer';
+import { extractCompressedAudioViaFfmpeg, isFfmpegWasmReady, isValidMp3Bytes } from './videoMuxer';
+
+export { isValidMp3Bytes };
 
 export const SUPPORTED_MEDIA_EXTENSIONS = [
   '.mp4',
@@ -16,11 +19,13 @@ export const SUPPORTED_MEDIA_EXTENSIONS = [
 export const MEDIA_ACCEPT_ATTRIBUTE =
   '.mp4,.mov,.webm,.mkv,.mp3,.wav,.m4a,.ogg,video/mp4,video/quicktime,video/webm,video/x-matroska,audio/mpeg,audio/wav,audio/mp4,audio/x-m4a,audio/ogg';
 
-export const MEDIA_EXTRACT_THRESHOLD_BYTES = 10 * 1024 * 1024; // 10 MB: <=10MB sends original file directly (audio + on-screen subtitles)
-export const MAX_DIRECT_INLINE_BYTES = Math.floor(1.5 * 1024 * 1024); // 1.5 MB strict ceiling for inlineData base64; anything >1.5MB MUST use Gemini Files API (ai.files.upload)
-export const MAX_ORIGINAL_VIDEO_RETRY_BYTES = 15 * 1024 * 1024; // 15 MB ceiling for automatic original-video retry when extracted WAV yields 0 lines
-export const MAX_UPLOAD_MEDIA_BYTES = 60 * 1024 * 1024; // 60 MB ceiling for Files API upload
-export const EXTRACT_TARGET_SAMPLE_RATE = 16000; // 16kHz Mono 16-bit PCM WAV (~1.92 MB/min)
+export const MEDIA_EXTRACT_THRESHOLD_BYTES = 10 * 1024 * 1024; // 10 MB: large audio files auto-extract
+export const MAX_DIRECT_INLINE_BYTES = 15 * 1024 * 1024; // 15 MB ceiling for direct inlineData (avoids Files API polling & permission issues)
+export const WAV_ADAPTIVE_DOWNSAMPLE_CEILING_BYTES = 14 * 1024 * 1024; // 14 MB: auto-step WAV down 16kHz -> 12kHz -> 8kHz
+export const MAX_ORIGINAL_VIDEO_RETRY_BYTES = 15 * 1024 * 1024; // 15 MB ceiling for automatic original-video retry when extracted audio yields 0 lines
+export const MAX_UPLOAD_MEDIA_BYTES = 60 * 1024 * 1024; // 60 MB ceiling for Files API fallback
+export const EXTRACT_TARGET_SAMPLE_RATE = 16000; // Primary 16kHz Mono 16-bit PCM WAV (~1.92 MB/min)
+export const WAV_FALLBACK_SAMPLE_RATES = [16000, 12000, 8000] as const;
 
 const EXTENSION_TO_MIME: Record<string, string> = {
   '.mp4': 'video/mp4',
@@ -197,6 +202,7 @@ export interface ExtractedAudioResult {
   sampleRate: number;
   peak: number;
   rms: number;
+  monoSamples?: Float32Array;
 }
 
 export class SilentMediaError extends Error {
@@ -226,9 +232,24 @@ export function isValidWavHeader(buffer: ArrayBuffer | Uint8Array): boolean {
 }
 
 /**
+ * Chooses the optimal WAV sample rate (16kHz -> 12kHz -> 8kHz) so Mono 16-bit PCM WAV
+ * stays under `WAV_ADAPTIVE_DOWNSAMPLE_CEILING_BYTES` (14 MB) whenever possible.
+ */
+export function selectAdaptiveWavSampleRate(durationSec: number): number {
+  const safeDur = Math.max(0.1, Number.isFinite(durationSec) ? durationSec : 0.1);
+  for (const rate of WAV_FALLBACK_SAMPLE_RATES) {
+    const estimatedBytes = Math.ceil(safeDur * rate) * 2 + 44;
+    if (estimatedBytes <= WAV_ADAPTIVE_DOWNSAMPLE_CEILING_BYTES) {
+      return rate;
+    }
+  }
+  return 8000;
+}
+
+/**
  * Extracts audio from a video or audio File in-browser using Web Audio API,
- * resamples to compact Mono 16kHz 16-bit PCM WAV (~1.9 MB/min),
- * and validates RMS/peak amplitude + RIFF/WAVE header so silent/corrupted audio decodes never trigger HTTP 400.
+ * resamples to compact Mono 16-bit PCM WAV (16kHz, automatically stepping down to 12kHz / 8kHz if > 14 MB),
+ * validates RMS/peak amplitude + RIFF/WAVE header so silent/corrupted audio never triggers HTTP 400.
  */
 export async function extractMono16kWavFromFile(file: File): Promise<ExtractedAudioResult> {
   const arrayBuffer = await file.arrayBuffer();
@@ -257,8 +278,9 @@ export async function extractMono16kWavFromFile(file: File): Promise<ExtractedAu
   // Cache original decoded AudioBuffer in session RAM so Step 3/preview never decodes the file twice
   seedDecodedAudioCache(file, decoded);
 
-  const targetFrames = Math.max(1, Math.ceil(decoded.duration * EXTRACT_TARGET_SAMPLE_RATE));
-  const offlineCtx = new OfflineAudioContext(1, targetFrames, EXTRACT_TARGET_SAMPLE_RATE);
+  const chosenSampleRate = selectAdaptiveWavSampleRate(decoded.duration);
+  const targetFrames = Math.max(1, Math.ceil(decoded.duration * chosenSampleRate));
+  const offlineCtx = new OfflineAudioContext(1, targetFrames, chosenSampleRate);
 
   const source = offlineCtx.createBufferSource();
   source.buffer = decoded;
@@ -274,7 +296,7 @@ export async function extractMono16kWavFromFile(file: File): Promise<ExtractedAu
     throw new SilentMediaError('Video không có âm thanh để tách thoại.');
   }
 
-  const wavArrayBuffer = encodeWav16BitPcm([monoData], EXTRACT_TARGET_SAMPLE_RATE);
+  const wavArrayBuffer = encodeWav16BitPcm([monoData], chosenSampleRate);
   if (!isValidWavHeader(wavArrayBuffer)) {
     throw new Error('Dữ liệu WAV tách ra không hợp lệ (thiếu header RIFF/WAVE hoặc không có mẫu âm thanh).');
   }
@@ -285,9 +307,10 @@ export async function extractMono16kWavFromFile(file: File): Promise<ExtractedAu
     wavBlob,
     durationSec: renderedMono.duration,
     sizeBytes: wavBlob.size,
-    sampleRate: EXTRACT_TARGET_SAMPLE_RATE,
+    sampleRate: chosenSampleRate,
     peak: metrics.peak,
     rms: metrics.rms,
+    monoSamples: monoData,
   };
 }
 
@@ -300,6 +323,9 @@ export type PreparedMediaPayload =
       originalSizeBytes: number;
       payloadSizeBytes: number;
       durationSec?: number;
+      sampleRate?: number;
+      monoSamples?: Float32Array;
+      extractionMethod?: 'ffmpeg_compressed' | 'webaudio_wav' | 'original';
     }
   | {
       transport: 'files_api';
@@ -310,6 +336,9 @@ export type PreparedMediaPayload =
       originalSizeBytes: number;
       payloadSizeBytes: number;
       durationSec?: number;
+      sampleRate?: number;
+      monoSamples?: Float32Array;
+      extractionMethod?: 'ffmpeg_compressed' | 'webaudio_wav' | 'original';
     };
 
 /**
@@ -408,7 +437,94 @@ export async function prepareMediaPayloadForAnalysis(
     }
   }
 
-  // Extract lightweight Mono 16kHz 16-bit PCM WAV with instant RMS/peak anti-silence verification
+  // 1. Ultra-light FFmpeg WASM compressed MP3 extraction (`libmp3lame -b:a 32k -f mp3`)
+  // Strictly validates size > 1024 bytes + `ID3`/`0xFF` magic header; any failure falls back straight to OfflineAudioContext WAV.
+  if (validation.isVideo && isFfmpegWasmReady()) {
+    try {
+      const ffmpegAudio = await extractCompressedAudioViaFfmpeg(file);
+      if (ffmpegAudio && ffmpegAudio.sizeBytes > 1024) {
+        const rawMp3Bytes = new Uint8Array(await ffmpegAudio.blob.arrayBuffer());
+        if (!isValidMp3Bytes(rawMp3Bytes)) {
+          throw new Error('Header MP3 tách ra không hợp lệ — chuyển sang WAV Mono 16kHz.');
+        }
+
+        // Decode via Web Audio to verify audio is playable, non-silent, and get durationSec + monoSamples
+        let durationSec: number | undefined;
+        let monoSamples: Float32Array | undefined;
+        let sampleRate: number | undefined;
+
+        if (hasBrowserAudioDecode) {
+          const AudioCtx =
+            window.AudioContext ||
+            (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+          const decodeCtx = new AudioCtx();
+          try {
+            const decoded = await decodeCtx.decodeAudioData(rawMp3Bytes.slice().buffer);
+            durationSec = decoded.duration;
+            const ch0 = decoded.getChannelData(0);
+            const metrics = computeAudioAmplitudeMetrics(ch0);
+            if (metrics.isSilent) {
+              throw new SilentMediaError('Video không có âm thanh để tách thoại.');
+            }
+            if (decoded.duration > 120) {
+              // Keep compact 16kHz mono PCM for RMS silence splitting
+              const targetRate = 16000;
+              const frames = Math.max(1, Math.ceil(decoded.duration * targetRate));
+              const off = new OfflineAudioContext(1, frames, targetRate);
+              const src = off.createBufferSource();
+              src.buffer = decoded;
+              src.connect(off.destination);
+              src.start(0);
+              const rendered = await off.startRendering();
+              monoSamples = rendered.getChannelData(0);
+              sampleRate = targetRate;
+            }
+          } finally {
+            await decodeCtx.close().catch(() => {});
+          }
+        }
+
+        if (ffmpegAudio.sizeBytes <= MAX_DIRECT_INLINE_BYTES) {
+          const base64 = await blobToBase64(ffmpegAudio.blob);
+          return {
+            transport: 'inline',
+            base64,
+            mimeType: ffmpegAudio.mimeType,
+            extractedAudio: true,
+            originalSizeBytes: file.size,
+            payloadSizeBytes: ffmpegAudio.sizeBytes,
+            durationSec,
+            sampleRate,
+            monoSamples,
+            extractionMethod: 'ffmpeg_compressed',
+          };
+        }
+
+        if (ffmpegAudio.sizeBytes <= MAX_UPLOAD_MEDIA_BYTES) {
+          return {
+            transport: 'files_api',
+            blob: ffmpegAudio.blob,
+            mimeType: ffmpegAudio.mimeType,
+            fileName: ffmpegAudio.fileName,
+            extractedAudio: true,
+            originalSizeBytes: file.size,
+            payloadSizeBytes: ffmpegAudio.sizeBytes,
+            durationSec,
+            sampleRate,
+            monoSamples,
+            extractionMethod: 'ffmpeg_compressed',
+          };
+        }
+      }
+    } catch (ffErr) {
+      if (ffErr instanceof SilentMediaError) {
+        throw ffErr;
+      }
+      // Fall through cleanly to Web Audio OfflineAudioContext extraction
+    }
+  }
+
+  // 2. Web Audio OfflineAudioContext fallback: Mono 16kHz (auto-steps down to 12kHz/8kHz if > 14 MB)
   try {
     const extracted = await extractMono16kWavFromFile(file);
     if (extracted.sizeBytes <= MAX_DIRECT_INLINE_BYTES) {
@@ -421,6 +537,9 @@ export async function prepareMediaPayloadForAnalysis(
         originalSizeBytes: file.size,
         payloadSizeBytes: extracted.sizeBytes,
         durationSec: extracted.durationSec,
+        sampleRate: extracted.sampleRate,
+        monoSamples: extracted.monoSamples,
+        extractionMethod: 'webaudio_wav',
       };
     }
     if (extracted.sizeBytes <= MAX_UPLOAD_MEDIA_BYTES) {
@@ -433,10 +552,13 @@ export async function prepareMediaPayloadForAnalysis(
         originalSizeBytes: file.size,
         payloadSizeBytes: extracted.sizeBytes,
         durationSec: extracted.durationSec,
+        sampleRate: extracted.sampleRate,
+        monoSamples: extracted.monoSamples,
+        extractionMethod: 'webaudio_wav',
       };
     }
     throw new Error(
-      `Âm thanh tách ra quá dài (${formatFileSize(extracted.sizeBytes)}). Vui lòng cắt ngắn video/âm thanh xuống dưới 25 phút.`
+      `Âm thanh tách ra quá dài (${formatFileSize(extracted.sizeBytes)}). Vui lòng cắt ngắn video/âm thanh xuống dưới 60 phút.`
     );
   } catch (extractErr) {
     // Re-throw explicit SilentMediaError immediately so mute videos fail fast (<0.5s) with 0 API calls
@@ -453,6 +575,7 @@ export async function prepareMediaPayloadForAnalysis(
         extractedAudio: false,
         originalSizeBytes: file.size,
         payloadSizeBytes: file.size,
+        extractionMethod: 'original',
       };
     }
     if (file.size <= MAX_UPLOAD_MEDIA_BYTES) {
@@ -464,6 +587,7 @@ export async function prepareMediaPayloadForAnalysis(
         extractedAudio: false,
         originalSizeBytes: file.size,
         payloadSizeBytes: file.size,
+        extractionMethod: 'original',
       };
     }
     const reason =
@@ -473,3 +597,8 @@ export async function prepareMediaPayloadForAnalysis(
     );
   }
 }
+
+/**
+ * Alias matching the Step 1 audio-extraction pipeline contract (`extractAudioForGemini`).
+ */
+export const extractAudioForGemini = prepareMediaPayloadForAnalysis;

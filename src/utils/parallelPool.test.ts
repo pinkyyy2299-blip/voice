@@ -1,14 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { computeTtsConcurrency, runAdaptiveParallelPool } from './parallelPool';
+import {
+  computeTtsConcurrency,
+  computeTtsLaunchStaggerMs,
+  runAdaptiveParallelPool,
+  SINGLE_KEY_LAUNCH_STAGGER_MS,
+} from './parallelPool';
 
-test('computeTtsConcurrency returns 2 for 1 key and scales up to max 4 for multiple ready keys', () => {
-  assert.equal(computeTtsConcurrency(0), 2);
-  assert.equal(computeTtsConcurrency(1), 2);
+test('computeTtsConcurrency enforces strictly 1 sequential stream for 1 key (250ms stagger) and max 1 per distinct key up to 4', () => {
+  assert.equal(computeTtsConcurrency(0), 1);
+  assert.equal(computeTtsConcurrency(1), 1);
   assert.equal(computeTtsConcurrency(2), 2);
   assert.equal(computeTtsConcurrency(3), 3);
   assert.equal(computeTtsConcurrency(4), 4);
   assert.equal(computeTtsConcurrency(10), 4);
+  assert.equal(SINGLE_KEY_LAUNCH_STAGGER_MS, 250);
+  assert.equal(computeTtsLaunchStaggerMs(1), 250);
+  assert.equal(computeTtsLaunchStaggerMs(3), 0);
 });
 
 test('runAdaptiveParallelPool executes concurrently up to limit, preserves exact item order, and reports progress', async () => {

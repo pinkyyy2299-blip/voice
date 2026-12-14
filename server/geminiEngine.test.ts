@@ -9,6 +9,8 @@ import {
   serverAutoCastCharacters,
   serverListAvailableAnalysisModels,
   serverSynthesizeSingleLineTts,
+  serverTranscribeMediaAudioInline,
+  serverTranslateTranscriptToKhmer,
   serverTranslateVietnameseToKhmer,
   setServerGeminiClientFactoryForTesting,
 } from './geminiEngine.ts';
@@ -71,7 +73,8 @@ test('server Gemini clients always receive User-Agent: aistudio-build and fall b
 
   try {
     const res = await serverListAvailableAnalysisModels(null);
-    assert.deepEqual(res.models, ['gemini-2.5-pro', 'gemini-2.5-flash']);
+    assert.deepEqual(res.models, ['gemini-2.5-flash', 'gemini-2.5-pro']);
+    assert.deepEqual(res.ttsModels, []);
     assert.equal(res.rawModels.length, 2);
     assert.deepEqual(seenCalls, [
       {
@@ -505,3 +508,269 @@ test('serverAnalyzeMediaInline includes verbatim Google API error payload in raw
   }
 });
 
+test('serverTranscribeMediaAudioInline (Stage 1A) uses thinkingBudget=0 on gemini-2.5-flash, strips thought parts, and serverTranslateTranscriptToKhmer (Stage 1B) omits thinkingConfig on gemini-2.5-pro', async () => {
+  const captured: Array<{
+    model: string;
+    thinkingConfig?: unknown;
+    maxOutputTokens?: unknown;
+    userAgent: string;
+  }> = [];
+
+  setServerGeminiClientFactoryForTesting((_apiKey, _mode, httpOptions) => ({
+    models: {
+      generateContent: async (req: { model: string; config?: Record<string, unknown> }) => {
+        captured.push({
+          model: req.model,
+          thinkingConfig: req.config?.thinkingConfig,
+          maxOutputTokens: req.config?.maxOutputTokens,
+          userAgent: httpOptions.headers['User-Agent'],
+        });
+
+        if (req.model === 'gemini-2.5-flash') {
+          return {
+            candidates: [
+              {
+                finishReason: 'STOP',
+                content: {
+                  parts: [
+                    { text: 'internal reasoning to strip', thought: true },
+                    {
+                      text: JSON.stringify({
+                        detectedMode: 'single',
+                        speakerCount: 1,
+                        speakersSummary: 'Nữ trẻ',
+                        detectedLanguage: 'Tiếng Việt',
+                        ch: [{ id: 'spk_1', n: 'MC', g: 'female', a: 'young', v: 'Zephyr' }],
+                        seg: [
+                          {
+                            p: 'spk_1',
+                            s: '00:00.0',
+                            e: '00:03.2',
+                            v: 'Xin chào cả nhà hôm nay mình đi chợ nhé!',
+                          },
+                        ],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          };
+        }
+
+        return {
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      title: 'Đi chợ cùng cả nhà',
+                      contextSummary: 'Thân thiện',
+                      seg: [
+                        {
+                          p: 'spk_1',
+                          s: '00:00.0',
+                          e: '00:03.2',
+                          k: 'សួស្តីបងប្អូន ថ្ងៃនេះខ្ញុំទៅផ្សារណា!',
+                          v: 'Xin chào cả nhà hôm nay mình đi chợ nhé!',
+                          m: 'Vui vẻ',
+                          n: 'Tươi sáng',
+                        },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      },
+    },
+  }) as never);
+
+  try {
+    const transcript = await serverTranscribeMediaAudioInline('AIzaSyTwoStageServerKey001', {
+      mediaBase64: Buffer.from('RIFF0000WAVEfmt data1234').toString('base64'),
+      mimeType: 'audio/wav',
+      analysisModel: 'gemini-2.5-flash',
+      strictModel: true,
+    });
+
+    assert.equal(transcript.modelUsed, 'gemini-2.5-flash');
+    assert.equal(transcript.segments.length, 1);
+    assert.equal(transcript.segments[0].v, 'Xin chào cả nhà hôm nay mình đi chợ nhé!');
+
+    const translated = await serverTranslateTranscriptToKhmer('AIzaSyTwoStageServerKey001', {
+      transcript,
+      context: 'daily_family',
+      analysisModel: 'gemini-2.5-pro',
+      strictModel: true,
+    });
+
+    assert.equal(translated.modelUsed, 'gemini-2.5-pro');
+    assert.equal(translated.segments?.length, 1);
+    assert.equal(translated.segments?.[0].khmerText, 'សួស្តីបងប្អូន ថ្ងៃនេះខ្ញុំទៅផ្សារណា!');
+
+    assert.deepEqual(captured, [
+      {
+        model: 'gemini-2.5-flash',
+        thinkingConfig: { thinkingBudget: 0 },
+        maxOutputTokens: 8192,
+        userAgent: 'aistudio-build',
+      },
+      {
+        model: 'gemini-2.5-pro',
+        thinkingConfig: undefined,
+        maxOutputTokens: 8192,
+        userAgent: 'aistudio-build',
+      },
+    ]);
+  } finally {
+    setServerGeminiClientFactoryForTesting(null);
+  }
+});
+
+test('serverAnalyzeMediaInline surfaces isEmptyModelResponse and candidatesCount on empty response (502)', async () => {
+  setServerGeminiClientFactoryForTesting(() => ({
+    models: {
+      generateContent: async () => ({
+        candidates: [{ finishReason: 'UNKNOWN', content: { parts: [] } }],
+      }),
+    },
+  }) as never);
+
+  try {
+    await assert.rejects(
+      () =>
+        serverAnalyzeMediaInline('AIzaSyEmptyRespKey000001', {
+          mediaBase64: Buffer.alloc(64, 1).toString('base64'),
+          mimeType: 'audio/wav',
+          analysisModel: 'gemini-2.5-flash',
+          purpose: 'analyze_short_combined',
+          strictModel: true,
+        }),
+      (err: unknown) => {
+        const rec = err as { status?: number; isEmptyModelResponse?: boolean; candidatesCount?: number };
+        assert.equal(rec.status, 502);
+        assert.equal(rec.isEmptyModelResponse, true);
+        assert.equal(rec.candidatesCount, 1);
+        return true;
+      }
+    );
+  } finally {
+    setServerGeminiClientFactoryForTesting(null);
+  }
+});
+
+test('serverAnalyzeMediaInline omits thinkingConfig on gemini-3.0-flash and auto-recovers when Google 404 suggests models/gemini-3.0-flash', async () => {
+  const seenCalls: Array<{ model: string; hasThinkingConfig: boolean }> = [];
+
+  setServerGeminiClientFactoryForTesting(() => ({
+    models: {
+      generateContent: async (req: { model: string; config?: Record<string, unknown> }) => {
+        seenCalls.push({
+          model: req.model,
+          hasThinkingConfig: Boolean(req.config && 'thinkingConfig' in req.config),
+        });
+        if (req.model === 'gemini-2.5-pro') {
+          const err = new Error(
+            'This model models/gemini-2.5-pro is no longer available to new users. Please update your code to use models/gemini-3.0-flash for the latest features and improvements.'
+          ) as Error & { status?: number };
+          err.status = 404;
+          throw err;
+        }
+        return {
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      title: 'Recovered 3.0 Flash',
+                      detectedLanguage: 'Tiếng Việt',
+                      characters: [{ id: 'spk_1', name: 'MC', gender: 'female', ageGroup: 'young', voiceId: 'Kore' }],
+                      segments: [
+                        {
+                          speakerId: 'spk_1',
+                          startTime: '00:00.0',
+                          endTime: '00:02.0',
+                          khmerText: 'សួស្តី!',
+                          vietnameseText: 'Xin chào!',
+                        },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      },
+    },
+  }) as never);
+
+  try {
+    const result = await serverAnalyzeMediaInline('AIzaSyGemini3Recovery00001', {
+      mediaBase64: Buffer.alloc(64, 2).toString('base64'),
+      mimeType: 'audio/wav',
+      analysisModel: 'gemini-2.5-pro',
+      purpose: 'analyze_short_combined',
+      strictModel: false,
+    });
+
+    assert.equal(result.modelUsed, 'gemini-3.0-flash');
+    assert.equal(result.segments?.length, 1);
+    assert.deepEqual(seenCalls, [
+      { model: 'gemini-2.5-pro', hasThinkingConfig: false },
+      { model: 'gemini-3.0-flash', hasThinkingConfig: false },
+    ]);
+  } finally {
+    setServerGeminiClientFactoryForTesting(null);
+  }
+});
+
+test('serverSynthesizeSingleLineTts accepts newly discovered dynamic *-tts models like gemini-3.0-flash-tts', async () => {
+  const seenModels: string[] = [];
+
+  setServerGeminiClientFactoryForTesting(() => ({
+    models: {
+      generateContent: async (req: { model: string }) => {
+        seenModels.push(req.model);
+        return {
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'audio/L16;codec=pcm;rate=24000',
+                      data: Buffer.alloc(64, 0).toString('base64'),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      },
+    },
+  }) as never);
+
+  try {
+    const out = await serverSynthesizeSingleLineTts('AIzaSyDynamicTtsModel00001', {
+      text: 'សួស្តីបងប្អូន',
+      voiceName: 'Kore',
+      ttsModel: 'gemini-3.0-flash-tts',
+      strictModel: true,
+    });
+
+    assert.equal(out.modelUsed, 'gemini-3.0-flash-tts');
+    assert.deepEqual(seenModels, ['gemini-3.0-flash-tts']);
+  } finally {
+    setServerGeminiClientFactoryForTesting(null);
+  }
+});

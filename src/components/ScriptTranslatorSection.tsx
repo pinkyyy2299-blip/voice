@@ -170,6 +170,19 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
   const [isDragging, setIsDragging] = useState(false);
   const [showMediaRawError, setShowMediaRawError] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const lastFilePickerOpenRef = useRef<number>(0);
+
+  const openMediaFilePicker = (e?: React.SyntheticEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    if (isAnalyzingMedia) return;
+    const now = Date.now();
+    if (now - lastFilePickerOpenRef.current < 450) return;
+    lastFilePickerOpenRef.current = now;
+    fileInputRef.current?.click();
+  };
 
   useEffect(() => {
     setShowMediaRawError(false);
@@ -452,9 +465,9 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
             </div>
           </div>
 
-          {/* Shared Analysis / Translation Model Picker Bar (Unified for Tab 1 & Tab 2 + Auto 404 Fallback) */}
+          {/* Shared Analysis / Translation Model Picker Bar (Unified for Tab 1 & Tab 2 + Live Discovery) */}
           <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl bg-slate-50/90 dark:bg-slate-950/70 border border-slate-200 dark:border-white/10 px-3 py-2">
-            <div className="flex items-center gap-2 min-w-0">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
               <Cpu
                 className="w-3.5 h-3.5 text-cyan-600 dark:text-amber-400 shrink-0"
                 aria-hidden="true"
@@ -467,10 +480,10 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
               </label>
               <span
                 data-testid="active-analysis-model-label"
-                className="hidden sm:inline-block text-[11px] font-mono text-cyan-700 dark:text-amber-300 bg-cyan-500/10 dark:bg-amber-500/10 border border-cyan-500/25 dark:border-amber-500/25 rounded-md px-1.5 py-0.5 truncate max-w-[180px]"
-                title={`Model thực tế đang dùng: ${effectiveModelLabel}`}
+                className="inline-flex items-center text-[11px] font-mono text-cyan-700 dark:text-amber-300 bg-cyan-500/10 dark:bg-amber-500/10 border border-cyan-500/25 dark:border-amber-500/25 rounded-md px-1.5 py-0.5 truncate max-w-[230px]"
+                title={`Model đang dùng: ${effectiveModelLabel}`}
               >
-                {effectiveModelLabel}
+                Model đang dùng: {effectiveModelLabel}
               </span>
             </div>
 
@@ -482,7 +495,7 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                 onChange={(e) => onChangeAnalysisModel(e.target.value)}
                 disabled={isBusy}
                 aria-label="Chọn Model Gemini phân tích video và dịch kịch bản"
-                className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-white/10 pl-2.5 pr-6 py-1 text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:border-cyan-500 dark:focus:border-amber-500/80 disabled:opacity-60 max-w-[275px]"
+                className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-white/10 pl-2.5 pr-6 py-1 text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:border-cyan-500 dark:focus:border-amber-500/80 disabled:opacity-60 max-w-[240px]"
               >
                 {availableAnalysisModels.map((opt) => (
                   <option key={opt.id} value={opt.id}>
@@ -496,14 +509,15 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                 onClick={onRefreshModels}
                 disabled={isLoadingModels || isBusy}
                 data-testid="refresh-models-button"
-                title="Dò danh sách Model Gemini khả dụng của API Key đang dùng"
+                title="Xóa cache cũ và dò lại danh sách Model Gemini sống của API Key đang dùng"
                 aria-label="Làm mới danh sách Model Gemini khả dụng"
-                className="inline-flex items-center justify-center p-1.5 rounded-lg bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 disabled:opacity-50 transition-colors shrink-0"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-white/10 text-[11px] font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
               >
                 <RefreshCw
                   className={`w-3.5 h-3.5 ${isLoadingModels ? 'animate-spin' : ''}`}
                   aria-hidden="true"
                 />
+                <span>Làm mới Model</span>
               </button>
             </div>
           </div>
@@ -625,10 +639,27 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                 aria-label="Chọn file Video hoặc Âm thanh từ máy"
                 data-testid="media-file-input"
                 className="hidden"
+                onClick={(e) => e.stopPropagation()}
                 onChange={(e) => {
-                  const chosen = e.target.files?.[0];
-                  if (chosen) onSelectMediaFile(chosen);
-                  e.target.value = '';
+                  const inputEl = e.currentTarget;
+                  const chosen = inputEl.files?.[0] ?? null;
+                  // Release focus & reset value immediately so native OS dialog (Windows Explorer) closes cleanly without freezing or re-opening
+                  inputEl.blur();
+                  inputEl.value = '';
+                  lastFilePickerOpenRef.current = Date.now();
+                  if (typeof window !== 'undefined') {
+                    window.focus();
+                  }
+                  if (!chosen) return;
+                  const scheduleFrame =
+                    typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
+                      ? window.requestAnimationFrame.bind(window)
+                      : (cb: FrameRequestCallback) => window.setTimeout(cb, 0);
+                  scheduleFrame(() => {
+                    window.setTimeout(() => {
+                      onSelectMediaFile(chosen);
+                    }, 60);
+                  });
                 }}
               />
 
@@ -759,11 +790,10 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                   onDragEnter={handleDragOver}
                   onDragLeave={handleDragLeave}
                   onDrop={handleDrop}
-                  onClick={() => fileInputRef.current?.click()}
+                  onClick={(e) => openMediaFilePicker(e)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      fileInputRef.current?.click();
+                      openMediaFilePicker(e);
                     }
                   }}
                   className={`rounded-2xl border-2 border-dashed p-6 sm:p-7 text-center cursor-pointer transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
@@ -877,7 +907,7 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                       </button>
                       <button
                         type="button"
-                        onClick={() => fileInputRef.current?.click()}
+                        onClick={(e) => openMediaFilePicker(e)}
                         disabled={isAnalyzingMedia}
                         className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap"
                       >
@@ -1025,8 +1055,8 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
               {/* Media Action Row */}
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-1">
                 <p className="text-xs text-slate-500 dark:text-slate-400 flex-1 min-w-0 leading-relaxed">
-                  Model{' '}
-                  <span className="font-mono text-slate-700 dark:text-slate-200 font-medium">
+                  Model đang dùng:{' '}
+                  <span className="font-mono text-cyan-700 dark:text-amber-300 font-semibold">
                     {effectiveModelLabel}
                   </span>{' '}
                   · Phím tắt: <span className="font-mono">Ctrl+Enter</span> dịch ·{' '}

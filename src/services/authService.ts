@@ -203,28 +203,78 @@ export function mapLocalAccountToProfile(account: LocalStoredAccount): UserProfi
   });
 }
 
+function shouldUseIsolatedSessionTokenStorage(adapters?: AuthStorageAdapters): boolean {
+  return Boolean(adapters?.forceMode === 'local' && adapters?.session);
+}
+
 function persistClientSessionToken(
   storages: { local: StorageLike | null; session: StorageLike | null },
-  token: string | null
+  token: string | null,
+  adapters?: AuthStorageAdapters
 ): void {
+  const preferSessionOnly = shouldUseIsolatedSessionTokenStorage(adapters);
   try {
     if (!token) {
       storages.session?.removeItem(ACTIVE_SESSION_TOKEN_KEY);
+      if (!preferSessionOnly) {
+        storages.local?.removeItem(ACTIVE_SESSION_TOKEN_KEY);
+      }
+      return;
+    }
+    if (preferSessionOnly) {
+      storages.session?.setItem(ACTIVE_SESSION_TOKEN_KEY, token);
+      return;
+    }
+    if (storages.local) {
+      storages.local.setItem(ACTIVE_SESSION_TOKEN_KEY, token);
+      // Mirror into sessionStorage as backup if localStorage is cleared mid-tab
+      try {
+        storages.session?.setItem(ACTIVE_SESSION_TOKEN_KEY, token);
+      } catch {
+        // Ignore
+      }
       return;
     }
     storages.session?.setItem(ACTIVE_SESSION_TOKEN_KEY, token);
   } catch {
-    // Ignore storage quota errors
+    try {
+      if (!token) {
+        storages.session?.removeItem(ACTIVE_SESSION_TOKEN_KEY);
+      } else {
+        storages.session?.setItem(ACTIVE_SESSION_TOKEN_KEY, token);
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
   }
 }
 
-function readClientSessionToken(storages: {
-  local: StorageLike | null;
-  session: StorageLike | null;
-}): string | null {
+function readClientSessionToken(
+  storages: {
+    local: StorageLike | null;
+    session: StorageLike | null;
+  },
+  adapters?: AuthStorageAdapters
+): string | null {
+  const preferSessionOnly = shouldUseIsolatedSessionTokenStorage(adapters);
   try {
-    const raw = storages.session?.getItem(ACTIVE_SESSION_TOKEN_KEY);
-    return raw && raw.trim() ? raw.trim() : null;
+    if (preferSessionOnly) {
+      const raw = storages.session?.getItem(ACTIVE_SESSION_TOKEN_KEY);
+      return raw && raw.trim() ? raw.trim() : null;
+    }
+    const localRaw = storages.local?.getItem(ACTIVE_SESSION_TOKEN_KEY)?.trim();
+    if (localRaw) return localRaw;
+    const sessionRaw = storages.session?.getItem(ACTIVE_SESSION_TOKEN_KEY)?.trim();
+    if (sessionRaw) {
+      // One-time migration from legacy per-tab sessionStorage into shared localStorage
+      try {
+        storages.local?.setItem(ACTIVE_SESSION_TOKEN_KEY, sessionRaw);
+      } catch {
+        // Ignore
+      }
+      return sessionRaw;
+    }
+    return null;
   } catch {
     return null;
   }
@@ -434,7 +484,7 @@ export async function signUpAccount(
       };
     }
     const sessionToken = generateSessionTokenUuid();
-    persistClientSessionToken(storages, sessionToken);
+    persistClientSessionToken(storages, sessionToken, adapters);
     try {
       await supabase.rpc('register_session_token', { p_token: sessionToken });
     } catch {
@@ -479,7 +529,7 @@ export async function signUpAccount(
     rememberMe: true,
     signedInAt: new Date().toISOString(),
   });
-  persistClientSessionToken(storages, sessionToken);
+  persistClientSessionToken(storages, sessionToken, adapters);
 
   return {
     ok: true,
@@ -530,7 +580,7 @@ export async function signInAccount(
       };
     }
     const sessionToken = generateSessionTokenUuid();
-    persistClientSessionToken(storages, sessionToken);
+    persistClientSessionToken(storages, sessionToken, adapters);
     try {
       await supabase.rpc('register_session_token', { p_token: sessionToken });
     } catch {
@@ -573,7 +623,7 @@ export async function signInAccount(
     rememberMe: params.rememberMe,
     signedInAt: new Date().toISOString(),
   });
-  persistClientSessionToken(storages, sessionToken);
+  persistClientSessionToken(storages, sessionToken, adapters);
 
   return {
     ok: true,
@@ -851,7 +901,7 @@ export async function signOutAccount(adapters?: AuthStorageAdapters): Promise<vo
   }
   const storages = getDefaultStorages(adapters);
   writeLocalSession(storages, null);
-  persistClientSessionToken(storages, null);
+  persistClientSessionToken(storages, null, adapters);
   try {
     storages.session?.removeItem(LOCAL_OTP_STORAGE_KEY);
   } catch {

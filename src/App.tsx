@@ -123,7 +123,10 @@ import {
   clearAllKeyModelQuotas,
   clearKeyModelQuotasForKey,
   DEFAULT_ANALYSIS_PRO_MODEL,
+  isBlockedExperimentalAnalysisModel,
+  isShortTtsExclamation,
   loadModelPriorityMode,
+  purgeLegacyModelDiscoveryCaches,
   saveModelPriorityMode,
 } from './utils/geminiModelSelector';
 import { evaluateAccountAccess } from './utils/authCrypto';
@@ -167,6 +170,8 @@ import {
   StudioApiError,
   synthesizeMultiSpeakerTts,
   synthesizeSingleLineTts,
+  transcribeMediaAudioInline,
+  translateTranscriptToKhmer,
   translateVietnameseToKhmer,
 } from './services/studioApi';
 import {
@@ -190,9 +195,25 @@ import {
   runAdaptiveParallelPool,
 } from './utils/parallelPool';
 import {
+  buildPersistentTtsCacheKey,
   buildTtsSegmentCacheKey,
   TtsSegmentCache,
 } from './utils/ttsSegmentCache';
+import {
+  base64ToArrayBuffer,
+  buildAnalysisCacheKey,
+  getCachedAnalysisFromDb,
+  getCachedTtsAudioFromDb,
+  saveCachedAnalysisToDb,
+  saveCachedTtsAudioToDb,
+} from './utils/studioCacheDb';
+import { mergeAdjacentLinesForTts, type MergedTtsGroup } from './utils/ttsLineMerger';
+import {
+  LONG_MEDIA_CHUNK_THRESHOLD_SEC,
+  mergeChunkedMediaResponses,
+  splitMonoSamplesIntoWavChunks,
+  type AudioChunkSlice,
+} from './audio/silenceChunker';
 import {
   prewarmStudioBackgroundResources,
   prewarmWebAudioContext,
@@ -205,6 +226,7 @@ import {
 import {
   base64GeminiAudioToWavBlob,
   createSilentAudioBuffer,
+  decodeArrayBufferGeminiAudio,
   decodeBase64GeminiAudio,
   decodeUploadedAudioFile,
   renderStudioMix,
@@ -308,9 +330,15 @@ function loadInitialTheme(): ThemeMode {
 
 function loadInitialAnalysisModel(): string {
   try {
+    purgeLegacyModelDiscoveryCaches();
     if (typeof window === 'undefined' || !window.localStorage) return 'auto';
     const stored = window.localStorage.getItem(ANALYSIS_MODEL_STORAGE_KEY)?.trim();
-    if (!stored || isRetiredDefaultModel(stored)) return 'auto';
+    if (!stored || isRetiredDefaultModel(stored) || isBlockedExperimentalAnalysisModel(stored)) {
+      if (stored) {
+        window.localStorage.setItem(ANALYSIS_MODEL_STORAGE_KEY, 'auto');
+      }
+      return 'auto';
+    }
     return stored;
   } catch {
     return 'auto';
@@ -425,7 +453,9 @@ export default function App() {
   modelPriorityModeRef.current = modelPriorityMode;
   const [lastUsedAnalysisModel, setLastUsedAnalysisModel] = useState<string>(() => {
     const initial = loadInitialAnalysisModel();
-    return initial === 'auto' ? DEFAULT_ANALYSIS_PRO_MODEL : initial;
+    if (initial !== 'auto') return initial;
+    const cached = loadCachedModelsForKey(SYSTEM_KEY_ID);
+    return cached[0] || DEFAULT_ANALYSIS_PRO_MODEL;
   });
   const [discoveredModels, setDiscoveredModels] = useState<string[]>(() =>
     loadCachedModelsForKey(SYSTEM_KEY_ID)
@@ -569,8 +599,20 @@ export default function App() {
   const toastTimersRef = useRef<number[]>([]);
 
   const synthesizedLineCacheRef = useRef<TtsSegmentCache<AudioBuffer>>(
-    new TtsSegmentCache<AudioBuffer>(240)
+    new TtsSegmentCache<AudioBuffer>(300)
   );
+  const [mergeAdjacentTtsEnabled, setMergeAdjacentTtsEnabled] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('khmer_studio_merge_adjacent_tts_v1');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const lastAnalysisApiStatsRef = useRef<{ apiCallsUsed: number; analysisCacheHit: boolean }>({
+    apiCallsUsed: 0,
+    analysisCacheHit: false,
+  });
 
   const apiKeyStateRef = useRef<ApiKeyState>(apiKeyState);
   apiKeyStateRef.current = apiKeyState;
@@ -738,7 +780,12 @@ export default function App() {
           includeFfmpeg: true,
           onWarmModels: async () => {
             const activeKeyId = apiKeyStateRef.current.activeKeyId;
-            if (loadCachedModelsForKey(activeKeyId).length > 0) return;
+            const cached = loadCachedModelsForKey(activeKeyId);
+            if (cached.length > 0) {
+              setDiscoveredModels(cached);
+              setLastUsedAnalysisModel((prev) => (analysisModel === 'auto' ? cached[0] : prev));
+              return;
+            }
             const health = summarizePoolHealth(apiKeyStateRef.current, Date.now());
             if (health.ready === 0 && !hasSystemEnvKeyRef.current) return;
             const res = await fetchAvailableAnalysisModels();
@@ -746,6 +793,7 @@ export default function App() {
             if (models.length > 0) {
               setDiscoveredModels(models);
               saveCachedModelsForKey(activeKeyId, models);
+              setLastUsedAnalysisModel((prev) => (analysisModel === 'auto' ? models[0] : prev));
             }
           },
         });
@@ -876,10 +924,36 @@ export default function App() {
     }
   }, [autoPilotEnabled]);
 
-  // Client-side direct Gemini architecture: users supply personal Gemini API Keys via Kho API Key
   useEffect(() => {
-    setHasSystemEnvKey(false);
-    setServerHasSystemApiKey(false);
+    try {
+      window.localStorage.setItem(
+        'khmer_studio_merge_adjacent_tts_v1',
+        mergeAdjacentTtsEnabled ? 'true' : 'false'
+      );
+    } catch {
+      // Ignore storage errors
+    }
+  }, [mergeAdjacentTtsEnabled]);
+
+  // Detect whether server has GEMINI_API_KEY configured via /api/health
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/health')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { hasApiKey?: boolean } | null) => {
+        if (cancelled) return;
+        const available = Boolean(data?.hasApiKey);
+        setHasSystemEnvKey(available);
+        setServerHasSystemApiKey(available);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setHasSystemEnvKey(false);
+        setServerHasSystemApiKey(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Toast helper
@@ -1372,6 +1446,13 @@ export default function App() {
       cacheHits?: number;
       totalLines?: number;
       concurrencyUsed?: number;
+      apiCallsUsed?: number;
+      apiCallsSaved?: number;
+      savedByCache?: number;
+      savedByMerge?: number;
+      savedBySkipEmpty?: number;
+      analysisCacheHit?: boolean;
+      mergedTtsGroups?: number;
     }): Promise<
       | { ok: true; asset: ExportedVideoAsset; exportMs: number }
       | { ok: false }
@@ -1524,6 +1605,13 @@ export default function App() {
           concurrencyUsed: overrides?.concurrencyUsed ?? prevTiming.concurrencyUsed,
           muxMode: result.muxMode,
           isAutoPilot: overrides?.isAutoPilot ?? prevTiming.isAutoPilot,
+          apiCallsUsed: overrides?.apiCallsUsed ?? prevTiming.apiCallsUsed,
+          apiCallsSaved: overrides?.apiCallsSaved ?? prevTiming.apiCallsSaved,
+          savedByCache: overrides?.savedByCache ?? prevTiming.savedByCache,
+          savedByMerge: overrides?.savedByMerge ?? prevTiming.savedByMerge,
+          savedBySkipEmpty: overrides?.savedBySkipEmpty ?? prevTiming.savedBySkipEmpty,
+          analysisCacheHit: overrides?.analysisCacheHit ?? prevTiming.analysisCacheHit,
+          mergedTtsGroups: overrides?.mergedTtsGroups ?? prevTiming.mergedTtsGroups,
         };
         lastStageTimingRef.current = timingSummary;
 
@@ -1791,21 +1879,26 @@ export default function App() {
     setIsLoadingModels(true);
     clearFailedAction();
     try {
-      const res = await fetchAvailableAnalysisModels();
+      const activeKeyId = apiKeyStateRef.current.activeKeyId;
+      clearKeyModelQuotasForKey(activeKeyId);
+      const res = await fetchAvailableAnalysisModels({ forceRefresh: true });
       const models = Array.isArray(res.models) ? res.models : [];
       if (models.length > 0) {
         setDiscoveredModels(models);
-        saveCachedModelsForKey(apiKeyStateRef.current.activeKeyId, models);
+        saveCachedModelsForKey(activeKeyId, models);
+        if (analysisModel === 'auto') {
+          setLastUsedAnalysisModel(models[0]);
+        }
         pushToast(
           'success',
-          `Đã dò được ${models.length} Model Gemini khả dụng`,
-          `Ưu tiên hàng đầu cho API Key này: ${models[0]} (đã lưu bộ nhớ phiên)`
+          `Đã làm mới ${models.length} Model Gemini sống`,
+          `Ưu tiên hàng đầu cho API Key này: ${models[0]} (đã lưu bộ nhớ đệm 24h)`
         );
       } else {
         pushToast(
           'warning',
           'Không tìm thấy Model mới nào',
-          'Vẫn đang giữ danh sách Model mặc định.'
+          'Vẫn đang giữ danh sách Model mặc định (gemini-3.0-flash).'
         );
       }
     } catch (err) {
@@ -2044,7 +2137,12 @@ export default function App() {
       const activeUser = currentUserRef.current;
       if (!activeUser) return false;
 
-      const sessionCheck = await validateActiveSession(activeUser);
+      let sessionCheck: Awaited<ReturnType<typeof validateActiveSession>> = { valid: true };
+      try {
+        sessionCheck = await validateActiveSession(activeUser);
+      } catch {
+        sessionCheck = { valid: true };
+      }
       if (!sessionCheck.valid) {
         await handleForceSignOut(sessionCheck.message || FORCED_LOGOUT_MESSAGE);
         return false;
@@ -2121,34 +2219,40 @@ export default function App() {
     let cancelled = false;
 
     const runHeartbeat = async () => {
-      const activeUser = currentUserRef.current;
-      if (!activeUser || cancelled) return;
+      try {
+        const activeUser = currentUserRef.current;
+        if (!activeUser || cancelled) return;
 
-      const [sessionRes, announcement] = await Promise.all([
-        validateActiveSession(activeUser),
-        fetchActiveAnnouncement(),
-      ]);
+        const [sessionRes, announcement] = await Promise.all([
+          validateActiveSession(activeUser).catch(() => ({ valid: true as const })),
+          fetchActiveAnnouncement().catch(() => null),
+        ]);
 
-      if (cancelled) return;
+        if (cancelled) return;
 
-      if (!sessionRes.valid) {
-        void handleForceSignOut(sessionRes.message || FORCED_LOGOUT_MESSAGE);
-        return;
-      }
-
-      if (sessionRes.refreshedProfile) {
-        const next = sessionRes.refreshedProfile;
-        if (
-          next.plan !== activeUser.plan ||
-          next.status !== activeUser.status ||
-          next.expiresAt !== activeUser.expiresAt ||
-          next.role !== activeUser.role
-        ) {
-          setCurrentUser(next);
+        if (!sessionRes.valid) {
+          void handleForceSignOut(sessionRes.message || FORCED_LOGOUT_MESSAGE);
+          return;
         }
-      }
 
-      setSystemAnnouncement(announcement);
+        if ('refreshedProfile' in sessionRes && sessionRes.refreshedProfile) {
+          const next = sessionRes.refreshedProfile;
+          if (
+            next.plan !== activeUser.plan ||
+            next.status !== activeUser.status ||
+            next.expiresAt !== activeUser.expiresAt ||
+            next.role !== activeUser.role
+          ) {
+            setCurrentUser(next);
+          }
+        }
+
+        if (announcement !== null) {
+          setSystemAnnouncement(announcement);
+        }
+      } catch {
+        // Silent background check: transient errors must never interrupt translation or MP4 export
+      }
     };
 
     void runHeartbeat();
@@ -2551,6 +2655,8 @@ export default function App() {
         built: ReturnType<typeof buildCastAndLinesFromMediaAnalysis>;
         translateMs: number;
         durationSec: number | null;
+        apiCallsUsed: number;
+        analysisCacheHit: boolean;
       }
     | { ok: false }
   > => {
@@ -2653,7 +2759,12 @@ export default function App() {
     const isRecoverableEmptyOrZeroError = (err: unknown): boolean => {
       if (!(err instanceof StudioApiError)) return false;
       if (err.isRateLimit || err.isInvalidKey || err.isTransientOverload) return false;
-      return err.status === 502 || isRecoverableMediaFormatError(err);
+      return (
+        err.status === 502 ||
+        err.status === 422 ||
+        Boolean(err.isEmptyModelResponse) ||
+        isRecoverableMediaFormatError(err)
+      );
     };
 
     const appendAttemptDiagnosticsFromError = (
@@ -2675,35 +2786,47 @@ export default function App() {
             diagnosticAttempts.push({
               ...a,
               step: a.step || stepLabel,
+              httpStatus: a.httpStatus ?? err.status,
+              candidatesCount: a.candidatesCount ?? err.candidatesCount ?? null,
+              rawErrorMessage: a.rawErrorMessage || err.rawErrorMessage || a.rawApiError || err.message,
+              rawModelTextSnippet: a.rawModelTextSnippet || err.rawModelTextSnippet,
             });
           }
           return;
         }
-        let parsedRawText: string | undefined;
-        let parsedRawApiError: string | undefined;
+        let parsedRawText: string | undefined = err.rawModelTextSnippet;
+        let parsedRawApiError: string | undefined = err.rawErrorMessage;
         let parsedApiFinish: string | null = err.apiFinishReason ?? null;
         let parsedBlock: string | null = err.blockReason ?? null;
+        let parsedCandidatesCount: number | null = err.candidatesCount ?? null;
         if (err.rawError) {
           try {
             const parsed = JSON.parse(err.rawError) as Record<string, unknown>;
-            if (typeof parsed.rawModelText === 'string') {
+            if (typeof parsed.rawModelTextSnippet === 'string' && parsed.rawModelTextSnippet.trim()) {
+              parsedRawText = parsed.rawModelTextSnippet;
+            } else if (typeof parsed.rawModelText === 'string') {
               parsedRawText = parsed.rawModelText;
             }
-            if (typeof parsed.rawApiError === 'string' && parsed.rawApiError.trim()) {
+            if (typeof parsed.rawErrorMessage === 'string' && parsed.rawErrorMessage.trim()) {
+              parsedRawApiError = parsed.rawErrorMessage;
+            } else if (typeof parsed.rawApiError === 'string' && parsed.rawApiError.trim()) {
               parsedRawApiError = parsed.rawApiError;
             } else if (typeof parsed.sdkError === 'string' && parsed.sdkError.trim()) {
               parsedRawApiError = parsed.sdkError;
             }
-            if (!parsedApiFinish && typeof parsed.apiFinishReason === 'string') {
-              parsedApiFinish = parsed.apiFinishReason;
-            } else if (!parsedApiFinish && typeof parsed.finishReason === 'string') {
+            if (!parsedApiFinish && typeof parsed.finishReason === 'string') {
               parsedApiFinish = parsed.finishReason;
+            } else if (!parsedApiFinish && typeof parsed.apiFinishReason === 'string') {
+              parsedApiFinish = parsed.apiFinishReason;
             }
             if (!parsedBlock && typeof parsed.blockReason === 'string') {
               parsedBlock = parsed.blockReason;
             }
+            if (parsedCandidatesCount === null && typeof parsed.candidatesCount === 'number') {
+              parsedCandidatesCount = parsed.candidatesCount;
+            }
           } catch {
-            parsedRawApiError = err.rawError;
+            if (!parsedRawApiError) parsedRawApiError = err.rawError;
           }
         }
         if (!parsedRawApiError) {
@@ -2712,6 +2835,7 @@ export default function App() {
         diagnosticAttempts.push({
           step: stepLabel,
           model: err.modelAttempted || fallbackModel,
+          httpStatus: err.status,
           transport: transportOverride ?? payloadUsed.transport,
           mimeType: payloadUsed.mimeType,
           usedAudioExtraction: payloadUsed.extractedAudio,
@@ -2721,10 +2845,14 @@ export default function App() {
             payloadUsed.transport === 'inline'
               ? payloadUsed.base64.length
               : undefined,
+          finishReason: parsedApiFinish,
           apiFinishReason: parsedApiFinish,
           blockReason: parsedBlock,
+          candidatesCount: parsedCandidatesCount,
           parsedSegmentCount: 0,
           rawModelText: parsedRawText,
+          rawModelTextSnippet: parsedRawText ? parsedRawText.slice(0, 300) : undefined,
+          rawErrorMessage: parsedRawApiError,
           rawApiError: parsedRawApiError,
           error: parsedRawText ? undefined : err.message,
         });
@@ -2735,11 +2863,15 @@ export default function App() {
       diagnosticAttempts.push({
         step: stepLabel,
         model: fallbackModel,
+        httpStatus: null,
         transport: transportOverride ?? payloadUsed.transport,
         mimeType: payloadUsed.mimeType,
         usedAudioExtraction: payloadUsed.extractedAudio,
+        finishReason: null,
         apiFinishReason: null,
+        candidatesCount: null,
         parsedSegmentCount: 0,
+        rawErrorMessage: errMsg,
         rawApiError: errMsg,
         error: errMsg,
       });
@@ -2793,15 +2925,25 @@ export default function App() {
         }
       }
 
-      // Progress Step 2/3: Attempt 1 — Primary multimodal call (JSON-in-Markdown prompt, NO responseSchema)
-      setMediaStepIndex(2);
-      setMediaStepLabel('2/3: AI đang nhận diện người nói, nghe & dịch tiếng Khmer...');
-      setProgress({
-        stage: 'translating',
-        message: '2/3: AI đang nhận diện người nói, nghe & dịch tiếng Khmer...',
-        currentStep: 2,
-        totalSteps: 3,
-      });
+      // Step 1 Persistent IndexedDB Cache Check (SHA-256 of extracted audio/media bytes + context + mode)
+      let analysisCacheKey = '';
+      let analysisCacheHit = false;
+      let analysisApiCallsUsed = 0;
+
+      try {
+        const bytesForHash: Uint8Array | Blob =
+          prepared.transport === 'inline'
+            ? new Uint8Array(base64ToArrayBuffer(prepared.base64))
+            : prepared.blob;
+        analysisCacheKey = await buildAnalysisCacheKey(bytesForHash, {
+          context: selectedContext,
+          forcedSpeakerMode: forcedSpeakerMode || 'auto',
+          priorityMode: modelPriorityModeRef.current,
+          analysisModel: activeAnalysisModelLabel,
+        });
+      } catch {
+        analysisCacheKey = '';
+      }
 
       let result: MediaAnalysisApiResponse | null = null;
       let built: ReturnType<typeof buildCastAndLinesFromMediaAnalysis> | null = null;
@@ -2809,64 +2951,380 @@ export default function App() {
         ? prepared
         : null;
 
-      // --- ATTEMPT 1: Primary Video / Media (JSON-in-Markdown, no responseSchema) ---
-      try {
-        const res1 = await sendPreparedPayload(prepared, {
-          responseFormat: 'json_markdown',
-          clientManagedRescue: true,
-        });
-        const built1 = buildCastAndLinesFromMediaAnalysis(res1);
-        if (built1.lines.length > 0) {
-          result = res1;
-          built = built1;
-        } else {
-          if (res1.modelUsed) modelsTriedForEmpty.add(res1.modelUsed);
-          diagnosticAttempts.push({
-            step: `Lần 1: Phân tích ${prepared.extractedAudio ? 'Âm thanh WAV' : 'Video/Media gốc'} (JSON Markdown)`,
-            model: res1.modelUsed || activeAnalysisModelLabel,
-            transport: prepared.transport,
-            mimeType: prepared.mimeType,
-            usedAudioExtraction: prepared.extractedAudio,
-            fileSizeMB: prepared.originalSizeBytes / (1024 * 1024),
-            base64Chars:
-              prepared.transport === 'inline' ? prepared.base64.length : undefined,
-            apiFinishReason: res1.apiFinishReason ?? null,
-            blockReason: res1.blockReason ?? null,
-            parsedSegmentCount: 0,
-            rawModelText: res1.rawModelText || JSON.stringify(res1).slice(0, 600),
-          });
+      if (analysisCacheKey) {
+        const cachedAnalysis = await getCachedAnalysisFromDb(analysisCacheKey);
+        if (cachedAnalysis) {
+          const builtFromCache = buildCastAndLinesFromMediaAnalysis(cachedAnalysis);
+          if (builtFromCache.lines.length > 0) {
+            result = cachedAnalysis;
+            built = builtFromCache;
+            analysisCacheHit = true;
+            analysisApiCallsUsed = 0;
+            addDiagnosticLog({
+              level: 'success',
+              category: 'media',
+              message: `Trúng Cache IndexedDB Bước 1 (${builtFromCache.lines.length} câu thoại · 0ms · 0 lượt API)`,
+              durationMs: 0,
+            });
+          }
         }
-      } catch (err1) {
-        if (!isRecoverableEmptyOrZeroError(err1)) {
-          throw err1;
-        }
-        appendAttemptDiagnosticsFromError(
-          `Lần 1: Phân tích ${prepared.extractedAudio ? 'Âm thanh WAV' : 'Video/Media gốc'} (JSON Markdown)`,
-          err1,
-          prepared,
-          activeAnalysisModelLabel
-        );
       }
 
-      // --- BƯỚC CỨU 1 (BẮT BUỘC): Trích xuất âm thanh WAV Mono 16kHz nhẹ + Định dạng văn bản thuần (MODE + từng dòng) ---
+      const resolvedDurationForStrategy = detectedSec ?? prepared.durationSec ?? 0;
+      const activePriorityMode = modelPriorityModeRef.current;
+
+      const buildSpeakerHint = (res: MediaAnalysisApiResponse): string => {
+        const chars = (res.characters || [])
+          .map((c) => `${c.id || 'spk'}=${c.name}(${c.gender || '?'},${c.socialRole || c.ageGroup || ''})`)
+          .join('; ');
+        const rel = res.relationship ? ` | Quan hệ: ${res.relationship}` : '';
+        return `${chars}${rel}`.trim();
+      };
+
+      const prewarmChunkLinesTtsInBackground = (chunkRes: MediaAnalysisApiResponse) => {
+        // Pipeline Overlap: Only overlap TTS synthesis while Chunks 2..N run when >= 2 keys are ready
+        // so single-key accounts never get concurrent 429 collisions.
+        const poolHealth = summarizePoolHealth(apiKeyStateRef.current, Date.now());
+        if (poolHealth.ready < 2) return;
+        const builtChunk = buildCastAndLinesFromMediaAnalysis(chunkRes);
+        if (builtChunk.lines.length === 0) return;
+
+        const visibleChunkChars = getVisibleCharactersForMode(
+          builtChunk.characters,
+          builtChunk.voiceMode
+        );
+        const mergedPreview = mergeAdjacentLinesForTts(
+          builtChunk.lines,
+          (line) => {
+            const resolved = resolveLineEffectiveVoice(line, builtChunk.voiceMode, visibleChunkChars);
+            return `${resolved.character.id}::${resolved.voiceId}`;
+          },
+          { enabled: mergeAdjacentTtsEnabled }
+        );
+        const groupsToWarm = mergedPreview.groups.filter((g) => !g.isSkippedEmpty).slice(0, 8);
+        const activeTtsModel = mixerSettings.ttsModel;
+        const activeRate = mixerSettings.playbackSpeed;
+
+        void (async () => {
+          for (const grp of groupsToWarm) {
+            try {
+              const resolved = resolveLineEffectiveVoice(
+                grp.primaryLine,
+                builtChunk.voiceMode,
+                visibleChunkChars
+              );
+              const voiceProfileStyle = resolveCharacterLiveActingPrompt(resolved.character);
+              const segKey = buildTtsSegmentCacheKey({
+                khmerText: grp.mergedKhmerText,
+                voiceName: resolved.voiceId,
+                speakingRate: activeRate,
+                ttsModel: activeTtsModel,
+                emotion: grp.primaryLine.emotion,
+                actingNote: grp.primaryLine.actingNote,
+                voiceProfileStyle,
+              });
+              const persistentKey = buildPersistentTtsCacheKey({
+                khmerText: grp.mergedKhmerText,
+                voiceName: resolved.voiceId,
+                ttsModel: isShortTtsExclamation(grp.mergedKhmerText)
+                  ? 'gemini-2.5-flash-preview-tts'
+                  : activeTtsModel,
+              });
+              if (synthesizedLineCacheRef.current.has(segKey)) continue;
+              const existingIdb = await getCachedTtsAudioFromDb(persistentKey);
+              if (existingIdb) {
+                const buf = decodeArrayBufferGeminiAudio(
+                  existingIdb.audioBufferBytes,
+                  existingIdb.sampleRate
+                );
+                synthesizedLineCacheRef.current.set(segKey, buf, existingIdb.modelUsed);
+                continue;
+              }
+              const ttsRes = await synthesizeSingleLineTts({
+                text: grp.mergedKhmerText,
+                voiceName: resolved.voiceId,
+                gender: resolved.character.gender,
+                style: buildSpeechStylePrompt(
+                  resolved.character,
+                  grp.primaryLine.emotion,
+                  grp.primaryLine.actingNote
+                ),
+                ttsModel: activeTtsModel,
+                loadBalance: 'round_robin',
+              });
+              const buf = decodeBase64GeminiAudio(ttsRes.audioBase64, ttsRes.sampleRate);
+              synthesizedLineCacheRef.current.set(segKey, buf, ttsRes.modelUsed);
+              await saveCachedTtsAudioToDb(
+                persistentKey,
+                base64ToArrayBuffer(ttsRes.audioBase64),
+                ttsRes.sampleRate,
+                ttsRes.modelUsed
+              );
+            } catch {
+              // Best-effort background pre-warming never blocks or surfaces errors
+              break;
+            }
+          }
+        })();
+      };
+
+      const runTwoStageOrCombinedOnInline = async (
+        inlineBase64: string,
+        inlineMimeType: string,
+        opts: {
+          useTwoStage: boolean;
+          speakerContextHint?: string;
+          loadBalance?: 'round_robin';
+        }
+      ): Promise<MediaAnalysisApiResponse> => {
+        if (opts.useTwoStage) {
+          // Stage 1A: Flash hears audio + exact timestamps + diarization (thinkingBudget: 0)
+          analysisApiCallsUsed += 1;
+          const transcribed = await transcribeMediaAudioInline({
+            mediaBase64: inlineBase64,
+            mimeType: inlineMimeType,
+            analysisModel,
+            forcedSpeakerMode,
+            speakerContextHint: opts.speakerContextHint,
+            loadBalance: opts.loadBalance,
+          });
+          if (transcribed.segments.length > 0) {
+            // Stage 1B: Pro translates & edits native colloquial Khmer (thinkingBudget: 256)
+            analysisApiCallsUsed += 1;
+            return translateTranscriptToKhmer({
+              transcript: transcribed,
+              context: selectedContext,
+              analysisModel,
+              speakerContextHint: opts.speakerContextHint,
+              loadBalance: opts.loadBalance,
+            });
+          }
+        }
+        // Combined 1-request hear + translate (used for short <= 60s or fallback)
+        analysisApiCallsUsed += 1;
+        return analyzeMediaInline({
+          mediaBase64: inlineBase64,
+          mimeType: inlineMimeType,
+          context: selectedContext,
+          analysisModel,
+          forcedSpeakerMode,
+          usedAudioExtraction: true,
+          responseFormat: 'json_markdown',
+          purpose: 'analyze_short_combined',
+          speakerContextHint: opts.speakerContextHint,
+          loadBalance: opts.loadBalance,
+        });
+      };
+
+      // Progress Step 2/3: Long-video silence chunking (>120s) OR 2-stage Smart Auto (60s..120s) OR 1-call Short (<=60s)
+      if (!built) {
+        setMediaStepIndex(2);
+        const isLongChunkable =
+          resolvedDurationForStrategy > LONG_MEDIA_CHUNK_THRESHOLD_SEC &&
+          Boolean(prepared.monoSamples && prepared.sampleRate);
+
+        if (isLongChunkable && prepared.monoSamples && prepared.sampleRate) {
+          const chunks: AudioChunkSlice[] = splitMonoSamplesIntoWavChunks(
+            prepared.monoSamples,
+            prepared.sampleRate
+          );
+          if (chunks.length >= 2) {
+            setMediaStepLabel(
+              `2/3: Video dài (${Math.round(resolvedDurationForStrategy)}s) -> Đang chia ${chunks.length} đoạn tại điểm lặng & xử lý song song...`
+            );
+            setProgress({
+              stage: 'translating',
+              message: `2/3: Đang nghe & dịch song song ${chunks.length} đoạn âm thanh (tự ghép timestamp)...`,
+              currentStep: 2,
+              totalSteps: 3,
+            });
+
+            try {
+              const useTwoStagePerChunk = activePriorityMode === 'smart_auto';
+              const chunk0Base64 = await blobToBase64(chunks[0].wavBlob);
+              const chunk0Res = await runTwoStageOrCombinedOnInline(chunk0Base64, chunks[0].mimeType, {
+                useTwoStage: useTwoStagePerChunk,
+              });
+              const speakerHintFromChunk0 = buildSpeakerHint(chunk0Res);
+
+              // Pipeline Overlap: Pre-synthesize Chunk 0 lines in background while Chunks 1..N translate!
+              prewarmChunkLinesTtsInBackground(chunk0Res);
+
+              const livePool = summarizePoolHealth(apiKeyStateRef.current, Date.now());
+              const chunkConcurrency = computeTtsConcurrency(livePool.ready);
+              const chunkStaggerMs = computeTtsLaunchStaggerMs(livePool.ready);
+              const remainingChunks = chunks.slice(1);
+
+              const remainingOutcome = await runAdaptiveParallelPool(
+                remainingChunks,
+                async (slice) => {
+                  const sliceBase64 = await blobToBase64(slice.wavBlob);
+                  const sliceRes = await runTwoStageOrCombinedOnInline(sliceBase64, slice.mimeType, {
+                    useTwoStage: useTwoStagePerChunk,
+                    speakerContextHint: speakerHintFromChunk0,
+                    loadBalance: 'round_robin',
+                  });
+                  return { offsetSeconds: slice.offsetSeconds, response: sliceRes };
+                },
+                {
+                  initialConcurrency: chunkConcurrency,
+                  launchStaggerMs: chunkStaggerMs,
+                  isRateLimitError: (err) =>
+                    err instanceof StudioApiError ? err.isRateLimit || err.status === 429 : false,
+                }
+              );
+
+              const stitched = mergeChunkedMediaResponses([
+                { offsetSeconds: chunks[0].offsetSeconds, response: chunk0Res },
+                ...remainingOutcome.results,
+              ]);
+              const builtStitched = buildCastAndLinesFromMediaAnalysis(stitched);
+              if (builtStitched.lines.length > 0) {
+                result = stitched;
+                built = builtStitched;
+              }
+            } catch (chunkErr) {
+              if (!isRecoverableEmptyOrZeroError(chunkErr)) {
+                throw chunkErr;
+              }
+              appendAttemptDiagnosticsFromError(
+                'Phân tích chia đoạn song song (Silence Chunking)',
+                chunkErr,
+                prepared,
+                activeAnalysisModelLabel
+              );
+            }
+          }
+        }
+      }
+
+      // Medium video (60s < duration <= 120s) in smart_auto: 2-stage Flash hearing -> Pro Khmer translation
+      if (
+        !built &&
+        activePriorityMode === 'smart_auto' &&
+        prepared.transport === 'inline' &&
+        resolvedDurationForStrategy > 60 &&
+        resolvedDurationForStrategy <= LONG_MEDIA_CHUNK_THRESHOLD_SEC
+      ) {
+        setMediaStepIndex(2);
+        setMediaStepLabel('2/3: Flash đang nghe & bắt timestamp, sau đó Pro biên tập khẩu ngữ Khmer...');
+        setProgress({
+          stage: 'translating',
+          message: '2/3: Tách lời thoại nhanh (Flash) → Biên tập khẩu ngữ Khmer (Pro)...',
+          currentStep: 2,
+          totalSteps: 3,
+        });
+        try {
+          const twoStageRes = await runTwoStageOrCombinedOnInline(
+            prepared.base64,
+            prepared.mimeType,
+            { useTwoStage: true }
+          );
+          const builtTwoStage = buildCastAndLinesFromMediaAnalysis(twoStageRes);
+          if (builtTwoStage.lines.length > 0) {
+            result = twoStageRes;
+            built = builtTwoStage;
+          }
+        } catch (twoStageErr) {
+          if (!isRecoverableEmptyOrZeroError(twoStageErr)) {
+            throw twoStageErr;
+          }
+          appendAttemptDiagnosticsFromError(
+            '2-Stage Smart Auto (Flash nghe -> Pro dịch Khmer)',
+            twoStageErr,
+            prepared,
+            activeAnalysisModelLabel
+          );
+        }
+      }
+
+      // --- ATTEMPT 1: Combined 1-Call Short Video (<= 60s) or Standard Fallback ---
+      if (!built) {
+        setMediaStepIndex(2);
+        setMediaStepLabel('2/3: AI đang nhận diện người nói, nghe & dịch tiếng Khmer (1 lượt gọn)...');
+        setProgress({
+          stage: 'translating',
+          message: '2/3: AI đang nhận diện người nói, nghe & dịch tiếng Khmer...',
+          currentStep: 2,
+          totalSteps: 3,
+        });
+
+        try {
+          analysisApiCallsUsed += 1;
+          const res1 = await sendPreparedPayload(prepared, {
+            responseFormat: 'json_markdown',
+            clientManagedRescue: true,
+          });
+          const built1 = buildCastAndLinesFromMediaAnalysis(res1);
+          if (built1.lines.length > 0) {
+            result = res1;
+            built = built1;
+          } else {
+            if (res1.modelUsed) modelsTriedForEmpty.add(res1.modelUsed);
+            diagnosticAttempts.push({
+              step: `Lần 1: Phân tích ${prepared.extractedAudio ? 'Âm thanh nhẹ' : 'Video/Media gốc'} (JSON gọn)`,
+              model: res1.modelUsed || activeAnalysisModelLabel,
+              transport: prepared.transport,
+              mimeType: prepared.mimeType,
+              usedAudioExtraction: prepared.extractedAudio,
+              fileSizeMB: prepared.originalSizeBytes / (1024 * 1024),
+              base64Chars:
+                prepared.transport === 'inline' ? prepared.base64.length : undefined,
+              apiFinishReason: res1.apiFinishReason ?? null,
+              blockReason: res1.blockReason ?? null,
+              parsedSegmentCount: 0,
+              rawModelText: res1.rawModelText || JSON.stringify(res1).slice(0, 600),
+            });
+          }
+        } catch (err1) {
+          if (!isRecoverableEmptyOrZeroError(err1)) {
+            throw err1;
+          }
+          appendAttemptDiagnosticsFromError(
+            `Lần 1: Phân tích ${prepared.extractedAudio ? 'Âm thanh nhẹ' : 'Video/Media gốc'} (JSON gọn)`,
+            err1,
+            prepared,
+            activeAnalysisModelLabel
+          );
+        }
+      }
+
+      // --- BƯỚC CỨU 1 (BẮT BUỘC): Chuyển sang âm thanh WAV Mono 16kHz chuẩn PCM nếu Lần 1 dùng audio/mpeg hoặc video gốc ---
       if (!built || built.lines.length === 0) {
+        const attempt1UsedNonWavAudio =
+          prepared.mimeType === 'audio/mpeg' ||
+          (prepared.extractedAudio && prepared.mimeType !== 'audio/wav');
+
         setMediaStepIndex(2);
         setMediaStepLabel(
-          '2/3: Bước cứu 1 — Đang tách nhanh âm thanh WAV nhẹ (Mono 16kHz) & thử lại định dạng văn bản thuần...'
+          attempt1UsedNonWavAudio
+            ? '2/3: Bước cứu 1 — Chuyển từ audio/mpeg sang audio/wav chuẩn (16kHz Mono PCM) & thử lại...'
+            : '2/3: Bước cứu 1 — Đang tách nhanh âm thanh WAV nhẹ (Mono 16kHz) & thử lại định dạng văn bản thuần...'
         );
         setProgress({
           stage: 'translating',
-          message:
-            '2/3: Bước cứu 1 — Tách âm thanh WAV nhẹ (Mono 16kHz) & trích xuất văn bản thuần...',
+          message: attempt1UsedNonWavAudio
+            ? '2/3: Bước cứu 1 — Tự chuyển sang audio/wav (16kHz Mono PCM) & trích xuất văn bản thuần...'
+            : '2/3: Bước cứu 1 — Tách âm thanh WAV nhẹ (Mono 16kHz) & trích xuất văn bản thuần...',
           currentStep: 2,
           totalSteps: 3,
         });
 
         let step1Payload: PreparedMediaPayload = prepared;
-        if (!prepared.extractedAudio) {
+        if (!prepared.extractedAudio || attempt1UsedNonWavAudio) {
           try {
             rescueWavPayload = await buildExtractedWavFallbackPayload(targetFile);
             step1Payload = rescueWavPayload;
+            if (attempt1UsedNonWavAudio) {
+              // Fresh clean audio/wav payload -> allow stable primary models to run cleanly on it
+              modelsTriedForEmpty.clear();
+              addDiagnosticLog({
+                level: 'warn',
+                category: 'media',
+                message: 'Tự chuyển định dạng audio/mpeg → audio/wav (16kHz Mono PCM) cho Bước cứu 1',
+                detail: `WAV size=${(rescueWavPayload.originalSizeBytes / (1024 * 1024)).toFixed(2)} MB`,
+              });
+            }
           } catch (extractErr) {
             // If browser cannot decode exotic video audio track, still run Plain-Text rescue on original media
             diagnosticAttempts.push({
@@ -3000,26 +3458,48 @@ export default function App() {
       }
 
       if (!result || !built || built.lines.length === 0) {
+        const lastAttempt = diagnosticAttempts[diagnosticAttempts.length - 1];
         const lastWithApiFinish = [...diagnosticAttempts]
           .reverse()
-          .find((a) => Boolean(a.apiFinishReason));
+          .find((a) => Boolean(a.apiFinishReason || a.finishReason));
         const firstAttempt = diagnosticAttempts[0];
-        const realApiFinishReason = lastWithApiFinish?.apiFinishReason ?? null;
+        const realApiFinishReason =
+          lastWithApiFinish?.apiFinishReason ?? lastWithApiFinish?.finishReason ?? null;
         const realBlockReason =
           [...diagnosticAttempts].reverse().find((a) => Boolean(a.blockReason))
             ?.blockReason ?? null;
         const reportedModel =
-          lastWithApiFinish?.model || firstAttempt?.model || activeAnalysisModelLabel;
+          lastWithApiFinish?.model || lastAttempt?.model || firstAttempt?.model || activeAnalysisModelLabel;
         const lastRawApiError =
+          [...diagnosticAttempts]
+            .reverse()
+            .find((a) => Boolean(a.rawErrorMessage || a.rawApiError || a.error))?.rawErrorMessage ||
           [...diagnosticAttempts]
             .reverse()
             .find((a) => Boolean(a.rawApiError || a.error))?.rawApiError ||
           [...diagnosticAttempts].reverse().find((a) => Boolean(a.error))?.error;
+        const lastHttpStatus =
+          [...diagnosticAttempts].reverse().find((a) => typeof a.httpStatus === 'number')
+            ?.httpStatus ?? 502;
+        const lastCandidatesCount =
+          [...diagnosticAttempts].reverse().find((a) => typeof a.candidatesCount === 'number')
+            ?.candidatesCount ?? null;
+        const rawSnippet =
+          [...diagnosticAttempts]
+            .reverse()
+            .find((a) => Boolean(a.rawModelTextSnippet || a.rawModelText))?.rawModelTextSnippet ||
+          firstAttempt?.rawModelText ||
+          '(empty response.text)';
 
         const realDiag = formatMediaDiagnosticsRawError({
           model: reportedModel,
+          httpStatus: lastHttpStatus,
+          finishReason: realApiFinishReason,
           apiFinishReason: realApiFinishReason,
           blockReason: realBlockReason,
+          candidatesCount: lastCandidatesCount,
+          rawErrorMessage: lastRawApiError || 'AI không tách được câu thoại nào sau 3 bước phân tích.',
+          rawModelTextSnippet: rawSnippet.slice(0, 300),
           sentPayload: {
             mimeType: activePayloadUsed.mimeType,
             fileSizeMB: activePayloadUsed.originalSizeBytes / (1024 * 1024),
@@ -3030,7 +3510,7 @@ export default function App() {
             usedAudioExtraction: activePayloadUsed.extractedAudio,
             transport: activePayloadUsed.transport,
           },
-          rawModelText: firstAttempt?.rawModelText || '(empty response.text)',
+          rawModelText: rawSnippet,
           rawApiError: lastRawApiError,
           attempts: diagnosticAttempts,
         });
@@ -3039,11 +3519,14 @@ export default function App() {
           message:
             'AI không tách được câu thoại nào từ file này sau cả 3 bước phân tích & tự phục hồi. Vui lòng bấm "Xem chi tiết lỗi gốc" để xem log từng bước từ Gemini.',
           status: 502,
-          detail: `Đã thử ${diagnosticAttempts.length} bước (apiFinishReason: ${realApiFinishReason ?? 'UNKNOWN'}${realBlockReason ? `, blockReason: ${realBlockReason}` : ''}).`,
+          detail: `Đã thử ${diagnosticAttempts.length} bước (finishReason: ${realApiFinishReason ?? 'UNKNOWN'}${realBlockReason ? `, blockReason: ${realBlockReason}` : ''}).`,
           rawError: realDiag,
+          rawErrorMessage: lastRawApiError,
           modelAttempted: reportedModel,
           apiFinishReason: realApiFinishReason,
           blockReason: realBlockReason,
+          candidatesCount: lastCandidatesCount,
+          rawModelTextSnippet: rawSnippet.slice(0, 300),
           attempts: diagnosticAttempts,
         });
       }
@@ -3064,9 +3547,24 @@ export default function App() {
         totalSteps: 3,
       });
 
+      // Persist fresh analysis result to IndexedDB for 0ms repeat hits (0 API calls)
+      if (!analysisCacheHit && analysisCacheKey && result) {
+        void saveCachedAnalysisToDb(analysisCacheKey, result);
+      }
+      lastAnalysisApiStatsRef.current = {
+        apiCallsUsed: analysisApiCallsUsed,
+        analysisCacheHit,
+      };
+
       const translateMs = Math.max(0, performance.now() - analysisStartedAt);
       const elapsedSec = (translateMs / 1000).toFixed(1);
-      lastStageTimingRef.current = { translateMs };
+      lastStageTimingRef.current = {
+        translateMs,
+        apiCallsUsed: analysisApiCallsUsed,
+        analysisCacheHit,
+        apiCallsSaved: analysisCacheHit ? 1 : 0,
+        savedByCache: analysisCacheHit ? 1 : 0,
+      };
 
       // Exact synchronous order: voiceMode -> characters -> lines -> AI badge (zero useEffect conflicts)
       setVoiceMode(built.voiceMode);
@@ -3087,18 +3585,26 @@ export default function App() {
         } ${built.voiceMode === 'single' ? '1 người nói' : '2 người nói'} (${
           built.detectionBadge.speakersSummary
         } · ${built.detectedLanguage}) và đã tự bật chế độ Khớp mốc thời gian Video${
-          result.modelUsed ? ` · Model: ${result.modelUsed}` : ''
+          analysisCacheHit
+            ? ' · Trúng Cache IndexedDB (0 lượt API)'
+            : result.modelUsed
+              ? ` · Model: ${result.modelUsed}`
+              : ''
         }.`
       );
       clearFailedAction();
       setProgress({
         stage: 'idle',
-        message: `Đã tách ${built.lines.length} câu thoại trong ${elapsedSec}s từ "${targetFile.name}"${result.modelUsed ? ` (${result.modelUsed})` : ''}.`,
+        message: analysisCacheHit
+          ? `Đã nạp tức thì ${built.lines.length} câu thoại từ Cache IndexedDB (0 lượt API) cho "${targetFile.name}".`
+          : `Đã tách ${built.lines.length} câu thoại trong ${elapsedSec}s từ "${targetFile.name}"${result.modelUsed ? ` (${result.modelUsed})` : ''}.`,
       });
 
       pushToast(
         'success',
-        `Đã tách ${built.lines.length} câu thoại trong ${elapsedSec}s`,
+        analysisCacheHit
+          ? `Nạp tức thì ${built.lines.length} câu thoại từ Cache (0 lượt API)`
+          : `Đã tách ${built.lines.length} câu thoại trong ${elapsedSec}s`,
         `${
           forcedSpeakerMode
             ? `Chế độ ${built.voiceMode === 'single' ? '1 Người nói' : '2 Người nói'}`
@@ -3109,7 +3615,7 @@ export default function App() {
       addDiagnosticLog({
         level: 'success',
         category: 'media',
-        message: `Đã tách ${built.lines.length} câu thoại từ "${targetFile.name}" (${result.modelUsed || activeAnalysisModelLabel})`,
+        message: `Đã tách ${built.lines.length} câu thoại từ "${targetFile.name}" (${analysisCacheHit ? 'IndexedDB Cache' : result.modelUsed || activeAnalysisModelLabel})`,
         durationMs: translateMs,
       });
 
@@ -3140,6 +3646,8 @@ export default function App() {
         built,
         translateMs,
         durationSec: resolvedDurationSec,
+        apiCallsUsed: analysisApiCallsUsed,
+        analysisCacheHit,
       };
     } catch (err) {
       const msg =
@@ -3155,10 +3663,21 @@ export default function App() {
               model:
                 (err instanceof StudioApiError && err.modelAttempted) ||
                 activeAnalysisModelLabel,
+              httpStatus: err instanceof StudioApiError ? err.status : null,
+              finishReason:
+                err instanceof StudioApiError ? err.apiFinishReason ?? null : null,
               apiFinishReason:
                 err instanceof StudioApiError ? err.apiFinishReason ?? null : null,
               blockReason:
                 err instanceof StudioApiError ? err.blockReason ?? null : null,
+              candidatesCount:
+                err instanceof StudioApiError ? err.candidatesCount ?? null : null,
+              rawErrorMessage:
+                err instanceof StudioApiError
+                  ? err.rawErrorMessage || err.detail || err.message
+                  : msg,
+              rawModelTextSnippet:
+                err instanceof StudioApiError ? err.rawModelTextSnippet : undefined,
               sentPayload: {
                 mimeType: activePayloadUsed?.mimeType || targetFile.type || 'video/mp4',
                 fileSizeMB: targetFile.size / (1024 * 1024),
@@ -3173,7 +3692,7 @@ export default function App() {
               sdkError: msg,
               rawApiError:
                 err instanceof StudioApiError
-                  ? err.detail || err.message
+                  ? err.rawErrorMessage || err.detail || err.message
                   : msg,
             });
       addDiagnosticLog({
@@ -3718,6 +4237,8 @@ export default function App() {
     mediaDurationSec?: number | null;
     isAutoPilot?: boolean;
     translateMs?: number;
+    analysisApiCalls?: number;
+    analysisCacheHit?: boolean;
   }): Promise<
     | {
         ok: true;
@@ -3727,6 +4248,13 @@ export default function App() {
         cacheHits: number;
         totalLines: number;
         concurrencyUsed: number;
+        apiCallsUsed: number;
+        apiCallsSaved: number;
+        savedByCache: number;
+        savedByMerge: number;
+        savedBySkipEmpty: number;
+        analysisCacheHit: boolean;
+        mergedTtsGroups: number;
       }
     | { ok: false }
   > => {
@@ -3786,6 +4314,11 @@ export default function App() {
     let modelUsed = '';
     let cacheHits = 0;
     let concurrencyUsed = 1;
+    let ttsApiCallsUsed = 0;
+    let savedByMerge = 0;
+    let savedBySkipEmpty = 0;
+    let mergedTtsGroupsCount = 0;
+    const groupLineIdsBySegmentId = new Map<string, string[]>();
 
     try {
       if (strategy === 'single_combined') {
@@ -3802,24 +4335,27 @@ export default function App() {
           ttsModel: effectiveMixerSettings.ttsModel,
         });
         const cachedMaster = synthesizedLineCacheRef.current.get(masterCacheKey);
+        const idbMaster = cachedMaster ? null : await getCachedTtsAudioFromDb(masterCacheKey);
         let buffer: AudioBuffer;
 
-        if (cachedMaster) {
+        if (cachedMaster || idbMaster) {
           cacheHits = effectiveValidLines.length;
-          modelUsed = cachedMaster.modelUsed || effectiveMixerSettings.ttsModel;
-          buffer = cachedMaster.buffer;
+          savedByMerge = Math.max(0, effectiveValidLines.length - 1);
+          modelUsed = cachedMaster?.modelUsed || idbMaster?.modelUsed || effectiveMixerSettings.ttsModel;
+          buffer = cachedMaster
+            ? cachedMaster.buffer
+            : decodeArrayBufferGeminiAudio(idbMaster!.audioBufferBytes, idbMaster!.sampleRate);
+          if (!cachedMaster && idbMaster) {
+            synthesizedLineCacheRef.current.set(masterCacheKey, buffer, modelUsed);
+          }
           setProgress({
             stage: 'synthesizing',
-            message: 'Tái sử dụng giọng đọc đã tạo trong bộ nhớ tạm — 0 lượt gọi API...',
+            message: 'Tái sử dụng giọng đọc từ Cache — 0 lượt gọi API...',
             currentStep: 1,
             totalSteps: 1,
           });
-          pushToast(
-            'info',
-            'Tái sử dụng giọng đọc từ bộ nhớ tạm (0 lượt API)',
-            'Đang trộn lại nhạc nền BGM/SFX & tốc độ mà không cần gọi lại Gemini TTS.'
-          );
         } else {
+          savedByMerge = Math.max(0, effectiveValidLines.length - 1);
           setProgress({
             stage: 'synthesizing',
             message: `Đang gộp ${effectiveValidLines.length} đoạn vào 1 lượt gọi API (${firstResolved.character.name} — ${firstResolved.voiceId})...`,
@@ -3840,6 +4376,7 @@ export default function App() {
             style,
             ttsModel: effectiveMixerSettings.ttsModel,
           });
+          ttsApiCallsUsed += 1;
           recordUsedTtsModel(res.modelUsed, res.autoFallbackUsed, res.fallbackReason);
           modelUsed = res.modelUsed;
           buffer = decodeBase64GeminiAudio(res.audioBase64, res.sampleRate);
@@ -3859,8 +4396,10 @@ export default function App() {
             resolvedMasterKey === masterCacheKey
               ? [masterCacheKey]
               : [masterCacheKey, resolvedMasterKey];
+          const rawBytes = base64ToArrayBuffer(res.audioBase64);
           for (const k of keysToCache) {
             synthesizedLineCacheRef.current.set(k, buffer, res.modelUsed);
+            void saveCachedTtsAudioToDb(k, rawBytes, res.sampleRate, res.modelUsed);
           }
           setCachedLineKeys((prev) => {
             if (keysToCache.every((k) => prev.has(k))) return prev;
@@ -3885,24 +4424,27 @@ export default function App() {
           ttsModel: effectiveMixerSettings.ttsModel,
         });
         const cachedMaster = synthesizedLineCacheRef.current.get(masterCacheKey);
+        const idbMaster = cachedMaster ? null : await getCachedTtsAudioFromDb(masterCacheKey);
         let buffer: AudioBuffer;
 
-        if (cachedMaster) {
+        if (cachedMaster || idbMaster) {
           cacheHits = effectiveValidLines.length;
-          modelUsed = cachedMaster.modelUsed || effectiveMixerSettings.ttsModel;
-          buffer = cachedMaster.buffer;
+          savedByMerge = Math.max(0, effectiveValidLines.length - 1);
+          modelUsed = cachedMaster?.modelUsed || idbMaster?.modelUsed || effectiveMixerSettings.ttsModel;
+          buffer = cachedMaster
+            ? cachedMaster.buffer
+            : decodeArrayBufferGeminiAudio(idbMaster!.audioBufferBytes, idbMaster!.sampleRate);
+          if (!cachedMaster && idbMaster) {
+            synthesizedLineCacheRef.current.set(masterCacheKey, buffer, modelUsed);
+          }
           setProgress({
             stage: 'synthesizing',
-            message: 'Tái sử dụng hội thoại 2 vai đã tạo trong bộ nhớ tạm — 0 lượt gọi API...',
+            message: 'Tái sử dụng hội thoại 2 vai từ Cache — 0 lượt gọi API...',
             currentStep: 1,
             totalSteps: 1,
           });
-          pushToast(
-            'info',
-            'Tái sử dụng giọng đọc từ bộ nhớ tạm (0 lượt API)',
-            'Đang trộn lại nhạc nền BGM/SFX & tốc độ mà không cần gọi lại Gemini TTS.'
-          );
         } else {
+          savedByMerge = Math.max(0, effectiveValidLines.length - 1);
           setProgress({
             stage: 'synthesizing',
             message: 'Đang gộp hội thoại 2 nhân vật vào 1 lượt gọi Multi-Speaker...',
@@ -3938,6 +4480,7 @@ export default function App() {
             ],
             ttsModel: effectiveMixerSettings.ttsModel,
           });
+          ttsApiCallsUsed += 1;
           recordUsedTtsModel(res.modelUsed, res.autoFallbackUsed, res.fallbackReason);
           modelUsed = res.modelUsed;
           buffer = decodeBase64GeminiAudio(res.audioBase64, res.sampleRate);
@@ -3957,8 +4500,10 @@ export default function App() {
             resolvedMasterKey === masterCacheKey
               ? [masterCacheKey]
               : [masterCacheKey, resolvedMasterKey];
+          const rawBytes = base64ToArrayBuffer(res.audioBase64);
           for (const k of keysToCache) {
             synthesizedLineCacheRef.current.set(k, buffer, res.modelUsed);
+            void saveCachedTtsAudioToDb(k, rawBytes, res.sampleRate, res.modelUsed);
           }
           setCachedLineKeys((prev) => {
             if (keysToCache.every((k) => prev.has(k))) return prev;
@@ -3975,27 +4520,48 @@ export default function App() {
           sfxAfter: effectiveValidLines[effectiveValidLines.length - 1]?.sfxAfter ?? 'none',
         });
       } else {
-        // Segmented / Video Time-Sync mode: TtsSegmentCache RAM LRU + Adaptive Multi-Key Parallel Pool
-        const totalLines = effectiveValidLines.length;
+        // Segmented / Video Time-Sync mode:
+        // Smart Adjacent Line Merger (<0.7s gap, <=12s span) + RAM & IndexedDB LRU 300 Cache + Anti-429 Multi-Key Pool
         const activeTtsModel: TtsModelId = effectiveMixerSettings.ttsModel;
         const activeSpeakingRate = effectiveMixerSettings.playbackSpeed;
-        const orderedSegments = new Array<MixVoiceSegment>(totalLines);
+
+        const mergePlan = mergeAdjacentLinesForTts(
+          effectiveValidLines,
+          (line) => {
+            const resolved = resolveLineEffectiveVoice(
+              line,
+              effectiveVoiceMode,
+              effectiveVisibleChars
+            );
+            return `${resolved.character.id}::${resolved.voiceId}`;
+          },
+          { enabled: mergeAdjacentTtsEnabled }
+        );
+
+        const groups: MergedTtsGroup[] = mergePlan.groups;
+        savedByMerge = mergePlan.stats.savedByMergeCount;
+        savedBySkipEmpty = mergePlan.stats.skippedEmptyCount;
+        mergedTtsGroupsCount = mergePlan.stats.mergedGroupCount;
+
+        const totalGroups = groups.length;
+        const orderedSegments = new Array<MixVoiceSegment>(totalGroups);
 
         interface PendingTtsTask {
-          lineIndex: number;
-          line: DialogueLine;
+          groupIndex: number;
+          group: MergedTtsGroup;
           voiceId: CharacterProfile['voiceId'];
           gender: string;
           characterName: string;
           voiceProfileStyle: string;
           style: string;
           segCacheKey: string;
+          persistentCacheKey: string;
           targetStartSec?: number;
           targetEndSec?: number;
         }
 
         const pendingTasks: PendingTtsTask[] = [];
-        const skippedSilentLineNumbers: number[] = [];
+        const skippedSilentGroupNumbers: number[] = [];
         let reusedFromCache = 0;
 
         const computeFallbackSilenceSec = (
@@ -4012,93 +4578,129 @@ export default function App() {
           return 1.2;
         };
 
-        for (let i = 0; i < totalLines; i++) {
-          const line = effectiveValidLines[i];
-          const resolved = resolveLineEffectiveVoice(
-            line,
-            effectiveVoiceMode,
-            effectiveVisibleChars
-          );
-          const voiceProfileStyle = resolveCharacterLiveActingPrompt(resolved.character);
-          const segCacheKey = buildTtsSegmentCacheKey({
-            khmerText: line.khmerText,
-            voiceName: resolved.voiceId,
-            speakingRate: activeSpeakingRate,
-            ttsModel: activeTtsModel,
-            emotion: line.emotion,
-            actingNote: line.actingNote,
-            voiceProfileStyle,
-          });
-          const targetStartSec = parseTimestampToSeconds(line.startTime);
-          const targetEndSec = parseTimestampToSeconds(line.endTime);
+        for (let i = 0; i < totalGroups; i++) {
+          const group = groups[i];
+          const primaryLine = group.primaryLine;
+          groupLineIdsBySegmentId.set(group.id, group.sourceLineIds);
 
-          // Skip unpronounceable lines (only punctuation, stage notes, whitespace) without wasting API calls
-          const sanitizedLineText = sanitizeTtsText(line.khmerText);
-          if (!hasPronounceableContent(sanitizedLineText)) {
-            reusedFromCache++;
+          const targetStartSec = group.targetStartSec ?? undefined;
+          const targetEndSec = group.targetEndSec ?? undefined;
+
+          // Skip unpronounceable lines (stage notes like [nhạc], [cười], punctuation-only) with 0 API calls
+          if (group.isSkippedEmpty || !hasPronounceableContent(sanitizeTtsText(group.mergedKhmerText))) {
             orderedSegments[i] = {
-              id: line.id,
+              id: group.id,
               buffer: createSilentAudioBuffer(
                 computeFallbackSilenceSec(targetStartSec, targetEndSec),
                 24000
               ),
-              sfxBefore: line.sfxBefore,
-              sfxAfter: line.sfxAfter,
-              targetStartSec,
-              targetEndSec,
+              sfxBefore: group.sfxBefore as DialogueLine['sfxBefore'],
+              sfxAfter: group.sfxAfter as DialogueLine['sfxAfter'],
+              targetStartSec: group.targetStartSec,
+              targetEndSec: group.targetEndSec,
               alreadyTrimmed: true,
             };
             continue;
           }
 
-          const cachedSegment = synthesizedLineCacheRef.current.get(segCacheKey);
+          const resolved = resolveLineEffectiveVoice(
+            primaryLine,
+            effectiveVoiceMode,
+            effectiveVisibleChars
+          );
+          const voiceProfileStyle = resolveCharacterLiveActingPrompt(resolved.character);
+          const effectiveTierModel =
+            modelPriorityModeRef.current === 'smart_auto' &&
+            isShortTtsExclamation(group.mergedKhmerText)
+              ? 'gemini-2.5-flash-preview-tts'
+              : activeTtsModel;
 
+          const segCacheKey = buildTtsSegmentCacheKey({
+            khmerText: group.mergedKhmerText,
+            voiceName: resolved.voiceId,
+            speakingRate: activeSpeakingRate,
+            ttsModel: effectiveTierModel,
+            emotion: primaryLine.emotion,
+            actingNote: primaryLine.actingNote,
+            voiceProfileStyle,
+          });
+          const persistentCacheKey = buildPersistentTtsCacheKey({
+            khmerText: group.mergedKhmerText,
+            voiceName: resolved.voiceId,
+            ttsModel: effectiveTierModel,
+          });
+
+          // 1) Fast RAM LRU Cache check
+          const cachedSegment = synthesizedLineCacheRef.current.get(segCacheKey);
           if (cachedSegment) {
             reusedFromCache++;
             modelUsed = cachedSegment.modelUsed || modelUsed;
             orderedSegments[i] = {
-              id: line.id,
+              id: group.id,
               buffer: cachedSegment.buffer,
-              sfxBefore: line.sfxBefore,
-              sfxAfter: line.sfxAfter,
-              targetStartSec,
-              targetEndSec,
+              sfxBefore: group.sfxBefore as DialogueLine['sfxBefore'],
+              sfxAfter: group.sfxAfter as DialogueLine['sfxAfter'],
+              targetStartSec: group.targetStartSec,
+              targetEndSec: group.targetEndSec,
             };
-          } else {
-            pendingTasks.push({
-              lineIndex: i,
-              line,
-              voiceId: resolved.voiceId,
-              gender: resolved.character.gender,
-              characterName: resolved.character.name,
-              voiceProfileStyle,
-              style: buildSpeechStylePrompt(
-                resolved.character,
-                line.emotion,
-                line.actingNote
-              ),
-              segCacheKey,
-              targetStartSec: targetStartSec ?? undefined,
-              targetEndSec: targetEndSec ?? undefined,
-            });
+            continue;
           }
+
+          // 2) Persistent IndexedDB LRU 300 Cache check (survives page reloads & BGM/SFX edits!)
+          const cachedIdb = await getCachedTtsAudioFromDb(persistentCacheKey);
+          if (cachedIdb) {
+            try {
+              const decodedBuf = decodeArrayBufferGeminiAudio(
+                cachedIdb.audioBufferBytes,
+                cachedIdb.sampleRate
+              );
+              synthesizedLineCacheRef.current.set(segCacheKey, decodedBuf, cachedIdb.modelUsed);
+              reusedFromCache++;
+              modelUsed = cachedIdb.modelUsed || modelUsed;
+              orderedSegments[i] = {
+                id: group.id,
+                buffer: decodedBuf,
+                sfxBefore: group.sfxBefore as DialogueLine['sfxBefore'],
+                sfxAfter: group.sfxAfter as DialogueLine['sfxAfter'],
+                targetStartSec: group.targetStartSec,
+                targetEndSec: group.targetEndSec,
+              };
+              continue;
+            } catch {
+              // Corrupt cache entry -> synthesize cleanly below
+            }
+          }
+
+          pendingTasks.push({
+            groupIndex: i,
+            group,
+            voiceId: resolved.voiceId,
+            gender: resolved.character.gender,
+            characterName: resolved.character.name,
+            voiceProfileStyle,
+            style: buildSpeechStylePrompt(
+              resolved.character,
+              primaryLine.emotion,
+              primaryLine.actingNote
+            ),
+            segCacheKey,
+            persistentCacheKey,
+            targetStartSec,
+            targetEndSec,
+          });
         }
 
         cacheHits = reusedFromCache;
+        const activeGroupTotal = Math.max(1, mergedTtsGroupsCount);
 
         if (pendingTasks.length === 0) {
           concurrencyUsed = 0;
           setProgress({
             stage: 'synthesizing',
-            message: `Tái sử dụng 100% bộ nhớ tạm (${reusedFromCache}/${totalLines} câu) — 0 lượt API...`,
-            currentStep: totalLines,
-            totalSteps: totalLines,
+            message: `Tái sử dụng 100% Cache (${reusedFromCache}/${activeGroupTotal} cụm thoại) — 0 lượt API...`,
+            currentStep: activeGroupTotal,
+            totalSteps: activeGroupTotal,
           });
-          pushToast(
-            'info',
-            `Tái sử dụng 100% cache (${reusedFromCache} câu)`,
-            'Đang trộn lại mốc thời gian & BGM bằng 0 lượt gọi Gemini API.'
-          );
         } else {
           const liveHealth = summarizePoolHealth(apiKeyStateRef.current, Date.now());
           const concurrency = computeTtsConcurrency(liveHealth.ready);
@@ -4108,11 +4710,13 @@ export default function App() {
           let completedTotal = reusedFromCache;
           const newlyCachedKeys: string[] = [];
 
+          const mergeHint =
+            savedByMerge > 0 ? ` (đã gộp tiết kiệm ${savedByMerge} lượt)` : '';
           setProgress({
             stage: 'synthesizing',
-            message: `Đã tạo ${completedTotal} / ${totalLines} câu · Đang chạy ${concurrency} luồng song song`,
+            message: `Đã tạo ${completedTotal} / ${activeGroupTotal} cụm thoại${mergeHint} · ${concurrency} luồng`,
             currentStep: completedTotal,
-            totalSteps: totalLines,
+            totalSteps: activeGroupTotal,
           });
 
           const poolOutcome = await runAdaptiveParallelPool(
@@ -4120,23 +4724,24 @@ export default function App() {
             async (task) => {
               try {
                 const res = await synthesizeSingleLineTts({
-                  text: task.line.khmerText.trim(),
+                  text: task.group.mergedKhmerText,
                   voiceName: task.voiceId,
                   gender: task.gender,
                   style: task.style,
                   ttsModel: activeTtsModel,
                   loadBalance: 'round_robin',
                 });
+                ttsApiCallsUsed += 1;
                 recordUsedTtsModel(res.modelUsed, res.autoFallbackUsed, res.fallbackReason);
                 const buffer = decodeBase64GeminiAudio(res.audioBase64, res.sampleRate);
 
                 const resolvedCacheKey = buildTtsSegmentCacheKey({
-                  khmerText: task.line.khmerText,
+                  khmerText: task.group.mergedKhmerText,
                   voiceName: task.voiceId,
                   speakingRate: activeSpeakingRate,
                   ttsModel: res.modelUsed || activeTtsModel,
-                  emotion: task.line.emotion,
-                  actingNote: task.line.actingNote,
+                  emotion: task.group.primaryLine.emotion,
+                  actingNote: task.group.primaryLine.actingNote,
                   voiceProfileStyle: task.voiceProfileStyle,
                 });
                 const keysToStore =
@@ -4149,6 +4754,28 @@ export default function App() {
                   newlyCachedKeys.push(k);
                 }
 
+                // Write-through to persistent IndexedDB LRU 300 cache
+                const rawBytes = base64ToArrayBuffer(res.audioBase64);
+                const resolvedPersistentKey = buildPersistentTtsCacheKey({
+                  khmerText: task.group.mergedKhmerText,
+                  voiceName: task.voiceId,
+                  ttsModel: res.modelUsed || activeTtsModel,
+                });
+                void saveCachedTtsAudioToDb(
+                  task.persistentCacheKey,
+                  rawBytes,
+                  res.sampleRate,
+                  res.modelUsed
+                );
+                if (resolvedPersistentKey !== task.persistentCacheKey) {
+                  void saveCachedTtsAudioToDb(
+                    resolvedPersistentKey,
+                    rawBytes,
+                    res.sampleRate,
+                    res.modelUsed
+                  );
+                }
+
                 return {
                   task,
                   buffer,
@@ -4156,9 +4783,6 @@ export default function App() {
                   alreadyTrimmed: false,
                 };
               } catch (lineErr) {
-                // Non-fatal per-line batch safety guard: if a single line still returns empty audio/OTHER
-                // after all 3 retry tiers (NOT invalid key / quota / 503 overload), insert clean silence
-                // matching the timestamp slot so the rest of the video dub never crashes midway.
                 const isNonFatalEmptyTts =
                   lineErr instanceof StudioApiError &&
                   !lineErr.isRateLimit &&
@@ -4166,8 +4790,8 @@ export default function App() {
                   !lineErr.isTransientOverload &&
                   (lineErr.isTtsEmptyAudio || lineErr.status === 502);
 
-                if (isNonFatalEmptyTts && totalLines > 1) {
-                  skippedSilentLineNumbers.push(task.lineIndex + 1);
+                if (isNonFatalEmptyTts && totalGroups > 1) {
+                  skippedSilentGroupNumbers.push(task.groupIndex + 1);
                   return {
                     task,
                     buffer: createSilentAudioBuffer(
@@ -4193,9 +4817,9 @@ export default function App() {
                 completedTotal = reusedFromCache + doneInPool;
                 setProgress({
                   stage: 'synthesizing',
-                  message: `Đã tạo ${completedTotal} / ${totalLines} câu · Đang chạy ${activeConcurrency} luồng song song`,
+                  message: `Đã tạo ${completedTotal} / ${activeGroupTotal} cụm thoại${mergeHint} · ${activeConcurrency} luồng`,
                   currentStep: completedTotal,
-                  totalSteps: totalLines,
+                  totalSteps: activeGroupTotal,
                 });
               },
               onThrottleDown: () => {
@@ -4208,13 +4832,13 @@ export default function App() {
 
           for (const item of poolOutcome.results) {
             modelUsed = item.modelUsed || modelUsed;
-            orderedSegments[item.task.lineIndex] = {
-              id: item.task.line.id,
+            orderedSegments[item.task.groupIndex] = {
+              id: item.task.group.id,
               buffer: item.buffer,
-              sfxBefore: item.task.line.sfxBefore,
-              sfxAfter: item.task.line.sfxAfter,
-              targetStartSec: item.task.targetStartSec,
-              targetEndSec: item.task.targetEndSec,
+              sfxBefore: item.task.group.sfxBefore as DialogueLine['sfxBefore'],
+              sfxAfter: item.task.group.sfxAfter as DialogueLine['sfxAfter'],
+              targetStartSec: item.task.group.targetStartSec,
+              targetEndSec: item.task.group.targetEndSec,
               alreadyTrimmed: item.alreadyTrimmed,
             };
           }
@@ -4228,12 +4852,12 @@ export default function App() {
             });
           }
 
-          if (skippedSilentLineNumbers.length > 0) {
-            skippedSilentLineNumbers.sort((a, b) => a - b);
+          if (skippedSilentGroupNumbers.length > 0) {
+            skippedSilentGroupNumbers.sort((a, b) => a - b);
             pushToast(
               'warning',
-              `Đã chèn khoảng lặng cho ${skippedSilentLineNumbers.length} câu thoại bị Gemini từ chối đọc`,
-              `Câu số ${skippedSilentLineNumbers.join(', ')} trả về trống sau 3 tầng thử lại nên được giữ nhịp bằng khoảng lặng để không gián đoạn toàn bộ video.`
+              `Đã chèn khoảng lặng cho ${skippedSilentGroupNumbers.length} cụm thoại bị Gemini từ chối đọc`,
+              `Cụm số ${skippedSilentGroupNumbers.join(', ')} trả về trống sau 3 tầng thử lại nên được giữ nhịp bằng khoảng lặng để không gián đoạn toàn bộ video.`
             );
           }
         }
@@ -4272,11 +4896,11 @@ export default function App() {
       });
       const mixMs = Math.max(0, performance.now() - mixStartedAt);
 
-      // Record per-line timing metrics so Step 3 cards show exact "Khung: X.Xs | Đọc: Y.Ys" & overflow warnings
+      // Record per-line timing metrics (propagating merged-group metrics to every constituent line card)
       if (strategy === 'segmented') {
         const nextMetrics: Record<string, LineTimingMetrics> = {};
         for (const ev of mixResult.voiceEvents) {
-          nextMetrics[ev.id] = {
+          const metric: LineTimingMetrics = {
             rawDurationSec: mixResult.rawDurationById[ev.id] ?? ev.durationSec,
             trimmedDurationSec: mixResult.trimmedDurationById[ev.id] ?? ev.durationSec,
             fittedDurationSec: ev.durationSec,
@@ -4285,6 +4909,10 @@ export default function App() {
             actualEndSec: ev.endSec,
             wasPushed: Boolean(ev.wasPushed),
           };
+          const memberLineIds = groupLineIdsBySegmentId.get(ev.id) ?? [ev.id];
+          for (const lineId of memberLineIds) {
+            nextMetrics[lineId] = metric;
+          }
         }
         setLineTimingMetrics(nextMetrics);
       }
@@ -4339,12 +4967,19 @@ export default function App() {
       setHistory(nextHistory);
       setActiveTakeId(newRecord.id);
 
-      // Persist asynchronously to IndexedDB scoped to active account (strict 10-recording ceiling)
       const saveResult = await saveRecordingToDb(newRecord, currentUser?.id);
 
       const renderElapsedSec = ((performance.now() - renderStartedAt) / 1000).toFixed(1);
       const resolvedTranslateMs =
         overrides?.translateMs ?? lastStageTimingRef.current.translateMs;
+      const analysisApiCalls =
+        overrides?.analysisApiCalls ?? lastAnalysisApiStatsRef.current.apiCallsUsed;
+      const analysisCacheHit =
+        overrides?.analysisCacheHit ?? lastAnalysisApiStatsRef.current.analysisCacheHit;
+      const apiCallsUsed = analysisApiCalls + ttsApiCallsUsed;
+      const savedByCache = cacheHits + (analysisCacheHit ? 1 : 0);
+      const apiCallsSaved = savedByCache + savedByMerge + savedBySkipEmpty;
+
       const timingSummary: PipelineTimingSummary = {
         translateMs: resolvedTranslateMs,
         ttsMs,
@@ -4354,6 +4989,13 @@ export default function App() {
         totalLines: effectiveValidLines.length,
         concurrencyUsed: strategy === 'segmented' ? concurrencyUsed : 1,
         isAutoPilot: overrides?.isAutoPilot,
+        apiCallsUsed,
+        apiCallsSaved,
+        savedByCache,
+        savedByMerge,
+        savedBySkipEmpty,
+        analysisCacheHit,
+        mergedTtsGroups: mergedTtsGroupsCount,
       };
       lastStageTimingRef.current = timingSummary;
 
@@ -4361,7 +5003,7 @@ export default function App() {
       setProgress({
         stage: 'done',
         message: effectiveMixerSettings.videoTimeSync
-          ? `Tạo & mix xong WAV khớp Video (${mixResult.durationSec.toFixed(1)}s) trong ${renderElapsedSec}s — sẵn sàng kéo vào CapCut/Premiere.`
+          ? `Tạo & mix xong WAV khớp Video (${mixResult.durationSec.toFixed(1)}s) trong ${renderElapsedSec}s — Đã dùng ${apiCallsUsed} lượt API${apiCallsSaved > 0 ? ` (tiết kiệm ${apiCallsSaved} lượt)` : ''}.`
           : `Tạo & mix xong WAV (${mixResult.durationSec.toFixed(1)}s) trong ${renderElapsedSec}s — Đã lưu lịch sử (${nextHistory.length}/${MAX_RECORDING_HISTORY}).`,
         timingSummary,
       });
@@ -4373,13 +5015,7 @@ export default function App() {
             ? `Thời lượng ${mixResult.durationSec.toFixed(1)}s · Trình duyệt đang ở chế độ ẩn danh nên chỉ lưu tạm trong phiên.`
             : evictedIds.length > 0
               ? `Thời lượng ${mixResult.durationSec.toFixed(1)}s · Đã lưu lịch sử (${nextHistory.length}/${MAX_RECORDING_HISTORY}) và giải phóng bản cũ nhất.`
-              : `Thời lượng ${mixResult.durationSec.toFixed(1)}s · ${
-                  effectiveMixerSettings.videoTimeSync
-                    ? 'Khớp mốc giờ Video từ 00:00'
-                    : strategy === 'segmented'
-                      ? `Đã xử lý ${effectiveValidLines.length} câu song song`
-                      : 'Gộp gọn trong 1 lượt gọi API'
-                } · ${modelUsed || 'Gemini TTS'}`
+              : `Thời lượng ${mixResult.durationSec.toFixed(1)}s · Đã dùng ${apiCallsUsed} lượt API${apiCallsSaved > 0 ? ` (tiết kiệm ${apiCallsSaved} lượt)` : ''} · ${modelUsed || 'Gemini TTS'}`
         );
       }
       const activeUser = currentUserRef.current;
@@ -4389,7 +5025,7 @@ export default function App() {
           userEmail: activeUser.email,
           action: 'generate_tts',
           videoDurationSec: mixResult.durationSec,
-          detail: `${effectiveValidLines.length} câu · ${modelUsed || 'Gemini TTS'}${effectiveMixerSettings.videoTimeSync ? ' · Time-Sync' : ''}`,
+          detail: `${effectiveValidLines.length} câu · ${apiCallsUsed} lượt API (tiết kiệm ${apiCallsSaved}) · ${modelUsed || 'Gemini TTS'}`,
           authMode: activeUser.authMode,
         });
       }
@@ -4401,6 +5037,13 @@ export default function App() {
         cacheHits,
         totalLines: effectiveValidLines.length,
         concurrencyUsed: strategy === 'segmented' ? concurrencyUsed : 1,
+        apiCallsUsed,
+        apiCallsSaved,
+        savedByCache,
+        savedByMerge,
+        savedBySkipEmpty,
+        analysisCacheHit,
+        mergedTtsGroups: mergedTtsGroupsCount,
       };
     } catch (err) {
       reportApiError('Tạo lồng tiếng & Mix âm thanh thất bại', err, () => {
@@ -4441,7 +5084,7 @@ export default function App() {
       });
       if (!analysisOutcome.ok) return;
 
-      // Stage 2 & 3: Multi-Key Parallel TTS Pool + Segment RAM Cache + OfflineAudioContext Mix
+      // Stage 2 & 3: Smart Line Merger + Persistent Cache + Multi-Key Parallel TTS Pool + OfflineAudioContext Mix
       const renderOutcome = await handleRenderMix({
         voiceMode: analysisOutcome.built.voiceMode,
         characters: analysisOutcome.built.characters,
@@ -4454,6 +5097,8 @@ export default function App() {
         mediaDurationSec: analysisOutcome.durationSec,
         isAutoPilot: true,
         translateMs: analysisOutcome.translateMs,
+        analysisApiCalls: analysisOutcome.apiCallsUsed,
+        analysisCacheHit: analysisOutcome.analysisCacheHit,
       });
       if (!renderOutcome.ok) return;
 
@@ -4477,13 +5122,20 @@ export default function App() {
           cacheHits: renderOutcome.cacheHits,
           totalLines: renderOutcome.totalLines,
           concurrencyUsed: renderOutcome.concurrencyUsed,
+          apiCallsUsed: renderOutcome.apiCallsUsed,
+          apiCallsSaved: renderOutcome.apiCallsSaved,
+          savedByCache: renderOutcome.savedByCache,
+          savedByMerge: renderOutcome.savedByMerge,
+          savedBySkipEmpty: renderOutcome.savedBySkipEmpty,
+          analysisCacheHit: renderOutcome.analysisCacheHit,
+          mergedTtsGroups: renderOutcome.mergedTtsGroups,
         });
         if (exportOutcome.ok) {
           const totalSec = ((performance.now() - autoPilotStartedAt) / 1000).toFixed(1);
           pushToast(
             'success',
             `Auto-Pilot hoàn tất trọn gói trong ${totalSec}s!`,
-            `Đã dịch ${renderOutcome.totalLines} câu, tạo giọng song song, trộn nhạc & xuất ${exportOutcome.asset.fileName}.`
+            `Đã dùng ${renderOutcome.apiCallsUsed} lượt API${renderOutcome.apiCallsSaved > 0 ? ` (tiết kiệm ${renderOutcome.apiCallsSaved} lượt)` : ''} · Xuất ${exportOutcome.asset.fileName}.`
           );
         }
       } else {
@@ -4500,18 +5152,25 @@ export default function App() {
           totalLines: renderOutcome.totalLines,
           concurrencyUsed: renderOutcome.concurrencyUsed,
           isAutoPilot: true,
+          apiCallsUsed: renderOutcome.apiCallsUsed,
+          apiCallsSaved: renderOutcome.apiCallsSaved,
+          savedByCache: renderOutcome.savedByCache,
+          savedByMerge: renderOutcome.savedByMerge,
+          savedBySkipEmpty: renderOutcome.savedBySkipEmpty,
+          analysisCacheHit: renderOutcome.analysisCacheHit,
+          mergedTtsGroups: renderOutcome.mergedTtsGroups,
         };
         lastStageTimingRef.current = timingSummary;
         setProgress({
           stage: 'done',
-          message: `Auto-Pilot hoàn tất xuất file âm thanh ${wavName} trong ${(totalMs / 1000).toFixed(1)}s!`,
+          message: `Auto-Pilot hoàn tất xuất ${wavName} trong ${(totalMs / 1000).toFixed(1)}s!`,
           timingSummary,
         });
         pushToast(
           'success',
           `Auto-Pilot hoàn tất trong ${(totalMs / 1000).toFixed(1)}s`,
           !isVideoFile
-            ? `Đã tự động tải file WAV ${wavName} về thư mục Downloads.`
+            ? `Đã dùng ${renderOutcome.apiCallsUsed} lượt API${renderOutcome.apiCallsSaved > 0 ? ` (tiết kiệm ${renderOutcome.apiCallsSaved} lượt)` : ''} · Tự tải ${wavName}.`
             : `Đã tự động tải file WAV ${wavName} (nâng cấp Pro để tự động xuất thêm Video .MP4).`
         );
       }
@@ -5120,6 +5779,8 @@ export default function App() {
               customSfxList={customSfxList}
               videoTimeSync={mixerSettings.videoTimeSync}
               lineTimingMetrics={lineTimingMetrics}
+              mergeAdjacentTtsEnabled={mergeAdjacentTtsEnabled}
+              onToggleMergeAdjacentTts={setMergeAdjacentTtsEnabled}
               onAddLine={handleAddLine}
               onUpdateLine={handleUpdateLine}
               onDeleteLine={handleDeleteLine}

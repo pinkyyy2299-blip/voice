@@ -16,56 +16,70 @@ import {
   findNextAvailableKey,
   formatCountdownMs,
   getEarliestCooldownRecoveryMs,
-  parseRetryAfterSeconds,
   pickInitialKeyCandidate,
   pickRoundRobinKeyCandidate,
   SYSTEM_KEY_ID,
   updatePoolKeyStatus,
   type KeyCandidate,
 } from '../utils/apiKeyManager';
-import type { MediaAnalysisAttemptDiagnostic } from '../utils/mediaResponseParser';
+import {
+  extractModelText,
+  type MediaAnalysisAttemptDiagnostic,
+} from '../utils/mediaResponseParser';
 import {
   buildInitialModelQueue,
   buildInitialTtsModelQueue,
+  extractSuggestedReplacementModel,
   extractTransientStatusCode,
   isTransientUnavailableError,
+  normalizeModelId,
   sanitizeRawApiError,
   type RawGeminiModelInfo,
 } from '../utils/modelSelector';
 import {
   buildTieredModelPlan,
   classifyCooldownSeconds,
+  clearDiscoveredModelsCache,
+  clearKeyModelQuotasForKey,
   discoverProPriorityModelsForKey,
   getCachedDiscoveredModelsForKey,
   getEarliestTierRecoveryMs,
+  getKeyModelQuotaStatus,
   isAccountInvalidKeyError,
   isKeyModelAvailable,
   isModelSpecificUnavailableError,
+  isShortTtsExclamation,
   markKeyModelCooldown,
   markKeyModelReady,
   markKeyModelUnavailable,
   RPM_COOLDOWN_SEC,
+  setCachedDiscoveredModelsForKey,
   TTS_PRO_MODEL,
   type ModelTaskKind,
+  type ModelTaskPurpose,
   type ModelTier,
 } from '../utils/geminiModelSelector';
 import { addDiagnosticLog } from '../utils/diagnosticsLog';
-import {
-  ClientGeminiEngineError,
-  clientAnalyzeMediaInline,
-  clientAnalyzeMediaWithFileRef,
-  clientAutoCastCharacters,
-  clientDeleteUploadedFile,
-  clientDetectMediaSpeakersInline,
-  clientDetectMediaSpeakersWithFileRef,
-  clientListAvailableAnalysisModels,
-  clientSynthesizeMultiSpeakerTts,
-  clientSynthesizeSingleLineTts,
-  clientTestGeminiApiKey,
-  clientTranslateVietnameseToKhmer,
-  clientUploadBlobToGeminiFilesApi,
-  type UploadedGeminiFileRef,
-} from './clientGeminiEngine';
+
+export interface TranscribedMediaStageResult {
+  detectedMode: 'single' | 'duo';
+  speakerCount: number;
+  speakersSummary: string;
+  detectedLanguage: string;
+  title: string;
+  contextSummary: string;
+  relationship?: string;
+  characters: MediaAnalysisApiResponse['characters'];
+  segments: Array<{
+    s: string;
+    e: string;
+    p: string;
+    v: string;
+  }>;
+  modelUsed: string;
+}
+
+export { extractModelText };
 
 export const TRANSIENT_RETRY_DELAY_MS = 2000;
 
@@ -114,6 +128,7 @@ export interface TtsApiResponse {
 
 export interface AvailableModelsApiResponse {
   models: string[];
+  ttsModels?: string[];
   rawModels?: RawGeminiModelInfo[];
 }
 
@@ -133,10 +148,12 @@ export class StudioApiError extends Error {
   status: number;
   detail: string;
   rawError?: string;
+  rawErrorMessage?: string;
   isRateLimit: boolean;
   isInvalidKey: boolean;
   isTransientOverload: boolean;
   isTtsEmptyAudio: boolean;
+  isEmptyModelResponse: boolean;
   retryAfterSec?: number;
   exhaustedPool?: boolean;
   triedKeyCount?: number;
@@ -146,6 +163,8 @@ export class StudioApiError extends Error {
   modelAttempted?: string;
   apiFinishReason?: string | null;
   blockReason?: string | null;
+  candidatesCount?: number | null;
+  rawModelTextSnippet?: string;
   attempts?: MediaAnalysisAttemptDiagnostic[];
 
   constructor(params: {
@@ -153,10 +172,12 @@ export class StudioApiError extends Error {
     status: number;
     detail?: string;
     rawError?: string;
+    rawErrorMessage?: string;
     isRateLimit?: boolean;
     isInvalidKey?: boolean;
     isTransientOverload?: boolean;
     isTtsEmptyAudio?: boolean;
+    isEmptyModelResponse?: boolean;
     retryAfterSec?: number;
     exhaustedPool?: boolean;
     triedKeyCount?: number;
@@ -166,6 +187,8 @@ export class StudioApiError extends Error {
     modelAttempted?: string;
     apiFinishReason?: string | null;
     blockReason?: string | null;
+    candidatesCount?: number | null;
+    rawModelTextSnippet?: string;
     attempts?: MediaAnalysisAttemptDiagnostic[];
   }) {
     super(params.message);
@@ -173,10 +196,12 @@ export class StudioApiError extends Error {
     this.status = params.status;
     this.detail = params.detail || '';
     this.rawError = params.rawError;
+    this.rawErrorMessage = params.rawErrorMessage;
     this.isRateLimit = Boolean(params.isRateLimit);
     this.isInvalidKey = Boolean(params.isInvalidKey);
     this.isTransientOverload = Boolean(params.isTransientOverload);
     this.isTtsEmptyAudio = Boolean(params.isTtsEmptyAudio);
+    this.isEmptyModelResponse = Boolean(params.isEmptyModelResponse);
     this.retryAfterSec = params.retryAfterSec;
     this.exhaustedPool = params.exhaustedPool;
     this.triedKeyCount = params.triedKeyCount;
@@ -186,6 +211,8 @@ export class StudioApiError extends Error {
     this.modelAttempted = params.modelAttempted;
     this.apiFinishReason = params.apiFinishReason;
     this.blockReason = params.blockReason;
+    this.candidatesCount = params.candidatesCount;
+    this.rawModelTextSnippet = params.rawModelTextSnippet;
     this.attempts = params.attempts;
   }
 }
@@ -263,6 +290,7 @@ export interface ApiKeyExecutionContext {
 let keyExecutionContext: ApiKeyExecutionContext | null = null;
 let roundRobinKeyCursor = 0;
 let serverHasSystemApiKey = false;
+let serverHealthChecked = false;
 
 export function registerApiKeyExecutionContext(ctx: ApiKeyExecutionContext): void {
   keyExecutionContext = ctx;
@@ -274,6 +302,7 @@ export function resetRoundRobinKeyCursor(): void {
 
 export function setServerHasSystemApiKey(hasKey: boolean): void {
   serverHasSystemApiKey = Boolean(hasKey);
+  serverHealthChecked = true;
 }
 
 export function getServerHasSystemApiKey(): boolean {
@@ -296,23 +325,6 @@ function toStudioApiError(err: unknown, operation: string, modelAttempted?: stri
   if (err instanceof StudioApiError) {
     return err;
   }
-  if (err instanceof ClientGeminiEngineError) {
-    return new StudioApiError({
-      message: err.message,
-      status: err.status,
-      detail: err.detail,
-      rawError: err.rawError,
-      isRateLimit: err.isRateLimit,
-      isInvalidKey: err.isInvalidKey,
-      isTransientOverload: err.isTransientOverload,
-      isTtsEmptyAudio: err.isTtsEmptyAudio,
-      retryAfterSec: err.retryAfterSec,
-      modelAttempted: err.modelAttempted || modelAttempted,
-      apiFinishReason: err.apiFinishReason,
-      blockReason: err.blockReason,
-      attempts: err.attempts,
-    });
-  }
   const fallbackRawMsg = err instanceof Error ? err.message : String(err ?? 'Unknown error');
   const status =
     typeof (err as { status?: number })?.status === 'number'
@@ -323,6 +335,7 @@ function toStudioApiError(err: unknown, operation: string, modelAttempted?: stri
     message: fallbackRawMsg,
     status,
     rawError: sanitizeRawApiError(`[${status}${modelTag}] (${operation}) ${fallbackRawMsg}`),
+    rawErrorMessage: sanitizeRawApiError(fallbackRawMsg),
     isRateLimit: status === 429 || /429|RESOURCE_EXHAUSTED|quota/i.test(fallbackRawMsg),
     isInvalidKey:
       status === 401 ||
@@ -331,6 +344,142 @@ function toStudioApiError(err: unknown, operation: string, modelAttempted?: stri
     isTransientOverload: isTransientUnavailableError(err),
     modelAttempted,
   });
+}
+
+function buildServerApiHeaders(
+  customApiKey: string | null,
+  extra?: Record<string, string>
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    'x-strict-model': '1',
+    'x-client-managed-overload': '1',
+    ...(extra ?? {}),
+  };
+  const trimmedKey = customApiKey?.trim();
+  if (trimmedKey) {
+    headers['x-gemini-api-key'] = trimmedKey;
+  }
+  return headers;
+}
+
+async function parseServerApiError(
+  res: Response,
+  endpoint: string,
+  fallbackModel?: string
+): Promise<StudioApiError> {
+  const status = res.status || 500;
+  let body: Record<string, unknown> | null = null;
+  let rawText = '';
+  try {
+    rawText = await res.text();
+    if (rawText.trim()) {
+      body = JSON.parse(rawText) as Record<string, unknown>;
+    }
+  } catch {
+    body = null;
+  }
+
+  const message =
+    (typeof body?.error === 'string' && body.error.trim()) ||
+    (typeof body?.message === 'string' && body.message.trim()) ||
+    `Lỗi kết nối máy chủ (${status}) tại ${endpoint}.`;
+  const detail = typeof body?.detail === 'string' ? body.detail : '';
+  const modelAttempted =
+    (typeof body?.modelAttempted === 'string' && body.modelAttempted.trim()) || fallbackModel;
+  const rawError =
+    typeof body?.rawError === 'string' && body.rawError.trim()
+      ? body.rawError
+      : sanitizeRawApiError(
+          `[HTTP ${status}${modelAttempted ? ` - ${modelAttempted}` : ''}] (${endpoint}) ${rawText || message}`
+        );
+  const rawErrorMessage =
+    typeof body?.rawErrorMessage === 'string' && body.rawErrorMessage.trim()
+      ? body.rawErrorMessage
+      : detail || message;
+  const isRateLimit =
+    Boolean(body?.isRateLimit) ||
+    status === 429 ||
+    /429|RESOURCE_EXHAUSTED|quota/i.test(`${message} ${rawError}`);
+  const isInvalidKey =
+    Boolean(body?.isInvalidKey) ||
+    status === 401 ||
+    (status === 400 && /API_KEY_INVALID|API key not valid/i.test(`${message} ${rawError}`));
+  const isTransientOverload =
+    Boolean(body?.isTransientOverload) ||
+    status === 503 ||
+    status === 500 ||
+    status === 504;
+
+  return new StudioApiError({
+    message,
+    status,
+    detail,
+    rawError,
+    rawErrorMessage,
+    isRateLimit,
+    isInvalidKey,
+    isTransientOverload,
+    isTtsEmptyAudio:
+      Boolean(body?.isTtsEmptyAudio) ||
+      (endpoint.includes('/api/tts/') &&
+        status === 502 &&
+        /không trả về dữ liệu âm thanh|finishReason:\s*OTHER/i.test(`${message} ${rawError}`)),
+    isEmptyModelResponse: Boolean(body?.isEmptyModelResponse),
+    retryAfterSec: typeof body?.retryAfterSec === 'number' ? body.retryAfterSec : undefined,
+    modelAttempted,
+    apiFinishReason:
+      typeof body?.apiFinishReason === 'string' || body?.apiFinishReason === null
+        ? (body.apiFinishReason as string | null)
+        : undefined,
+    blockReason:
+      typeof body?.blockReason === 'string' || body?.blockReason === null
+        ? (body.blockReason as string | null)
+        : undefined,
+    candidatesCount:
+      typeof body?.candidatesCount === 'number' || body?.candidatesCount === null
+        ? (body.candidatesCount as number | null)
+        : undefined,
+    rawModelTextSnippet:
+      typeof body?.rawModelTextSnippet === 'string' ? body.rawModelTextSnippet : undefined,
+    attempts: Array.isArray(body?.attempts)
+      ? (body.attempts as MediaAnalysisAttemptDiagnostic[])
+      : undefined,
+  });
+}
+
+async function postServerJson<T>(
+  endpoint: string,
+  payload: Record<string, unknown>,
+  customApiKey: string | null,
+  fallbackModel?: string
+): Promise<T> {
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: buildServerApiHeaders(customApiKey, { 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw await parseServerApiError(res, endpoint, fallbackModel);
+  }
+  return (await res.json()) as T;
+}
+
+async function postServerBinary<T>(
+  endpoint: string,
+  blob: Blob,
+  extraHeaders: Record<string, string>,
+  customApiKey: string | null,
+  fallbackModel?: string
+): Promise<T> {
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: buildServerApiHeaders(customApiKey, extraHeaders),
+    body: blob,
+  });
+  if (!res.ok) {
+    throw await parseServerApiError(res, endpoint, fallbackModel);
+  }
+  return (await res.json()) as T;
 }
 
 function buildModelQueueForTask(
@@ -363,8 +512,8 @@ function buildModelQueueForTask(
  *
  * Behavior:
  * 1. Selects the active key (or automatically skips to the next READY key if active is cooling/invalid).
- * 2. Executes `apiTask(candidate, modelOverride)` directly from the browser via `@google/genai`
- *    using the user's API Keys from Kho API Key (zero backend AI proxy routes).
+ * 2. Executes `apiTask(candidate, modelOverride)` via the server-side `/api/*` Gemini endpoints:
+ *    - Attaches the user's personal API Key (`x-gemini-api-key`) when configured, or falls back to the server's `GEMINI_API_KEY`.
  * 3. On 503 (UNAVAILABLE / high demand) or transient 500 / 504:
  *    - NEVER marks the API Key as invalid or cooldown.
  *    - Waits 2 seconds and retries 1 time on the current model, then switches to next model in queue.
@@ -778,14 +927,15 @@ function isKeyGloballyInvalid(state: ApiKeyState, keyId: string): boolean {
 
 export interface ProPriorityExecutionConfig {
   kind: ModelTaskKind;
+  purpose?: ModelTaskPurpose;
   preferredModel?: string;
   excludeModels?: string[];
   modeOverride?: ModelPriorityMode;
 }
 
 /**
- * Outer-Tier / Inner-Key Pro-Priority Failover Orchestrator:
- * - Outer loop: Model Tiers (Tier 1 Pro -> Tier 2 Flash -> Tier 3 Compat)
+ * Outer-Tier / Inner-Key Smart Purpose & Pro-Priority Failover Orchestrator:
+ * - Outer loop: Model Tiers (routed dynamically by `smart_auto`, `pro_only`, `flash_first`, `pro_first`)
  * - Inner loop: ALL enabled API Keys (Key 1 -> Key 2 -> ... -> Key N)
  * - Tracks 429 cooldowns & 404/403 model unavailability per composite `${keyId}::${model}`
  *   so exhausting Pro on Key 1 rotates to Key 2 on Pro FIRST, while Key 1's Flash stays Ready!
@@ -806,36 +956,54 @@ export async function executeWithProPriorityAcrossKeys<T>(
 
   let workingState: ApiKeyState | null = ctx ? ctx.getKeyState() : null;
   const mode: ModelPriorityMode =
-    config.modeOverride ?? ctx?.getModelPriorityMode?.() ?? 'pro_first';
+    config.modeOverride ?? ctx?.getModelPriorityMode?.() ?? 'smart_auto';
 
   const orderedCandidates: KeyCandidate[] = workingState
     ? buildOrderedPoolCandidates(workingState, options)
     : [{ id: SYSTEM_KEY_ID, label: 'Key mặc định hệ thống', apiKey: null, status: 'ready' }];
 
-  // Auto-discover available models per key directly via @google/genai (cached 15 minutes) for Group A analysis
+  if (
+    serverHealthChecked &&
+    !serverHasSystemApiKey &&
+    orderedCandidates.every((c) => !c.apiKey?.trim())
+  ) {
+    throw new StudioApiError({
+      message:
+        'Chưa có API Key Gemini khả dụng. Vui lòng mở Kho API Key để thêm API Key cá nhân hoặc cấu hình GEMINI_API_KEY trên máy chủ.',
+      status: 401,
+      isInvalidKey: true,
+    });
+  }
+
+  // Auto-discover available live models (both Analysis & TTS) per key via server /api/models/list (cached 24 hours in localStorage)
   const mergedDiscoveredAnalysis: string[] = [...(ctx?.getDiscoveredModels?.() ?? [])];
-  if (config.kind === 'analysis') {
+  const mergedDiscoveredTts: string[] = [];
+  if (config.kind === 'analysis' || config.kind === 'tts') {
     const nowInit = getNow();
     for (const candidate of orderedCandidates) {
+      if (!candidate.apiKey?.trim() && !serverHasSystemApiKey) continue;
       if (workingState && isKeyGloballyInvalid(workingState, candidate.id)) continue;
-      if (!candidate.apiKey?.trim()) continue;
       const cached = getCachedDiscoveredModelsForKey(candidate.id, nowInit);
       if (cached) {
         mergedDiscoveredAnalysis.push(...cached.analysisModels);
+        mergedDiscoveredTts.push(...cached.ttsModels);
       } else {
         const discovered = await discoverProPriorityModelsForKey(
           candidate.id,
-          () => discoverRawModelsDirect(candidate.apiKey),
+          () => discoverRawModelsFromServer(candidate.apiKey),
           nowInit
         );
         mergedDiscoveredAnalysis.push(...discovered.analysisModels);
+        mergedDiscoveredTts.push(...discovered.ttsModels);
       }
     }
   }
 
   const tierPlan = buildTieredModelPlan(config.kind, mode, {
+    purpose: config.purpose,
     preferredModel: config.preferredModel,
     discoveredAnalysisModels: mergedDiscoveredAnalysis,
+    discoveredTtsModels: mergedDiscoveredTts,
     excludeModels: config.excludeModels,
   });
 
@@ -868,14 +1036,18 @@ export async function executeWithProPriorityAcrossKeys<T>(
   );
   let totalAttempts = 0;
 
+  const allFlattenedPlannedModels = tierPlan.flatMap((g) => g.models);
+
   tierLoop: for (let tierIdx = 0; tierIdx < tierPlan.length; tierIdx++) {
     const tierGroup = tierPlan[tierIdx];
     let announcedDowngradeForThisTier = false;
 
-    for (const candidateModel of tierGroup.models) {
+    modelLoop: for (let modelIdx = 0; modelIdx < tierGroup.models.length; modelIdx++) {
+      const candidateModel = tierGroup.models[modelIdx];
       if (!triedModels.includes(candidateModel)) {
         triedModels.push(candidateModel);
       }
+      let retriedEmptyOnModel = false;
 
       for (const candidate of orderedCandidates) {
         if (totalAttempts >= maxTotalAttempts) {
@@ -889,7 +1061,12 @@ export async function executeWithProPriorityAcrossKeys<T>(
           continue;
         }
         if (!isKeyModelAvailable(candidate.id, candidateModel, nowMs)) {
-          sawRateLimit = true;
+          const pairStatus = getKeyModelQuotaStatus(candidate.id, candidateModel, nowMs);
+          if (pairStatus.status === 'unavailable') {
+            sawModelUnavailable = true;
+          } else {
+            sawRateLimit = true;
+          }
           continue;
         }
 
@@ -1057,10 +1234,37 @@ export async function executeWithProPriorityAcrossKeys<T>(
               break;
             }
 
-            // 3. 404 or model-scoped 403 -> unavailable ONLY for `${keyId}::${candidateModel}` (Key stays valid!)
+            // 3. 404 / "no longer available" / "not found" or model-scoped 403 ->
+            // Permanently mark `${keyId}::${candidateModel}` unavailable (Key stays valid!),
+            // inject any Google-suggested replacement model (e.g. `models/gemini-3.0-flash`) at the front of the queue,
+            // and continue silently across remaining keys / models without halting.
             if (isModelSpecificUnavailableError(apiErr)) {
               sawModelUnavailable = true;
               markKeyModelUnavailable(candidate.id, candidateModel, errNowMs, apiErr.message);
+
+              const suggestedModel = extractSuggestedReplacementModel(apiErr, candidateModel);
+              if (suggestedModel) {
+                const isTtsSuggestion = suggestedModel.toLowerCase().includes('tts');
+                const matchesTaskKind =
+                  config.kind === 'tts' ? isTtsSuggestion : !isTtsSuggestion;
+                if (
+                  matchesTaskKind &&
+                  !triedModels.includes(suggestedModel) &&
+                  !tierGroup.models.includes(suggestedModel)
+                ) {
+                  tierGroup.models.splice(modelIdx + 1, 0, suggestedModel);
+                  if (!allFlattenedPlannedModels.includes(suggestedModel)) {
+                    allFlattenedPlannedModels.splice(modelIdx + 1, 0, suggestedModel);
+                  }
+                  addDiagnosticLog({
+                    level: 'info',
+                    category: 'rotation',
+                    message: `Tự chèn model gợi ý từ lỗi 404: ${candidateModel} → ${suggestedModel}`,
+                    detail: apiErr.rawError || apiErr.message,
+                  });
+                }
+              }
+
               pendingRotation = {
                 fromCandidate: candidate,
                 reason: 'skip_unavailable',
@@ -1090,6 +1294,63 @@ export async function executeWithProPriorityAcrossKeys<T>(
                 reason: 'overload',
               };
               break;
+            }
+
+            // 4b. Analysis EMPTY_RESPONSE / finishReason === UNKNOWN / HTTP 502 / JSON parse error:
+            // Retry AT MOST ONCE on the current model (unless finishReason === UNKNOWN or blocked),
+            // then IMMEDIATELY switch to the next stable model (gemini-2.5-flash <-> gemini-2.5-pro <-> gemini-2.0-flash)
+            // instead of looping on the same failing model.
+            const isEmptyOrMalformedAnalysis =
+              config.kind === 'analysis' &&
+              (apiErr.isEmptyModelResponse ||
+                apiErr.status === 502 ||
+                apiErr.apiFinishReason === 'UNKNOWN' ||
+                /EMPTY_RESPONSE|không trả về văn bản|JSON|phân tích phản hồi/i.test(
+                  `${apiErr.message} ${apiErr.rawErrorMessage ?? ''}`
+                ));
+            if (isEmptyOrMalformedAnalysis) {
+              const currentModelIdx = allFlattenedPlannedModels.indexOf(candidateModel);
+              const nextStableModel =
+                currentModelIdx >= 0
+                  ? allFlattenedPlannedModels[currentModelIdx + 1]
+                  : undefined;
+              const shouldSwitchImmediately =
+                retriedEmptyOnModel ||
+                apiErr.apiFinishReason === 'UNKNOWN' ||
+                Boolean(apiErr.blockReason);
+
+              if (!shouldSwitchImmediately) {
+                retriedEmptyOnModel = true;
+                addDiagnosticLog({
+                  level: 'warn',
+                  category: 'model',
+                  message: `${candidateModel} trả rỗng/lỗi JSON (${apiErr.apiFinishReason ?? `HTTP ${apiErr.status}`}) — thử lại 1 lần trước khi đổi model`,
+                  detail: apiErr.rawErrorMessage || apiErr.rawError || apiErr.message,
+                });
+                await sleepFn(500);
+                continue;
+              }
+
+              if (nextStableModel) {
+                const switchMsg = `${candidateModel} trả kết quả rỗng/lỗi (${apiErr.apiFinishReason ?? `HTTP ${apiErr.status}`}) -> Chuyển ngay sang model ổn định ${nextStableModel}`;
+                addDiagnosticLog({
+                  level: 'warn',
+                  category: 'model',
+                  message: `Chuyển model ngay lập tức: ${candidateModel} → ${nextStableModel}`,
+                  detail: switchMsg,
+                });
+                ctx?.onModelFailover?.({
+                  kind: 'analysis',
+                  fromModel: candidateModel,
+                  toModel: nextStableModel,
+                  status: 502,
+                  message: switchMsg,
+                });
+                pendingRotation = null;
+                continue modelLoop;
+              }
+              // No further stable model available -> stop looping keys on this broken model
+              continue modelLoop;
             }
 
             // 5. TTS Empty Audio / finishReason OTHER -> retry with pure Khmer on next Key (Pro first, then Flash)
@@ -1225,47 +1486,133 @@ export async function executeWithProPriorityAcrossKeys<T>(
     throw lastError;
   }
 
-  throw (
-    lastError ??
-    new StudioApiError({
-      message: 'Không còn API Key hợp lệ để thực hiện yêu cầu.',
-      status: 429,
-      isRateLimit: true,
-      exhaustedPool: true,
-      triedKeyCount: triedKeyIds.size,
-    })
-  );
+  if (lastError) {
+    throw new StudioApiError({
+      message: lastError.message,
+      status: lastError.status,
+      detail: lastError.detail,
+      rawError: lastError.rawError,
+      rawErrorMessage: lastError.rawErrorMessage,
+      isRateLimit: lastError.isRateLimit,
+      isInvalidKey: lastError.isInvalidKey,
+      isTransientOverload: lastError.isTransientOverload,
+      isTtsEmptyAudio: lastError.isTtsEmptyAudio,
+      isEmptyModelResponse: lastError.isEmptyModelResponse,
+      retryAfterSec: lastError.retryAfterSec,
+      exhaustedModels: triedModels.length > 1,
+      triedModels,
+      modelAttempted: lastError.modelAttempted,
+      apiFinishReason: lastError.apiFinishReason,
+      blockReason: lastError.blockReason,
+      candidatesCount: lastError.candidatesCount,
+      rawModelTextSnippet: lastError.rawModelTextSnippet,
+      attempts: lastError.attempts,
+    });
+  }
+
+  throw new StudioApiError({
+    message: 'Không còn API Key hợp lệ để thực hiện yêu cầu.',
+    status: 429,
+    isRateLimit: true,
+    exhaustedPool: true,
+    triedKeyCount: triedKeyIds.size,
+  });
 }
 
-async function discoverRawModelsDirect(
+async function discoverRawModelsFromServer(
   customApiKey: string | null
 ): Promise<RawGeminiModelInfo[]> {
   const cleanKey = customApiKey?.trim() || null;
-  if (!cleanKey) return [];
-  const data = await clientListAvailableAnalysisModels(cleanKey);
-  if (Array.isArray(data.rawModels) && data.rawModels.length > 0) {
-    return data.rawModels;
+  if (!cleanKey && !serverHasSystemApiKey) return [];
+  try {
+    const data = await postServerJson<AvailableModelsApiResponse>(
+      '/api/models/list',
+      {},
+      cleanKey
+    );
+    if (Array.isArray(data.rawModels) && data.rawModels.length > 0) {
+      return data.rawModels;
+    }
+    const combinedIds = [
+      ...(Array.isArray(data.models) ? data.models : []),
+      ...(Array.isArray(data.ttsModels) ? data.ttsModels : []),
+    ];
+    if (combinedIds.length > 0) {
+      return Array.from(new Set(combinedIds)).map((id) => ({
+        name: id.startsWith('models/') ? id : `models/${id}`,
+        supportedActions: ['generateContent'],
+      }));
+    }
+    return [];
+  } catch {
+    return [];
   }
-  if (Array.isArray(data.models)) {
-    return data.models.map((id) => ({
-      name: id.startsWith('models/') ? id : `models/${id}`,
-      supportedActions: ['generateContent'],
-    }));
-  }
-  return [];
 }
 
 export async function testGeminiApiKey(
   customApiKey: string | null
 ): Promise<TestKeyApiResponse> {
   const cleanKey = customApiKey?.trim() || null;
-  return clientTestGeminiApiKey(cleanKey);
+  try {
+    const res = await fetch('/api/test-key', {
+      method: 'POST',
+      headers: buildServerApiHeaders(cleanKey, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({}),
+    });
+    const data = (await res.json().catch(() => ({}))) as TestKeyApiResponse;
+    if (res.ok && data.ok) {
+      return {
+        ok: true,
+        message: data.message || 'API Key hoạt động tốt!',
+      };
+    }
+    return {
+      ok: false,
+      error: data.error || `Kiểm tra API Key thất bại (HTTP ${res.status}).`,
+      detail: data.detail,
+      rawError: data.rawError,
+      isRateLimit: Boolean(data.isRateLimit) || res.status === 429,
+      isInvalidKey: Boolean(data.isInvalidKey) || res.status === 401 || res.status === 403,
+      isTransientOverload: Boolean(data.isTransientOverload) || res.status === 503,
+      retryAfterSec: data.retryAfterSec,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      error: 'Không thể kết nối máy chủ để kiểm tra API Key.',
+      detail: msg,
+      rawError: sanitizeRawApiError(msg),
+    };
+  }
 }
 
-export function fetchAvailableAnalysisModels(): Promise<AvailableModelsApiResponse> {
-  return executeWithKeyFailover<AvailableModelsApiResponse>((candidate) =>
-    clientListAvailableAnalysisModels(candidate.apiKey?.trim() || null)
-  );
+export function fetchAvailableAnalysisModels(options?: {
+  forceRefresh?: boolean;
+}): Promise<AvailableModelsApiResponse> {
+  return executeWithKeyFailover<AvailableModelsApiResponse>(async (candidate) => {
+    if (options?.forceRefresh) {
+      clearDiscoveredModelsCache(candidate.id);
+      clearKeyModelQuotasForKey(candidate.id);
+    }
+    const res = await postServerJson<AvailableModelsApiResponse>(
+      '/api/models/list',
+      {},
+      candidate.apiKey?.trim() || null
+    );
+    const models = Array.isArray(res.models) ? res.models.map(normalizeModelId).filter(Boolean) : [];
+    const ttsModels = Array.isArray(res.ttsModels)
+      ? res.ttsModels.map(normalizeModelId).filter(Boolean)
+      : [];
+    if (models.length > 0 || ttsModels.length > 0) {
+      setCachedDiscoveredModelsForKey(candidate.id, models, ttsModels);
+    }
+    return {
+      models,
+      ttsModels,
+      rawModels: res.rawModels,
+    };
+  });
 }
 
 export function translateVietnameseToKhmer(
@@ -1276,14 +1623,19 @@ export function translateVietnameseToKhmer(
 ): Promise<TranslateApiResponse> {
   return executeWithProPriorityAcrossKeys<TranslateApiResponse>(
     (candidate, selectedModel) =>
-      clientTranslateVietnameseToKhmer(candidate.apiKey?.trim() || null, {
-        inputText,
-        context,
-        voiceMode,
-        analysisModel: selectedModel,
-        strictModel: true,
-      }),
-    { kind: 'analysis', preferredModel: analysisModel }
+      postServerJson<TranslateApiResponse>(
+        '/api/translate',
+        {
+          inputText,
+          context,
+          voiceMode,
+          analysisModel: selectedModel,
+          strictModel: true,
+        },
+        candidate.apiKey?.trim() || null,
+        selectedModel
+      ),
+    { kind: 'analysis', purpose: 'translate_khmer', preferredModel: analysisModel }
   );
 }
 
@@ -1303,15 +1655,20 @@ export function autoCastCharacters(
 
   return executeWithProPriorityAcrossKeys<AutoCastApiResponse>(
     (candidate, selectedModel) =>
-      clientAutoCastCharacters(candidate.apiKey?.trim() || null, {
-        context,
-        voiceMode,
-        characterNames,
-        analysisModel: selectedModel,
-        lines: mappedLines,
-        strictModel: true,
-      }),
-    { kind: 'analysis', preferredModel: analysisModel }
+      postServerJson<AutoCastApiResponse>(
+        '/api/auto-cast',
+        {
+          lines: mappedLines,
+          context,
+          voiceMode,
+          characterNames,
+          analysisModel: selectedModel,
+          strictModel: true,
+        },
+        candidate.apiKey?.trim() || null,
+        selectedModel
+      ),
+    { kind: 'analysis', purpose: 'general_analysis', preferredModel: analysisModel }
   );
 }
 
@@ -1325,15 +1682,28 @@ export function synthesizeSingleLineTts(params: {
   loadBalance?: 'round_robin';
 }): Promise<TtsApiResponse> {
   const { loadBalance, ...payload } = params;
+  const ttsPurpose: ModelTaskPurpose = isShortTtsExclamation(payload.text)
+    ? 'tts_short'
+    : 'tts_main';
+
   return executeWithProPriorityAcrossKeys<TtsApiResponse>(
     (candidate, selectedModel, execMeta) =>
-      clientSynthesizeSingleLineTts(candidate.apiKey?.trim() || null, {
-        ...payload,
-        ttsModel: selectedModel || TTS_PRO_MODEL,
-        pureTextOnly: execMeta.pureTextOnly,
-        strictModel: true,
-      }),
-    { kind: 'tts', preferredModel: payload.ttsModel },
+      postServerJson<TtsApiResponse>(
+        '/api/tts/line',
+        {
+          text: payload.text,
+          voiceName: payload.voiceName,
+          gender: payload.gender,
+          style: payload.style,
+          expressive: payload.expressive,
+          ttsModel: selectedModel || TTS_PRO_MODEL,
+          pureTextOnly: execMeta.pureTextOnly,
+          strictModel: true,
+        },
+        candidate.apiKey?.trim() || null,
+        selectedModel || TTS_PRO_MODEL
+      ),
+    { kind: 'tts', purpose: ttsPurpose, preferredModel: payload.ttsModel },
     undefined,
     loadBalance ? { loadBalance } : undefined
   );
@@ -1346,13 +1716,19 @@ export function synthesizeMultiSpeakerTts(params: {
 }): Promise<TtsApiResponse> {
   return executeWithProPriorityAcrossKeys<TtsApiResponse>(
     (candidate, selectedModel, execMeta) =>
-      clientSynthesizeMultiSpeakerTts(candidate.apiKey?.trim() || null, {
-        ...params,
-        ttsModel: selectedModel || TTS_PRO_MODEL,
-        pureTextOnly: execMeta.pureTextOnly,
-        strictModel: true,
-      }),
-    { kind: 'tts', preferredModel: params.ttsModel }
+      postServerJson<TtsApiResponse>(
+        '/api/tts/multispeaker',
+        {
+          lines: params.lines,
+          speakers: params.speakers,
+          ttsModel: selectedModel || TTS_PRO_MODEL,
+          pureTextOnly: execMeta.pureTextOnly,
+          strictModel: true,
+        },
+        candidate.apiKey?.trim() || null,
+        selectedModel || TTS_PRO_MODEL
+      ),
+    { kind: 'tts', purpose: 'tts_main', preferredModel: params.ttsModel }
   );
 }
 
@@ -1368,24 +1744,45 @@ export function analyzeMediaInline(params: {
   clientManagedRescue?: boolean;
   excludeModels?: string[];
   preferStableFallbackModel?: boolean;
+  purpose?: ModelTaskPurpose;
+  speakerContextHint?: string;
+  loadBalance?: 'round_robin';
 }): Promise<MediaAnalysisApiResponse> {
   return executeWithProPriorityAcrossKeys<MediaAnalysisApiResponse>(
     (candidate, selectedModel) =>
-      clientAnalyzeMediaInline(candidate.apiKey?.trim() || null, {
-        ...params,
-        analysisModel: selectedModel,
-        strictModel: true,
-        sleep: keyExecutionContext?.sleep,
-      }),
+      postServerJson<MediaAnalysisApiResponse>(
+        '/api/analyze-media',
+        {
+          mediaBase64: params.mediaBase64,
+          mimeType: params.mimeType,
+          context: params.context,
+          analysisModel: selectedModel,
+          forcedSpeakerMode: params.forcedSpeakerMode,
+          usedAudioExtraction: params.usedAudioExtraction,
+          originalFileSizeBytes: params.originalFileSizeBytes,
+          responseFormat: params.responseFormat,
+          clientManagedRescue: params.clientManagedRescue,
+          excludeModels: params.excludeModels,
+          preferStableFallbackModel: params.preferStableFallbackModel,
+          purpose: params.purpose ?? 'analyze_short_combined',
+          speakerContextHint: params.speakerContextHint,
+          strictModel: true,
+        },
+        candidate.apiKey?.trim() || null,
+        selectedModel
+      ),
     {
       kind: 'analysis',
+      purpose: params.purpose ?? 'analyze_short_combined',
       preferredModel: params.analysisModel,
       excludeModels: params.excludeModels,
-    }
+    },
+    undefined,
+    params.loadBalance ? { loadBalance: params.loadBalance } : undefined
   );
 }
 
-export async function analyzeMediaFileUpload(params: {
+export function analyzeMediaFileUpload(params: {
   blob: Blob;
   mimeType: string;
   fileName: string;
@@ -1398,66 +1795,130 @@ export async function analyzeMediaFileUpload(params: {
   clientManagedRescue?: boolean;
   excludeModels?: string[];
   preferStableFallbackModel?: boolean;
+  purpose?: ModelTaskPurpose;
+  speakerContextHint?: string;
 }): Promise<MediaAnalysisApiResponse> {
-  // Track uploaded Gemini File API refs strictly per API Key so rotating from Key #1 -> Key #2 on 429
-  // automatically re-uploads with Key #2 (preventing 403 fileUri ownership mismatch) and cleans up ALL temp files.
-  const uploadedByKey = new Map<string, UploadedGeminiFileRef>();
+  return executeWithProPriorityAcrossKeys<MediaAnalysisApiResponse>(
+    (candidate, selectedModel) => {
+      const headers: Record<string, string> = {
+        'Content-Type': params.mimeType || 'application/octet-stream',
+        'x-media-mime-type': params.mimeType,
+        'x-media-filename': encodeURIComponent(params.fileName || 'media.bin'),
+        'x-media-context': params.context,
+        'x-analysis-model': selectedModel,
+        'x-task-purpose': params.purpose ?? 'analyze_short_combined',
+      };
+      if (params.forcedSpeakerMode) {
+        headers['x-forced-speaker-mode'] = params.forcedSpeakerMode;
+      }
+      if (params.usedAudioExtraction) {
+        headers['x-used-audio-extraction'] = '1';
+      }
+      if (typeof params.originalFileSizeBytes === 'number' && params.originalFileSizeBytes > 0) {
+        headers['x-original-file-size'] = String(params.originalFileSizeBytes);
+      }
+      if (params.responseFormat === 'plain_text') {
+        headers['x-response-format'] = 'plain_text';
+      }
+      if (params.clientManagedRescue) {
+        headers['x-client-managed-rescue'] = '1';
+      }
+      if (params.excludeModels && params.excludeModels.length > 0) {
+        headers['x-exclude-models'] = params.excludeModels.join(',');
+      }
+      if (params.preferStableFallbackModel) {
+        headers['x-prefer-stable-model'] = '1';
+      }
+      if (params.speakerContextHint) {
+        headers['x-speaker-context-hint'] = encodeURIComponent(params.speakerContextHint);
+      }
+      return postServerBinary<MediaAnalysisApiResponse>(
+        '/api/analyze-media/upload',
+        params.blob,
+        headers,
+        candidate.apiKey?.trim() || null,
+        selectedModel
+      );
+    },
+    {
+      kind: 'analysis',
+      purpose: params.purpose ?? 'analyze_short_combined',
+      preferredModel: params.analysisModel,
+      excludeModels: params.excludeModels,
+    }
+  );
+}
 
-  try {
-    return await executeWithProPriorityAcrossKeys<MediaAnalysisApiResponse>(
-      async (candidate, selectedModel) => {
-        const cleanKey = candidate.apiKey?.trim() || null;
-        const effectiveBytes =
-          typeof params.originalFileSizeBytes === 'number' && params.originalFileSizeBytes > 0
-            ? params.originalFileSizeBytes
-            : params.blob.size;
-        let fileRef = cleanKey ? uploadedByKey.get(cleanKey) : undefined;
-        if (!fileRef) {
-          fileRef = await clientUploadBlobToGeminiFilesApi(cleanKey, {
-            blob: params.blob,
-            mimeType: params.mimeType,
-            fileName: params.fileName,
-            operation: 'analyzeMediaFileUpload',
-            preferredModel: selectedModel,
-            sentPayloadMeta: {
-              mimeType: params.mimeType,
-              fileSizeMB: effectiveBytes / (1024 * 1024),
-              usedAudioExtraction: Boolean(params.usedAudioExtraction),
-              transport: 'files_api',
-            },
-            sleep: keyExecutionContext?.sleep,
-          });
-          uploadedByKey.set(fileRef.apiKey, fileRef);
-        }
-
-        return clientAnalyzeMediaWithFileRef(fileRef.apiKey, {
-          fileRef,
-          context: params.context,
+/**
+ * Stage 1A (Smart Auto > 60s): Fast Flash audio hearing, timestamps & speaker diarization
+ * via server route `/api/transcribe-media` (`thinkingBudget: 0` on `gemini-2.5-flash`).
+ */
+export function transcribeMediaAudioInline(params: {
+  mediaBase64: string;
+  mimeType: string;
+  analysisModel?: string;
+  forcedSpeakerMode?: SpeakerDetectionMode;
+  speakerContextHint?: string;
+  loadBalance?: 'round_robin';
+}): Promise<TranscribedMediaStageResult> {
+  return executeWithProPriorityAcrossKeys<TranscribedMediaStageResult>(
+    (candidate, selectedModel) =>
+      postServerJson<TranscribedMediaStageResult>(
+        '/api/transcribe-media',
+        {
+          mediaBase64: params.mediaBase64,
+          mimeType: params.mimeType,
           analysisModel: selectedModel,
           forcedSpeakerMode: params.forcedSpeakerMode,
-          usedAudioExtraction: params.usedAudioExtraction,
-          originalFileSizeBytes: params.originalFileSizeBytes,
-          blobSizeBytes: params.blob.size,
-          responseFormat: params.responseFormat,
-          clientManagedRescue: params.clientManagedRescue,
-          excludeModels: params.excludeModels,
-          preferStableFallbackModel: params.preferStableFallbackModel,
+          speakerContextHint: params.speakerContextHint,
           strictModel: true,
-        });
-      },
-      {
-        kind: 'analysis',
-        preferredModel: params.analysisModel,
-        excludeModels: params.excludeModels,
-      }
-    );
-  } finally {
-    if (uploadedByKey.size > 0) {
-      await Promise.allSettled(
-        Array.from(uploadedByKey.values()).map((ref) => clientDeleteUploadedFile(ref))
-      );
-    }
-  }
+        },
+        candidate.apiKey?.trim() || null,
+        selectedModel
+      ),
+    {
+      kind: 'analysis',
+      purpose: 'transcribe_diarize',
+      preferredModel: params.analysisModel,
+    },
+    undefined,
+    params.loadBalance ? { loadBalance: params.loadBalance } : undefined
+  );
+}
+
+/**
+ * Stage 1B (Smart Auto > 60s): Pro colloquial Khmer translation & editing
+ * via server route `/api/translate-transcript` (`gemini-2.5-pro` default thinking).
+ */
+export function translateTranscriptToKhmer(params: {
+  transcript: TranscribedMediaStageResult;
+  context: ScriptContextId;
+  analysisModel?: string;
+  speakerContextHint?: string;
+  loadBalance?: 'round_robin';
+}): Promise<MediaAnalysisApiResponse> {
+  return executeWithProPriorityAcrossKeys<MediaAnalysisApiResponse>(
+    (candidate, selectedModel) =>
+      postServerJson<MediaAnalysisApiResponse>(
+        '/api/translate-transcript',
+        {
+          transcript: params.transcript,
+          context: params.context,
+          analysisModel: selectedModel,
+          speakerContextHint: params.speakerContextHint,
+          strictModel: true,
+        },
+        candidate.apiKey?.trim() || null,
+        selectedModel
+      ),
+    {
+      kind: 'analysis',
+      purpose: 'translate_khmer',
+      preferredModel: params.analysisModel,
+    },
+    undefined,
+    params.loadBalance ? { loadBalance: params.loadBalance } : undefined
+  );
 }
 
 export function detectMediaSpeakersInline(params: {
@@ -1467,54 +1928,41 @@ export function detectMediaSpeakersInline(params: {
 }): Promise<SpeakerDetectionApiResponse> {
   return executeWithProPriorityAcrossKeys<SpeakerDetectionApiResponse>(
     (candidate, selectedModel) =>
-      clientDetectMediaSpeakersInline(candidate.apiKey?.trim() || null, {
-        ...params,
-        analysisModel: selectedModel,
-        strictModel: true,
-        sleep: keyExecutionContext?.sleep,
-      }),
-    { kind: 'analysis', preferredModel: params.analysisModel }
+      postServerJson<SpeakerDetectionApiResponse>(
+        '/api/detect-speakers',
+        {
+          mediaBase64: params.mediaBase64,
+          mimeType: params.mimeType,
+          analysisModel: selectedModel,
+          strictModel: true,
+        },
+        candidate.apiKey?.trim() || null,
+        selectedModel
+      ),
+    { kind: 'analysis', purpose: 'transcribe_diarize', preferredModel: params.analysisModel }
   );
 }
 
-export async function detectMediaSpeakersFileUpload(params: {
+export function detectMediaSpeakersFileUpload(params: {
   blob: Blob;
   mimeType: string;
   fileName: string;
   analysisModel?: string;
 }): Promise<SpeakerDetectionApiResponse> {
-  const uploadedByKey = new Map<string, UploadedGeminiFileRef>();
-
-  try {
-    return await executeWithProPriorityAcrossKeys<SpeakerDetectionApiResponse>(
-      async (candidate, selectedModel) => {
-        const cleanKey = candidate.apiKey?.trim() || null;
-        let fileRef = cleanKey ? uploadedByKey.get(cleanKey) : undefined;
-        if (!fileRef) {
-          fileRef = await clientUploadBlobToGeminiFilesApi(cleanKey, {
-            blob: params.blob,
-            mimeType: params.mimeType,
-            fileName: params.fileName,
-            operation: 'detectMediaSpeakersFileUpload',
-            preferredModel: selectedModel,
-            sleep: keyExecutionContext?.sleep,
-          });
-          uploadedByKey.set(fileRef.apiKey, fileRef);
-        }
-
-        return clientDetectMediaSpeakersWithFileRef(fileRef.apiKey, {
-          fileRef,
-          analysisModel: selectedModel,
-          strictModel: true,
-        });
-      },
-      { kind: 'analysis', preferredModel: params.analysisModel }
-    );
-  } finally {
-    if (uploadedByKey.size > 0) {
-      await Promise.allSettled(
-        Array.from(uploadedByKey.values()).map((ref) => clientDeleteUploadedFile(ref))
-      );
-    }
-  }
+  return executeWithProPriorityAcrossKeys<SpeakerDetectionApiResponse>(
+    (candidate, selectedModel) =>
+      postServerBinary<SpeakerDetectionApiResponse>(
+        '/api/detect-speakers/upload',
+        params.blob,
+        {
+          'Content-Type': params.mimeType || 'application/octet-stream',
+          'x-media-mime-type': params.mimeType,
+          'x-media-filename': encodeURIComponent(params.fileName || 'media.bin'),
+          'x-analysis-model': selectedModel,
+        },
+        candidate.apiKey?.trim() || null,
+        selectedModel
+      ),
+    { kind: 'analysis', purpose: 'transcribe_diarize', preferredModel: params.analysisModel }
+  );
 }

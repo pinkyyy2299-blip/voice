@@ -52,11 +52,18 @@ export interface TimelineConfig {
  * Places Before-SFX -> Voice (speed-adjusted) -> After-SFX -> Pause for each line,
  * and computes smooth ducking + fade-in/fade-out BGM gain curves.
  */
+export const MIN_SAFE_TTS_PLAYBACK_RATE = 0.85;
+export const MAX_SAFE_TTS_PLAYBACK_RATE = 1.3;
+export const LAST_LINE_VIDEO_FIT_MAX_RATE = 1.25;
+
 export function computeMixTimeline(
   segments: TimelineSegmentInput[],
   config: TimelineConfig
 ): ComputedTimeline {
-  const speed = Math.max(0.5, Math.min(2.0, config.playbackSpeed || 1));
+  const speed = Math.max(
+    MIN_SAFE_TTS_PLAYBACK_RATE,
+    Math.min(MAX_SAFE_TTS_PLAYBACK_RATE, config.playbackSpeed || 1)
+  );
   const pauseSec = Math.max(0, config.linePauseSec ?? 0.5);
   const leadInSec = config.leadInSec ?? (config.hasBgm ? 0.65 : 0.15);
   const tailOutSec = config.tailOutSec ?? (config.hasBgm ? 1.45 : 0.35);
@@ -162,8 +169,14 @@ export function computeVideoSyncedTimeline(
   segments: VideoSyncedSegmentInput[],
   config: VideoSyncedTimelineConfig
 ): ComputedTimeline {
-  const baseSpeed = Math.max(0.5, Math.min(1.5, config.playbackSpeed || 1.0));
-  const maxRate = Math.max(baseSpeed, config.maxAutoFitRate ?? 1.35);
+  const baseSpeed = Math.max(
+    MIN_SAFE_TTS_PLAYBACK_RATE,
+    Math.min(MAX_SAFE_TTS_PLAYBACK_RATE, config.playbackSpeed || 1.0)
+  );
+  const maxRate = Math.max(
+    baseSpeed,
+    Math.min(MAX_SAFE_TTS_PLAYBACK_RATE, config.maxAutoFitRate ?? MAX_SAFE_TTS_PLAYBACK_RATE)
+  );
   const minGapSec = Math.max(0.02, config.minGapSec ?? 0.08);
   const slotSafetyMargin = Math.max(0.02, config.slotSafetyMarginSec ?? 0.1);
   const videoDurationSec = Math.max(0, config.videoDurationSec ?? 0);
@@ -177,6 +190,7 @@ export function computeVideoSyncedTimeline(
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i];
     const nextSeg = i < segments.length - 1 ? segments[i + 1] : null;
+    const isLastSegment = i === segments.length - 1;
 
     // Resolve desired start timestamp (fallback cleanly if a manual line lacks startTime)
     const desiredStart =
@@ -223,6 +237,18 @@ export function computeVideoSyncedTimeline(
     if (config.autoFitToSlot && maxSlot !== null && maxSlot > 0.15 && baseDuration > maxSlot) {
       const neededRate = seg.voiceDurationSec / maxSlot;
       rate = Math.min(Math.max(baseSpeed, neededRate), maxRate);
+    }
+
+    // Last-line video-end protection: prevent FFmpeg `-shortest` from abruptly chopping the final
+    // Khmer sentence mid-word when speech extends slightly past `videoDurationSec`.
+    if (isLastSegment && videoDurationSec > 0 && actualStart < videoDurationSec - 0.15) {
+      const currentEnd = actualStart + seg.voiceDurationSec / rate;
+      const availableTailSlot = videoDurationSec - actualStart - 0.04;
+      if (currentEnd > videoDurationSec && availableTailSlot > 0.15) {
+        const tailNeededRate = seg.voiceDurationSec / availableTailSlot;
+        const tailMaxRate = Math.min(maxRate, Math.max(baseSpeed, LAST_LINE_VIDEO_FIT_MAX_RATE));
+        rate = Math.max(rate, Math.min(tailNeededRate, tailMaxRate));
+      }
     }
 
     const fittedDuration = seg.voiceDurationSec / rate;

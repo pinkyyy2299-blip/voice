@@ -650,30 +650,42 @@ export function subscribeToPaymentOrderPaid(
   const supabase = getSupabaseClient();
   if (!supabase) return () => {};
 
-  const channel = supabase
-    .channel(`payment_order_watch_${orderId}`)
-    .on(
-      'postgres_changes',
-      {
-        event: 'UPDATE',
-        schema: 'public',
-        table: 'payment_orders',
-        filter: `id=eq.${orderId}`,
-      },
-      (payload) => {
-        const nextRow = payload.new as Record<string, unknown> | null;
-        if (!nextRow) return;
-        const mapped = mapSupabaseOrderRow(nextRow);
-        if (mapped.status === 'paid') {
-          onOrderPaid(mapped);
+  try {
+    const channel = supabase
+      .channel(`payment_order_watch_${orderId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: 'UPDATE',
+          schema: 'public',
+          table: 'payment_orders',
+          filter: `id=eq.${orderId}`,
+        },
+        (payload) => {
+          try {
+            const nextRow = payload.new as Record<string, unknown> | null;
+            if (!nextRow) return;
+            const mapped = mapSupabaseOrderRow(nextRow);
+            if (mapped.status === 'paid') {
+              onOrderPaid(mapped);
+            }
+          } catch {
+            // Ignore malformed realtime payload
+          }
         }
-      }
-    )
-    .subscribe();
+      )
+      .subscribe();
 
-  return () => {
-    void supabase.removeChannel(channel);
-  };
+    return () => {
+      try {
+        void supabase.removeChannel(channel);
+      } catch {
+        // Ignore cleanup errors
+      }
+    };
+  } catch {
+    return () => {};
+  }
 }
 
 // ============================================================================
