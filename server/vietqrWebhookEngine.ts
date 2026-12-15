@@ -5,10 +5,14 @@
  * Security invariants:
  * - Authenticates caller secret from `process.env.VIETQR_WEBHOOK_SECRET` using
  *   constant-time `crypto.timingSafeEqual` on SHA-256 digests (immune to length/timing leaks).
- * - Accepts SePay (`Authorization: Apikey <secret>`) and Casso (`secure-token: <secret>`).
+ * - Accepts case-insensitive headers from both Node `IncomingHttpHeaders` and Fetch `Headers`:
+ *   - `Authorization: Apikey <secret>` (plus `api_key`, `api-key`, `Bearer`, optional `:`)
+ *   - `secure-token`, `x-secure-token`, `x-api-key`
+ * - Supports both legacy JWT (`eyJ...`) and modern opaque (`sb_secret_...`) Supabase secret keys:
+ *   always sends `apikey: serviceRoleKey`, and attaches `Authorization: Bearer ${serviceRoleKey}`
+ *   ONLY when the key is a JWT (never for `sb_secret_...`, preventing Supabase Gateway HTTP 400).
  * - Extracts order code strictly via `/\bKVS[A-Z0-9]{7}\b/i` and confirms orders atomically
- *   through Supabase PostgREST RPC `system_confirm_payment_order` authenticated ONLY with
- *   `SUPABASE_SERVICE_ROLE_KEY`.
+ *   through Supabase PostgREST RPC `system_confirm_payment_order(p_order_code, p_paid_amount, p_provider)`.
  */
 
 import crypto from 'crypto';
@@ -16,11 +20,15 @@ import { cleanEnvString, resolveSupabasePublicEnv } from '../src/utils/supabaseE
 
 export type VietqrProvider = 'sepay' | 'casso';
 
-export interface WebhookHeaderInput {
+export type WebhookHeaderMap = {
   authorization?: string | string[] | undefined;
   'secure-token'?: string | string[] | undefined;
+  'x-secure-token'?: string | string[] | undefined;
+  'x-api-key'?: string | string[] | undefined;
   [key: string]: string | string[] | undefined;
-}
+};
+
+export type WebhookHeaderInput = WebhookHeaderMap | Headers;
 
 export type WebhookSecretVerifyResult =
   | { ok: true; providerHint: VietqrProvider }
@@ -48,6 +56,13 @@ export interface VietqrOrderConfirmationDetail {
   reason?: string;
 }
 
+export interface SanitizedSupabaseErrorDetail {
+  code?: string;
+  message?: string;
+  details?: string;
+  hint?: string;
+}
+
 export interface VietqrWebhookResponse {
   status: number;
   payload: {
@@ -55,6 +70,7 @@ export interface VietqrWebhookResponse {
     ok: boolean;
     code?: string;
     error?: string;
+    supabaseDetail?: SanitizedSupabaseErrorDetail;
     provider?: VietqrProvider;
     receivedTransactions?: number;
     matchedOrders?: number;
@@ -67,8 +83,41 @@ export interface VietqrWebhookResponse {
 
 export const VIETQR_ORDER_CODE_REGEX = /\bKVS[A-Z0-9]{7}\b/i;
 
-function readHeaderValue(headers: WebhookHeaderInput, name: string): string {
+const AUTHORIZATION_SECRET_REGEX = /^(?:apikey|api[_-]?key|bearer)\s*:?\s+(.+)$/i;
+
+function isFetchHeadersLike(headers: WebhookHeaderInput): headers is Headers {
+  return (
+    typeof headers === 'object' &&
+    headers !== null &&
+    typeof (headers as Headers).get === 'function' &&
+    typeof (headers as Headers).forEach === 'function'
+  );
+}
+
+/**
+ * Reads a header case-insensitively from either Node `IncomingHttpHeaders` or Fetch `Headers`.
+ */
+export function readWebhookHeaderValue(
+  headers: WebhookHeaderInput | null | undefined,
+  name: string
+): string {
+  if (!headers || typeof headers !== 'object') return '';
   const lower = name.toLowerCase();
+
+  if (isFetchHeadersLike(headers)) {
+    const direct = headers.get(lower) ?? headers.get(name);
+    if (typeof direct === 'string' && direct.trim()) {
+      return direct.trim();
+    }
+    let found = '';
+    headers.forEach((value, key) => {
+      if (!found && key.toLowerCase() === lower && typeof value === 'string') {
+        found = value.trim();
+      }
+    });
+    return found;
+  }
+
   for (const [key, val] of Object.entries(headers)) {
     if (key.toLowerCase() !== lower) continue;
     if (Array.isArray(val)) return (val[0] || '').trim();
@@ -82,6 +131,90 @@ function timingSafeEqualStrings(a: string, b: string): boolean {
   const hashA = crypto.createHash('sha256').update(a, 'utf8').digest();
   const hashB = crypto.createHash('sha256').update(b, 'utf8').digest();
   return crypto.timingSafeEqual(hashA, hashB);
+}
+
+/**
+ * Returns true ONLY for legacy JWT-formatted Supabase keys (`eyJ...` or 3 non-empty dot-separated parts).
+ * Modern Supabase opaque secret keys (`sb_secret_...`) return false and MUST NOT be placed in
+ * `Authorization: Bearer`, otherwise Supabase Gateway returns HTTP 400.
+ */
+export function isJwtLikeSupabaseKey(key: string): boolean {
+  const trimmed = key.trim();
+  if (!trimmed || trimmed.startsWith('sb_secret_')) return false;
+  if (trimmed.startsWith('eyJ')) return true;
+  const parts = trimmed.split('.');
+  return parts.length === 3 && parts.every((part) => part.trim().length > 0);
+}
+
+/**
+ * Builds Supabase PostgREST RPC headers compatible with both `sb_secret_...` and legacy JWT keys.
+ */
+export function buildSupabaseRpcHeaders(serviceRoleKey: string): Record<string, string> {
+  const cleanKey = serviceRoleKey.trim();
+  const headers: Record<string, string> = {
+    apikey: cleanKey,
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  };
+  if (isJwtLikeSupabaseKey(cleanKey)) {
+    headers.Authorization = `Bearer ${cleanKey}`;
+  }
+  return headers;
+}
+
+function redactSecretStrings(text: string, secrets: string[]): string {
+  let out = text;
+  for (const secret of secrets) {
+    if (!secret || secret.length < 4) continue;
+    out = out.split(secret).join('[REDACTED]');
+  }
+  out = out
+    .replace(/\bsb_secret_[A-Za-z0-9._-]+\b/g, '[REDACTED]')
+    .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[REDACTED]')
+    .replace(/\b(?:Bearer|Apikey|Api[_-]?Key)\s+[A-Za-z0-9._-]+\b/gi, '[REDACTED]');
+  return out.trim().slice(0, 400);
+}
+
+async function readSanitizedSupabaseErrorDetail(
+  res: Response,
+  secretsToRedact: string[]
+): Promise<SanitizedSupabaseErrorDetail | undefined> {
+  let rawText = '';
+  try {
+    rawText = await res.text();
+  } catch {
+    return undefined;
+  }
+  if (!rawText || !rawText.trim()) return undefined;
+
+  try {
+    const parsed = JSON.parse(rawText) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const rec = parsed as Record<string, unknown>;
+      const detail: SanitizedSupabaseErrorDetail = {};
+      if (typeof rec.code === 'string' && rec.code.trim()) {
+        detail.code = redactSecretStrings(rec.code, secretsToRedact);
+      }
+      if (typeof rec.message === 'string' && rec.message.trim()) {
+        detail.message = redactSecretStrings(rec.message, secretsToRedact);
+      }
+      if (typeof rec.details === 'string' && rec.details.trim()) {
+        detail.details = redactSecretStrings(rec.details, secretsToRedact);
+      }
+      if (typeof rec.hint === 'string' && rec.hint.trim()) {
+        detail.hint = redactSecretStrings(rec.hint, secretsToRedact);
+      }
+      if (Object.keys(detail).length > 0) {
+        return detail;
+      }
+    }
+  } catch {
+    // Non-JSON upstream error body -> fall through to sanitized plain message
+  }
+
+  return {
+    message: redactSecretStrings(rawText.replace(/\s+/g, ' '), secretsToRedact),
+  };
 }
 
 export function verifyVietqrWebhookSecret(
@@ -98,24 +231,28 @@ export function verifyVietqrWebhookSecret(
     };
   }
 
-  // 1. SePay format: Authorization: Apikey <secret>
-  const authHeader = readHeaderValue(headers, 'authorization');
-  const sepayMatch = authHeader.match(/^Apikey\s+(.+)$/i);
-  if (sepayMatch) {
-    const provided = sepayMatch[1].trim();
-    if (timingSafeEqualStrings(provided, expectedSecret)) {
-      return { ok: true, providerHint: 'sepay' };
+  // 1. SePay / HTTP Authorization header: Apikey <secret>, api_key <secret>, api-key <secret>, Bearer <secret>
+  const authHeader = readWebhookHeaderValue(headers, 'authorization');
+  if (authHeader) {
+    const authMatch = authHeader.match(AUTHORIZATION_SECRET_REGEX);
+    if (authMatch) {
+      const provided = authMatch[1].trim();
+      if (timingSafeEqualStrings(provided, expectedSecret)) {
+        return { ok: true, providerHint: 'sepay' };
+      }
+      return {
+        ok: false,
+        status: 401,
+        code: 'UNAUTHORIZED',
+        error: 'Xác thực Webhook SePay không hợp lệ.',
+      };
     }
-    return {
-      ok: false,
-      status: 401,
-      code: 'UNAUTHORIZED',
-      error: 'Xác thực Webhook SePay không hợp lệ.',
-    };
   }
 
-  // 2. Casso format: secure-token: <secret>
-  const cassoToken = readHeaderValue(headers, 'secure-token');
+  // 2. Casso & custom secret headers: secure-token, x-secure-token, x-api-key
+  const cassoToken =
+    readWebhookHeaderValue(headers, 'secure-token') ||
+    readWebhookHeaderValue(headers, 'x-secure-token');
   if (cassoToken) {
     if (timingSafeEqualStrings(cassoToken, expectedSecret)) {
       return { ok: true, providerHint: 'casso' };
@@ -128,11 +265,24 @@ export function verifyVietqrWebhookSecret(
     };
   }
 
+  const xApiKey = readWebhookHeaderValue(headers, 'x-api-key');
+  if (xApiKey) {
+    if (timingSafeEqualStrings(xApiKey, expectedSecret)) {
+      return { ok: true, providerHint: 'sepay' };
+    }
+    return {
+      ok: false,
+      status: 401,
+      code: 'UNAUTHORIZED',
+      error: 'Xác thực Webhook không hợp lệ (x-api-key).',
+    };
+  }
+
   return {
     ok: false,
     status: 401,
     code: 'UNAUTHORIZED',
-    error: 'Thiếu header xác thực Webhook (Authorization: Apikey hoặc secure-token).',
+    error: 'Thiếu header xác thực Webhook (Authorization: Apikey, secure-token hoặc x-api-key).',
   };
 }
 
@@ -150,7 +300,7 @@ function parsePositiveIntegerAmount(raw: unknown): number {
         ? Number(raw.replace(/[\s,]/g, ''))
         : NaN;
   if (!Number.isFinite(num) || num <= 0) return 0;
-  return Math.floor(num);
+  return Math.round(num);
 }
 
 /**
@@ -250,6 +400,7 @@ export async function processVietqrWebhookRequest(
 
   const { supabaseUrl } = resolveSupabasePublicEnv(env as Record<string, unknown>);
   const serviceRoleKey = cleanEnvString(env.SUPABASE_SERVICE_ROLE_KEY);
+  const webhookSecret = cleanEnvString(env.VIETQR_WEBHOOK_SECRET);
   const cleanBaseUrl = cleanEnvString(supabaseUrl).replace(/\/+$/, '');
 
   if (!cleanBaseUrl || !serviceRoleKey) {
@@ -271,6 +422,7 @@ export async function processVietqrWebhookRequest(
   const details: VietqrOrderConfirmationDetail[] = [];
   let confirmedCount = 0;
   let alreadyPaidCount = 0;
+  const rpcHeaders = buildSupabaseRpcHeaders(serviceRoleKey);
 
   for (const tx of matched) {
     const orderCode = tx.orderCode as string;
@@ -279,15 +431,10 @@ export async function processVietqrWebhookRequest(
     try {
       rpcRes = await fetchImpl(rpcUrl, {
         method: 'POST',
-        headers: {
-          apikey: serviceRoleKey,
-          Authorization: `Bearer ${serviceRoleKey}`,
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
+        headers: rpcHeaders,
         body: JSON.stringify({
           p_order_code: orderCode,
-          p_paid_amount: tx.amount,
+          p_paid_amount: Math.round(tx.amount),
           p_provider: tx.provider,
         }),
       });
@@ -304,6 +451,10 @@ export async function processVietqrWebhookRequest(
     }
 
     if (!rpcRes.ok) {
+      const supabaseDetail = await readSanitizedSupabaseErrorDetail(rpcRes, [
+        serviceRoleKey,
+        webhookSecret,
+      ]);
       return {
         status: 502,
         payload: {
@@ -311,6 +462,7 @@ export async function processVietqrWebhookRequest(
           ok: false,
           code: 'SUPABASE_RPC_ERROR',
           error: `Supabase RPC trả về lỗi HTTP ${rpcRes.status}.`,
+          ...(supabaseDetail ? { supabaseDetail } : {}),
         },
       };
     }
@@ -335,7 +487,7 @@ export async function processVietqrWebhookRequest(
       }
       details.push({
         orderCode,
-        amount: tx.amount,
+        amount: Math.round(tx.amount),
         provider: tx.provider,
         confirmed: true,
         alreadyPaid,
@@ -343,7 +495,7 @@ export async function processVietqrWebhookRequest(
     } else {
       details.push({
         orderCode,
-        amount: tx.amount,
+        amount: Math.round(tx.amount),
         provider: tx.provider,
         confirmed: false,
         reason:

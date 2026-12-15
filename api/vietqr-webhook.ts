@@ -1,7 +1,11 @@
 import type { IncomingMessage, ServerResponse } from 'http';
-import { processVietqrWebhookRequest } from '../server/vietqrWebhookEngine.ts';
+import {
+  processVietqrWebhookRequest,
+  type WebhookHeaderInput,
+} from '../server/vietqrWebhookEngine.ts';
 
-interface VercelLikeRequest extends IncomingMessage {
+interface VercelLikeRequest extends Omit<IncomingMessage, 'headers'> {
+  headers: WebhookHeaderInput;
   body?: unknown;
 }
 
