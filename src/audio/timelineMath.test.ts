@@ -114,7 +114,7 @@ test('computeVideoSyncedTimeline places lines at exact video timestamps, keeps s
   assert.ok(midGap && midGap.gain === 0.4);
 });
 
-test('computeVideoSyncedTimeline auto-fits playbackRate up to 1.3x and prevents overlap with >= 0.08s gap', () => {
+test('computeVideoSyncedTimeline auto-fits playbackRate up to 1.4x and prevents overlap with >= 0.08s gap', () => {
   const result = computeVideoSyncedTimeline(
     [
       {
@@ -125,14 +125,14 @@ test('computeVideoSyncedTimeline auto-fits playbackRate up to 1.3x and prevents 
         targetEndSec: 4.0,
       },
       {
-        // Slot is 1.5s, speech is 3.0s -> caps safely at 1.3x -> ends at 4.1 + 2.3077 = 6.4077s
+        // Slot is 1.5s, gapToNext = 1.6s (borrows +0.1s), speech is 3.0s -> caps safely at maxAutoFitRate 1.35x -> ends at 4.1 + 2.2222 = 6.3222s
         id: 'overflow_cap',
         voiceDurationSec: 3.0,
         targetStartSec: 4.1,
         targetEndSec: 5.6,
       },
       {
-        // Target start 5.8s would overlap previous line ending at 6.4077s -> must be nudged >= 0.08s after
+        // Target start 5.8s would overlap previous line ending at 6.3222s -> must be nudged >= 0.08s after
         id: 'nudged_next',
         voiceDurationSec: 1.0,
         targetStartSec: 5.8,
@@ -144,7 +144,7 @@ test('computeVideoSyncedTimeline auto-fits playbackRate up to 1.3x and prevents 
       autoFitToSlot: true,
       maxAutoFitRate: 1.35,
       minGapSec: 0.08,
-      videoDurationSec: 6.0,
+      videoDurationSec: 12.0,
       bgmBaseGain: 0.25,
       autoDucking: true,
       fadeInOut: true,
@@ -157,23 +157,58 @@ test('computeVideoSyncedTimeline auto-fits playbackRate up to 1.3x and prevents 
   assert.equal(result.voiceEvents[0].playbackRate, 1.2);
   assert.equal(result.voiceEvents[0].endSec, 4.0);
 
-  // Line 2 starts right on time at 4.1s, capped safely at 1.3x (anti-distortion)
+  // Line 2 starts right on time at 4.1s, capped safely at 1.35x (within 1.4x WSOLA limit)
   assert.equal(result.voiceEvents[1].startSec, 4.1);
-  assert.equal(result.voiceEvents[1].playbackRate, 1.3);
+  assert.equal(result.voiceEvents[1].playbackRate, 1.35);
 
   // Line 3 is pushed so there is zero overlap and at least 0.08s gap
   assert.equal(result.voiceEvents[2].wasPushed, true);
   assert.ok(result.voiceEvents[2].startSec >= result.voiceEvents[1].endSec + 0.079);
 
-  // Total duration extends past short videoDurationSec (6.0s) to >= lastVoiceEnd + 0.5s
-  assert.ok(result.totalDurationSec >= result.voiceEvents[2].endSec + 0.49);
+  // Total duration honors videoDurationSec (12.0s)
+  assert.equal(result.totalDurationSec, 12.0);
 });
 
-test('computeVideoSyncedTimeline compresses final Khmer line within <= 1.25x so FFmpeg -shortest never chops its ending', () => {
+test('computeVideoSyncedTimeline applies Smart Gap Borrowing (+0.6s) when silence follows a line to avoid unnecessary speedup', () => {
   const result = computeVideoSyncedTimeline(
     [
       {
-        // Starts at 6.0s in a 10.0s video, speech is 4.7s (overflows by 0.7s) with no targetEndSec
+        // Declared slot is 2.0s (1.0 -> 3.0), but next line does not start until 5.0s (gapToNext = 3.9s).
+        // Smart Gap Borrowing allows up to 2.0 + 0.6 = 2.6s -> 2.5s speech plays naturally at 1.0x!
+        id: 'borrow_line',
+        voiceDurationSec: 2.5,
+        targetStartSec: 1.0,
+        targetEndSec: 3.0,
+      },
+      {
+        id: 'later_line',
+        voiceDurationSec: 1.5,
+        targetStartSec: 5.0,
+        targetEndSec: 6.5,
+      },
+    ],
+    {
+      playbackSpeed: 1.0,
+      autoFitToSlot: true,
+      videoDurationSec: 10.0,
+      bgmBaseGain: 0,
+      autoDucking: false,
+      fadeInOut: false,
+      hasBgm: false,
+    }
+  );
+
+  assert.equal(result.voiceEvents[0].playbackRate, 1.0);
+  assert.equal(result.voiceEvents[0].endSec, 3.5);
+  assert.equal(result.voiceEvents[1].startSec, 5.0);
+  assert.equal(result.voiceEvents[1].wasPushed, false);
+});
+
+test('computeVideoSyncedTimeline compresses final 1-2 Khmer lines up to 1.4x so FFmpeg -shortest never chops the ending', () => {
+  const singleResult = computeVideoSyncedTimeline(
+    [
+      {
+        // Starts at 6.0s in a 10.0s video, speech is 4.7s -> fits before 9.95s at ~1.19x
         id: 'final_line',
         voiceDurationSec: 4.7,
         targetStartSec: 6.0,
@@ -191,9 +226,51 @@ test('computeVideoSyncedTimeline compresses final Khmer line within <= 1.25x so 
     }
   );
 
-  const ev = result.voiceEvents[0];
-  assert.ok(ev.playbackRate > 1.0 && ev.playbackRate <= 1.25);
-  assert.ok(ev.endSec <= 10.0);
+  const ev = singleResult.voiceEvents[0];
+  assert.ok(ev.playbackRate > 1.0 && ev.playbackRate <= 1.4);
+  assert.ok(ev.endSec <= 9.951, `Expected endSec <= 9.95s, got ${ev.endSec}`);
+
+  // 2-line end-of-video overflow scenario (like video_1.mp4 59.13s):
+  // Penultimate + final line overflow 59.13s -> post-pass evenly compresses last 2 lines (<= 1.4x)
+  // and keeps >= 0.05s gap so final sentence completes <= 59.08s!
+  const twoLineResult = computeVideoSyncedTimeline(
+    [
+      {
+        id: 'penultimate',
+        voiceDurationSec: 3.1,
+        targetStartSec: 53.5,
+        targetEndSec: 56.6,
+      },
+      {
+        id: 'closing',
+        voiceDurationSec: 3.4,
+        targetStartSec: 56.7,
+        targetEndSec: 59.1,
+      },
+    ],
+    {
+      playbackSpeed: 1.0,
+      autoFitToSlot: true,
+      videoDurationSec: 59.13,
+      bgmBaseGain: 0,
+      autoDucking: false,
+      fadeInOut: false,
+      hasBgm: false,
+    }
+  );
+
+  const pen = twoLineResult.voiceEvents[0];
+  const last = twoLineResult.voiceEvents[1];
+  assert.ok(pen.playbackRate <= 1.4, `penultimate rate exceeded 1.4: ${pen.playbackRate}`);
+  assert.ok(last.playbackRate <= 1.4, `closing rate exceeded 1.4: ${last.playbackRate}`);
+  assert.ok(
+    last.startSec >= pen.endSec + 0.049,
+    `Expected >= 0.05s gap between last 2 lines: penEnd=${pen.endSec}, lastStart=${last.startSec}`
+  );
+  assert.ok(
+    last.endSec <= 59.13 - 0.049,
+    `Expected final line to finish before 59.08s, got ${last.endSec}`
+  );
 });
 
 test('computeVideoSyncedTimeline starts BGM already ducked at 00:00.0 when speech begins immediately (no pop)', () => {

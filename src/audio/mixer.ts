@@ -16,6 +16,7 @@ import {
   type VideoSyncedSegmentInput,
 } from './timelineMath';
 import { trimAudioBufferSilence } from './silenceTrimmer';
+import { timeStretchAudioBuffer } from './timeStretcher';
 import {
   expandSpeechMasksWithVad,
   type InstrumentalMode,
@@ -413,8 +414,9 @@ export function buildMaskTransitionEnvelope(params: {
  * - `baseGain = clamp(originalAudioVolume / 100, 0, 1)` (default `0.90`)
  * - `speechGain = baseGain * clamp(originalSpeechDuckLevel / 100, 0, 0.5)` (default `0.90 * 0.25 = 0.225`)
  * - `'demucs'`: Holds `baseGain` outside speech and smoothly ducks to `speechGain` during Khmer speech.
- * - `'stereo_cancel'`: Holds `baseGain` outside speech and smoothly ducks to `speechGain` inside VAD-expanded masks (no 0.15 cap).
- * - `'vad_mute'`: Forces exact `0.0` when `originalSpeechDuckLevel === 0`; when `> 0`, uses `speechGain` paired with dual vocal-cut peaking filters.
+ * - `'stereo_cancel'`: Holds `baseGain` outside speech and smoothly ducks to `speechGain` inside VAD-expanded masks.
+ * - `'vad_mute'`: ALWAYS forces exact `0.0` inside VAD-expanded speech masks (even when `originalSpeechDuckLevel = 25`)
+ *   so zero original mono dialogue bleeds underneath Khmer voiceover.
  */
 export function computeInstrumentalGainEnvelope(params: {
   mode: InstrumentalMode;
@@ -449,12 +451,12 @@ export function computeInstrumentalGainEnvelope(params: {
     });
   }
 
-  // 'vad_mute': exact 0.0 when duck === 0; otherwise smooth speechGain paired with dual vocal-cut EQ filters
+  // 'vad_mute': strictly force 0.0 inside VAD-expanded speech masks to eliminate mono original voice bleed
   return buildMaskTransitionEnvelope({
     masks: params.masks,
     totalDurationSec: params.totalDurationSec,
     outsideValue: baseGain,
-    insideValue: duckRatio <= 0 ? 0 : speechGain,
+    insideValue: 0,
     fadeOutSec: 0.06,
     fadeInSec: 0.09,
   });
@@ -621,7 +623,7 @@ export async function renderStudioMix(params: {
         {
           playbackSpeed: settings.playbackSpeed,
           autoFitToSlot: settings.autoFitToSlot,
-          maxAutoFitRate: 1.3,
+          maxAutoFitRate: 1.4,
           minGapSec: 0.08,
           slotSafetyMarginSec: 0.1,
           videoDurationSec: effectiveTargetVideoDuration,
@@ -682,9 +684,8 @@ export async function renderStudioMix(params: {
   // Unified gain math: baseGain = originalAudioVolume / 100 (default 0.90),
   // speechGain = baseGain * clamp(originalSpeechDuckLevel / 100, 0, 0.5) (default 0.90 * 0.25 = 0.225).
   // - 'demucs': holds baseGain outside speech, ducks smoothly to speechGain during Khmer speech.
-  // - 'stereo_cancel': uses speechGain directly with VAD-expanded masks (no 0.15 cap).
-  // - 'vad_mute': forces exact 0.0 when duck === 0; when duck > 0, cascades two vocal-cut peaking EQ filters
-  //   (1100Hz Q=0.65 -20dB + 2600Hz Q=0.8 -14dB) inside VAD masks alongside speechGain.
+  // - 'stereo_cancel': uses speechGain directly with VAD-expanded masks.
+  // - 'vad_mute': strictly forces exact 0.0 inside VAD-expanded masks (zero original voice bleed, no weak EQ filters).
   const originalAudioVolumePct = clamp(settings.originalAudioVolume ?? 90, 0, 100);
   const originalBaseGain = originalAudioVolumePct / 100;
   const originalSpeechDuckPct = clamp(settings.originalSpeechDuckLevel ?? 25, 0, 50);
@@ -729,50 +730,7 @@ export async function renderStudioMix(params: {
       const originalGain = masterCtx.createGain();
       applyAudioParamEnvelope(originalGain.gain, originalGainEnvelope);
 
-      if (
-        instrumentalMode === 'vad_mute' &&
-        originalSpeechDuckPct > 0 &&
-        effectiveSpeechMasks.length > 0
-      ) {
-        const vocalCutLow = masterCtx.createBiquadFilter();
-        vocalCutLow.type = 'peaking';
-        vocalCutLow.frequency.value = 1100;
-        vocalCutLow.Q.value = 0.65;
-        applyAudioParamEnvelope(
-          vocalCutLow.gain,
-          computeVocalCutFilterEnvelope({
-            masks: effectiveSpeechMasks,
-            totalDurationSec,
-            cutDb: -20,
-            fadeOutSec: 0.06,
-            fadeInSec: 0.09,
-          })
-        );
-
-        const vocalCutHigh = masterCtx.createBiquadFilter();
-        vocalCutHigh.type = 'peaking';
-        vocalCutHigh.frequency.value = 2600;
-        vocalCutHigh.Q.value = 0.8;
-        applyAudioParamEnvelope(
-          vocalCutHigh.gain,
-          computeVocalCutFilterEnvelope({
-            masks: effectiveSpeechMasks,
-            totalDurationSec,
-            cutDb: -14,
-            fadeOutSec: 0.06,
-            fadeInSec: 0.09,
-          })
-        );
-
-        originalSource
-          .connect(vocalCutLow)
-          .connect(vocalCutHigh)
-          .connect(originalGain)
-          .connect(masterCompressor);
-      } else {
-        originalSource.connect(originalGain).connect(masterCompressor);
-      }
-
+      originalSource.connect(originalGain).connect(masterCompressor);
       originalSource.start(0);
     }
   }
@@ -801,14 +759,26 @@ export async function renderStudioMix(params: {
     bgmSource.stop(totalDurationSec);
   }
 
-  // Track C: Schedule Khmer Voice lines in Master Mix
+  // Track C: Schedule Khmer Voice lines in Master Mix using WSOLA pitch-preserving time-stretch
   const voiceById = new Map(preparedSegments.map((s) => [s.id, s]));
+  const stretchedVoiceById = new Map<string, AudioBuffer>();
+  const getPitchPreservedVoiceBuffer = (vEv: ScheduledVoiceEvent, rawBuf: AudioBuffer): AudioBuffer => {
+    const cached = stretchedVoiceById.get(vEv.id);
+    if (cached) return cached;
+    const processed =
+      Math.abs(vEv.playbackRate - 1) > 0.02
+        ? timeStretchAudioBuffer(rawBuf, vEv.playbackRate)
+        : rawBuf;
+    stretchedVoiceById.set(vEv.id, processed);
+    return processed;
+  };
+
   for (const vEv of timeline.voiceEvents) {
     const seg = voiceById.get(vEv.id);
     if (!seg) continue;
     const src = masterCtx.createBufferSource();
-    src.buffer = seg.buffer;
-    src.playbackRate.value = vEv.playbackRate;
+    src.buffer = getPitchPreservedVoiceBuffer(vEv, seg.buffer);
+    src.playbackRate.value = 1.0;
 
     const voiceGain = masterCtx.createGain();
     voiceGain.gain.value = 1.05;
@@ -825,8 +795,8 @@ export async function renderStudioMix(params: {
     const seg = voiceById.get(vEv.id);
     if (!seg) continue;
     const src = voiceCtx.createBufferSource();
-    src.buffer = seg.buffer;
-    src.playbackRate.value = vEv.playbackRate;
+    src.buffer = getPitchPreservedVoiceBuffer(vEv, seg.buffer);
+    src.playbackRate.value = 1.0;
     src.connect(voiceCtx.destination);
     src.start(vEv.startSec);
   }

@@ -674,6 +674,13 @@ export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
                     ) : null}
                   </div>
 
+                  <div
+                    data-testid="auth-register-trial-note"
+                    className="rounded-xl bg-cyan-50/80 dark:bg-cyan-500/10 border border-cyan-500/25 px-3 py-2.5 text-[11px] text-cyan-950 dark:text-cyan-100 leading-relaxed"
+                  >
+                    <strong className="font-semibold">Dùng thử miễn phí 3 ngày</strong> — mở khóa 100% tính năng Pro (không giới hạn thời lượng video, xuất MP4, tách lời thoại gốc, lưu tự động). Sau 3 ngày cần nâng cấp gói để tiếp tục sử dụng.
+                  </div>
+
                   <button
                     type="submit"
                     disabled={isSubmitting}

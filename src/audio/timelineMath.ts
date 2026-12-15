@@ -40,8 +40,8 @@ export interface TimelineConfig {
  * and computes smooth ducking + fade-in/fade-out BGM gain curves.
  */
 export const MIN_SAFE_TTS_PLAYBACK_RATE = 0.85;
-export const MAX_SAFE_TTS_PLAYBACK_RATE = 1.3;
-export const LAST_LINE_VIDEO_FIT_MAX_RATE = 1.25;
+export const MAX_SAFE_TTS_PLAYBACK_RATE = 1.4;
+export const LAST_LINE_VIDEO_FIT_MAX_RATE = 1.4;
 
 export function computeMixTimeline(
   segments: TimelineSegmentInput[],
@@ -145,6 +145,8 @@ export function computeVideoSyncedTimeline(
   let prevEndSec = 0;
   let maxEventEndSec = 0;
 
+  const desiredStarts: number[] = [];
+
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i];
     const nextSeg = i < segments.length - 1 ? segments[i + 1] : null;
@@ -157,13 +159,14 @@ export function computeVideoSyncedTimeline(
         : i === 0
           ? 0
           : prevEndSec + minGapSec;
+    desiredStarts.push(desiredStart);
 
     // Anti-overlap guard: never allow two speakers to talk over each other
     const minAllowedStart = i === 0 ? 0 : prevEndSec + minGapSec;
     const actualStart = Math.max(desiredStart, minAllowedStart);
     const wasPushed = i > 0 && actualStart > desiredStart + 0.001;
 
-    // Compute available time slot `maxSlot`
+    // Compute available time slot `maxSlot` with Smart Gap Borrowing
     const hasNextStart =
       nextSeg !== null &&
       nextSeg.targetStartSec !== null &&
@@ -182,8 +185,12 @@ export function computeVideoSyncedTimeline(
 
     let maxSlot: number | null = null;
     if (gapToNextSlot !== null && declaredSlot !== null) {
-      // Use endTime - startTime if the next line is further away; otherwise clamp to gap before next line
-      maxSlot = Math.min(gapToNextSlot, declaredSlot);
+      // Smart Gap Borrowing: when silence follows this line, allow borrowing up to +0.6s
+      // so speech flows naturally without unnecessary speedup followed by dead air.
+      maxSlot =
+        gapToNextSlot > declaredSlot
+          ? Math.min(gapToNextSlot, declaredSlot + 0.6)
+          : Math.min(gapToNextSlot, declaredSlot);
     } else if (gapToNextSlot !== null) {
       maxSlot = gapToNextSlot;
     } else if (declaredSlot !== null) {
@@ -198,13 +205,16 @@ export function computeVideoSyncedTimeline(
     }
 
     // Last-line video-end protection: prevent FFmpeg `-shortest` from abruptly chopping the final
-    // Khmer sentence mid-word when speech extends slightly past `videoDurationSec`.
+    // Khmer sentence mid-word when speech extends slightly past `videoDurationSec - 0.05s`.
     if (isLastSegment && videoDurationSec > 0 && actualStart < videoDurationSec - 0.15) {
       const currentEnd = actualStart + seg.voiceDurationSec / rate;
-      const availableTailSlot = videoDurationSec - actualStart - 0.04;
-      if (currentEnd > videoDurationSec && availableTailSlot > 0.15) {
+      const availableTailSlot = videoDurationSec - 0.05 - actualStart;
+      if (currentEnd > videoDurationSec - 0.05 && availableTailSlot > 0.15) {
         const tailNeededRate = seg.voiceDurationSec / availableTailSlot;
-        const tailMaxRate = Math.min(maxRate, Math.max(baseSpeed, LAST_LINE_VIDEO_FIT_MAX_RATE));
+        const tailMaxRate = Math.min(
+          MAX_SAFE_TTS_PLAYBACK_RATE,
+          Math.max(maxRate, baseSpeed, LAST_LINE_VIDEO_FIT_MAX_RATE)
+        );
         rate = Math.max(rate, Math.min(tailNeededRate, tailMaxRate));
       }
     }
@@ -223,6 +233,125 @@ export function computeVideoSyncedTimeline(
 
     prevEndSec = actualEnd;
     maxEventEndSec = Math.max(maxEventEndSec, actualEnd);
+  }
+
+  // Post-pass: End-of-video anti-truncation protection across the last 1–2 lines so FFmpeg
+  // `-shortest` never clips the closing sentence mid-word (completes <= videoDurationSec - 0.05s).
+  const tailTargetEndSec = videoDurationSec > 0 ? videoDurationSec - 0.05 : 0;
+  if (
+    videoDurationSec > 0 &&
+    voiceEvents.length > 0 &&
+    voiceEvents[voiceEvents.length - 1].endSec > tailTargetEndSec
+  ) {
+    const tailMaxRate = Math.min(
+      MAX_SAFE_TTS_PLAYBACK_RATE,
+      Math.max(maxRate, baseSpeed, LAST_LINE_VIDEO_FIT_MAX_RATE)
+    );
+    const tailMinGapSec = Math.max(0.05, Math.min(minGapSec, 0.05));
+    const lastIdx = voiceEvents.length - 1;
+    const lastEv = voiceEvents[lastIdx];
+    const lastSeg = segments[lastIdx];
+
+    const recomputeEvent = (idx: number, startSec: number, rate: number) => {
+      const clampedStart = Math.max(0, startSec);
+      const clampedRate = Math.max(baseSpeed, Math.min(tailMaxRate, rate));
+      const dur = segments[idx].voiceDurationSec / clampedRate;
+      voiceEvents[idx] = {
+        ...voiceEvents[idx],
+        startSec: round4(clampedStart),
+        endSec: round4(clampedStart + dur),
+        durationSec: round4(dur),
+        playbackRate: round4(clampedRate),
+        wasPushed: idx > 0 && clampedStart > desiredStarts[idx] + 0.001,
+      };
+    };
+
+    // Step 1: Try pulling the last line slightly earlier if it was pushed or has slack > 0.06s,
+    // and/or gently raising its rate up to 1.4x (still keeping >= 0.05s separation from previous line).
+    const prevIdx = lastIdx - 1;
+    const prevEndForLast = prevIdx >= 0 ? voiceEvents[prevIdx].endSec : 0;
+    const earliestLastStart = prevIdx >= 0 ? prevEndForLast + tailMinGapSec : 0;
+    const canPullLast =
+      lastEv.wasPushed || (prevIdx >= 0 && lastEv.startSec - prevEndForLast > 0.06);
+
+    if (lastEv.startSec < tailTargetEndSec - 0.15) {
+      const neededAtCurrentStart = lastSeg.voiceDurationSec / (tailTargetEndSec - lastEv.startSec);
+      if (neededAtCurrentStart <= tailMaxRate) {
+        recomputeEvent(lastIdx, lastEv.startSec, Math.max(lastEv.playbackRate, neededAtCurrentStart));
+      } else {
+        // Compress last line to tailMaxRate and pull start earlier if allowed
+        recomputeEvent(lastIdx, lastEv.startSec, tailMaxRate);
+        if (voiceEvents[lastIdx].endSec > tailTargetEndSec && canPullLast) {
+          const overflow = voiceEvents[lastIdx].endSec - tailTargetEndSec;
+          const maxPull = Math.max(0, voiceEvents[lastIdx].startSec - earliestLastStart);
+          const pull = Math.min(overflow, maxPull);
+          if (pull > 0.001) {
+            const pulledStart = voiceEvents[lastIdx].startSec - pull;
+            const avail = tailTargetEndSec - pulledStart;
+            const optRate =
+              avail > 0.15 ? Math.min(tailMaxRate, Math.max(baseSpeed, lastSeg.voiceDurationSec / avail)) : tailMaxRate;
+            recomputeEvent(lastIdx, pulledStart, optRate);
+          }
+        }
+      }
+    } else if (canPullLast && earliestLastStart < tailTargetEndSec - 0.15) {
+      const avail = tailTargetEndSec - earliestLastStart;
+      const neededRate = lastSeg.voiceDurationSec / avail;
+      const rateToUse = Math.min(tailMaxRate, Math.max(baseSpeed, neededRate));
+      const durAtRate = lastSeg.voiceDurationSec / rateToUse;
+      const targetStart = Math.max(earliestLastStart, tailTargetEndSec - durAtRate);
+      if (targetStart < lastEv.startSec) {
+        recomputeEvent(lastIdx, targetStart, rateToUse);
+      }
+    }
+
+    // Step 2: If still overflowing and there are >= 2 lines, evenly compress the last 2 lines
+    // (up to 1.4x) and tighten their boundary gap (down to >= 0.05s) so both complete cleanly before video end.
+    if (voiceEvents[lastIdx].endSec > tailTargetEndSec && voiceEvents.length >= 2) {
+      const penIdx = lastIdx - 1;
+      const penEv = voiceEvents[penIdx];
+      const penSeg = segments[penIdx];
+      const prePenEnd = penIdx > 0 ? voiceEvents[penIdx - 1].endSec : 0;
+      const earliestPenStart = penIdx > 0 ? prePenEnd + tailMinGapSec : 0;
+      const canPullPen =
+        penEv.wasPushed || (penIdx > 0 && penEv.startSec - prePenEnd > 0.06);
+
+      let penStart = penEv.startSec;
+      const totalTwoVoiceDur = penSeg.voiceDurationSec + lastSeg.voiceDurationSec;
+      let availableTwoSpan = tailTargetEndSec - penStart - tailMinGapSec;
+
+      if (availableTwoSpan > 0.3) {
+        let sharedRate = totalTwoVoiceDur / availableTwoSpan;
+        if (sharedRate > tailMaxRate && canPullPen && earliestPenStart < penStart) {
+          const minNeededSpan = totalTwoVoiceDur / tailMaxRate;
+          const maxPullPen = penStart - earliestPenStart;
+          const pullPen = Math.min(maxPullPen, Math.max(0, minNeededSpan - availableTwoSpan));
+          penStart -= pullPen;
+          availableTwoSpan = tailTargetEndSec - penStart - tailMinGapSec;
+          sharedRate = totalTwoVoiceDur / Math.max(0.3, availableTwoSpan);
+        }
+
+        const appliedPenRate = Math.min(tailMaxRate, Math.max(penEv.playbackRate, baseSpeed, sharedRate));
+        recomputeEvent(penIdx, penStart, appliedPenRate);
+
+        const minLastStartAfterPen = voiceEvents[penIdx].endSec + tailMinGapSec;
+        const maxLastStartForFit =
+          tailTargetEndSec - lastSeg.voiceDurationSec / Math.min(tailMaxRate, Math.max(baseSpeed, sharedRate));
+        // Keep last line close to its natural start when possible, only pulling back as needed to fit before video end
+        const idealLastStart = Math.max(
+          minLastStartAfterPen,
+          Math.min(desiredStarts[lastIdx], maxLastStartForFit)
+        );
+        const lastAvail = tailTargetEndSec - idealLastStart;
+        const appliedLastRate =
+          lastAvail > 0.15
+            ? Math.min(tailMaxRate, Math.max(baseSpeed, lastSeg.voiceDurationSec / lastAvail))
+            : tailMaxRate;
+        recomputeEvent(lastIdx, idealLastStart, appliedLastRate);
+      }
+    }
+
+    maxEventEndSec = voiceEvents.reduce((acc, ev) => Math.max(acc, ev.endSec), 0);
   }
 
   const lastVoiceEnd = voiceEvents.length > 0 ? voiceEvents[voiceEvents.length - 1].endSec : 0;

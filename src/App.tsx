@@ -3,9 +3,11 @@ import {
   AlertTriangle,
   AudioLines,
   Crown,
+  Eraser,
   KeyRound,
   Loader2,
   Moon,
+  QrCode,
   Shield,
   Sun,
   Terminal,
@@ -19,6 +21,7 @@ import type {
   CharacterProfile,
   CustomAudioAsset,
   DialogueLine,
+  GeminiVoiceId,
   KeyPoolStatus,
   LineTimingMetrics,
   MediaAnalysisApiResponse,
@@ -198,6 +201,7 @@ import {
 import {
   base64ToArrayBuffer,
   buildAnalysisCacheKey,
+  clearAllStudioCacheFromDb,
   getCachedAnalysisFromDb,
   getCachedTtsAudioFromDb,
   saveCachedAnalysisToDb,
@@ -239,6 +243,7 @@ import {
 import {
   clearInstrumentalTrackCache,
   extractInstrumentalTrack,
+  getCachedInstrumentalTrack,
   type InstrumentalMode,
 } from './audio/vocalRemover';
 import {
@@ -280,6 +285,12 @@ import { AccountStatusGate } from './components/AccountStatusGate';
 import { SystemAnnouncementBanner } from './components/SystemAnnouncementBanner';
 import { LicenseActivationModal } from './components/LicenseActivationModal';
 import { AdminDashboardModal } from './components/AdminDashboardModal';
+import {
+  StudioStepperBar,
+  type StudioStepNumber,
+} from './components/StudioStepperBar';
+import { Step3VideoPreviewStage } from './components/Step3VideoPreviewStage';
+import { ClearCacheModal } from './components/ClearCacheModal';
 
 const THEME_STORAGE_KEY = 'khmer_studio_theme_v1';
 
@@ -429,7 +440,7 @@ export default function App() {
   const [hasSystemEnvKey, setHasSystemEnvKey] = useState(false);
   const hasSystemEnvKeyRef = useRef(false);
   hasSystemEnvKeyRef.current = hasSystemEnvKey;
-  const [hasVocalRemovalApi, setHasVocalRemovalApi] = useState(false);
+  const [hasVocalRemovalApi, setHasVocalRemovalApi] = useState<boolean | undefined>(undefined);
 
   const openApiKeyModal = useCallback((tab: ApiKeyModalTab = 'single') => {
     setApiKeyModalInitialTab(tab);
@@ -439,9 +450,11 @@ export default function App() {
   // Toast Notifications
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  // Step 1: Voice Mode, Tabs (Text vs Media) & Collapsible Script Translator
+  // Step 1: Active Workspace Step, Voice Mode, Tabs (Media vs Text) & Script Translator
+  const [activeStep, setActiveStep] = useState<StudioStepNumber>(1);
+  const [activeVideoLineId, setActiveVideoLineId] = useState<string | null>(null);
   const [voiceMode, setVoiceMode] = useState<VoiceMode>('dual');
-  const [step1Tab, setStep1Tab] = useState<Step1InputTab>('text');
+  const [step1Tab, setStep1Tab] = useState<Step1InputTab>('media');
   const [isStep1Collapsed, setIsStep1Collapsed] = useState(false);
   const [vietnameseInput, setVietnameseInput] = useState<string>(
     SAMPLE_IDEAS[0].vietnameseScript
@@ -528,7 +541,14 @@ export default function App() {
   const [playingAudioKey, setPlayingAudioKey] = useState<string | null>(null);
   const [previewingCharacterId, setPreviewingCharacterId] = useState<string | null>(null);
   const [playingPreviewCharacterId, setPlayingPreviewCharacterId] = useState<string | null>(null);
+  const [previewingVoiceId, setPreviewingVoiceId] = useState<string | null>(null);
+  const [playingVoiceId, setPlayingVoiceId] = useState<string | null>(null);
+  const [previewingLineId, setPreviewingLineId] = useState<string | null>(null);
+  const [playingLineId, setPlayingLineId] = useState<string | null>(null);
   const [cachedPreviewKeys, setCachedPreviewKeys] = useState<Set<string>>(() => new Set());
+  const [isClearCacheModalOpen, setIsClearCacheModalOpen] = useState<boolean>(false);
+  const [isClearingCache, setIsClearingCache] = useState<boolean>(false);
+  const [cacheRevision, setCacheRevision] = useState<number>(0);
 
   // Pipeline & Persistent IndexedDB Takes History (Max 10)
   const [progress, setProgress] = useState<PipelineProgress>({
@@ -891,20 +911,28 @@ export default function App() {
   // Detect whether server has GEMINI_API_KEY & REPLICATE_API_TOKEN configured via /api/health
   useEffect(() => {
     let cancelled = false;
-    fetch('/api/health')
-      .then((res) => (res.ok ? res.json() : null))
+    fetch('/api/health', { cache: 'no-store' })
+      .then((res) => (res.status === 200 ? res.json() : null))
       .then((data: { hasApiKey?: boolean; hasVocalRemovalApi?: boolean } | null) => {
         if (cancelled) return;
-        const available = Boolean(data?.hasApiKey);
+        if (!data || typeof data !== 'object') {
+          setHasSystemEnvKey(false);
+          setServerHasSystemApiKey(false);
+          // Keep hasVocalRemovalApi as undefined so extractInstrumentalTrack still probes /api/remove-vocals
+          return;
+        }
+        const available = Boolean(data.hasApiKey);
         setHasSystemEnvKey(available);
         setServerHasSystemApiKey(available);
-        setHasVocalRemovalApi(Boolean(data?.hasVocalRemovalApi));
+        if (typeof data.hasVocalRemovalApi === 'boolean') {
+          setHasVocalRemovalApi(data.hasVocalRemovalApi);
+        }
       })
       .catch(() => {
         if (cancelled) return;
         setHasSystemEnvKey(false);
         setServerHasSystemApiKey(false);
-        setHasVocalRemovalApi(false);
+        // Keep hasVocalRemovalApi as undefined on network/404 errors so Tier 1 is not prematurely skipped
       });
     return () => {
       cancelled = true;
@@ -1150,6 +1178,39 @@ export default function App() {
       mergeAdjacentTtsEnabled,
     ]
   );
+
+  const cachedLineIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const line of lines) {
+      if (!line.khmerText.trim()) continue;
+      const resolved = resolveLineEffectiveVoice(line, voiceMode, visibleCharacters);
+      const voiceProfileStyle = resolveCharacterLiveActingPrompt(resolved.character);
+      const effectiveTierModel = isShortTtsExclamation(line.khmerText)
+        ? 'gemini-2.5-flash-preview-tts'
+        : mixerSettings.ttsModel;
+      const segKey = buildTtsSegmentCacheKey({
+        khmerText: line.khmerText,
+        voiceName: resolved.voiceId,
+        speakingRate: mixerSettings.playbackSpeed,
+        ttsModel: effectiveTierModel,
+        emotion: line.emotion,
+        actingNote: line.actingNote,
+        voiceProfileStyle,
+      });
+      if (synthesizedLineCacheRef.current.has(segKey) || cachedLineKeys.has(segKey)) {
+        ids.add(line.id);
+      }
+    }
+    return ids;
+  }, [
+    lines,
+    voiceMode,
+    visibleCharacters,
+    mixerSettings.ttsModel,
+    mixerSettings.playbackSpeed,
+    cachedLineKeys,
+    cacheRevision,
+  ]);
 
   const hasVideoSource = Boolean(
     mediaFile && mediaPreviewUrl && isVideoMedia(mediaFile.name, mediaFile.type)
@@ -2230,11 +2291,11 @@ export default function App() {
 
       if (options?.requiresProFeature && !access.canExportMp4) {
         pushToast(
-          'info',
-          'Tính năng dành cho gói Pro / Agency',
-          'Nâng cấp Pro để mở khóa Ghép & Xuất Video .MP4 và Tự động lưu vào thư mục.',
+          'warning',
+          'Gói tài khoản đã hết hạn',
+          'Vui lòng gia hạn hoặc nhập mã kích hoạt để tiếp tục ghép xuất Video .MP4 và tự động lưu vào thư mục.',
           {
-            label: 'Nâng cấp Pro',
+            label: 'Gia hạn ngay',
             onClick: () => setIsLicenseModalOpen(true),
           }
         );
@@ -2247,10 +2308,10 @@ export default function App() {
         if (!durCheck.allowed) {
           const msg =
             durCheck.reason ||
-            'Gói Dùng thử chỉ hỗ trợ phân tích Video tối đa 60 giây. Vui lòng nâng cấp Pro.';
+            'Gói dịch vụ đã hết hạn. Vui lòng gia hạn gói để tiếp tục xử lý video.';
           setMediaError(msg);
-          pushToast('warning', 'Vượt giới hạn 60 giây của gói Dùng thử', msg, {
-            label: 'Nâng cấp Pro',
+          pushToast('warning', 'Không thể xử lý video', msg, {
+            label: 'Gia hạn ngay',
             onClick: () => setIsLicenseModalOpen(true),
           });
           return false;
@@ -2454,12 +2515,9 @@ export default function App() {
       pushToast(
         'success',
         `Đã dịch xong ${nextLines.length} đoạn thoại Khmer`,
-        'Bạn có thể thu gọn Bước 1 để rộng không gian chỉnh sửa kịch bản.',
-        {
-          label: 'Thu gọn Bước 1',
-          onClick: () => setIsStep1Collapsed(true),
-        }
+        'Đang chuyển sang Bước 3 để bạn chỉnh thoại & tạo bản lồng tiếng.'
       );
+      setActiveStep(3);
       const activeUser = currentUserRef.current;
       if (activeUser) {
         void logUsageEvent({
@@ -2807,6 +2865,7 @@ export default function App() {
         preferStableFallbackModel?: boolean;
         forceFilesApiUpload?: boolean;
         visualKeyframes?: VisualKeyframe[];
+        mediaDurationSec?: number;
       }
     ) => {
       const targetModel = opts?.modelOverride ?? 'auto';
@@ -2814,6 +2873,16 @@ export default function App() {
         opts?.visualKeyframes && opts.visualKeyframes.length > 0
           ? opts.visualKeyframes
           : undefined;
+      const effectiveDurationSec =
+        typeof opts?.mediaDurationSec === 'number' &&
+        Number.isFinite(opts.mediaDurationSec) &&
+        opts.mediaDurationSec > 0
+          ? opts.mediaDurationSec
+          : typeof payload.durationSec === 'number' &&
+              Number.isFinite(payload.durationSec) &&
+              payload.durationSec > 0
+            ? payload.durationSec
+            : undefined;
       if (opts?.forceFilesApiUpload || payload.transport === 'files_api') {
         const uploadBlob =
           payload.transport === 'files_api'
@@ -2861,6 +2930,7 @@ export default function App() {
         preferStableFallbackModel: opts?.preferStableFallbackModel,
         purpose: 'analyze_short_combined',
         visualKeyframes: safeFrames,
+        mediaDurationSec: effectiveDurationSec,
         signal,
       });
     };
@@ -3016,7 +3086,7 @@ export default function App() {
         durationMs: Math.max(0, performance.now() - prepStartedAt),
       });
 
-      // Enforce Free Trial 60s ceiling using extracted/detected/probed media duration before calling Gemini
+      // Verify commercial video duration allowance (unlimited during active 3-day trial & paid plans; blocked if expired/locked)
       let detectedSec = prepared.durationSec ?? (fileOverride ? null : mediaDurationSec);
       if (
         (!detectedSec || detectedSec <= 0) &&
@@ -3037,14 +3107,14 @@ export default function App() {
         if (!durCheck.allowed) {
           const msg =
             durCheck.reason ||
-            'Gói Dùng thử chỉ hỗ trợ phân tích Video tối đa 60 giây. Vui lòng nâng cấp Pro.';
+            'Gói dịch vụ đã hết hạn. Vui lòng gia hạn gói để tiếp tục xử lý video.';
           setMediaError(msg);
           setProgress({
             stage: 'idle',
             message: msg,
           });
-          pushToast('warning', 'Vượt giới hạn 60 giây của gói Dùng thử', msg, {
-            label: 'Nâng cấp Pro',
+          pushToast('warning', 'Không thể xử lý video', msg, {
+            label: 'Gia hạn ngay',
             onClick: () => setIsLicenseModalOpen(true),
           });
           return { ok: false };
@@ -3177,28 +3247,80 @@ export default function App() {
               const chunk0StartedAt = performance.now();
               const chunk0Base64 = await blobToBase64(chunk0.wavBlob);
               if (signal.aborted) return { ok: false };
+              let chunk0UsedVisualFrames = visualKeyframes.length > 0;
               analysisApiCallsUsed += 1;
-              const chunk0Res = await analyzeMediaInline({
-                mediaBase64: chunk0Base64,
-                mimeType: chunk0.mimeType,
-                context: selectedContext,
-                analysisModel: 'auto',
-                forcedSpeakerMode,
-                usedAudioExtraction: true,
-                responseFormat: 'json_markdown',
-                purpose: 'analyze_short_combined',
-                visualKeyframes: visualKeyframes.length > 0 ? visualKeyframes : undefined,
-                loadBalance: 'round_robin',
-                signal,
-                timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
-              });
+              let chunk0Res: MediaAnalysisApiResponse;
+              try {
+                chunk0Res = await analyzeMediaInline({
+                  mediaBase64: chunk0Base64,
+                  mimeType: chunk0.mimeType,
+                  context: selectedContext,
+                  analysisModel: 'auto',
+                  forcedSpeakerMode,
+                  usedAudioExtraction: true,
+                  responseFormat: 'json_markdown',
+                  purpose: 'analyze_short_combined',
+                  visualKeyframes: visualKeyframes.length > 0 ? visualKeyframes : undefined,
+                  mediaDurationSec: chunk0.durationSeconds,
+                  loadBalance: 'round_robin',
+                  signal,
+                  timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
+                });
+              } catch (chunk0Err) {
+                if (
+                  !signal.aborted &&
+                  !isAbortError(chunk0Err) &&
+                  chunk0Err instanceof StudioApiError &&
+                  chunk0Err.isTransientOverload &&
+                  visualKeyframes.length > 0
+                ) {
+                  chunk0UsedVisualFrames = false;
+                  addDiagnosticLog({
+                    level: 'warn',
+                    category: 'media',
+                    message: `Đoạn 1/${chunks.length} gặp quá tải 503 khi kèm ${visualKeyframes.length} khung hình → tự động gỡ ảnh để cứu hộ thuần âm thanh`,
+                    detail: chunk0Err.rawError || chunk0Err.message,
+                  });
+                  setMediaStepLabel(
+                    isAdminUser
+                      ? `2/3: Đoạn 1/${chunks.length} gặp 503 -> Tự gỡ ${visualKeyframes.length} khung hình, đang cứu hộ thuần âm thanh...`
+                      : `2/3: Đang tối ưu tốc độ nhận diện phần 1/${chunks.length}...`
+                  );
+                  setProgress({
+                    stage: 'translating',
+                    message: isAdminUser
+                      ? `2/3: Cứu hộ 503 đoạn 1/${chunks.length} ở chế độ thuần âm thanh (không kèm khung hình)...`
+                      : `2/3: Đang tối ưu tốc độ nhận diện phần 1/${chunks.length}...`,
+                    currentStep: 2,
+                    totalSteps: 3,
+                  });
+                  analysisApiCallsUsed += 1;
+                  chunk0Res = await analyzeMediaInline({
+                    mediaBase64: chunk0Base64,
+                    mimeType: chunk0.mimeType,
+                    context: selectedContext,
+                    analysisModel: 'auto',
+                    forcedSpeakerMode,
+                    usedAudioExtraction: true,
+                    responseFormat: 'json_markdown',
+                    purpose: 'analyze_short_combined',
+                    visualKeyframes: undefined,
+                    mediaDurationSec: chunk0.durationSeconds,
+                    loadBalance: 'round_robin',
+                    signal,
+                    timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
+                  });
+                } else {
+                  throw chunk0Err;
+                }
+              }
               if (signal.aborted) return { ok: false };
 
               const firstChunkContextHint = buildLockedSpeakerContextHint(chunk0Res);
               addDiagnosticLog({
                 level: 'success',
                 category: 'media',
-                message: `Đoạn 1/${chunks.length} (Khóa nhân vật${visualKeyframes.length > 0 ? ` + ${visualKeyframes.length} khung hình` : ''}) hoàn tất bằng ${chunk0Res.modelUsed || 'auto'}`,
+                message: `Đoạn 1/${chunks.length} (Khóa nhân vật${chunk0UsedVisualFrames ? ` + ${visualKeyframes.length} khung hình` : ' · thuần âm thanh'}) hoàn tất bằng ${chunk0Res.modelUsed || 'auto'}`,
                 durationMs: Math.max(0, performance.now() - chunk0StartedAt),
               });
 
@@ -3240,6 +3362,7 @@ export default function App() {
                     responseFormat: 'json_markdown',
                     purpose: 'analyze_short_combined',
                     speakerContextHint: firstChunkContextHint || undefined,
+                    mediaDurationSec: slice.durationSeconds,
                     loadBalance: 'round_robin',
                     signal: workerSignal,
                     timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
@@ -3333,6 +3456,8 @@ export default function App() {
             responseFormat: 'json_markdown',
             clientManagedRescue: true,
             visualKeyframes,
+            mediaDurationSec:
+              resolvedDurationForStrategy > 0 ? resolvedDurationForStrategy : undefined,
           });
           const built1 = buildCastAndLinesFromMediaAnalysis(res1);
           if (built1.lines.length > 0) {
@@ -3356,15 +3481,89 @@ export default function App() {
             });
           }
         } catch (err1) {
-          if (!isRecoverableEmptyOrZeroError(err1)) {
-            throw err1;
+          if (
+            !signal.aborted &&
+            !isAbortError(err1) &&
+            err1 instanceof StudioApiError &&
+            err1.isTransientOverload &&
+            visualKeyframes.length > 0
+          ) {
+            addDiagnosticLog({
+              level: 'warn',
+              category: 'media',
+              message: `Video ngắn gặp quá tải 503 khi kèm ${visualKeyframes.length} khung hình → tự động cứu hộ thuần âm thanh trên gemini-2.5-flash-lite / gemini-2.5-flash`,
+              detail: err1.rawError || err1.message,
+            });
+            setMediaStepLabel(
+              isAdminUser
+                ? `2/3: Gặp quá tải 503 -> Tự gỡ ${visualKeyframes.length} khung hình, đang cứu hộ thuần âm thanh (gemini-2.5-flash-lite / gemini-2.5-flash)...`
+                : '2/3: Đang tối ưu tốc độ nhận diện lời thoại...'
+            );
+            setProgress({
+              stage: 'translating',
+              message: isAdminUser
+                ? '2/3: Cứu hộ 503 thuần âm thanh trên gemini-2.5-flash-lite / gemini-2.5-flash...'
+                : '2/3: Đang tối ưu tốc độ nhận diện lời thoại...',
+              currentStep: 2,
+              totalSteps: 3,
+            });
+            try {
+              analysisApiCallsUsed += 1;
+              const resAudioOnlyRescue = await sendPreparedPayload(prepared, {
+                responseFormat: 'json_markdown',
+                clientManagedRescue: true,
+                modelOverride: 'gemini-2.5-flash-lite',
+                visualKeyframes: [],
+                mediaDurationSec:
+                  resolvedDurationForStrategy > 0 ? resolvedDurationForStrategy : undefined,
+              });
+              const builtAudioOnly = buildCastAndLinesFromMediaAnalysis(resAudioOnlyRescue);
+              if (builtAudioOnly.lines.length > 0) {
+                result = resAudioOnlyRescue;
+                built = builtAudioOnly;
+              } else {
+                if (resAudioOnlyRescue.modelUsed) {
+                  modelsTriedForEmpty.add(resAudioOnlyRescue.modelUsed);
+                }
+                diagnosticAttempts.push({
+                  step: 'Cứu hộ 503 thuần âm thanh (không kèm khung hình)',
+                  model: resAudioOnlyRescue.modelUsed || 'gemini-2.5-flash-lite',
+                  transport: prepared.transport,
+                  mimeType: prepared.mimeType,
+                  usedAudioExtraction: prepared.extractedAudio,
+                  fileSizeMB: prepared.originalSizeBytes / (1024 * 1024),
+                  base64Chars:
+                    prepared.transport === 'inline' ? prepared.base64.length : undefined,
+                  apiFinishReason: resAudioOnlyRescue.apiFinishReason ?? null,
+                  blockReason: resAudioOnlyRescue.blockReason ?? null,
+                  parsedSegmentCount: 0,
+                  rawModelText:
+                    resAudioOnlyRescue.rawModelText ||
+                    JSON.stringify(resAudioOnlyRescue).slice(0, 600),
+                });
+              }
+            } catch (rescueOverloadErr) {
+              if (!isRecoverableEmptyOrZeroError(rescueOverloadErr)) {
+                throw rescueOverloadErr;
+              }
+              appendAttemptDiagnosticsFromError(
+                'Cứu hộ 503 thuần âm thanh (không kèm khung hình)',
+                rescueOverloadErr,
+                prepared,
+                'gemini-2.5-flash-lite'
+              );
+            }
+          } else {
+            if (!isRecoverableEmptyOrZeroError(err1)) {
+              throw err1;
+            }
+            appendAttemptDiagnosticsFromError(
+              `Lần 1: Phân tích ${prepared.extractedAudio ? 'Âm thanh nhẹ' : 'Video/Media gốc'} (JSON gọn)`,
+              err1,
+              prepared,
+              activeAnalysisModelLabel
+            );
           }
-          appendAttemptDiagnosticsFromError(
-            `Lần 1: Phân tích ${prepared.extractedAudio ? 'Âm thanh nhẹ' : 'Video/Media gốc'} (JSON gọn)`,
-            err1,
-            prepared,
-            activeAnalysisModelLabel
-          );
         }
       }
 
@@ -3440,6 +3639,8 @@ export default function App() {
             responseFormat: 'plain_text',
             clientManagedRescue: true,
             visualKeyframes,
+            mediaDurationSec:
+              resolvedDurationForStrategy > 0 ? resolvedDurationForStrategy : undefined,
           });
           const builtRescue1 = buildCastAndLinesFromMediaAnalysis(resRescue1);
           if (builtRescue1.lines.length > 0) {
@@ -3753,12 +3954,11 @@ export default function App() {
       }
 
       if (!options?.suppressScroll) {
-        // Smoothly scroll down to Step 3 Dialogue Timeline
+        // Auto-switch smoothly into Step 3 Dialogue & MP4 Studio
+        setActiveStep(3);
         window.setTimeout(() => {
-          document
-            .getElementById('step-3-timeline')
-            ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        }, 150);
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }, 80);
       }
 
       return {
@@ -4124,11 +4324,20 @@ export default function App() {
     }
   };
 
-  // Preview single character voice with in-memory AudioBlob cache (saves API calls!)
-  const handlePreviewCharacterVoice = async (char: CharacterProfile) => {
-    if (playingPreviewCharacterId === char.id) {
+  // Preview single character voice (or direct voice card in Step 2 gallery) with RAM AudioBlob cache
+  const handlePreviewCharacterVoice = async (
+    char: CharacterProfile,
+    voiceOverrideId?: GeminiVoiceId
+  ) => {
+    const effectiveVoiceId = voiceOverrideId || char.voiceId;
+    const isSamePlaying =
+      playingPreviewCharacterId === char.id &&
+      (!voiceOverrideId || playingVoiceId === effectiveVoiceId);
+
+    if (isSamePlaying) {
       previewPlayer.stop();
       setPlayingPreviewCharacterId(null);
+      setPlayingVoiceId(null);
       setPlayingAudioKey(null);
       return;
     }
@@ -4138,34 +4347,44 @@ export default function App() {
     pauseWaveformPlayer();
     setPlayingAudioKey(null);
     setPlayingPreviewCharacterId(null);
+    setPlayingVoiceId(null);
 
-    const greeting = resolveCharacterPreviewGreeting(char);
+    const previewChar: CharacterProfile =
+      voiceOverrideId && voiceOverrideId !== char.voiceId
+        ? { ...char, voiceId: voiceOverrideId }
+        : char;
+    const greeting = resolveCharacterPreviewGreeting(previewChar);
 
     // Check browser memory cache first — zero Gemini API calls on repeat previews!
-    const cached = voicePreviewCache.get(char.voiceId, greeting);
+    const cached = voicePreviewCache.get(effectiveVoiceId, greeting);
     if (cached) {
       setPlayingPreviewCharacterId(char.id);
-      previewPlayer.playBuffer(`char:${char.id}`, cached.buffer, {
+      setPlayingVoiceId(effectiveVoiceId);
+      previewPlayer.playBuffer(`char:${char.id}:${effectiveVoiceId}`, cached.buffer, {
         loop: false,
         volume: 0.95,
-        onEnded: () => setPlayingPreviewCharacterId(null),
+        onEnded: () => {
+          setPlayingPreviewCharacterId(null);
+          setPlayingVoiceId(null);
+        },
       });
       pushToast(
         'info',
-        `Đang phát giọng ${char.voiceId} từ bộ nhớ tạm`,
-        'Phát trực tiếp từ AudioBlob đã lưu — không tốn lượt gọi Gemini API.'
+        `Đang phát giọng ${effectiveVoiceId} từ bộ nhớ tạm`,
+        'Phát trực tiếp từ âm thanh đã lưu — không tốn lượt gọi mới.'
       );
       return;
     }
 
     setPreviewingCharacterId(char.id);
+    setPreviewingVoiceId(effectiveVoiceId);
     clearFailedAction();
     try {
-      const style = buildSpeechStylePrompt(char, 'Thân thiện');
+      const style = buildSpeechStylePrompt(previewChar, 'Thân thiện');
       const res = await synthesizeSingleLineTts({
         text: greeting,
-        voiceName: char.voiceId,
-        gender: char.gender,
+        voiceName: effectiveVoiceId,
+        gender: previewChar.gender,
         style,
         ttsModel: mixerSettings.ttsModel,
       });
@@ -4173,7 +4392,7 @@ export default function App() {
 
       const blob = base64GeminiAudioToWavBlob(res.audioBase64, res.mimeType, res.sampleRate);
       const buffer = decodeBase64GeminiAudio(res.audioBase64, res.sampleRate);
-      const entry = voicePreviewCache.set(char.voiceId, greeting, blob, buffer);
+      const entry = voicePreviewCache.set(effectiveVoiceId, greeting, blob, buffer);
       setCachedPreviewKeys((prev) => {
         const next = new Set(prev);
         next.add(entry.cacheKey);
@@ -4181,17 +4400,225 @@ export default function App() {
       });
 
       setPlayingPreviewCharacterId(char.id);
-      previewPlayer.playBuffer(`char:${char.id}`, buffer, {
+      setPlayingVoiceId(effectiveVoiceId);
+      previewPlayer.playBuffer(`char:${char.id}:${effectiveVoiceId}`, buffer, {
         loop: false,
         volume: 0.95,
-        onEnded: () => setPlayingPreviewCharacterId(null),
+        onEnded: () => {
+          setPlayingPreviewCharacterId(null);
+          setPlayingVoiceId(null);
+        },
       });
     } catch (err) {
-      reportApiError(`Không thể nghe thử giọng ${char.name}`, err, () => {
-        void handlePreviewCharacterVoice(char);
+      reportApiError(`Không thể nghe thử giọng ${effectiveVoiceId}`, err, () => {
+        void handlePreviewCharacterVoice(char, voiceOverrideId);
       });
     } finally {
       setPreviewingCharacterId(null);
+      setPreviewingVoiceId(null);
+    }
+  };
+
+  // Preview a single dialogue line from Step 3 (RAM cache -> IndexedDB cache -> on-demand single-line TTS)
+  const handlePreviewDialogueLine = async (line: DialogueLine) => {
+    if (playingLineId === line.id) {
+      previewPlayer.stop();
+      setPlayingLineId(null);
+      setPlayingAudioKey(null);
+      return;
+    }
+
+    const cleanText = sanitizeTtsText(line.khmerText) || line.khmerText.trim();
+    if (!cleanText || !hasPronounceableContent(cleanText)) {
+      pushToast(
+        'warning',
+        'Câu thoại chưa có chữ Khmer',
+        'Vui lòng nhập lời thoại tiếng Khmer trước khi nghe thử.'
+      );
+      return;
+    }
+
+    previewPlayer.stop();
+    pauseWaveformPlayer();
+    setPlayingAudioKey(null);
+    setPlayingPreviewCharacterId(null);
+    setPlayingLineId(null);
+
+    const resolved = resolveLineEffectiveVoice(line, voiceMode, visibleCharacters);
+    const voiceProfileStyle = resolveCharacterLiveActingPrompt(resolved.character);
+    const isShortLine = isShortTtsExclamation(cleanText);
+    const effectiveTierModel = isShortLine
+      ? 'gemini-2.5-flash-preview-tts'
+      : mixerSettings.ttsModel;
+    const segCacheKey = buildTtsSegmentCacheKey({
+      khmerText: line.khmerText,
+      voiceName: resolved.voiceId,
+      speakingRate: mixerSettings.playbackSpeed,
+      ttsModel: effectiveTierModel,
+      emotion: line.emotion,
+      actingNote: line.actingNote,
+      voiceProfileStyle,
+    });
+    const persistentCacheKey = buildPersistentTtsCacheKey({
+      khmerText: line.khmerText,
+      voiceName: resolved.voiceId,
+      ttsModel: effectiveTierModel,
+      emotion: line.emotion,
+      actingNote: line.actingNote,
+      voiceProfileStyle,
+    });
+
+    const isAdminUser = Boolean(
+      currentUserRef.current && evaluateCommercialAccess(currentUserRef.current).isAdmin
+    );
+
+    const playResolvedBuffer = (buffer: AudioBuffer) => {
+      setPlayingLineId(line.id);
+      previewPlayer.playBuffer(`line:${line.id}`, buffer, {
+        loop: false,
+        volume: 0.96,
+        onEnded: () => setPlayingLineId((curr) => (curr === line.id ? null : curr)),
+      });
+    };
+
+    // 1. RAM LRU cache hit
+    const cachedRam = synthesizedLineCacheRef.current.get(segCacheKey);
+    if (cachedRam) {
+      playResolvedBuffer(cachedRam.buffer);
+      return;
+    }
+
+    // 2. Persistent IndexedDB cache hit
+    const cachedIdb = await getCachedTtsAudioFromDb(persistentCacheKey);
+    if (cachedIdb) {
+      try {
+        const decoded = decodeArrayBufferGeminiAudio(
+          cachedIdb.audioBufferBytes,
+          cachedIdb.sampleRate
+        );
+        synthesizedLineCacheRef.current.set(segCacheKey, decoded, cachedIdb.modelUsed);
+        setCachedLineKeys((prev) => {
+          const next = new Set(prev);
+          next.add(segCacheKey);
+          return next;
+        });
+        setCacheRevision((n) => n + 1);
+        playResolvedBuffer(decoded);
+        return;
+      } catch {
+        // Corrupt cache entry -> synthesize cleanly below
+      }
+    }
+
+    // 3. On-demand single-line TTS (persisted to both RAM & IndexedDB so full Render reuses it!)
+    if (!(await ensureActionAllowed())) return;
+
+    setPreviewingLineId(line.id);
+    clearFailedAction();
+    try {
+      const style = buildSpeechStylePrompt(
+        resolved.character,
+        line.emotion,
+        line.actingNote
+      );
+      const res = await synthesizeSingleLineTts({
+        text: cleanText,
+        voiceName: resolved.voiceId,
+        gender: resolved.character.gender,
+        style,
+        ttsModel: effectiveTierModel,
+      });
+      recordUsedTtsModel(res.modelUsed, res.autoFallbackUsed, res.fallbackReason);
+
+      const rawBytes = base64ToArrayBuffer(res.audioBase64);
+      const buffer = decodeBase64GeminiAudio(res.audioBase64, res.sampleRate);
+      synthesizedLineCacheRef.current.set(segCacheKey, buffer, res.modelUsed);
+      setCachedLineKeys((prev) => {
+        const next = new Set(prev);
+        next.add(segCacheKey);
+        return next;
+      });
+      setCacheRevision((n) => n + 1);
+      void saveCachedTtsAudioToDb(
+        persistentCacheKey,
+        rawBytes,
+        res.sampleRate || 24000,
+        res.modelUsed
+      );
+
+      playResolvedBuffer(buffer);
+      if (isAdminUser) {
+        pushToast(
+          'success',
+          `Đang phát câu thoại (${resolved.voiceId})`,
+          'Đã lưu vào bộ nhớ đệm — lần xuất bản hoàn chỉnh sẽ tái sử dụng không tốn thêm lượt API.'
+        );
+      }
+    } catch (err) {
+      reportApiError('Không thể nghe thử câu thoại này', err, () => {
+        void handlePreviewDialogueLine(line);
+      });
+    } finally {
+      setPreviewingLineId((curr) => (curr === line.id ? null : curr));
+    }
+  };
+
+  const handleSelectStudioStep = (step: StudioStepNumber) => {
+    if (step === 1 && isStep1Collapsed) {
+      setIsStep1Collapsed(false);
+    }
+    setActiveStep(step);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleClearAllStudioCache = async () => {
+    setIsClearingCache(true);
+    try {
+      previewPlayer.stop();
+      setPlayingAudioKey(null);
+      setPlayingPreviewCharacterId(null);
+      setPlayingLineId(null);
+
+      const clearedDb = await clearAllStudioCacheFromDb();
+      const clearedRamVoices = synthesizedLineCacheRef.current.size;
+      synthesizedLineCacheRef.current.clear();
+      setCachedLineKeys(new Set());
+
+      voicePreviewCache.clear();
+      setCachedPreviewKeys(new Set());
+
+      clearInstrumentalTrackCache();
+      preparedMediaCacheRef.current = null;
+      visualKeyframesCacheRef.current = null;
+      setCacheRevision((n) => n + 1);
+
+      const isAdminUser = Boolean(
+        currentUserRef.current && evaluateCommercialAccess(currentUserRef.current).isAdmin
+      );
+
+      addDiagnosticLog({
+        level: 'info',
+        category: 'system',
+        message: 'Người dùng đã xóa toàn bộ bộ nhớ đệm (Cache)',
+        detail: `IndexedDB analysis=${clearedDb.clearedAnalysis}, tts=${clearedDb.clearedTts}, RAM voices=${clearedRamVoices}`,
+      });
+
+      setIsClearCacheModalOpen(false);
+      pushToast(
+        'success',
+        'Đã xóa sạch bộ nhớ đệm (Cache)',
+        isAdminUser
+          ? `Đã dọn ${clearedDb.clearedAnalysis} phân tích, ${Math.max(clearedDb.clearedTts, clearedRamVoices)} giọng TTS, tách nền & nghe thử. Lịch sử bản thu và API Key giữ nguyên.`
+          : 'Dữ liệu tạm đã được làm mới hoàn toàn. Tài khoản, kịch bản hiện tại và lịch sử bản thu vẫn được giữ nguyên.'
+      );
+    } catch (err) {
+      pushToast(
+        'error',
+        'Không thể xóa bộ nhớ đệm',
+        err instanceof Error ? err.message : 'Vui lòng thử lại sau.'
+      );
+    } finally {
+      setIsClearingCache(false);
     }
   };
 
@@ -5169,6 +5596,21 @@ export default function App() {
           if (renderSignal.aborted) return { ok: false };
           originalVideoAudioBuffer = extracted.buffer;
           instrumentalMode = extracted.mode;
+
+          addDiagnosticLog({
+            level: extracted.mode === 'demucs' ? 'info' : 'warn',
+            category: 'media',
+            message: `Tách lời thoại gốc video "${effectiveMediaFile.name}" hoàn tất (chế độ: ${extracted.mode}).`,
+            detail: extracted.fallbackReason || undefined,
+          });
+
+          if (isAdminMixUser && extracted.mode !== 'demucs') {
+            pushToast(
+              'warning',
+              'Tách giọng AI Demucs chưa chạy — đang dùng lọc thoại trình duyệt',
+              extracted.fallbackReason || 'Kiểm tra REPLICATE_API_TOKEN hoặc số dư Replicate.'
+            );
+          }
         } catch (decodeErr) {
           if (renderSignal.aborted) return { ok: false };
           addDiagnosticLog({
@@ -5696,11 +6138,10 @@ export default function App() {
       `Khôi phục ${snapshot.lines.length} thẻ thoại Khmer và cấu hình nhân vật để chỉnh sửa & xuất lại.`
     );
 
+    setActiveStep(3);
     window.setTimeout(() => {
-      document
-        .getElementById('step-2-characters')
-        ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }, 120);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }, 80);
   };
 
   const handleRenameTake = (id: string, nextTitle: string) => {
@@ -5812,89 +6253,127 @@ export default function App() {
   }
 
   const isCreationLocked = !commercialAccess.canCreateNewContent;
+  const step1Done = validLines.length > 0 || Boolean(mediaFile);
+  const step2Done =
+    visibleCharacters.length > 0 && visibleCharacters.every((c) => Boolean(c.voiceId));
+  const step3Done = Boolean(activeTake) || Boolean(exportedVideo);
+
+  const selectedCustomBgmName =
+    customBgmList.find((b) => b.id === mixerSettings.bgmSelection)?.name ?? null;
+
+  const headerPlanSubBadge = commercialAccess.isAdmin
+    ? 'QUẢN TRỊ VIÊN • TOÀN QUYỀN STUDIO PRO'
+    : commercialAccess.isTrialActive
+      ? 'GÓI DÙNG THỬ FREE (3 NGÀY) — ĐẦY ĐỦ TÍNH NĂNG'
+      : commercialAccess.isExpired
+        ? 'GÓI ĐÃ HẾT HẠN — CẦN GIA HẠN'
+        : `${commercialAccess.planDisplayLabel.toUpperCase()} — ĐẦY ĐỦ TÍNH NĂNG`;
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col transition-colors">
-      {/* Compact Top Header */}
-      <header className="sticky top-0 z-30 bg-white/90 dark:bg-slate-950/90 backdrop-blur-md border-b border-slate-200 dark:border-white/10">
-        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-2 sm:gap-3">
-          <a
-            href="#step-1-script"
-            className="inline-flex items-center gap-2.5 min-w-0"
+    <div className="min-h-screen bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-slate-100 flex flex-col transition-colors">
+      {/* Pro Dark Navy Integrated Studio Header */}
+      <header className="sticky top-0 z-30 bg-white/95 dark:bg-[#0D1629]/95 backdrop-blur-md border-b border-slate-200 dark:border-white/10">
+        <div className="max-w-[1440px] mx-auto px-3 sm:px-5 h-16 flex items-center justify-between gap-2 sm:gap-3">
+          {/* LEFT: Glowing Cyan-Violet Logo + Brand Title with Gold Crown + Plan Sub-Badge */}
+          <button
+            type="button"
+            onClick={() => handleSelectStudioStep(1)}
+            aria-label="Khmer AI Voice Studio Pro"
+            className="inline-flex items-center gap-2.5 text-left min-w-0 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 rounded-xl"
           >
-            <span className="w-8 h-8 rounded-xl bg-gradient-to-br from-cyan-500 to-amber-500 flex items-center justify-center text-slate-950 shrink-0 shadow-xs">
-              <AudioLines className="w-4 h-4" aria-hidden="true" />
+            <span className="w-9 h-9 rounded-xl bg-gradient-to-br from-cyan-400 via-sky-500 to-violet-500 flex items-center justify-center text-slate-950 shrink-0 shadow-[0_0_20px_rgba(34,211,238,0.35)]">
+              <AudioLines className="w-5 h-5" aria-hidden="true" />
             </span>
-            <span className="text-sm sm:text-base font-bold tracking-tight text-slate-900 dark:text-slate-50 truncate">
-              Khmer AI Voice Studio Pro
-            </span>
-          </a>
+            <div className="hidden sm:flex flex-col min-w-0 max-w-[160px] xl:max-w-[185px] 2xl:max-w-[225px]">
+              <div className="inline-flex items-center gap-1 min-w-0">
+                <span className="text-[13px] font-extrabold tracking-tight text-slate-900 dark:text-white truncate">
+                  Khmer AI Voice Studio Pro
+                </span>
+                <Crown
+                  className="w-3.5 h-3.5 text-amber-500 dark:text-amber-400 shrink-0"
+                  aria-hidden="true"
+                />
+              </div>
+              <span
+                title={headerPlanSubBadge}
+                className="inline-flex items-center px-1.5 py-0.5 mt-0.5 rounded bg-amber-500/12 border border-amber-500/30 text-[9px] font-bold tracking-wide text-amber-800 dark:text-amber-300 truncate max-w-full"
+              >
+                {headerPlanSubBadge}
+              </span>
+            </div>
+          </button>
 
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            {/* Admin Dashboard Trigger (Strictly visible ONLY when role === 'admin') */}
+          {/* CENTER (Desktop lg+): Embedded 3-Step Workspace Switcher */}
+          <div className="hidden lg:flex items-center justify-center shrink-0">
+            <StudioStepperBar
+              variant="header"
+              activeStep={activeStep}
+              onSelectStep={handleSelectStudioStep}
+              hasStep1Done={step1Done}
+              hasStep2Done={step2Done}
+              hasStep3Done={step3Done}
+              voiceMode={voiceMode}
+              lineCount={lines.length}
+              hasMediaFile={Boolean(mediaFile)}
+            />
+          </div>
+
+          {/* RIGHT: Admin / VietQR Upgrade + API Key Vault + Clear Cache + Account + Theme */}
+          <div className="flex items-center gap-1.5 min-w-0 shrink-0">
             {commercialAccess.isAdmin ? (
               <button
                 type="button"
                 data-testid="open-admin-dashboard-button"
                 onClick={() => setIsAdminModalOpen(true)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-800 dark:text-amber-300 text-xs font-bold transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-800 dark:text-amber-300 text-xs font-bold transition-colors whitespace-nowrap shrink-0"
               >
                 <Shield className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>Quản trị (Admin)</span>
-              </button>
-            ) : commercialAccess.isTrialActive ? (
-              <button
-                type="button"
-                data-testid="header-upgrade-pro-button"
-                onClick={() => setIsLicenseModalOpen(true)}
-                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-800 dark:text-amber-300 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
-              >
-                <Crown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span className="hidden md:inline">
-                  {commercialAccess.planDisplayLabel} ·
-                </span>
-                <span className="font-bold">Nâng cấp Pro</span>
+                <span className="hidden 2xl:inline">Quản trị (Admin)</span>
+                <span className="2xl:hidden">Admin</span>
               </button>
             ) : commercialAccess.isExpired ? (
               <button
                 type="button"
                 data-testid="header-renew-button"
                 onClick={() => setIsLicenseModalOpen(true)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-red-500/15 hover:bg-red-500/25 border border-red-500/40 text-red-700 dark:text-red-300 text-xs font-bold transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-red-500/15 hover:bg-red-500/25 border border-red-500/40 text-red-700 dark:text-red-300 text-xs font-bold transition-colors whitespace-nowrap shrink-0"
               >
-                <Crown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>Gia hạn gói</span>
+                <QrCode className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>Gia hạn</span>
               </button>
             ) : (
               <button
                 type="button"
-                data-testid="header-plan-status-button"
+                data-testid={
+                  commercialAccess.isTrialActive
+                    ? 'header-upgrade-pro-button'
+                    : 'header-plan-status-button'
+                }
                 onClick={() => setIsLicenseModalOpen(true)}
-                title="Xem thời hạn gói, thanh toán VietQR hoặc nhập mã gia hạn"
-                className={`hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                  commercialAccess.isLifetime
-                    ? 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/40 text-amber-800 dark:text-amber-300'
-                    : 'bg-emerald-500/10 hover:bg-emerald-500/20 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
-                }`}
+                title="Xem gói sử dụng, thanh toán VietQR hoặc nhập mã kích hoạt"
+                className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/45 text-amber-800 dark:text-amber-300 text-[11px] font-bold transition-colors whitespace-nowrap shrink-0"
               >
-                <Crown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>{commercialAccess.planDisplayLabel}</span>
+                <QrCode className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span className="hidden 2xl:inline">Nâng cấp / Gia hạn (VietQR)</span>
+                <span className="hidden xl:inline 2xl:hidden">Nâng cấp</span>
+                <span className="xl:hidden">VietQR</span>
               </button>
             )}
 
-            {/* API Key Pool Button with active key name, pool counter & live status dot */}
+            {/* Compact API Key Vault Button */}
             <button
               type="button"
               data-testid="open-api-key-modal-button"
               onClick={() => openApiKeyModal('single')}
-              aria-label={`Quản lý API Key (đang dùng: ${activeKeyCandidate.label}, sẵn sàng ${poolHealth.ready}/${poolHealth.total})`}
+              aria-label={`Quản lý Kho API Key (đang dùng: ${activeKeyCandidate.label}, sẵn sàng ${poolHealth.ready}/${poolHealth.total})`}
               title="Kho API Key & Tự động xoay vòng khi gặp lỗi 429"
-              className="inline-flex items-center gap-2 px-2.5 sm:px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-900 dark:hover:bg-slate-800 border border-slate-200 dark:border-white/10 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors max-w-[165px] sm:max-w-[215px]"
+              className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-[#16213A] dark:hover:bg-[#1e2d4f] border border-slate-200 dark:border-white/10 text-[11px] font-semibold text-slate-700 dark:text-slate-200 transition-colors shrink-0"
             >
-              <KeyRound className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" aria-hidden="true" />
-              <span className="truncate">{activeKeyCandidate.label}</span>
+              <KeyRound className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400 shrink-0" aria-hidden="true" />
+              <span className="hidden 2xl:inline whitespace-nowrap">Kho API Key</span>
+              <span className="hidden sm:inline 2xl:hidden whitespace-nowrap">API Key</span>
               {poolHealth.total > 1 ? (
-                <span className="text-[10px] font-mono tabular-nums px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300 shrink-0">
+                <span className="text-[10px] font-mono tabular-nums px-1 py-0.5 rounded bg-slate-200/80 dark:bg-[#0B1120] text-slate-600 dark:text-slate-300 shrink-0">
                   {poolHealth.ready}/{poolHealth.total}
                 </span>
               ) : null}
@@ -5910,6 +6389,23 @@ export default function App() {
               />
             </button>
 
+            {/* Quick Clear Cache Utility Button (Preserves data-testid="open-clear-cache-button") */}
+            <button
+              type="button"
+              data-testid="open-clear-cache-button"
+              onClick={() => setIsClearCacheModalOpen(true)}
+              disabled={isClearingCache}
+              aria-label="Xóa bộ nhớ đệm"
+              title="Xóa bộ nhớ đệm (Cache giọng đọc, phân tích & tách nền)"
+              className="p-2 rounded-xl bg-slate-100 hover:bg-rose-500/15 dark:bg-[#16213A] dark:hover:bg-rose-500/20 border border-slate-200 dark:border-white/10 hover:border-rose-500/40 text-slate-600 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-300 transition-colors shrink-0 disabled:opacity-50"
+            >
+              {isClearingCache ? (
+                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <Eraser className="w-4 h-4" aria-hidden="true" />
+              )}
+            </button>
+
             {/* Authenticated User Profile & Sync Menu */}
             <AccountMenuHeader
               profile={currentUser}
@@ -5918,6 +6414,7 @@ export default function App() {
               lastSyncedAtIso={lastSyncedAtIso}
               onSyncNow={handleManualSyncKeysNow}
               onOpenLicenseModal={() => setIsLicenseModalOpen(true)}
+              onOpenClearCache={() => setIsClearCacheModalOpen(true)}
               onOpenDiagnosticsModal={() => setIsDiagnosticsModalOpen(true)}
               onSignOut={handleSignOut}
               onNotify={(tone, title, desc) => pushToast(tone, title, desc)}
@@ -5937,7 +6434,7 @@ export default function App() {
                   ? 'Chuyển sang giao diện Sáng (Light Mode)'
                   : 'Chuyển sang giao diện Tối (Dark Mode)'
               }
-              className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-900 dark:hover:bg-slate-800 border border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200 transition-colors shrink-0"
+              className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-[#16213A] dark:hover:bg-[#1e2d4f] border border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200 transition-colors shrink-0"
             >
               {theme === 'dark' ? (
                 <Sun className="w-4 h-4 text-amber-400" aria-hidden="true" />
@@ -5946,6 +6443,23 @@ export default function App() {
               )}
             </button>
           </div>
+        </div>
+
+        {/* Mobile / Tablet Compact 3-Step Switcher Row (< lg) */}
+        <div className="lg:hidden">
+          <StudioStepperBar
+            variant="mobile-bar"
+            activeStep={activeStep}
+            onSelectStep={handleSelectStudioStep}
+            hasStep1Done={step1Done}
+            hasStep2Done={step2Done}
+            hasStep3Done={step3Done}
+            voiceMode={voiceMode}
+            lineCount={lines.length}
+            hasMediaFile={Boolean(mediaFile)}
+            onOpenClearCache={() => setIsClearCacheModalOpen(true)}
+            isClearingCache={isClearingCache}
+          />
         </div>
       </header>
 
@@ -5960,7 +6474,7 @@ export default function App() {
       {currentUser.authMode === 'local' && currentUser.role === 'admin' ? (
         <div
           data-testid="local-demo-admin-bar"
-          className="w-full bg-slate-100 dark:bg-slate-900/80 border-b border-slate-200 dark:border-white/10"
+          className="w-full bg-slate-100 dark:bg-[#111A2E]/90 border-b border-slate-200 dark:border-white/10"
         >
           <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300">
             <span className="inline-flex items-center gap-1.5">
@@ -5978,9 +6492,9 @@ export default function App() {
         </div>
       ) : null}
 
-      {/* Main 2-Column Studio Workspace (~61% Left / ~39% Sticky Right) */}
-      <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-5 space-y-5">
-        {/* Expired Plan Banner (User remains logged in to access IndexedDB history & API Keys) */}
+      {/* FOCUSED SINGLE-STEP WORKSPACE CONTAINER */}
+      <main className="flex-1 max-w-[1440px] w-full mx-auto px-3 sm:px-5 py-5 space-y-4">
+        {/* Expired Plan Banner */}
         {commercialAccess.isExpired ? (
           <div
             role="alert"
@@ -6000,7 +6514,7 @@ export default function App() {
                     : ''}
                 </p>
                 <p className="text-xs text-amber-800/90 dark:text-amber-200/85 mt-0.5 leading-relaxed">
-                  Các nút tạo mới (Phân tích Video, Dịch kịch bản, Tổng hợp giọng &amp; Xuất MP4) tạm khóa. Bạn vẫn có thể xem, nghe, tải lại toàn bộ lịch sử bản thu cũ và quản lý Kho API Key bình thường.
+                  Các nút tạo mới tạm khóa. Bạn vẫn có thể xem, nghe, tải lại toàn bộ lịch sử bản thu cũ và quản lý Kho API Key bình thường.
                 </p>
               </div>
             </div>
@@ -6016,112 +6530,9 @@ export default function App() {
           </div>
         ) : null}
 
-        <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.58fr)_minmax(340px,1fr)] gap-5 items-start">
-          {/* LEFT COLUMN: 3 Clear Numbered Workflow Steps */}
-          <div className="space-y-5 min-w-0">
-            <ScriptTranslatorSection
-              voiceMode={voiceMode}
-              onChangeVoiceMode={handleChangeVoiceMode}
-              activeTab={step1Tab}
-              onChangeTab={setStep1Tab}
-              vietnameseInput={vietnameseInput}
-              onVietnameseInputChange={(val) => {
-                setVietnameseInput(val);
-                if (validationError) setValidationError(null);
-              }}
-              selectedContext={selectedContext}
-              onSelectContext={setSelectedContext}
-              onTranslate={handleTranslate}
-              isTranslating={progress.stage === 'translating' && mediaStepIndex === null}
-              validationError={validationError}
-              scriptTitle={scriptTitle}
-              contextSummary={contextSummary}
-              isCollapsed={isStep1Collapsed}
-              onToggleCollapse={() => setIsStep1Collapsed((v) => !v)}
-              lastUsedAnalysisModel={lastUsedAnalysisModel}
-              isLoadingModels={isLoadingModels}
-              onRefreshModels={handleRefreshAnalysisModels}
-              aiSpeakerBadge={aiSpeakerBadge}
-              isDetectingSpeakers={isDetectingSpeakers}
-              onRescanSpeakers={() =>
-                void handleQuickDetectSpeakers(undefined, { forceRescan: true })
-              }
-              mediaFile={mediaFile}
-              mediaPreviewUrl={mediaPreviewUrl}
-              mediaDurationSec={mediaDurationSec}
-              onMediaDurationDetected={(dur) => {
-                setMediaDurationSec(dur);
-                if (currentUserRef.current) {
-                  const durCheck = checkVideoDurationAllowance(
-                    dur,
-                    evaluateCommercialAccess(currentUserRef.current)
-                  );
-                  if (!durCheck.allowed && durCheck.reason) {
-                    setMediaError(durCheck.reason);
-                  }
-                }
-              }}
-              mediaError={mediaError}
-              mediaRawError={mediaRawError}
-              isAnalyzingMedia={mediaStepIndex !== null}
-              mediaStepIndex={mediaStepIndex}
-              mediaStepLabel={mediaStepLabel}
-              autoAnalyzeOnDrop={autoAnalyzeOnDrop}
-              onToggleAutoAnalyzeOnDrop={setAutoAnalyzeOnDrop}
-              autoPilotEnabled={autoPilotEnabled}
-              onToggleAutoPilot={setAutoPilotEnabled}
-              onRunAutoPilot={() => void handleRunAutoPilot()}
-              isRunningAutoPilot={isRunningAutoPilot}
-              onSelectMediaFile={handleSelectMediaFile}
-              onClearMediaFile={handleClearMediaFile}
-              onAnalyzeMedia={() => void handleAnalyzeMedia()}
-              onRetryMediaAction={() => {
-                if (lastMediaActionRef.current) {
-                  lastMediaActionRef.current();
-                } else {
-                  void handleAnalyzeMedia();
-                }
-              }}
-              isCreationLocked={isCreationLocked}
-              maxVideoDurationSec={commercialAccess.maxVideoDurationSec}
-              onOpenUpgradeModal={() => setIsLicenseModalOpen(true)}
-              isAdmin={commercialAccess.isAdmin}
-            />
-
-            <CharacterCastSection
-              voiceMode={voiceMode}
-              characters={visibleCharacters}
-              relationshipSummary={relationshipSummary}
-              onUpdateCharacter={handleUpdateCharacter}
-              onAutoCast={handleAutoCast}
-              isAutoCasting={progress.stage === 'casting'}
-              castingRationale={castingRationale}
-              onPreviewCharacterVoice={handlePreviewCharacterVoice}
-              previewingCharacterId={previewingCharacterId}
-              playingPreviewCharacterId={playingPreviewCharacterId}
-              cachedPreviewKeys={cachedPreviewKeys}
-              isCreationLocked={isCreationLocked}
-              isAdmin={commercialAccess.isAdmin}
-            />
-
-            <DialogueTimelineSection
-              voiceMode={voiceMode}
-              lines={lines}
-              characters={visibleCharacters}
-              videoTimeSync={mixerSettings.videoTimeSync}
-              lineTimingMetrics={lineTimingMetrics}
-              mergeAdjacentTtsEnabled={mergeAdjacentTtsEnabled}
-              onToggleMergeAdjacentTts={setMergeAdjacentTtsEnabled}
-              onAddLine={handleAddLine}
-              onUpdateLine={handleUpdateLine}
-              onDeleteLine={handleDeleteLine}
-              onMoveLine={handleMoveLine}
-              isAdmin={commercialAccess.isAdmin}
-            />
-          </div>
-
-          {/* RIGHT COLUMN: Sticky Studio Panel (Progress -> Mixer -> Render & History) */}
-          <aside className="space-y-4 lg:sticky lg:top-[72px] lg:max-h-[calc(100vh-88px)] lg:overflow-y-auto studio-scroll lg:pr-0.5 min-w-0">
+        {/* Active Pipeline Status Banner on Step 1 & Step 2 when busy or error */}
+        {activeStep !== 3 && progress.stage !== 'idle' ? (
+          <div className="max-w-5xl mx-auto">
             <PipelineStatusBar
               progress={progress}
               isAdmin={commercialAccess.isAdmin}
@@ -6143,105 +6554,321 @@ export default function App() {
                   : undefined
               }
             />
+          </div>
+        ) : null}
 
-            <AudioMixerPanel
-              settings={mixerSettings}
-              onUpdateSettings={handleUpdateMixerSettings}
-              customBgmList={customBgmList}
-              onUploadBgm={handleUploadBgm}
-              onAuditionBgm={handleAuditionBgm}
-              playingAudioKey={playingAudioKey}
-              uploadError={uploadError}
-              hasSourceMedia={Boolean(mediaFile)}
-              hasVocalRemovalApi={hasVocalRemovalApi}
-              isAdmin={commercialAccess.isAdmin}
-            />
+        {/* STEP 1 WORKSPACE: Focused Script Input & Video/Audio Upload */}
+        {activeStep === 1 ? (
+          <ScriptTranslatorSection
+            voiceMode={voiceMode}
+            onChangeVoiceMode={handleChangeVoiceMode}
+            activeTab={step1Tab}
+            onChangeTab={setStep1Tab}
+            vietnameseInput={vietnameseInput}
+            onVietnameseInputChange={(val) => {
+              setVietnameseInput(val);
+              if (validationError) setValidationError(null);
+            }}
+            selectedContext={selectedContext}
+            onSelectContext={setSelectedContext}
+            onTranslate={handleTranslate}
+            isTranslating={progress.stage === 'translating' && mediaStepIndex === null}
+            validationError={validationError}
+            scriptTitle={scriptTitle}
+            contextSummary={contextSummary}
+            isCollapsed={false}
+            onToggleCollapse={() => setIsStep1Collapsed((v) => !v)}
+            lastUsedAnalysisModel={lastUsedAnalysisModel}
+            isLoadingModels={isLoadingModels}
+            onRefreshModels={handleRefreshAnalysisModels}
+            aiSpeakerBadge={aiSpeakerBadge}
+            isDetectingSpeakers={isDetectingSpeakers}
+            onRescanSpeakers={() =>
+              void handleQuickDetectSpeakers(undefined, { forceRescan: true })
+            }
+            mediaFile={mediaFile}
+            mediaPreviewUrl={mediaPreviewUrl}
+            mediaDurationSec={mediaDurationSec}
+            onMediaDurationDetected={(dur) => {
+              setMediaDurationSec(dur);
+              if (currentUserRef.current) {
+                const durCheck = checkVideoDurationAllowance(
+                  dur,
+                  evaluateCommercialAccess(currentUserRef.current)
+                );
+                if (!durCheck.allowed && durCheck.reason) {
+                  setMediaError(durCheck.reason);
+                }
+              }
+            }}
+            mediaError={mediaError}
+            mediaRawError={mediaRawError}
+            isAnalyzingMedia={mediaStepIndex !== null}
+            mediaStepIndex={mediaStepIndex}
+            mediaStepLabel={mediaStepLabel}
+            autoAnalyzeOnDrop={autoAnalyzeOnDrop}
+            onToggleAutoAnalyzeOnDrop={setAutoAnalyzeOnDrop}
+            autoPilotEnabled={autoPilotEnabled}
+            onToggleAutoPilot={setAutoPilotEnabled}
+            onRunAutoPilot={() => void handleRunAutoPilot()}
+            isRunningAutoPilot={isRunningAutoPilot}
+            onSelectMediaFile={handleSelectMediaFile}
+            onClearMediaFile={handleClearMediaFile}
+            onAnalyzeMedia={() => void handleAnalyzeMedia()}
+            onRetryMediaAction={() => {
+              if (lastMediaActionRef.current) {
+                lastMediaActionRef.current();
+              } else {
+                void handleAnalyzeMedia();
+              }
+            }}
+            isCreationLocked={isCreationLocked}
+            maxVideoDurationSec={commercialAccess.maxVideoDurationSec}
+            onOpenUpgradeModal={() => setIsLicenseModalOpen(true)}
+            isAdmin={commercialAccess.isAdmin}
+            lineCount={lines.length}
+            onGoToStep2={() => handleSelectStudioStep(2)}
+            onGoToStep3={() => handleSelectStudioStep(3)}
+          />
+        ) : null}
 
-            <RenderAndHistoryPanel
-              voiceMode={voiceMode}
-              theme={theme}
-              isAdmin={commercialAccess.isAdmin}
-              settings={mixerSettings}
-              apiEstimate={apiEstimate}
-              mediaDurationSec={mediaDurationSec}
-              hasVideoSource={hasVideoSource}
-              onOpenSyncVideoPreview={() => {
-                previewPlayer.stop();
-                pauseWaveformPlayer();
-                setPlayingAudioKey(null);
-                setPlayingPreviewCharacterId(null);
-                setIsSyncPreviewOpen(true);
-              }}
-              onUpdateSettings={handleUpdateMixerSettings}
-              onRenderMix={() => void handleRenderMix()}
-              isRendering={isRendering}
-              canRender={validLines.length > 0}
-              statusMessage={progress.message}
-              activeTake={activeTake}
-              history={history}
-              isLoadingHistory={isLoadingHistory}
-              playingHistoryTakeId={playingHistoryTakeId}
-              waveformPlaySignal={waveformPlaySignal}
-              onWaveformPlaybackChange={handleWaveformPlaybackChange}
-              onSelectTake={(take) => setActiveTakeId(take.id)}
-              onPlayPauseTake={handlePlayPauseTake}
-              onDownloadTake={handleDownloadTake}
-              onRestoreScript={handleRestoreScript}
-              onRenameTake={handleRenameTake}
-              onDeleteTake={handleDeleteTake}
-              onClearAllTakes={handleClearAllTakes}
-              isCreationLocked={isCreationLocked}
-              canExportMp4={commercialAccess.canExportMp4}
-              canUseAutoSaveFolder={commercialAccess.canUseAutoSaveFolder}
-              isPlanExpired={commercialAccess.isExpired}
-              onOpenUpgradeModal={() => setIsLicenseModalOpen(true)}
-              videoExport={{
-                videoFileName: mediaFile?.name,
-                autoSaveEnabled: autoSaveVideoEnabled,
-                onToggleAutoSave: setAutoSaveVideoEnabled,
-                folderName: autoSaveFolderName,
-                folderPermission,
-                canPickFolderInEnv: pickerEnv.canPickFolder,
-                isIframeEnv: pickerEnv.inIframe,
-                iframeBlockedHintVisible,
-                onPickFolder: handlePickAutoSaveFolder,
-                onClearFolder: handleClearAutoSaveFolder,
-                onRegrantFolderPermission: handleRegrantFolderPermission,
-                exportTrackMode,
-                onChangeExportTrackMode: setExportTrackMode,
-                originalAudioPercent,
-                onChangeOriginalAudioPercent: setOriginalAudioPercent,
-                isExportingVideo,
-                exportProgressPercent,
-                exportProgressLabel,
-                exportError,
-                onExportVideo: () => void handleExportDubbedVideo(),
-                onCancelExport: handleCancelExportVideo,
-                exportedVideo,
-                isSavingCopy: isSavingVideoCopy,
-                onSaveExportedVideoAgain: handleSaveExportedVideoAgain,
-                onClearExportedVideo: handleClearExportedVideo,
-              }}
-            />
-          </aside>
-        </div>
+        {/* STEP 2 WORKSPACE: 3-Column Voice & Casting Studio */}
+        {activeStep === 2 ? (
+          <CharacterCastSection
+            voiceMode={voiceMode}
+            characters={visibleCharacters}
+            relationshipSummary={relationshipSummary}
+            contextSummary={contextSummary}
+            onUpdateCharacter={handleUpdateCharacter}
+            onAutoCast={handleAutoCast}
+            isAutoCasting={progress.stage === 'casting'}
+            castingRationale={castingRationale}
+            onPreviewCharacterVoice={handlePreviewCharacterVoice}
+            previewingCharacterId={previewingCharacterId}
+            playingPreviewCharacterId={playingPreviewCharacterId}
+            previewingVoiceId={previewingVoiceId}
+            playingVoiceId={playingVoiceId}
+            cachedPreviewKeys={cachedPreviewKeys}
+            isCreationLocked={isCreationLocked}
+            isAdmin={commercialAccess.isAdmin}
+            onProceedToStep3={() => handleSelectStudioStep(3)}
+          />
+        ) : null}
+
+        {/* STEP 3 WORKSPACE: 2-Column Dialogue & MP4 Export Studio */}
+        {activeStep === 3 ? (
+          <div className="grid grid-cols-1 lg:grid-cols-[minmax(380px,46%)_minmax(0,54%)] gap-5 items-start">
+            {/* LEFT STICKY COLUMN: Live Video Preview Stage + Mixer Drawer + Pipeline + History */}
+            <aside className="space-y-4 lg:sticky lg:top-[76px] lg:max-h-[calc(100vh-92px)] lg:overflow-y-auto studio-scroll lg:pr-0.5 min-w-0">
+              <Step3VideoPreviewStage
+                videoUrl={mediaPreviewUrl}
+                videoFileName={mediaFile?.name}
+                hasVideoSource={hasVideoSource}
+                mediaDurationSec={mediaDurationSec}
+                activeTake={activeTake}
+                lines={lines}
+                characters={visibleCharacters}
+                voiceMode={voiceMode}
+                mixerSettings={mixerSettings}
+                isRendering={isRendering}
+                canRender={validLines.length > 0}
+                renderStatusMessage={progress.message}
+                isCreationLocked={isCreationLocked}
+                onRenderMix={() => void handleRenderMix()}
+                isExportingVideo={isExportingVideo}
+                exportProgressPercent={exportProgressPercent}
+                exportProgressLabel={exportProgressLabel}
+                canExportMp4={commercialAccess.canExportMp4}
+                onExportVideo={() => void handleExportDubbedVideo()}
+                onOpenUpgradeModal={() => setIsLicenseModalOpen(true)}
+                onOpenSyncVideoPreview={() => {
+                  previewPlayer.stop();
+                  pauseWaveformPlayer();
+                  setPlayingAudioKey(null);
+                  setPlayingPreviewCharacterId(null);
+                  setPlayingVoiceId(null);
+                  setIsSyncPreviewOpen(true);
+                }}
+                onGoToStep1={() => handleSelectStudioStep(1)}
+                onActiveLineChange={setActiveVideoLineId}
+                hasVocalRemovalApi={hasVocalRemovalApi}
+                isAdmin={commercialAccess.isAdmin}
+                customBgmName={selectedCustomBgmName}
+                mixerDrawerContent={
+                  <AudioMixerPanel
+                    embedded
+                    settings={mixerSettings}
+                    onUpdateSettings={handleUpdateMixerSettings}
+                    customBgmList={customBgmList}
+                    onUploadBgm={handleUploadBgm}
+                    onAuditionBgm={handleAuditionBgm}
+                    playingAudioKey={playingAudioKey}
+                    uploadError={uploadError}
+                    hasSourceMedia={Boolean(mediaFile)}
+                    hasVocalRemovalApi={hasVocalRemovalApi}
+                    isAdmin={commercialAccess.isAdmin}
+                  />
+                }
+              />
+
+              {progress.stage !== 'idle' ? (
+                <PipelineStatusBar
+                  progress={progress}
+                  isAdmin={commercialAccess.isAdmin}
+                  analysisStartedAtMs={analysisStartedAtMs}
+                  onCancelAnalysis={
+                    mediaStepIndex !== null ? handleCancelAnalysis : undefined
+                  }
+                  onDismissError={() => {
+                    clearFailedAction();
+                    setProgress({
+                      stage: 'idle',
+                      message: 'Sẵn sàng biên kịch, phân vai và lồng tiếng Khmer bản xứ.',
+                    });
+                  }}
+                  onOpenApiKeyModal={(tab) => openApiKeyModal(tab ?? 'single')}
+                  onRetry={
+                    hasRetryAction
+                      ? () => {
+                          lastFailedActionRef.current?.();
+                        }
+                      : undefined
+                  }
+                />
+              ) : null}
+
+              <RenderAndHistoryPanel
+                collapsibleInStep3
+                voiceMode={voiceMode}
+                theme={theme}
+                isAdmin={commercialAccess.isAdmin}
+                settings={mixerSettings}
+                apiEstimate={apiEstimate}
+                mediaDurationSec={mediaDurationSec}
+                hasVideoSource={hasVideoSource}
+                onOpenSyncVideoPreview={() => {
+                  previewPlayer.stop();
+                  pauseWaveformPlayer();
+                  setPlayingAudioKey(null);
+                  setPlayingPreviewCharacterId(null);
+                  setPlayingVoiceId(null);
+                  setIsSyncPreviewOpen(true);
+                }}
+                onUpdateSettings={handleUpdateMixerSettings}
+                onRenderMix={() => void handleRenderMix()}
+                isRendering={isRendering}
+                canRender={validLines.length > 0}
+                statusMessage={progress.message}
+                activeTake={activeTake}
+                history={history}
+                isLoadingHistory={isLoadingHistory}
+                playingHistoryTakeId={playingHistoryTakeId}
+                waveformPlaySignal={waveformPlaySignal}
+                onWaveformPlaybackChange={handleWaveformPlaybackChange}
+                onSelectTake={(take) => setActiveTakeId(take.id)}
+                onPlayPauseTake={handlePlayPauseTake}
+                onDownloadTake={handleDownloadTake}
+                onRestoreScript={handleRestoreScript}
+                onRenameTake={handleRenameTake}
+                onDeleteTake={handleDeleteTake}
+                onClearAllTakes={handleClearAllTakes}
+                isCreationLocked={isCreationLocked}
+                canExportMp4={commercialAccess.canExportMp4}
+                canUseAutoSaveFolder={commercialAccess.canUseAutoSaveFolder}
+                isPlanExpired={commercialAccess.isExpired}
+                onOpenUpgradeModal={() => setIsLicenseModalOpen(true)}
+                videoExport={{
+                  videoFileName: mediaFile?.name,
+                  autoSaveEnabled: autoSaveVideoEnabled,
+                  onToggleAutoSave: setAutoSaveVideoEnabled,
+                  folderName: autoSaveFolderName,
+                  folderPermission,
+                  canPickFolderInEnv: pickerEnv.canPickFolder,
+                  isIframeEnv: pickerEnv.inIframe,
+                  iframeBlockedHintVisible,
+                  onPickFolder: handlePickAutoSaveFolder,
+                  onClearFolder: handleClearAutoSaveFolder,
+                  onRegrantFolderPermission: handleRegrantFolderPermission,
+                  exportTrackMode,
+                  onChangeExportTrackMode: setExportTrackMode,
+                  originalAudioPercent,
+                  onChangeOriginalAudioPercent: setOriginalAudioPercent,
+                  isExportingVideo,
+                  exportProgressPercent,
+                  exportProgressLabel,
+                  exportError,
+                  onExportVideo: () => void handleExportDubbedVideo(),
+                  onCancelExport: handleCancelExportVideo,
+                  exportedVideo,
+                  isSavingCopy: isSavingVideoCopy,
+                  onSaveExportedVideoAgain: handleSaveExportedVideoAgain,
+                  onClearExportedVideo: handleClearExportedVideo,
+                }}
+              />
+            </aside>
+
+            {/* RIGHT COLUMN: Modern Khmer Dialogue Card List */}
+            <div className="min-w-0">
+              <DialogueTimelineSection
+                voiceMode={voiceMode}
+                lines={lines}
+                characters={visibleCharacters}
+                videoTimeSync={mixerSettings.videoTimeSync}
+                lineTimingMetrics={lineTimingMetrics}
+                mergeAdjacentTtsEnabled={mergeAdjacentTtsEnabled}
+                onToggleMergeAdjacentTts={setMergeAdjacentTtsEnabled}
+                onAddLine={handleAddLine}
+                onUpdateLine={handleUpdateLine}
+                onDeleteLine={handleDeleteLine}
+                onMoveLine={handleMoveLine}
+                onPreviewLine={(line) => void handlePreviewDialogueLine(line)}
+                previewingLineId={previewingLineId}
+                playingLineId={playingLineId}
+                cachedLineIds={cachedLineIds}
+                activeVideoLineId={activeVideoLineId}
+                isCreationLocked={isCreationLocked}
+                isAdmin={commercialAccess.isAdmin}
+              />
+            </div>
+          </div>
+        ) : null}
       </main>
 
-      {/* Compact Subtle Footer with Admin-only Diagnostics Button */}
-      <footer className="max-w-[1440px] w-full mx-auto px-4 sm:px-6 pb-4 pt-1 flex items-center justify-between gap-3 text-[11px] text-slate-400 dark:text-slate-500">
-        <span>Khmer AI Voice Studio Pro</span>
-        {commercialAccess.isAdmin ? (
-          <button
-            type="button"
-            onClick={() => setIsDiagnosticsModalOpen(true)}
-            data-testid="footer-open-diagnostics-button"
-            title="Mở Nhật ký hệ thống (Diagnostics)"
-            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg hover:bg-slate-200/70 dark:hover:bg-slate-800/80 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 transition-colors"
-          >
-            <Terminal className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Nhật ký hệ thống</span>
-          </button>
-        ) : null}
+      {/* Subtle Refined Studio Footer */}
+      <footer className="border-t border-slate-200/80 dark:border-white/10 bg-white/70 dark:bg-[#0D1629]/80">
+        <div className="max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+            <span className="font-semibold text-slate-700 dark:text-slate-200">
+              Khmer AI Voice Studio Pro
+            </span>
+            <span>•</span>
+            <span>
+              {commercialAccess.isTrialActive
+                ? 'Dùng thử miễn phí 3 ngày • Đầy đủ tính năng • Xuất MP4: Sẵn sàng'
+                : commercialAccess.isExpired
+                  ? 'Gói đã hết hạn • Hỗ trợ nghe & tải lại lịch sử bản thu'
+                  : `${commercialAccess.planDisplayLabel} • Đầy đủ tính năng • Xuất MP4: Sẵn sàng`}
+            </span>
+          </div>
+
+          {commercialAccess.isAdmin ? (
+            <div className="flex items-center gap-2.5">
+              <span className="hidden md:inline font-mono text-[10px] text-cyan-700 dark:text-cyan-300/80">
+                {hasVocalRemovalApi ? 'Demucs AI' : 'VAD+Stereo'} • WSOLA • FFmpeg Copy
+              </span>
+              <button
+                type="button"
+                onClick={() => setIsDiagnosticsModalOpen(true)}
+                data-testid="footer-open-diagnostics-button"
+                title="Mở Nhật ký hệ thống (Diagnostics)"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-[#16213A] hover:bg-slate-200 dark:hover:bg-[#1e2d4f] border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white transition-colors"
+              >
+                <Terminal className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Nhật ký hệ thống</span>
+              </button>
+            </div>
+          ) : null}
+        </div>
       </footer>
 
       {/* API Key Pool & Auto-Failover Modal */}
@@ -6291,7 +6918,7 @@ export default function App() {
         />
       ) : null}
 
-      {/* Synchronized Original Video + Dubbed WAV Preview Modal */}
+      {/* Synchronized Original Video + Dubbed WAV NLE Preview Modal */}
       <SyncVideoPreviewModal
         open={isSyncPreviewOpen}
         onClose={() => setIsSyncPreviewOpen(false)}
@@ -6299,7 +6926,15 @@ export default function App() {
         videoFileName={mediaFile?.name || 'Video gốc'}
         take={activeTake}
         lines={lines}
+        characters={visibleCharacters}
+        voiceMode={voiceMode}
         lineTimingMetrics={lineTimingMetrics}
+        originalSpeechDuckLevel={mixerSettings.originalSpeechDuckLevel}
+        isExportingVideo={isExportingVideo}
+        exportProgressPercent={exportProgressPercent}
+        canExportMp4={commercialAccess.canExportMp4}
+        onExportVideo={() => void handleExportDubbedVideo()}
+        onOpenUpgradeModal={() => setIsLicenseModalOpen(true)}
       />
 
       {/* Session Diagnostics & Activity Log Modal (Admin only) */}
@@ -6312,6 +6947,18 @@ export default function App() {
           onNotify={(tone, title, desc) => pushToast(tone, title, desc)}
         />
       ) : null}
+
+      {/* Clear Cache Confirmation Modal */}
+      <ClearCacheModal
+        open={isClearCacheModalOpen}
+        onClose={() => setIsClearCacheModalOpen(false)}
+        onConfirmClear={handleClearAllStudioCache}
+        isClearing={isClearingCache}
+        inMemoryVoiceCount={synthesizedLineCacheRef.current.size}
+        inMemoryPreviewCount={cachedPreviewKeys.size}
+        hasInstrumentalCache={Boolean(getCachedInstrumentalTrack(mediaFile))}
+        isAdmin={commercialAccess.isAdmin}
+      />
 
       {/* Corner Toast Notifications */}
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />

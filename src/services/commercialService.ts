@@ -476,17 +476,24 @@ export async function redeemLicenseKey(
         error: error.message || 'Không thể kích hoạt mã bản quyền. Vui lòng thử lại.',
       };
     }
-    const payload = (data && typeof data === 'object' ? data : {}) as {
+    const raw = (Array.isArray(data) ? data[0] : data) as Record<string, unknown> | null;
+    const payload = (raw && typeof raw === 'object' ? raw : {}) as {
       ok?: boolean;
+      success?: boolean;
       error?: string;
+      message?: string;
       plan?: LicensePlanType;
       duration_days?: number;
       expires_at?: string;
     };
-    if (!payload.ok) {
+    const isOk = payload.ok === true || payload.success === true;
+    if (!isOk) {
       return {
         ok: false,
-        error: payload.error || 'Mã kích hoạt không hợp lệ hoặc đã được sử dụng.',
+        error:
+          payload.error ||
+          payload.message ||
+          'Mã kích hoạt không hợp lệ hoặc đã được sử dụng.',
       };
     }
 

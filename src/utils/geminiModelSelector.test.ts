@@ -36,6 +36,9 @@ import {
   isZeroQuotaFreeTierModelError,
   markKeyModelCooldown,
   markKeyModelUnavailable,
+  MEDIA_ANALYSIS_TIER1_FLASH_MODELS,
+  MEDIA_ANALYSIS_TIER2_FLASH_LITE_MODELS,
+  MEDIA_ANALYSIS_TIER3_PRO_RESCUE_MODELS,
   MEDIA_TIMEOUT_PRONE_MODELS,
   MODEL_DISCOVERY_CACHE_TTL_MS,
   PINNED_MEDIA_ANALYSIS_MODELS,
@@ -256,7 +259,12 @@ test('buildTieredModelPlan enforces Pinned 2-Model-Per-Task in auto mode and pre
     { tier: 'pro', models: ['gemini-2.5-pro'] },
   ]);
 
-  // 2. transcribe_diarize & analyze_short_combined in auto: strictly 1 flash tier ['gemini-2.5-flash', 'gemini-3.5-flash']
+  // 2. transcribe_diarize & analyze_short_combined in auto: 3 resilient fallback tiers
+  //    (Tier 1 Flash primary -> Tier 2 Flash-Lite fast backup -> Tier 3 Pro 2.5 rescue, excluding timeout-prone 3.7/3.8)
+  assert.deepEqual([...MEDIA_ANALYSIS_TIER1_FLASH_MODELS], ['gemini-2.5-flash', 'gemini-3.5-flash', 'gemini-3.0-flash']);
+  assert.deepEqual([...MEDIA_ANALYSIS_TIER2_FLASH_LITE_MODELS], ['gemini-2.5-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite-preview']);
+  assert.deepEqual([...MEDIA_ANALYSIS_TIER3_PRO_RESCUE_MODELS], ['gemini-2.5-pro']);
+
   const hearAuto = buildTieredModelPlan('analysis', {
     purpose: 'transcribe_diarize',
     discoveredAnalysisModels: [
@@ -269,7 +277,9 @@ test('buildTieredModelPlan enforces Pinned 2-Model-Per-Task in auto mode and pre
     ],
   });
   assert.deepEqual(hearAuto, [
-    { tier: 'flash', models: ['gemini-2.5-flash', 'gemini-3.5-flash'] },
+    { tier: 'flash', models: ['gemini-2.5-flash', 'gemini-3.5-flash', 'gemini-3.0-flash'] },
+    { tier: 'flash', models: ['gemini-2.5-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite-preview'] },
+    { tier: 'pro', models: ['gemini-2.5-pro'] },
   ]);
 
   const shortCombinedAuto = buildTieredModelPlan('analysis', {
@@ -277,8 +287,13 @@ test('buildTieredModelPlan enforces Pinned 2-Model-Per-Task in auto mode and pre
     discoveredAnalysisModels: ['gemini-3.1-pro-preview', 'gemini-3.8-flash', 'gemini-3.7-flash'],
   });
   assert.deepEqual(shortCombinedAuto, [
-    { tier: 'flash', models: ['gemini-2.5-flash', 'gemini-3.5-flash'] },
+    { tier: 'flash', models: ['gemini-2.5-flash', 'gemini-3.5-flash', 'gemini-3.0-flash'] },
+    { tier: 'flash', models: ['gemini-2.5-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite-preview'] },
+    { tier: 'pro', models: ['gemini-2.5-pro'] },
   ]);
+  const flatShortCombined = shortCombinedAuto.flatMap((g) => g.models);
+  assert.equal(flatShortCombined.includes('gemini-3.7-flash'), false);
+  assert.equal(flatShortCombined.includes('gemini-3.8-flash'), false);
 
   // 3. TTS in auto (both tts_main & tts_short): strictly 1 flash tier ['gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts']
   //    (zero gemini-2.5-pro-preview-tts spam, NEVER appends discoveredTtsModels, respects excludeModels)
@@ -457,13 +472,18 @@ test('error classifiers distinguish account-invalid 401/403 from model-specific 
 test('unified purpose routing, 24h discovery cache TTL, short TTS detection, and safe thinkingConfig guard', () => {
   assert.equal(MODEL_DISCOVERY_CACHE_TTL_MS, 24 * 60 * 60 * 1000);
 
-  // Hearing/diarization -> pinned ['gemini-2.5-flash', 'gemini-3.5-flash']
+  // Hearing/diarization -> 3 resilient fallback tiers (Flash primary -> Flash-Lite -> Pro 2.5)
   const hearPlan = buildTieredModelPlan('analysis', {
     purpose: 'transcribe_diarize',
     discoveredAnalysisModels: ['gemini-3.1-pro-preview', 'gemini-3.0-flash', 'gemini-2.5-flash'],
   });
+  assert.equal(hearPlan.length, 3);
   assert.equal(hearPlan[0].tier, 'flash');
-  assert.deepEqual(hearPlan[0].models, ['gemini-2.5-flash', 'gemini-3.5-flash']);
+  assert.deepEqual(hearPlan[0].models, ['gemini-2.5-flash', 'gemini-3.5-flash', 'gemini-3.0-flash']);
+  assert.equal(hearPlan[1].tier, 'flash');
+  assert.deepEqual(hearPlan[1].models, ['gemini-2.5-flash-lite', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite-preview']);
+  assert.equal(hearPlan[2].tier, 'pro');
+  assert.deepEqual(hearPlan[2].models, ['gemini-2.5-pro']);
 
   // Colloquial Khmer translation -> pinned Tier 1 flash ['gemini-2.5-flash'] -> Tier 2 pro ['gemini-2.5-pro']
   const translatePlan = buildTieredModelPlan('analysis', {

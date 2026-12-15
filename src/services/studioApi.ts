@@ -51,6 +51,7 @@ import {
   buildInitialTtsModelQueue,
   extractSuggestedReplacementModel,
   extractTransientStatusCode,
+  isModelNotFoundError,
   isPreviewOrExperimentalModel,
   isTransientUnavailableError,
   normalizeModelId,
@@ -374,8 +375,8 @@ export const TIMEOUT_MEDIA_CHUNK_MS = 50_000;
 export const TIMEOUT_MEDIA_ANALYSIS_MS = 65_000;
 export const TIMEOUT_TEXT_MS = 35_000;
 export const TIMEOUT_TTS_MS = 40_000;
-export const FAST_OVERLOAD_RETRY_DELAY_MS = 300;
-export const MAX_OVERLOAD_KEYS_PER_MODEL = 2;
+export const FAST_OVERLOAD_RETRY_DELAY_MS = 1400;
+export const MAX_OVERLOAD_KEYS_PER_MODEL = 3;
 export const MAX_NETWORK_FAILURES_PER_MODEL = 4;
 let activeAutoWaiters = 0;
 
@@ -1481,6 +1482,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
       let consecutiveRapid429Count = 0;
       let rapid429WindowStartMs = 0;
       const overloadKeysForModel = new Set<string>();
+      const notFoundKeysForModel = new Set<string>();
 
       // Re-rank keys by least-busy right before each model pass when running in parallel round_robin mode
       const passCandidates =
@@ -1801,7 +1803,12 @@ export async function executeWithProPriorityAcrossKeys<T>(
             if (isModelSpecificUnavailableError(apiErr)) {
               sawModelUnavailable = true;
               const isGlobalUnsupported = isGlobalModelEndpointUnsupportedError(apiErr);
+              const is404Unavailable = apiErr.status === 404 || isModelNotFoundError(apiErr);
               const reasonText = apiErr.rawErrorMessage || apiErr.message;
+
+              if (is404Unavailable) {
+                notFoundKeysForModel.add(candidate.id);
+              }
 
               if (isGlobalUnsupported) {
                 for (const c of orderedCandidates) {
@@ -1837,11 +1844,22 @@ export async function executeWithProPriorityAcrossKeys<T>(
                 }
               }
 
-              if (isGlobalUnsupported || slowFailuresForModel >= MAX_NETWORK_FAILURES_PER_MODEL) {
+              const hit404KeyThreshold = notFoundKeysForModel.size >= 2;
+              if (
+                isGlobalUnsupported ||
+                hit404KeyThreshold ||
+                slowFailuresForModel >= MAX_NETWORK_FAILURES_PER_MODEL
+              ) {
                 addDiagnosticLog({
                   level: 'warn',
                   category: 'rotation',
-                  message: `Bỏ qua ngay ${candidateModel} (${isGlobalUnsupported ? 'endpoint không hỗ trợ generateContent' : 'đạt giới hạn thử cho model'})`,
+                  message: `Bỏ qua ngay ${candidateModel} (${
+                    isGlobalUnsupported
+                      ? 'endpoint không hỗ trợ generateContent'
+                      : hit404KeyThreshold
+                        ? `đã gặp lỗi 404 trên ${notFoundKeysForModel.size} Key`
+                        : 'đạt giới hạn thử cho model'
+                  })`,
                   detail: apiErr.rawErrorMessage || apiErr.rawError || apiErr.message,
                 });
                 pendingRotation = null;
@@ -1968,7 +1986,10 @@ export async function executeWithProPriorityAcrossKeys<T>(
                   status: transientCode,
                   message: `${candidate.label} · ${candidateModel} quá tải/timeout (${transientCode}), chuyển nhanh sang Key khác...`,
                 });
-                await sleepFn(FAST_OVERLOAD_RETRY_DELAY_MS);
+                const overloadDelayMs = ctx?.sleep
+                  ? FAST_OVERLOAD_RETRY_DELAY_MS
+                  : FAST_OVERLOAD_RETRY_DELAY_MS + Math.floor(Math.random() * 401);
+                await sleepFn(overloadDelayMs);
                 if (options?.signal?.aborted) {
                   throw createStudioAbortError();
                 }
@@ -2869,6 +2890,7 @@ export function analyzeMediaInline(params: {
   purpose?: ModelTaskPurpose;
   speakerContextHint?: string;
   visualKeyframes?: VisualKeyframe[];
+  mediaDurationSec?: number;
   loadBalance?: 'round_robin';
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -2894,6 +2916,7 @@ export function analyzeMediaInline(params: {
             purpose: params.purpose ?? 'analyze_short_combined',
             speakerContextHint: params.speakerContextHint,
             visualKeyframes: params.visualKeyframes,
+            mediaDurationSec: params.mediaDurationSec,
             strictModel: true,
             clientManagedOverload: true,
             signal: sig,
@@ -2916,6 +2939,7 @@ export function analyzeMediaInline(params: {
               purpose: params.purpose ?? 'analyze_short_combined',
               speakerContextHint: params.speakerContextHint,
               visualKeyframes: params.visualKeyframes,
+              mediaDurationSec: params.mediaDurationSec,
               strictModel: true,
             },
             apiKey,

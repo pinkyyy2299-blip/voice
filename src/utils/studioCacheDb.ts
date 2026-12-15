@@ -378,8 +378,125 @@ export async function saveCachedTtsAudioToDb(
   }
 }
 
+export interface StudioCacheStats {
+  analysisCount: number;
+  ttsAudioCount: number;
+  totalBytes: number;
+}
+
+function estimateJsonByteLength(value: unknown): number {
+  try {
+    return new TextEncoder().encode(JSON.stringify(value)).byteLength;
+  } catch {
+    return 1024;
+  }
+}
+
+export async function getStudioCacheStats(): Promise<StudioCacheStats> {
+  const db = await openCacheDb();
+  if (!db) {
+    let totalBytes = 0;
+    for (const rec of memoryAnalysisCache.values()) {
+      totalBytes += estimateJsonByteLength(rec.response);
+    }
+    for (const rec of memoryTtsCache.values()) {
+      totalBytes += rec.audioBufferBytes?.byteLength ?? 0;
+    }
+    return {
+      analysisCount: memoryAnalysisCache.size,
+      ttsAudioCount: memoryTtsCache.size,
+      totalBytes,
+    };
+  }
+
+  return new Promise<StudioCacheStats>((resolve) => {
+    try {
+      const tx = db.transaction([ANALYSIS_STORE, TTS_AUDIO_STORE], 'readonly');
+      let analysisCount = 0;
+      let ttsAudioCount = 0;
+      let totalBytes = 0;
+
+      const analysisReq = tx.objectStore(ANALYSIS_STORE).openCursor();
+      analysisReq.onsuccess = () => {
+        const cursor = analysisReq.result;
+        if (cursor) {
+          analysisCount += 1;
+          const rec = cursor.value as CachedAnalysisRecord | undefined;
+          if (rec?.response) {
+            totalBytes += estimateJsonByteLength(rec.response);
+          }
+          cursor.continue();
+        }
+      };
+
+      const ttsReq = tx.objectStore(TTS_AUDIO_STORE).openCursor();
+      ttsReq.onsuccess = () => {
+        const cursor = ttsReq.result;
+        if (cursor) {
+          ttsAudioCount += 1;
+          const rec = cursor.value as CachedTtsAudioRecord | undefined;
+          if (rec?.audioBufferBytes instanceof ArrayBuffer) {
+            totalBytes += rec.audioBufferBytes.byteLength;
+          }
+          cursor.continue();
+        }
+      };
+
+      tx.oncomplete = () =>
+        resolve({
+          analysisCount: Math.max(analysisCount, memoryAnalysisCache.size),
+          ttsAudioCount: Math.max(ttsAudioCount, memoryTtsCache.size),
+          totalBytes,
+        });
+      tx.onerror = () =>
+        resolve({
+          analysisCount: memoryAnalysisCache.size,
+          ttsAudioCount: memoryTtsCache.size,
+          totalBytes: 0,
+        });
+    } catch {
+      resolve({
+        analysisCount: memoryAnalysisCache.size,
+        ttsAudioCount: memoryTtsCache.size,
+        totalBytes: 0,
+      });
+    }
+  });
+}
+
+export async function clearAllStudioCacheFromDb(): Promise<{
+  clearedAnalysis: number;
+  clearedTts: number;
+}> {
+  const before = await getStudioCacheStats();
+  memoryAnalysisCache.clear();
+  memoryTtsCache.clear();
+  ttsWriteCount = 0;
+
+  const db = await openCacheDb();
+  if (db) {
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction([ANALYSIS_STORE, TTS_AUDIO_STORE], 'readwrite');
+        tx.objectStore(ANALYSIS_STORE).clear();
+        tx.objectStore(TTS_AUDIO_STORE).clear();
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  }
+
+  return {
+    clearedAnalysis: before.analysisCount,
+    clearedTts: before.ttsAudioCount,
+  };
+}
+
 export function clearMemoryStudioCacheForTesting(): void {
   memoryAnalysisCache.clear();
   memoryTtsCache.clear();
   ttsWriteCount = 0;
 }
+

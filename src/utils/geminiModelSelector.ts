@@ -58,8 +58,19 @@ export interface DiscoveredModelsCacheEntry {
 // Model Hierarchy Constants (Pinned 2-Model-Per-Task + Passive 404 Rescue)
 // =============================================================================
 
-/** Pinned 2-model pairs for each auto task (0ms startup, consistent Khmer tone, zero limit:0 Pro TTS spam) */
+/** Pinned model sets for each auto task (0ms startup, consistent Khmer tone, zero limit:0 Pro TTS spam) */
 export const PINNED_MEDIA_ANALYSIS_MODELS = ['gemini-2.5-flash', 'gemini-3.5-flash'] as const;
+export const MEDIA_ANALYSIS_TIER1_FLASH_MODELS = [
+  'gemini-2.5-flash',
+  'gemini-3.5-flash',
+  'gemini-3.0-flash',
+] as const;
+export const MEDIA_ANALYSIS_TIER2_FLASH_LITE_MODELS = [
+  'gemini-2.5-flash-lite',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite-preview',
+] as const;
+export const MEDIA_ANALYSIS_TIER3_PRO_RESCUE_MODELS = ['gemini-2.5-pro'] as const;
 export const PINNED_TEXT_ANALYSIS_MODELS = ['gemini-2.5-flash', 'gemini-2.5-pro'] as const;
 export const PINNED_TTS_MODELS = ['gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts'] as const;
 
@@ -714,11 +725,18 @@ export function buildTieredModelPlan(
     return groupModelsByTier(chosen);
   }
 
-  // Auto mode — NEVER append discoveredAnalysisModels; strictly return the pinned 2-model pair:
-  // 1) Audio/Video hearing (`analyze_short_combined` / `transcribe_diarize`): 1 Flash tier ['gemini-2.5-flash', 'gemini-3.5-flash']
+  // Auto mode — NEVER append discoveredAnalysisModels:
+  // 1) Audio/Video hearing (`analyze_short_combined` / `transcribe_diarize`): 3 resilient fallback tiers
+  //    (Tier 1 Flash primary -> Tier 2 Flash-Lite fast backup -> Tier 3 Pro 2.5 rescue on widespread Flash 503)
   if (isMediaHearingPurpose) {
-    const pinnedMedia = dedupeFilter([...PINNED_MEDIA_ANALYSIS_MODELS]);
-    return pinnedMedia.length > 0 ? [{ tier: 'flash', models: pinnedMedia }] : [];
+    const tier1Flash = dedupeFilter([...MEDIA_ANALYSIS_TIER1_FLASH_MODELS]);
+    const tier2FlashLite = dedupeFilter([...MEDIA_ANALYSIS_TIER2_FLASH_LITE_MODELS]);
+    const tier3Pro = dedupeFilter([...MEDIA_ANALYSIS_TIER3_PRO_RESCUE_MODELS]);
+    const mediaPlan: ModelTierGroup[] = [];
+    if (tier1Flash.length > 0) mediaPlan.push({ tier: 'flash', models: tier1Flash });
+    if (tier2FlashLite.length > 0) mediaPlan.push({ tier: 'flash', models: tier2FlashLite });
+    if (tier3Pro.length > 0) mediaPlan.push({ tier: 'pro', models: tier3Pro });
+    return mediaPlan;
   }
 
   // 2) Pure text Khmer translation & auto-cast (`translate_khmer` / `general_analysis`):

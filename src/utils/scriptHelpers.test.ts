@@ -375,7 +375,7 @@ test('estimateTtsApiCalls reports 0 API calls when seamless single or dual maste
 
 test('estimateTtsApiCalls reflects Smart Batch TTS speaker batch count when mergeAdjacentTtsEnabled is true', () => {
   const dualCast = getVisibleCharactersForMode(INITIAL_CHARACTERS, 'dual');
-  // 14 alternating lines (7 speaker A, 7 speaker B) -> 2 speaker batches when mergeAdjacentTtsEnabled=true
+  // 14 alternating lines (7 speaker A -> 4+3 = 2 batches, 7 speaker B -> 4+3 = 2 batches) => 4 speaker batches under MAX_BATCH_LINES=4
   const fourteenLines = Array.from({ length: 14 }, (_, idx) => {
     const ch = dualCast[idx % 2];
     return {
@@ -396,7 +396,7 @@ test('estimateTtsApiCalls reflects Smart Batch TTS speaker batch count when merg
     mergeAdjacentTtsEnabled: true,
   });
   assert.equal(batched.strategy, 'segmented');
-  assert.equal(batched.requestCount, 2);
+  assert.equal(batched.requestCount, 4);
 
   const unbatched = estimateTtsApiCalls({
     voiceMode: 'dual',

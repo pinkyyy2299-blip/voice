@@ -29,6 +29,7 @@ interface AudioMixerPanelProps {
   hasSourceMedia?: boolean;
   hasVocalRemovalApi?: boolean;
   isAdmin?: boolean;
+  embedded?: boolean;
 }
 
 const CATEGORY_BADGE_STYLES: Record<string, string> = {
@@ -51,6 +52,7 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
   hasSourceMedia = false,
   hasVocalRemovalApi = false,
   isAdmin = false,
+  embedded = false,
 }) => {
   const bgmInputRef = useRef<HTMLInputElement | null>(null);
   const lastPickerOpenRef = useRef<number>(0);
@@ -102,23 +104,33 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
     <section
       id="studio-mixer"
       aria-labelledby="heading-mixer"
-      className="rounded-2xl bg-white dark:bg-slate-900/90 border border-slate-200 dark:border-white/10 shadow-sm dark:shadow-none p-4 space-y-4 transition-colors"
+      className={
+        embedded
+          ? 'space-y-3.5 transition-colors'
+          : 'rounded-2xl bg-white dark:bg-[#111A2E] border border-slate-200 dark:border-white/10 shadow-sm dark:shadow-none p-4 space-y-4 transition-colors'
+      }
     >
-      <div className="flex items-center justify-between gap-2">
-        <div>
-          <h2
-            id="heading-mixer"
-            className="text-sm font-bold text-slate-900 dark:text-slate-100"
-          >
-            Phòng thu &amp; Mixer
-          </h2>
-          <p className="text-[11px] text-slate-500 dark:text-slate-400">
-            {isAdmin
-              ? 'Nhạc nền Auto-Ducking, tốc độ đọc & Model TTS'
-              : 'Âm thanh nền, nhạc nền & tốc độ đọc'}
-          </p>
+      {!embedded ? (
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <h2
+              id="heading-mixer"
+              className="text-sm font-bold text-slate-900 dark:text-slate-100"
+            >
+              Phòng thu &amp; Mixer
+            </h2>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              {isAdmin
+                ? 'Nhạc nền Auto-Ducking, tốc độ đọc & Model TTS'
+                : 'Âm thanh nền, nhạc nền & tốc độ đọc'}
+            </p>
+          </div>
         </div>
-      </div>
+      ) : (
+        <h2 id="heading-mixer" className="sr-only">
+          Phòng thu &amp; Mixer
+        </h2>
+      )}
 
       {uploadError ? (
         <p
@@ -267,7 +279,7 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
                 />
                 <p className="text-[10px] text-slate-500 dark:text-slate-400 mt-1 leading-snug">
                   {isAdmin
-                    ? 'Mặc định 25% trên nền gốc 90%: Demucs/Stereo hạ mượt về mức này, Mono VAD lọc sâu dải thoại (1.1kHz -20dB, 2.6kHz -14dB); đặt 0% để tắt sạch tuyệt đối.'
+                    ? 'Mặc định 25% trên nền gốc 90%: Demucs/Stereo hạ mượt về mức này, còn dự phòng Mono VAD luôn tắt sạch 0% trong vùng thoại mở rộng để tuyệt đối không lọt tiếng gốc.'
                     : 'Mặc định 25% để giữ không gian nền tự nhiên khi có giọng đọc; kéo về 0% để tắt hẳn tiếng gốc lúc đang nói.'}
                 </p>
               </div>

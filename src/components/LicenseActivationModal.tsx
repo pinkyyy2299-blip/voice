@@ -764,7 +764,7 @@ export const LicenseActivationModal: React.FC<LicenseActivationModalProps> = ({
                         <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" aria-hidden="true" />
                         <div className="space-y-1">
                           <div className="font-bold">
-                            Cổng thanh toán VietQR chưa được cấu hình số tài khoản
+                            Admin chưa cấu hình thông tin ngân hàng VietQR
                           </div>
                           <p className="leading-relaxed">
                             Quản trị viên hãy vào <strong>Quản trị (Admin) → Thanh toán VietQR</strong> để nhập Ngân hàng &amp; Số tài khoản nhận tiền, hoặc liên hệ trực tiếp hỗ trợ:
@@ -973,8 +973,7 @@ export const LicenseActivationModal: React.FC<LicenseActivationModalProps> = ({
                     Gói Dùng thử (3 ngày)
                   </div>
                   <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
-                    Tách thoại, dịch Khmer, nghe thử giọng và xuất WAV đầy đủ · Giới hạn video tối đa{' '}
-                    <strong className="font-mono tabular-nums">60 giây</strong> · 1 thiết bị.
+                    Dùng thử miễn phí 3 ngày — mở khóa 100% tính năng Pro (không giới hạn thời lượng video, xuất MP4, tách lời thoại gốc, lưu tự động). Sau 3 ngày cần nâng cấp gói để tiếp tục sử dụng.
                   </p>
                 </div>
                 <div className="rounded-xl border border-cyan-500/35 bg-cyan-50/70 dark:bg-cyan-500/10 p-3.5 space-y-1.5">

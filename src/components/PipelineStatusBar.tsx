@@ -97,7 +97,7 @@ export const PipelineStatusBar: React.FC<PipelineStatusBarProps> = ({
   return (
     <section
       aria-label="Trạng thái xử lý phòng thu"
-      className="rounded-2xl bg-white dark:bg-slate-900/90 border border-slate-200 dark:border-white/10 shadow-sm dark:shadow-none p-4 space-y-3 transition-colors"
+      className="rounded-2xl bg-white dark:bg-[#111A2E] border border-slate-200 dark:border-white/10 shadow-sm dark:shadow-none p-4 space-y-3 transition-colors"
     >
       {/* 4-Step Progress Indicator */}
       <div className="grid grid-cols-4 gap-1.5">

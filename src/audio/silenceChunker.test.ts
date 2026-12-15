@@ -12,21 +12,23 @@ import {
 } from './silenceChunker';
 
 test('splitMonoSamplesIntoWavChunks linearly downsamples >12kHz mono slices to 12000 Hz WAV header & compact size', async () => {
-  assert.equal(LONG_MEDIA_CHUNK_THRESHOLD_SEC, 40);
-  assert.equal(DEFAULT_MIN_CHUNK_SEC, 25);
-  assert.equal(DEFAULT_MAX_CHUNK_SEC, 35);
+  assert.equal(LONG_MEDIA_CHUNK_THRESHOLD_SEC, 30);
+  assert.equal(DEFAULT_MIN_CHUNK_SEC, 18);
+  assert.equal(DEFAULT_MAX_CHUNK_SEC, 24);
   assert.equal(CHUNK_WAV_MAX_SAMPLE_RATE, 12000);
 
   const sourceRate = 16000;
-  const totalSec = 62;
+  const totalSec = 59;
   const samples = new Float32Array(sourceRate * totalSec);
   for (let i = 0; i < samples.length; i++) {
     const t = i / sourceRate;
-    samples[i] = t >= 30 && t <= 32 ? 0 : Math.sin((2 * Math.PI * 300 * i) / sourceRate) * 0.3;
+    const inSilence1 = t >= 19.5 && t <= 20.5;
+    const inSilence2 = t >= 39.5 && t <= 40.5;
+    samples[i] = inSilence1 || inSilence2 ? 0 : Math.sin((2 * Math.PI * 300 * i) / sourceRate) * 0.3;
   }
 
   const chunks = splitMonoSamplesIntoWavChunks(samples, sourceRate);
-  assert.equal(chunks.length, 2);
+  assert.equal(chunks.length, 3);
 
   for (const chunk of chunks) {
     assert.equal(chunk.sampleRate, 12000);
@@ -46,35 +48,41 @@ test('splitMonoSamplesIntoWavChunks linearly downsamples >12kHz mono slices to 1
   assert.equal(downsampled.length, 12000);
 });
 
-test('findSilenceSplitPoints splits 42s, 45s, and 50s audio cleanly without inverting search bounds', () => {
+test('findSilenceSplitPoints splits 34s, 42s, and 50s audio cleanly under 18-24s bounds without inverting search bounds', () => {
   const sampleRate = 8000;
   const cases = [
-    { totalSec: 42, silenceAt: 21 }, // Triggers remainingSec < minChunkSec + round(maxChunkSec * 0.5)
-    { totalSec: 45, silenceAt: 27 }, // Normal [25, 35] window with minTailSec = 10
-    { totalSec: 50, silenceAt: 26 }, // Normal [25, 35] window
+    { totalSec: 34, silenceAt: 18, expectedSplits: 1 },
+    { totalSec: 42, silenceAt: 21, expectedSplits: 1 },
+    { totalSec: 50, silenceAt: 20, expectedSplits: 2 },
   ];
 
-  for (const { totalSec, silenceAt } of cases) {
+  for (const { totalSec, silenceAt, expectedSplits } of cases) {
     const samples = new Float32Array(sampleRate * totalSec);
     for (let i = 0; i < samples.length; i++) {
       const t = i / sampleRate;
+      const inSil1 = t >= silenceAt - 0.8 && t <= silenceAt + 0.8;
+      const inSil2 = expectedSplits === 2 && t >= 38.2 && t <= 39.8;
       samples[i] =
-        t >= silenceAt - 0.8 && t <= silenceAt + 0.8
+        inSil1 || inSil2
           ? 0
           : Math.sin((2 * Math.PI * 240 * i) / sampleRate) * 0.25;
     }
 
     const splits = findSilenceSplitPoints(samples, sampleRate);
-    assert.equal(splits.length, 1, `Expected 1 split for ${totalSec}s audio`);
+    assert.equal(splits.length, expectedSplits, `Expected ${expectedSplits} split(s) for ${totalSec}s audio`);
     assert.ok(
       splits[0] >= silenceAt - 1.5 && splits[0] <= silenceAt + 1.5,
-      `Expected split near ${silenceAt}s for ${totalSec}s audio, got ${splits[0]}s`
+      `Expected first split near ${silenceAt}s for ${totalSec}s audio, got ${splits[0]}s`
     );
 
     const chunks = splitMonoSamplesIntoWavChunks(samples, sampleRate);
-    assert.equal(chunks.length, 2);
-    assert.ok(chunks[0].durationSeconds >= 15 && chunks[0].durationSeconds <= 35);
-    assert.ok(chunks[1].durationSeconds >= 15 && chunks[1].durationSeconds <= 35);
+    assert.equal(chunks.length, expectedSplits + 1);
+    for (const ch of chunks) {
+      assert.ok(
+        ch.durationSeconds >= 10 && ch.durationSeconds <= 25,
+        `Unexpected chunk duration ${ch.durationSeconds}s for ${totalSec}s audio`
+      );
+    }
   }
 });
 
@@ -150,6 +158,56 @@ test('mergeChunkedMediaResponses clamps hallucinated chunk timestamps to duratio
   // Chunk 2 tail segment clamped near 30 + 28 + 0.15 = 58.15s with >= 0.25s span
   assert.ok(seg2Start <= 58.2, `Expected seg2Start <= 58.2s, got ${seg2Start}`);
   assert.ok(seg2End <= 58.5, `Expected seg2End <= 58.5s, got ${seg2End}`);
-  // After 0.1s MM:SS.d formatting (57.90 -> 57.9, 58.15 -> 58.1), span is >= 0.2s
+  // After 0.1s MM:SS.d formatting, span is >= 0.2s
   assert.ok(seg2End >= seg2Start + 0.19, `Expected seg2 span >= 0.20s, got ${(seg2End - seg2Start).toFixed(3)}s`);
 });
+
+test('mergeChunkedMediaResponses proportionally rescales drifted local timestamps instead of crushing trailing lines', () => {
+  const parseSec = (mmss: string): number => {
+    const [m, s] = mmss.split(':').map(Number);
+    return m * 60 + s;
+  };
+
+  // Chunk is 20.0s long, but LLM drifted linearly up to 24.0s (scale = 20 / 24 = 0.8333)
+  const merged = mergeChunkedMediaResponses([
+    {
+      offsetSeconds: 20,
+      durationSeconds: 20,
+      response: {
+        detectedMode: 'single',
+        speakerCount: 1,
+        title: 'Drift Rescale Test',
+        characters: [{ id: 'spk_1', name: 'MC', gender: 'male', ageGroup: 'young', voiceId: 'Fenrir' }],
+        segments: [
+          {
+            speakerId: 'spk_1',
+            startTime: '00:00.0',
+            endTime: '00:12.0',
+            khmerText: 'សួស្តីបងប្អូនទាំងអស់គ្នា។',
+            vietnameseText: 'Xin chào mọi người.',
+          },
+          {
+            speakerId: 'spk_1',
+            startTime: '00:18.0',
+            endTime: '00:24.0',
+            khmerText: 'អរគុណដែលបានទស្សនាវីដេអូនេះ។',
+            vietnameseText: 'Cảm ơn đã xem video này.',
+          },
+        ],
+      },
+    },
+  ]);
+
+  assert.equal(merged.segments?.length, 2);
+  const seg0End = parseSec(merged.segments![0].endTime!);
+  const seg1Start = parseSec(merged.segments![1].startTime!);
+  const seg1End = parseSec(merged.segments![1].endTime!);
+
+  // 12.0 * (20/24) = 10.0 -> global 30.0s
+  assert.ok(Math.abs(seg0End - 30.0) <= 0.15, `Expected seg0End ~30.0s, got ${seg0End}`);
+  // 18.0 * (20/24) = 15.0 -> global 35.0s; 24.0 * (20/24) = 20.0 -> global 40.0s (full 5s span preserved, NOT crushed!)
+  assert.ok(Math.abs(seg1Start - 35.0) <= 0.15, `Expected seg1Start ~35.0s, got ${seg1Start}`);
+  assert.ok(Math.abs(seg1End - 40.0) <= 0.15, `Expected seg1End ~40.0s, got ${seg1End}`);
+  assert.ok(seg1End - seg1Start >= 4.5);
+});
+

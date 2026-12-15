@@ -2,16 +2,20 @@
  * Shared server-side Demucs AI Vocal Separation engine for both Express (`server.ts`)
  * and Vercel Serverless (`api/remove-vocals.ts`).
  *
- * Uses Replicate's `cjwbw/demucs` (fallback `ryan5453/demucs`) with `stem: "vocals"`
- * so only 2 stems (`vocals` & `no_vocals`) are computed (2x faster) and the full
- * accompaniment/SFX track (`no_vocals`) is returned cleanly.
+ * Uses Replicate Files API (`POST /v1/files`) + cached `latest_version.id` (6h RAM TTL)
+ * on `cjwbw/demucs` (fallback `ryan5453/demucs`) with `stem: "vocals"`,
+ * `output_format: "mp3"`, `mp3_bitrate: 128` so both upload & response stay well under
+ * Vercel Serverless's 4.5 MB payload limit while preserving full music/SFX in `no_vocals`.
  */
 
 export const MAX_VOCAL_REMOVAL_BYTES = 20 * 1024 * 1024; // 20 MB binary ceiling
+const MAX_DATA_URI_FALLBACK_BYTES = 1.5 * 1024 * 1024; // Only fallback to data URI below 1.5 MB
 const MAX_DOWNLOADED_STEM_BYTES = 35 * 1024 * 1024; // 35 MB safety cap
 const POLL_INTERVAL_MS = 1500;
-const MAX_POLL_DURATION_MS = 90_000;
+const DEFAULT_MAX_POLL_DURATION_MS = 90_000;
 const SINGLE_FETCH_TIMEOUT_MS = 25_000;
+const VERSION_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours in-RAM cache
+const MAX_REPLICATE_ERROR_CHARS = 300;
 
 const ALLOWED_AUDIO_MIMES = new Set([
   'audio/wav',
@@ -29,9 +33,24 @@ const ALLOWED_AUDIO_MIMES = new Set([
 
 const DEMUCS_MODELS = ['cjwbw/demucs', 'ryan5453/demucs'] as const;
 
+interface CachedModelVersion {
+  versionId: string;
+  cachedAtMs: number;
+}
+
+const modelVersionCache = new Map<string, CachedModelVersion>();
+
+export function clearDemucsVersionCache(): void {
+  modelVersionCache.clear();
+}
+
 export interface VocalRemovalRequest {
   audioBuffer: Buffer;
   mimeType: string;
+}
+
+export interface VocalRemovalRunOptions {
+  maxPollMs?: number;
 }
 
 export interface VocalRemovalSuccess {
@@ -55,6 +74,16 @@ export interface VocalRemovalFailure {
 
 export type VocalRemovalResult = VocalRemovalSuccess | VocalRemovalFailure;
 
+class ReplicateApiError extends Error {
+  public readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ReplicateApiError';
+    this.status = status;
+  }
+}
+
 export function hasConfiguredVocalRemovalApi(
   env: Record<string, string | undefined> = process.env
 ): boolean {
@@ -72,8 +101,19 @@ export function normalizeAudioMimeType(rawMime?: string | null): string {
   return 'audio/wav';
 }
 
+function getFileExtensionForMime(mimeType: string): string {
+  if (mimeType === 'audio/mpeg' || mimeType === 'audio/mp3') return 'mp3';
+  if (mimeType === 'audio/ogg') return 'ogg';
+  if (mimeType === 'audio/flac') return 'flac';
+  if (mimeType === 'audio/webm') return 'webm';
+  if (mimeType === 'audio/mp4' || mimeType === 'audio/x-m4a' || mimeType === 'audio/aac') {
+    return 'm4a';
+  }
+  return 'wav';
+}
+
 /**
- * Validates that outbound poll/download URLs returned by Replicate strictly target
+ * Validates that outbound poll/download/file URLs returned by Replicate strictly target
  * HTTPS Replicate hosts (blocks private networks, localhost, and non-Replicate origins).
  */
 export function isAllowedReplicateUrl(rawUrl: string): boolean {
@@ -103,7 +143,9 @@ export function extractNoVocalsUrlFromOutput(output: unknown): string | null {
         return item;
       }
     }
-    const lastUrl = [...output].reverse().find((i) => typeof i === 'string' && i.startsWith('https://'));
+    const lastUrl = [...output]
+      .reverse()
+      .find((i) => typeof i === 'string' && i.startsWith('https://'));
     return typeof lastUrl === 'string' ? lastUrl : null;
   }
   if (typeof output === 'object') {
@@ -131,6 +173,35 @@ function guessMimeFromUrlOrHeader(url: string, contentTypeHeader?: string | null
   return 'audio/wav';
 }
 
+function sanitizeAndTrimReplicateError(rawText: string, status: number): string {
+  const scrubbed = rawText
+    .replace(/\br8_[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]')
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!scrubbed) {
+    return `Replicate HTTP ${status}`;
+  }
+  const clipped =
+    scrubbed.length > MAX_REPLICATE_ERROR_CHARS
+      ? `${scrubbed.slice(0, MAX_REPLICATE_ERROR_CHARS - 1)}…`
+      : scrubbed;
+  return `Replicate HTTP ${status}: ${clipped}`;
+}
+
+async function readTrimmedErrorText(res: Response): Promise<string> {
+  try {
+    const raw = await res.text();
+    return sanitizeAndTrimReplicateError(raw, res.status);
+  } catch {
+    return `Replicate HTTP ${res.status}`;
+  }
+}
+
+function isNonRetryableAccountStatus(status: number): boolean {
+  return status === 401 || status === 402 || status === 403 || status === 429;
+}
+
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
@@ -152,87 +223,198 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function createDemucsPrediction(
+/**
+ * Uploads the raw audio Buffer to Replicate Files API (`POST /v1/files`) and returns
+ * the hosted `urls.get` URL. Only falls back to an inline data URI if upload fails
+ * AND the audio is `< 1.5 MB` (never falls back on 401/402/403/429 account errors).
+ */
+async function resolveReplicateAudioInputUrl(
   token: string,
-  dataUri: string
-): Promise<{ id?: string; status?: string; output?: unknown; urls?: { get?: string }; error?: unknown }> {
-  let lastErrorText = 'Không thể khởi tạo tác vụ tách giọng Demucs.';
+  audioBuffer: Buffer,
+  safeMime: string
+): Promise<string> {
+  let uploadFailure: ReplicateApiError | null = null;
 
-  for (const modelSlug of DEMUCS_MODELS) {
-    const [owner, name] = modelSlug.split('/');
-    // First try official Replicate model predictions endpoint (uses latest version automatically)
-    const modelEndpoint = `https://api.replicate.com/v1/models/${owner}/${name}/predictions`;
-    const res = await fetchWithTimeout(modelEndpoint, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-        Prefer: 'wait=15',
-      },
-      body: JSON.stringify({
-        input: {
-          audio: dataUri,
-          stem: 'vocals',
-          output_format: 'wav',
+  try {
+    const form = new FormData();
+    const bytesCopy = new Uint8Array(audioBuffer.byteLength);
+    bytesCopy.set(audioBuffer);
+    const blob = new Blob([bytesCopy], { type: safeMime });
+    form.append('content', blob, `input.${getFileExtensionForMime(safeMime)}`);
+
+    const uploadRes = await fetchWithTimeout(
+      'https://api.replicate.com/v1/files',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
         },
-      }),
-    });
+        body: form,
+      },
+      SINGLE_FETCH_TIMEOUT_MS
+    );
 
-    if (res.ok) {
-      return (await res.json()) as {
-        id?: string;
-        status?: string;
-        output?: unknown;
-        urls?: { get?: string };
-        error?: unknown;
-      };
-    }
-
-    // Fallback: look up latest version ID and call /v1/predictions for community models that require version hash
-    if (res.status === 404 || res.status === 422) {
-      const metaRes = await fetchWithTimeout(`https://api.replicate.com/v1/models/${owner}/${name}`, {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (metaRes.ok) {
-        const meta = (await metaRes.json()) as { latest_version?: { id?: string } };
-        const versionId = meta?.latest_version?.id;
-        if (versionId) {
-          const verRes = await fetchWithTimeout('https://api.replicate.com/v1/predictions', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${token}`,
-              'Content-Type': 'application/json',
-              Prefer: 'wait=15',
-            },
-            body: JSON.stringify({
-              version: versionId,
-              input: {
-                audio: dataUri,
-                stem: 'vocals',
-                output_format: 'wav',
-              },
-            }),
-          });
-          if (verRes.ok) {
-            return (await verRes.json()) as {
-              id?: string;
-              status?: string;
-              output?: unknown;
-              urls?: { get?: string };
-              error?: unknown;
-            };
-          }
-          lastErrorText = `Replicate HTTP ${verRes.status}`;
-          continue;
-        }
+    if (uploadRes.ok) {
+      const fileJson = (await uploadRes.json()) as { urls?: { get?: unknown } };
+      const hostedUrl = typeof fileJson?.urls?.get === 'string' ? fileJson.urls.get.trim() : '';
+      if (hostedUrl && isAllowedReplicateUrl(hostedUrl)) {
+        return hostedUrl;
+      }
+      uploadFailure = new ReplicateApiError(
+        502,
+        'Replicate Files API không trả về đường dẫn tệp âm thanh hợp lệ.'
+      );
+    } else {
+      const detail = await readTrimmedErrorText(uploadRes);
+      uploadFailure = new ReplicateApiError(uploadRes.status, detail);
+      if (isNonRetryableAccountStatus(uploadRes.status)) {
+        throw uploadFailure;
       }
     }
-
-    lastErrorText = `Replicate HTTP ${res.status}`;
+  } catch (err) {
+    if (err instanceof ReplicateApiError && isNonRetryableAccountStatus(err.status)) {
+      throw err;
+    }
+    if (err instanceof ReplicateApiError) {
+      uploadFailure = err;
+    } else {
+      uploadFailure = new ReplicateApiError(
+        502,
+        err instanceof Error ? err.message : 'Lỗi tải âm thanh lên Replicate Files API.'
+      );
+    }
   }
 
-  throw new Error(lastErrorText);
+  // Only allow inline base64 data URI fallback when buffer is small (< 1.5 MB)
+  if (audioBuffer.length < MAX_DATA_URI_FALLBACK_BYTES) {
+    return `data:${safeMime};base64,${audioBuffer.toString('base64')}`;
+  }
+
+  throw (
+    uploadFailure ??
+    new ReplicateApiError(502, 'Không thể tải tệp âm thanh lên Replicate Files API.')
+  );
+}
+
+async function resolveDemucsModelVersionId(
+  token: string,
+  modelSlug: string
+): Promise<string> {
+  const cached = modelVersionCache.get(modelSlug);
+  if (cached && Date.now() - cached.cachedAtMs < VERSION_CACHE_TTL_MS) {
+    return cached.versionId;
+  }
+
+  const [owner, name] = modelSlug.split('/');
+  const metaRes = await fetchWithTimeout(
+    `https://api.replicate.com/v1/models/${owner}/${name}`,
+    {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+    },
+    SINGLE_FETCH_TIMEOUT_MS
+  );
+
+  if (!metaRes.ok) {
+    const detail = await readTrimmedErrorText(metaRes);
+    throw new ReplicateApiError(metaRes.status, detail);
+  }
+
+  const meta = (await metaRes.json()) as { latest_version?: { id?: unknown } };
+  const versionId =
+    typeof meta?.latest_version?.id === 'string' ? meta.latest_version.id.trim() : '';
+  if (!versionId) {
+    throw new ReplicateApiError(
+      502,
+      `Không tìm thấy latest_version.id hợp lệ cho model ${modelSlug}.`
+    );
+  }
+
+  modelVersionCache.set(modelSlug, {
+    versionId,
+    cachedAtMs: Date.now(),
+  });
+  return versionId;
+}
+
+interface ReplicatePredictionPayload {
+  id?: string;
+  status?: string;
+  output?: unknown;
+  urls?: { get?: string };
+  error?: unknown;
+}
+
+async function createDemucsPrediction(
+  token: string,
+  audioUrl: string,
+  maxPollMs: number
+): Promise<ReplicatePredictionPayload> {
+  let lastError: ReplicateApiError | null = null;
+  const preferWaitSec = Math.min(50, Math.max(5, Math.floor((maxPollMs - 2_000) / 1000)));
+  const createFetchTimeoutMs = Math.max(SINGLE_FETCH_TIMEOUT_MS, preferWaitSec * 1000 + 8_000);
+
+  for (const modelSlug of DEMUCS_MODELS) {
+    let versionId: string;
+    try {
+      versionId = await resolveDemucsModelVersionId(token, modelSlug);
+    } catch (err) {
+      if (err instanceof ReplicateApiError) {
+        lastError = err;
+        if (isNonRetryableAccountStatus(err.status)) {
+          throw err;
+        }
+        continue;
+      }
+      lastError = new ReplicateApiError(
+        502,
+        err instanceof Error ? err.message : `Lỗi lấy phiên bản ${modelSlug}`
+      );
+      continue;
+    }
+
+    const res = await fetchWithTimeout(
+      'https://api.replicate.com/v1/predictions',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          Prefer: `wait=${preferWaitSec}`,
+        },
+        body: JSON.stringify({
+          version: versionId,
+          input: {
+            audio: audioUrl,
+            stem: 'vocals',
+            output_format: 'mp3',
+            mp3_bitrate: 128,
+          },
+        }),
+      },
+      createFetchTimeoutMs
+    );
+
+    if (res.ok) {
+      return (await res.json()) as ReplicatePredictionPayload;
+    }
+
+    const detail = await readTrimmedErrorText(res);
+    lastError = new ReplicateApiError(res.status, detail);
+
+    if (res.status === 404 || res.status === 422) {
+      // Cached version may be stale or model schema changed — evict before trying fallback model
+      modelVersionCache.delete(modelSlug);
+    }
+    if (isNonRetryableAccountStatus(res.status)) {
+      throw lastError;
+    }
+  }
+
+  throw (
+    lastError ??
+    new ReplicateApiError(502, 'Không thể khởi tạo tác vụ tách giọng Demucs trên Replicate.')
+  );
 }
 
 /**
@@ -311,7 +493,10 @@ export function parseVocalRemovalInput(params: {
       failure: {
         ok: false,
         status: decoded.length > MAX_VOCAL_REMOVAL_BYTES ? 413 : 400,
-        code: decoded.length > MAX_VOCAL_REMOVAL_BYTES ? 'PAYLOAD_TOO_LARGE' : 'INVALID_AUDIO_PAYLOAD',
+        code:
+          decoded.length > MAX_VOCAL_REMOVAL_BYTES
+            ? 'PAYLOAD_TOO_LARGE'
+            : 'INVALID_AUDIO_PAYLOAD',
         error:
           decoded.length > MAX_VOCAL_REMOVAL_BYTES
             ? 'File âm thanh vượt quá giới hạn 20 MB.'
@@ -333,11 +518,12 @@ export function parseVocalRemovalInput(params: {
 }
 
 /**
- * Runs 2-stem AI Demucs vocal separation on Replicate and returns the `no_vocals` track as Base64.
+ * Runs 2-stem AI Demucs vocal separation on Replicate and returns the `no_vocals` MP3 track as Base64.
  */
 export async function runDemucsVocalRemoval(
   input: VocalRemovalRequest,
-  env: Record<string, string | undefined> = process.env
+  env: Record<string, string | undefined> = process.env,
+  options: VocalRemovalRunOptions = {}
 ): Promise<VocalRemovalResult> {
   const token = env.REPLICATE_API_TOKEN?.trim();
   if (!token) {
@@ -366,30 +552,38 @@ export async function runDemucsVocalRemoval(
     };
   }
 
+  const maxPollMs = Math.max(
+    5_000,
+    typeof options.maxPollMs === 'number' && Number.isFinite(options.maxPollMs)
+      ? options.maxPollMs
+      : DEFAULT_MAX_POLL_DURATION_MS
+  );
+
   try {
     const safeMime = normalizeAudioMimeType(input.mimeType);
-    const dataUri = `data:${safeMime};base64,${input.audioBuffer.toString('base64')}`;
-
     const startedAt = Date.now();
-    let prediction = await createDemucsPrediction(token, dataUri);
+    const audioUrl = await resolveReplicateAudioInputUrl(token, input.audioBuffer, safeMime);
+    let prediction = await createDemucsPrediction(token, audioUrl, maxPollMs);
 
     while (
       prediction.status !== 'succeeded' &&
       prediction.status !== 'failed' &&
       prediction.status !== 'canceled'
     ) {
-      if (Date.now() - startedAt >= MAX_POLL_DURATION_MS) {
+      if (Date.now() - startedAt >= maxPollMs) {
         return {
           ok: false,
           status: 504,
           code: 'DEMUCS_TIMEOUT',
-          error: 'Tác vụ tách giọng AI Demucs vượt quá thời gian chờ 90 giây.',
+          error: `Tác vụ tách giọng AI Demucs vượt quá thời gian chờ (${Math.round(maxPollMs / 1000)} giây).`,
         };
       }
 
       const pollUrl =
         prediction.urls?.get ||
-        (prediction.id ? `https://api.replicate.com/v1/predictions/${encodeURIComponent(prediction.id)}` : '');
+        (prediction.id
+          ? `https://api.replicate.com/v1/predictions/${encodeURIComponent(prediction.id)}`
+          : '');
       if (!pollUrl || !isAllowedReplicateUrl(pollUrl)) {
         return {
           ok: false,
@@ -407,14 +601,15 @@ export async function runDemucsVocalRemoval(
         },
       });
       if (!pollRes.ok) {
+        const detail = await readTrimmedErrorText(pollRes);
         return {
           ok: false,
-          status: 502,
+          status: pollRes.status,
           code: 'DEMUCS_FAILED',
-          error: `Không thể kiểm tra trạng thái Demucs (HTTP ${pollRes.status}).`,
+          error: detail,
         };
       }
-      prediction = (await pollRes.json()) as typeof prediction;
+      prediction = (await pollRes.json()) as ReplicatePredictionPayload;
     }
 
     if (prediction.status !== 'succeeded') {
@@ -424,7 +619,7 @@ export async function runDemucsVocalRemoval(
         code: 'DEMUCS_FAILED',
         error:
           typeof prediction.error === 'string' && prediction.error.trim()
-            ? prediction.error
+            ? sanitizeAndTrimReplicateError(prediction.error, 502)
             : `Tác vụ Demucs kết thúc với trạng thái: ${prediction.status || 'failed'}.`,
       };
     }
@@ -441,11 +636,12 @@ export async function runDemucsVocalRemoval(
 
     const downloadRes = await fetchWithTimeout(noVocalsUrl, { method: 'GET' }, 30_000);
     if (!downloadRes.ok) {
+      const detail = await readTrimmedErrorText(downloadRes);
       return {
         ok: false,
-        status: 502,
+        status: downloadRes.status,
         code: 'DEMUCS_FAILED',
-        error: `Không thể tải file no_vocals từ Demucs (HTTP ${downloadRes.status}).`,
+        error: detail,
       };
     }
 
@@ -479,11 +675,420 @@ export async function runDemucsVocalRemoval(
       engine: 'demucs',
     };
   } catch (err) {
+    if (err instanceof ReplicateApiError) {
+      return {
+        ok: false,
+        status: err.status,
+        code: 'DEMUCS_FAILED',
+        error: err.message,
+      };
+    }
     return {
       ok: false,
       status: 502,
       code: 'DEMUCS_FAILED',
       error: err instanceof Error ? err.message : 'Lỗi kết nối dịch vụ tách giọng AI Demucs.',
+    };
+  }
+}
+
+// ============================================================================
+// Replicate Credit & Usage Aggregation (Admin Dashboard)
+// ============================================================================
+
+/** Official Replicate Nvidia T4 rate used by `cjwbw/demucs` ($0.000225/sec = $0.81/hour). */
+export const DEMUCS_DEFAULT_GPU_RATE_USD_PER_SEC = 0.000225;
+
+export const REPLICATE_HARDWARE_RATES_USD_PER_SEC: Readonly<Record<string, number>> = {
+  'gpu-t4': 0.000225,
+  'gpu-l40s': 0.000975,
+  'gpu-a100-large': 0.0014,
+  'gpu-h100': 0.001525,
+  cpu: 0.0001,
+};
+
+export interface ReplicateAccountInfo {
+  username: string;
+  name: string;
+  type: string;
+}
+
+export interface ReplicateUsageBucket {
+  totalRuns: number;
+  succeededRuns: number;
+  failedRuns: number;
+  totalPredictSec: number;
+  estimatedCostUsd: number;
+  avgCostPerRunUsd: number;
+}
+
+export interface ReplicatePredictionSummaryItem {
+  id: string;
+  model: string;
+  version: string;
+  hardware: string | null;
+  status: string;
+  createdAt: string;
+  completedAt: string | null;
+  predictTimeSec: number;
+  rateUsdPerSec: number;
+  estimatedCostUsd: number;
+  error: string | null;
+}
+
+export interface ReplicateUsageCostEntry {
+  createdAt: string;
+  estimatedCostUsd: number;
+  predictTimeSec: number;
+  status: string;
+}
+
+export interface ReplicateUsageSummarySuccess {
+  ok: true;
+  account: ReplicateAccountInfo | null;
+  pricePerSecUsd: number;
+  fetchedAtIso: string;
+  pagesScanned: number;
+  hasMorePages: boolean;
+  note: string;
+  buckets: {
+    today: ReplicateUsageBucket;
+    last7Days: ReplicateUsageBucket;
+    last30Days: ReplicateUsageBucket;
+  };
+  recentPredictions: ReplicatePredictionSummaryItem[];
+  costEntries: ReplicateUsageCostEntry[];
+}
+
+export interface ReplicateUsageSummaryFailure {
+  ok: false;
+  status: number;
+  code: 'VOCAL_API_NOT_CONFIGURED' | 'REPLICATE_API_ERROR';
+  error: string;
+}
+
+export type ReplicateUsageSummaryResult =
+  | ReplicateUsageSummarySuccess
+  | ReplicateUsageSummaryFailure;
+
+export interface FetchReplicateUsageOptions {
+  maxPages?: number;
+  pricePerSecUsd?: number;
+  nowMs?: number;
+}
+
+export function resolveReplicateHardwareRate(
+  hardware?: string | null,
+  fallbackRate = DEMUCS_DEFAULT_GPU_RATE_USD_PER_SEC
+): number {
+  const safeFallback =
+    typeof fallbackRate === 'number' && Number.isFinite(fallbackRate) && fallbackRate > 0
+      ? fallbackRate
+      : DEMUCS_DEFAULT_GPU_RATE_USD_PER_SEC;
+  if (!hardware || typeof hardware !== 'string') return safeFallback;
+  const norm = hardware.trim().toLowerCase();
+  if (!norm) return safeFallback;
+  if (Object.prototype.hasOwnProperty.call(REPLICATE_HARDWARE_RATES_USD_PER_SEC, norm)) {
+    return REPLICATE_HARDWARE_RATES_USD_PER_SEC[norm];
+  }
+  if (norm.includes('h100')) return REPLICATE_HARDWARE_RATES_USD_PER_SEC['gpu-h100'];
+  if (norm.includes('a100')) return REPLICATE_HARDWARE_RATES_USD_PER_SEC['gpu-a100-large'];
+  if (norm.includes('l40s')) return REPLICATE_HARDWARE_RATES_USD_PER_SEC['gpu-l40s'];
+  if (norm.includes('t4')) return REPLICATE_HARDWARE_RATES_USD_PER_SEC['gpu-t4'];
+  if (norm.includes('cpu')) return REPLICATE_HARDWARE_RATES_USD_PER_SEC.cpu;
+  return safeFallback;
+}
+
+function createEmptyUsageBucket(): ReplicateUsageBucket {
+  return {
+    totalRuns: 0,
+    succeededRuns: 0,
+    failedRuns: 0,
+    totalPredictSec: 0,
+    estimatedCostUsd: 0,
+    avgCostPerRunUsd: 0,
+  };
+}
+
+function finalizeUsageBucket(bucket: ReplicateUsageBucket): ReplicateUsageBucket {
+  const totalPredictSec = Math.round(bucket.totalPredictSec * 1000) / 1000;
+  const estimatedCostUsd = Math.round(bucket.estimatedCostUsd * 1_000_000) / 1_000_000;
+  const avgCostPerRunUsd =
+    bucket.totalRuns > 0
+      ? Math.round((estimatedCostUsd / bucket.totalRuns) * 1_000_000) / 1_000_000
+      : 0;
+  return {
+    ...bucket,
+    totalPredictSec,
+    estimatedCostUsd,
+    avgCostPerRunUsd,
+  };
+}
+
+function addItemToBucket(bucket: ReplicateUsageBucket, item: ReplicatePredictionSummaryItem): void {
+  bucket.totalRuns += 1;
+  const st = item.status.toLowerCase();
+  if (st === 'succeeded') {
+    bucket.succeededRuns += 1;
+  } else if (st === 'failed' || st === 'canceled' || st === 'cancelled') {
+    bucket.failedRuns += 1;
+  }
+  bucket.totalPredictSec += item.predictTimeSec;
+  bucket.estimatedCostUsd += item.estimatedCostUsd;
+}
+
+interface RawReplicatePredictionRow {
+  id?: unknown;
+  model?: unknown;
+  version?: unknown;
+  hardware?: unknown;
+  status?: unknown;
+  created_at?: unknown;
+  completed_at?: unknown;
+  error?: unknown;
+  metrics?: { predict_time?: unknown } | null;
+}
+
+interface RawReplicatePredictionsPage {
+  next?: unknown;
+  results?: unknown;
+}
+
+function computeVietnamStartOfDayMs(nowMs: number): number {
+  const VN_OFFSET_MS = 7 * 60 * 60 * 1000;
+  const shifted = new Date(nowMs + VN_OFFSET_MS);
+  const vnMidnightUtcMs = Date.UTC(
+    shifted.getUTCFullYear(),
+    shifted.getUTCMonth(),
+    shifted.getUTCDate(),
+    0,
+    0,
+    0,
+    0
+  );
+  return vnMidnightUtcMs - VN_OFFSET_MS;
+}
+
+/**
+ * Queries Replicate Account + paginated Predictions (up to `maxPages`, default 4, last 30 days)
+ * and computes real GPU compute cost from `metrics.predict_time`. Never exposes `REPLICATE_API_TOKEN`.
+ */
+export async function fetchReplicateUsageSummary(
+  options: FetchReplicateUsageOptions = {},
+  env: Record<string, string | undefined> = process.env
+): Promise<ReplicateUsageSummaryResult> {
+  const token = env.REPLICATE_API_TOKEN?.trim();
+  if (!token) {
+    return {
+      ok: false,
+      status: 501,
+      code: 'VOCAL_API_NOT_CONFIGURED',
+      error: 'REPLICATE_API_TOKEN chưa được cấu hình trên máy chủ.',
+    };
+  }
+
+  const maxPages = Math.max(1, Math.min(10, Math.round(options.maxPages ?? 4)));
+  const defaultRate =
+    typeof options.pricePerSecUsd === 'number' &&
+    Number.isFinite(options.pricePerSecUsd) &&
+    options.pricePerSecUsd > 0
+      ? options.pricePerSecUsd
+      : DEMUCS_DEFAULT_GPU_RATE_USD_PER_SEC;
+  const nowMs =
+    typeof options.nowMs === 'number' && Number.isFinite(options.nowMs)
+      ? options.nowMs
+      : Date.now();
+
+  const todayStartMs = computeVietnamStartOfDayMs(nowMs);
+  const last7DaysCutoffMs = nowMs - 7 * 24 * 60 * 60 * 1000;
+  const last30DaysCutoffMs = nowMs - 30 * 24 * 60 * 60 * 1000;
+
+  const authHeaders = {
+    Authorization: `Bearer ${token}`,
+    Accept: 'application/json',
+  };
+
+  try {
+    const fetchAccountTask = async (): Promise<ReplicateAccountInfo | null> => {
+      const res = await fetchWithTimeout(
+        'https://api.replicate.com/v1/account',
+        { method: 'GET', headers: authHeaders },
+        15_000
+      );
+      if (!res.ok) {
+        const detail = await readTrimmedErrorText(res);
+        throw new ReplicateApiError(res.status, detail);
+      }
+      const data = (await res.json()) as {
+        username?: unknown;
+        name?: unknown;
+        type?: unknown;
+      };
+      return {
+        username: typeof data?.username === 'string' ? data.username.trim() : '',
+        name: typeof data?.name === 'string' ? data.name.trim() : '',
+        type: typeof data?.type === 'string' ? data.type.trim() : 'user',
+      };
+    };
+
+    const fetchPredictionsTask = async (): Promise<{
+      items: ReplicatePredictionSummaryItem[];
+      pagesScanned: number;
+      hasMorePages: boolean;
+    }> => {
+      const items: ReplicatePredictionSummaryItem[] = [];
+      let nextUrl: string | null = 'https://api.replicate.com/v1/predictions';
+      let pagesScanned = 0;
+      let hasMorePages = false;
+
+      while (nextUrl && pagesScanned < maxPages) {
+        if (!isAllowedReplicateUrl(nextUrl)) {
+          break;
+        }
+        const res = await fetchWithTimeout(
+          nextUrl,
+          { method: 'GET', headers: authHeaders },
+          15_000
+        );
+        if (!res.ok) {
+          const detail = await readTrimmedErrorText(res);
+          throw new ReplicateApiError(res.status, detail);
+        }
+
+        const page = (await res.json()) as RawReplicatePredictionsPage;
+        pagesScanned += 1;
+
+        const rows = Array.isArray(page?.results)
+          ? (page.results as RawReplicatePredictionRow[])
+          : [];
+
+        let hitOlderThan30Days = false;
+        for (const row of rows) {
+          const createdAt = typeof row?.created_at === 'string' ? row.created_at.trim() : '';
+          const createdMs = createdAt ? Date.parse(createdAt) : NaN;
+          if (Number.isFinite(createdMs) && createdMs < last30DaysCutoffMs) {
+            hitOlderThan30Days = true;
+            continue;
+          }
+
+          const rawPredictTime = row?.metrics?.predict_time;
+          const predictTimeSec =
+            typeof rawPredictTime === 'number' && Number.isFinite(rawPredictTime) && rawPredictTime > 0
+              ? Math.round(rawPredictTime * 1000) / 1000
+              : 0;
+          const hardware =
+            typeof row?.hardware === 'string' && row.hardware.trim() ? row.hardware.trim() : null;
+          const rateUsdPerSec = resolveReplicateHardwareRate(hardware, defaultRate);
+          const estimatedCostUsd =
+            Math.round(predictTimeSec * rateUsdPerSec * 1_000_000) / 1_000_000;
+
+          const rawErr = typeof row?.error === 'string' ? row.error.trim() : '';
+          const safeErr = rawErr
+            ? rawErr
+                .replace(/\br8_[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]')
+                .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
+                .slice(0, 200)
+            : null;
+
+          items.push({
+            id: typeof row?.id === 'string' ? row.id : `pred_${items.length}`,
+            model: typeof row?.model === 'string' && row.model.trim() ? row.model.trim() : 'demucs',
+            version: typeof row?.version === 'string' ? row.version.trim() : '',
+            hardware,
+            status: typeof row?.status === 'string' ? row.status.trim() : 'unknown',
+            createdAt: createdAt || new Date(nowMs).toISOString(),
+            completedAt:
+              typeof row?.completed_at === 'string' && row.completed_at.trim()
+                ? row.completed_at.trim()
+                : null,
+            predictTimeSec,
+            rateUsdPerSec,
+            estimatedCostUsd,
+            error: safeErr,
+          });
+        }
+
+        const candidateNext =
+          typeof page?.next === 'string' && page.next.trim() ? page.next.trim() : null;
+        if (hitOlderThan30Days || !candidateNext || !isAllowedReplicateUrl(candidateNext)) {
+          nextUrl = null;
+          hasMorePages = false;
+        } else {
+          nextUrl = candidateNext;
+          hasMorePages = pagesScanned >= maxPages;
+        }
+      }
+
+      // Sort newest first deterministically
+      items.sort((a, b) => {
+        const ta = Date.parse(a.createdAt) || 0;
+        const tb = Date.parse(b.createdAt) || 0;
+        return tb - ta;
+      });
+
+      return { items, pagesScanned, hasMorePages };
+    };
+
+    const [account, predictionsData] = await Promise.all([
+      fetchAccountTask(),
+      fetchPredictionsTask(),
+    ]);
+
+    const todayBucket = createEmptyUsageBucket();
+    const last7Bucket = createEmptyUsageBucket();
+    const last30Bucket = createEmptyUsageBucket();
+
+    for (const item of predictionsData.items) {
+      const createdMs = Date.parse(item.createdAt);
+      addItemToBucket(last30Bucket, item);
+      if (Number.isFinite(createdMs)) {
+        if (createdMs >= last7DaysCutoffMs) {
+          addItemToBucket(last7Bucket, item);
+        }
+        if (createdMs >= todayStartMs) {
+          addItemToBucket(todayBucket, item);
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      account,
+      pricePerSecUsd: defaultRate,
+      fetchedAtIso: new Date(nowMs).toISOString(),
+      pagesScanned: predictionsData.pagesScanned,
+      hasMorePages: predictionsData.hasMorePages,
+      note: 'Chi phí được tính chuẩn từ thời gian GPU thực chạy (metrics.predict_time) trên Replicate Nvidia T4 ($0.000225/giây).',
+      buckets: {
+        today: finalizeUsageBucket(todayBucket),
+        last7Days: finalizeUsageBucket(last7Bucket),
+        last30Days: finalizeUsageBucket(last30Bucket),
+      },
+      recentPredictions: predictionsData.items.slice(0, 30),
+      costEntries: predictionsData.items.map((item) => ({
+        createdAt: item.createdAt,
+        estimatedCostUsd: item.estimatedCostUsd,
+        predictTimeSec: item.predictTimeSec,
+        status: item.status,
+      })),
+    };
+  } catch (err) {
+    if (err instanceof ReplicateApiError) {
+      return {
+        ok: false,
+        status: err.status,
+        code: 'REPLICATE_API_ERROR',
+        error: err.message,
+      };
+    }
+    return {
+      ok: false,
+      status: 502,
+      code: 'REPLICATE_API_ERROR',
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Không thể kết nối Replicate API để tải thống kê chi phí.',
     };
   }
 }

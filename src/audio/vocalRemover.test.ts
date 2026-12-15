@@ -3,10 +3,13 @@ import assert from 'node:assert/strict';
 import {
   applyStereoMidSideVocalCancel,
   clearInstrumentalTrackCache,
+  encodeBufferForVocalApi,
   expandSpeechMasksWithVad,
   extractInstrumentalTrack,
   getCachedInstrumentalTrack,
   isTrueStereo,
+  MAX_VERCEL_BINARY_UPLOAD_BYTES,
+  resetVocalApiSessionState,
 } from './vocalRemover';
 import { encodeWav16BitPcm } from './wavEncoder';
 
@@ -86,7 +89,6 @@ test('applyStereoMidSideVocalCancel attenuates center-panned 1000Hz vocal by > 8
   const sr = 44100;
   const durationSec = 1.0;
 
-  // 1. Center-panned 1000Hz vocal (L === R)
   const centerVocal = makeAudioBuffer(
     sr,
     durationSec,
@@ -94,7 +96,6 @@ test('applyStereoMidSideVocalCancel attenuates center-panned 1000Hz vocal by > 8
     2
   );
   const cancelledCenter = applyStereoMidSideVocalCancel(centerVocal);
-  // Skip first 100ms filter settle transient
   const skip = Math.round(sr * 0.1);
   const inputRms = computeRms(centerVocal.getChannelData(0), skip);
   const outputRms = computeRms(cancelledCenter.getChannelData(0), skip);
@@ -104,7 +105,6 @@ test('applyStereoMidSideVocalCancel attenuates center-panned 1000Hz vocal by > 8
     `Expected > 80% reduction of center 1000Hz vocal, got ${(reductionRatio * 100).toFixed(1)}%`
   );
 
-  // 2. Side-panned 1000Hz instrumental signal (L = -R) MUST be preserved cleanly
   const sideSignal = makeAudioBuffer(
     sr,
     durationSec,
@@ -123,7 +123,6 @@ test('applyStereoMidSideVocalCancel attenuates center-panned 1000Hz vocal by > 8
     `Expected side signal (L = -R) to stay strong; in=${sideInRms.toFixed(3)}, outL=${sideOutL.toFixed(3)}, outR=${sideOutR.toFixed(3)}`
   );
 
-  // 3. Low-frequency bass (< 160Hz, e.g. 80Hz center kick/bass) MUST be preserved
   const bassCenter = makeAudioBuffer(
     sr,
     durationSec,
@@ -139,25 +138,73 @@ test('applyStereoMidSideVocalCancel attenuates center-panned 1000Hz vocal by > 8
   );
 });
 
-test('expandSpeechMasksWithVad expands outward to cover 0.3s shifted head & tail and merges gaps < 0.45s', () => {
-  const sr = 16000;
-  const durationSec = 10.0;
+test('encodeBufferForVocalApi keeps WAV uploads strictly <= 4.0 MB for both long Mono and long True Stereo videos', () => {
+  // 140s Mono @ 44.1kHz -> should step down to Mono 12000Hz (~3.36 MB <= 4.0 MB)
+  const longMono = makeAudioBuffer(16000, 140, () => 0.1, 1);
+  const monoWav = encodeBufferForVocalApi(longMono);
+  const monoView = new DataView(monoWav);
+  assert.ok(
+    monoWav.byteLength <= MAX_VERCEL_BINARY_UPLOAD_BYTES,
+    `Expected <= 4.0 MB, got ${monoWav.byteLength}`
+  );
+  assert.equal(monoView.getUint16(22, true), 1); // 1 channel Mono
+  assert.equal(monoView.getUint32(24, true), 12000); // stepped down from 16k -> 12k
 
-  // Real spoken dialogue occupies:
-  // - Segment A: [1.70s, 3.30s] (shifted 0.30s earlier at head AND 0.30s later at tail vs Gemini [2.0, 3.0])
-  // - Segment B: [3.65s, 4.60s] (gap after expanded Segment A is ~0.33s < 0.45s -> MUST merge!)
-  // - Segment C: [7.00s, 7.80s] (far away -> remains separate mask)
+  // 75s True Stereo @ 16kHz (~4.8 MB @ 16k stereo) -> should step down to Stereo 12000Hz (~3.6 MB <= 4.0 MB)
+  const medStereo = makeAudioBuffer(
+    16000,
+    75,
+    (ch, i) => (ch === 0 ? 0.2 : -0.2) * (i % 2 === 0 ? 1 : -1),
+    2
+  );
+  const stereoWav = encodeBufferForVocalApi(medStereo);
+  const stereoView = new DataView(stereoWav);
+  assert.ok(stereoWav.byteLength <= MAX_VERCEL_BINARY_UPLOAD_BYTES);
+  assert.equal(stereoView.getUint16(22, true), 2);
+  assert.equal(stereoView.getUint32(24, true), 12000);
+
+  // 110s True Stereo -> even Stereo 12kHz is > 4.0 MB, so it falls back to Mono 16000Hz (~3.52 MB <= 4.0 MB)
+  const longStereo = makeAudioBuffer(
+    16000,
+    110,
+    (ch, i) => (ch === 0 ? 0.2 : -0.2) * (i % 2 === 0 ? 1 : -1),
+    2
+  );
+  const longStereoWav = encodeBufferForVocalApi(longStereo);
+  const longStereoView = new DataView(longStereoWav);
+  assert.ok(longStereoWav.byteLength <= MAX_VERCEL_BINARY_UPLOAD_BYTES);
+  assert.equal(longStereoView.getUint16(22, true), 1);
+  assert.equal(longStereoView.getUint32(24, true), 16000);
+});
+
+test('expandSpeechMasksWithVad uses defaults maxExpandSec=2.0 & mergeGapSec=1.1 and stops at <160Hz bass-dominant music', () => {
+  const sr = 16000;
+  const durationSec = 14.0;
+
+  // - Segment A: shifted speech [1.20s, 4.40s] vs Gemini [2.0, 3.0] (+1.40s tail shift, within 2.0s!)
+  // - Gap of 0.85s ([4.40s, 5.25s], < 1.1s mergeGapSec) -> MUST merge with Segment B [5.25s, 6.20s]
+  // - Pure bass-dominant speaker demo music (<160Hz, 75Hz strong kick/bass) right after Segment B [6.25s, 9.00s]
+  //   -> expansion MUST stop before swallowing the bass music!
+  // - Segment C: isolated speech [11.00s, 11.80s] (gap > 1.1s -> stays separate)
   const speechBuf = makeAudioBuffer(
     sr,
     durationSec,
     (_ch, _i, t) => {
-      const inA = t >= 1.7 && t <= 3.3;
-      const inB = t >= 3.65 && t <= 4.6;
-      const inC = t >= 7.0 && t <= 7.8;
+      const inA = t >= 1.2 && t <= 4.4;
+      const inB = t >= 5.25 && t <= 6.2;
+      const inBassMusic = t >= 6.25 && t <= 9.0;
+      const inC = t >= 11.0 && t <= 11.8;
       if (inA || inB || inC) {
         return (
           0.35 * Math.sin(2 * Math.PI * 950 * t) +
           0.18 * Math.sin(2 * Math.PI * 1800 * t)
+        );
+      }
+      if (inBassMusic) {
+        // Strong 75Hz bass + light 600Hz melody so bass (<160Hz) dominates speech band
+        return (
+          0.55 * Math.sin(2 * Math.PI * 75 * t) +
+          0.08 * Math.sin(2 * Math.PI * 600 * t)
         );
       }
       return 0;
@@ -166,34 +213,37 @@ test('expandSpeechMasksWithVad expands outward to cover 0.3s shifted head & tail
   );
 
   const expanded = expandSpeechMasksWithVad(speechBuf, [
-    { start: 2.0, end: 3.0 }, // shifted head (1.70) & tail (3.30) by 0.30s!
-    { start: 3.8, end: 4.5 }, // close enough after expansion to merge with A (< 0.45s gap)
-    { start: 7.05, end: 7.75 }, // separate mask
+    { start: 2.0, end: 3.0 }, // 0.8s early head & 1.4s late tail!
+    { start: 5.3, end: 6.1 }, // 0.85s after A (< 1.1s -> merges with A), right before bass music
+    { start: 11.05, end: 11.75 }, // isolated speech
   ]);
 
   assert.equal(expanded.length, 2, `Expected 2 merged masks, got ${JSON.stringify(expanded)}`);
-  // First merged mask covers shifted head <= 1.70s through end of Segment B >= 4.60s
   assert.ok(
-    expanded[0].start <= 1.71,
-    `Expected head expansion to cover 1.70s, got ${expanded[0].start}`
+    expanded[0].start <= 1.22,
+    `Expected head expansion to cover 1.20s, got ${expanded[0].start}`
   );
   assert.ok(
-    expanded[0].end >= 4.6,
-    `Expected tail + merge to cover 4.60s, got ${expanded[0].end}`
+    expanded[0].end >= 6.18 && expanded[0].end <= 6.45,
+    `Expected tail expansion to cover 6.20s and STOP at <160Hz bass music, got ${expanded[0].end}`
   );
-  // Second mask remains isolated around [7.00, 7.80]
-  assert.ok(expanded[1].start <= 7.01 && expanded[1].end >= 7.8);
+  assert.ok(expanded[1].start <= 11.02 && expanded[1].end >= 11.78);
 });
 
-test('extractInstrumentalTrack falls back gracefully on 501 to stereo_cancel or vad_mute and caches in WeakMap', async () => {
+test('extractInstrumentalTrack falls back gracefully on 501, records fallbackReason, caches session 501 flag & WeakMap', async () => {
   clearInstrumentalTrackCache();
+  resetVocalApiSessionState();
   const prevFetch = globalThis.fetch;
   let fetchCalls = 0;
 
   globalThis.fetch = (async () => {
     fetchCalls++;
     return new Response(
-      JSON.stringify({ ok: false, code: 'VOCAL_API_NOT_CONFIGURED' }),
+      JSON.stringify({
+        ok: false,
+        code: 'VOCAL_API_NOT_CONFIGURED',
+        error: 'REPLICATE_API_TOKEN chưa được cấu hình.',
+      }),
       { status: 501, headers: { 'Content-Type': 'application/json' } }
     );
   }) as typeof fetch;
@@ -208,56 +258,66 @@ test('extractInstrumentalTrack falls back gracefully on 501 to stereo_cancel or 
       2
     );
 
+    // hasVocalRemovalApi: undefined MUST still probe /api/remove-vocals
     const first = await extractInstrumentalTrack(fakeStereoFile, stereoBuf, {
       preferAiDemucs: true,
-      hasVocalRemovalApi: true,
+      hasVocalRemovalApi: undefined,
     });
     assert.equal(first.mode, 'stereo_cancel');
+    assert.match(first.fallbackReason || '', /501/);
     assert.equal(fetchCalls, 1);
 
     // Second call with the same File hits WeakMap RAM cache in 0ms without calling fetch again
     const second = await extractInstrumentalTrack(fakeStereoFile, stereoBuf, {
       preferAiDemucs: true,
-      hasVocalRemovalApi: true,
+      hasVocalRemovalApi: undefined,
     });
     assert.equal(second, first);
     assert.equal(fetchCalls, 1);
     assert.equal(getCachedInstrumentalTrack(fakeStereoFile), first);
 
-    // Clearing the specific file removes it from cache
-    clearInstrumentalTrackCache(fakeStereoFile);
-    assert.equal(getCachedInstrumentalTrack(fakeStereoFile), null);
-
-    // Mono buffer with hasVocalRemovalApi: false skips fetch completely and returns vad_mute
-    const fakeMonoFile = { name: 'mono_clip.mp4', size: 512 } as unknown as File;
+    // A DIFFERENT file in the same session respects the 501 session flag and does NOT re-call fetch
+    const anotherFile = { name: 'second_mono_clip.mp4', size: 512 } as unknown as File;
     const monoBuf = makeAudioBuffer(
       16000,
       0.5,
       (_ch, _i, t) => 0.3 * Math.sin(2 * Math.PI * 1000 * t),
       1
     );
-    const monoResult = await extractInstrumentalTrack(fakeMonoFile, monoBuf, {
+    const monoResult = await extractInstrumentalTrack(anotherFile, monoBuf, {
       preferAiDemucs: true,
-      hasVocalRemovalApi: false,
+      hasVocalRemovalApi: undefined,
     });
     assert.equal(monoResult.mode, 'vad_mute');
     assert.equal(monoResult.buffer, monoBuf);
+    assert.match(monoResult.fallbackReason || '', /501/);
     assert.equal(fetchCalls, 1);
+
+    clearInstrumentalTrackCache(fakeStereoFile);
+    assert.equal(getCachedInstrumentalTrack(fakeStereoFile), null);
   } finally {
     globalThis.fetch = prevFetch;
     clearInstrumentalTrackCache();
+    resetVocalApiSessionState();
   }
 });
 
-test('extractInstrumentalTrack uses Tier 1 AI Demucs when /api/remove-vocals returns 200 WAV', async () => {
+test('extractInstrumentalTrack sends raw binary Content-Type: audio/wav and uses Tier 1 AI Demucs when /api/remove-vocals returns 200', async () => {
   clearInstrumentalTrackCache();
+  resetVocalApiSessionState();
   const prevFetch = globalThis.fetch;
 
   const returnedSamples = new Float32Array(8000).fill(0.25);
   const wavBuf = encodeWav16BitPcm([returnedSamples, returnedSamples], 16000);
   const wavBase64 = Buffer.from(wavBuf).toString('base64');
 
-  globalThis.fetch = (async () => {
+  let capturedContentType = '';
+  let capturedBodyIsArrayBuffer = false;
+
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const hdrs = init?.headers as Record<string, string> | undefined;
+    capturedContentType = hdrs?.['Content-Type'] || '';
+    capturedBodyIsArrayBuffer = init?.body instanceof ArrayBuffer;
     return new Response(
       JSON.stringify({
         ok: true,
@@ -276,12 +336,17 @@ test('extractInstrumentalTrack uses Tier 1 AI Demucs when /api/remove-vocals ret
       preferAiDemucs: true,
       hasVocalRemovalApi: true,
     });
+    assert.equal(capturedContentType, 'audio/wav');
+    assert.equal(capturedBodyIsArrayBuffer, true);
     assert.equal(result.mode, 'demucs');
+    assert.equal(result.fallbackReason, undefined);
     assert.equal(result.buffer.numberOfChannels, 2);
     assert.equal(result.buffer.sampleRate, 16000);
     assert.ok(Math.abs(result.buffer.getChannelData(0)[100] - 0.25) < 0.01);
   } finally {
     globalThis.fetch = prevFetch;
     clearInstrumentalTrackCache();
+    resetVocalApiSessionState();
   }
 });
+

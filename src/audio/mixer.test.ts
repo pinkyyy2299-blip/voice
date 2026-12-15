@@ -609,7 +609,7 @@ test('renderStudioMix in vad_mute mode expands speech mask via VAD and forces ex
   }
 });
 
-test('renderStudioMix in vad_mute mode with originalSpeechDuckLevel = 25 cascades 1100Hz (-20dB) + 2600Hz (-14dB) peaking filters with unified speechGain', async () => {
+test('renderStudioMix in vad_mute mode strictly forces exact 0.0 inside VAD masks with zero EQ filters even when originalSpeechDuckLevel = 25', async () => {
   const mock = installMockOfflineAudioContext();
   try {
     const origBuf = makeFakeAudioBuffer(44100, 6.0, () => 0.4, 1);
@@ -638,21 +638,7 @@ test('renderStudioMix in vad_mute mode with originalSpeechDuckLevel = 25 cascade
     });
 
     assert.equal(result.instrumentalMode, 'vad_mute');
-    const filters = mock.createdContexts[0].biquadFilters;
-    assert.equal(filters.length, 2);
-    assert.equal(filters[0].type, 'peaking');
-    assert.equal(filters[0].frequency.value, 1100);
-    assert.ok(Math.abs(filters[0].Q.value - 0.65) < 0.001);
-    assert.equal(filters[0].gain.evaluateAt(0.5), 0);
-    assert.equal(filters[0].gain.evaluateAt(2.5), -20);
-    assert.equal(filters[0].gain.evaluateAt(5.0), 0);
-
-    assert.equal(filters[1].type, 'peaking');
-    assert.equal(filters[1].frequency.value, 2600);
-    assert.ok(Math.abs(filters[1].Q.value - 0.8) < 0.001);
-    assert.equal(filters[1].gain.evaluateAt(0.5), 0);
-    assert.equal(filters[1].gain.evaluateAt(2.5), -14);
-    assert.equal(filters[1].gain.evaluateAt(5.0), 0);
+    assert.equal(mock.createdContexts[0].biquadFilters.length, 0);
 
     const mixedWav = new Uint8Array(await result.mixedBlob.arrayBuffer());
     const view = new DataView(mixedWav.buffer);
@@ -664,15 +650,26 @@ test('renderStudioMix in vad_mute mode with originalSpeechDuckLevel = 25 cascade
       return view.getInt16(byteOffset, true) / 32768;
     };
 
-    // Outside speech: 0.4 * 0.90 = 0.36; inside speech: 0.4 * (0.90 * 0.25) = 0.09
+    // Outside speech: 0.4 * 0.90 = 0.36; inside speech: strictly 0.0 (zero mono vocal bleed!)
     assert.ok(Math.abs(readSampleAtSec(0.5) - 0.36) < 0.015);
-    assert.ok(Math.abs(readSampleAtSec(2.5) - 0.09) < 0.015);
+    assert.ok(Math.abs(readSampleAtSec(2.5)) < 0.002);
+    assert.ok(Math.abs(readSampleAtSec(5.0) - 0.36) < 0.015);
   } finally {
     mock.restore();
   }
 });
 
-test('computeInstrumentalGainEnvelope uses unified baseGain/speechGain across demucs, stereo_cancel, and vad_mute (up to 50%, no old 15% cap)', () => {
+test('computeInstrumentalGainEnvelope uses 90%/25% for demucs & stereo_cancel while forcing exact 0.0 for vad_mute', () => {
+  const demucsEnv = computeInstrumentalGainEnvelope({
+    mode: 'demucs',
+    masks: [{ start: 2.0, end: 3.5 }],
+    totalDurationSec: 6.0,
+    originalAudioVolume: 90,
+    originalSpeechDuckLevel: 25,
+  });
+  assert.ok(Math.abs(sampleEnvelopeAtTime(demucsEnv, 0.5) - 0.9) < 0.0001);
+  assert.ok(Math.abs(sampleEnvelopeAtTime(demucsEnv, 2.5) - 0.225) < 0.0001);
+
   const stereoEnv = computeInstrumentalGainEnvelope({
     mode: 'stereo_cancel',
     masks: [{ start: 2.0, end: 3.5 }],
@@ -684,14 +681,16 @@ test('computeInstrumentalGainEnvelope uses unified baseGain/speechGain across de
   assert.ok(Math.abs(sampleEnvelopeAtTime(stereoEnv, 2.5) - 0.225) < 0.0001);
   assert.ok(Math.abs(sampleEnvelopeAtTime(stereoEnv, 5.0) - 0.9) < 0.0001);
 
-  const stereoHighEnv = computeInstrumentalGainEnvelope({
-    mode: 'stereo_cancel',
+  const vadEnv = computeInstrumentalGainEnvelope({
+    mode: 'vad_mute',
     masks: [{ start: 2.0, end: 3.5 }],
     totalDurationSec: 6.0,
-    originalAudioVolume: 100,
-    originalSpeechDuckLevel: 45,
+    originalAudioVolume: 90,
+    originalSpeechDuckLevel: 25,
   });
-  assert.ok(Math.abs(sampleEnvelopeAtTime(stereoHighEnv, 2.5) - 0.45) < 0.0001);
+  assert.ok(Math.abs(sampleEnvelopeAtTime(vadEnv, 0.5) - 0.9) < 0.0001);
+  assert.equal(sampleEnvelopeAtTime(vadEnv, 2.5), 0);
+  assert.ok(Math.abs(sampleEnvelopeAtTime(vadEnv, 5.0) - 0.9) < 0.0001);
 });
 
 test('getOrDecodeCachedAudioBuffer returns seeded buffer in 0ms without re-decoding', async () => {

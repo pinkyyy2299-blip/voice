@@ -1,8 +1,10 @@
 /**
  * 2-Tier Automatic Vocal Separation & Speech-Band VAD Module:
  * - Tier 1: Server-side AI Vocal Separation via Demucs (/api/remove-vocals)
+ *           using raw binary audio/wav uploads strictly <= 4.0 MB (safe under Vercel 4.5 MB limit).
  * - Tier 2: Zero-cost Browser Stereo Mid-Side Vocal Cancellation (<160Hz bass preserved,
- *           >=160Hz center vocal cancelled with tanh soft-clipping) + Speech-Band VAD (300–3200Hz).
+ *           >=160Hz center vocal cancelled with tanh soft-clipping) + Speech-Band VAD (300–3200Hz)
+ *           with bass-dominant music detection (<160Hz) and wide expansion/merge tolerances.
  */
 
 import {
@@ -17,6 +19,7 @@ export type InstrumentalMode = 'demucs' | 'stereo_cancel' | 'vad_mute';
 export interface InstrumentalExtractionResult {
   buffer: AudioBuffer;
   mode: InstrumentalMode;
+  fallbackReason?: string;
 }
 
 export interface SpeechMaskRange {
@@ -38,15 +41,21 @@ export interface ExtractInstrumentalOptions {
   apiEndpoint?: string;
 }
 
-const MAX_RAW_WAV_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB threshold before downsampling to 22050Hz
-const MAX_SERVER_UPLOAD_BYTES = 19 * 1024 * 1024; // Keep under 20 MB server cap
-const DEMUCS_DOWNSAMPLE_RATE = 22050;
+export const MAX_VERCEL_BINARY_UPLOAD_BYTES = 4 * 1024 * 1024; // Strict <= 4.0 MB ceiling for Vercel 4.5 MB limit
 const STEREO_DIFF_RMS_THRESHOLD = 0.008;
 const CROSSOVER_FREQ_HZ = 160;
 const VAD_LOW_FREQ_HZ = 300;
 const VAD_HIGH_FREQ_HZ = 3200;
+const VAD_SILENCE_STOP_MS = 240; // 12 frames @ 20ms
+const VAD_BASS_DOMINANT_RATIO = 1.45; // <160Hz bass outweighs 300–3200Hz speech band (pure music / speaker bass test)
+const VAD_BASS_DOMINANT_MIN_RMS = 0.03;
 
 let instrumentalTrackCache = new WeakMap<File, InstrumentalExtractionResult>();
+let vocalApiDisabledBy501InSession = false;
+
+export function resetVocalApiSessionState(): void {
+  vocalApiDisabledBy501InSession = false;
+}
 
 export function clearInstrumentalTrackCache(file?: File | null): void {
   if (file) {
@@ -54,6 +63,7 @@ export function clearInstrumentalTrackCache(file?: File | null): void {
     return;
   }
   instrumentalTrackCache = new WeakMap<File, InstrumentalExtractionResult>();
+  vocalApiDisabledBy501InSession = false;
 }
 
 export function getCachedInstrumentalTrack(
@@ -257,10 +267,11 @@ function computePercentile(values: Float32Array, p: number): number {
 
 /**
  * Tier 2B (Speech-Band VAD Mask Expansion):
- * Filters the original audio through a lightweight IIR bandpass (300Hz–3200Hz),
- * computes 20ms frame RMS energy, expands each Gemini speech mask outward up to
- * `0.45s` on both ends until speech energy drops below the silence threshold,
- * and merges intervals separated by `< 0.45s`.
+ * Filters the original audio through a lightweight IIR speech bandpass (300Hz–3200Hz)
+ * alongside a <160Hz bass energy detector, computes 20ms frame RMS energy, expands each
+ * Gemini speech mask outward up to `2.0s` on both ends until hitting true silence
+ * (`>= 240ms` / 12 frames) or bass-dominant pure music/speaker-test frames (`<160Hz`),
+ * and merges intervals separated by `< 1.1s`.
  */
 export function expandSpeechMasksWithVad(
   originalBuffer: AudioBuffer,
@@ -270,8 +281,8 @@ export function expandSpeechMasksWithVad(
   if (!baseMasks || baseMasks.length === 0) return [];
 
   const frameMs = Math.max(5, Math.min(50, options.frameMs ?? 20));
-  const maxExpandSec = Math.max(0, options.maxExpandSec ?? 0.45);
-  const mergeGapSec = Math.max(0, options.mergeGapSec ?? 0.45);
+  const maxExpandSec = Math.max(0, options.maxExpandSec ?? 2.0);
+  const mergeGapSec = Math.max(0, options.mergeGapSec ?? 1.1);
 
   const length = originalBuffer?.length ?? 0;
   const sampleRate = originalBuffer?.sampleRate ?? 0;
@@ -283,28 +294,34 @@ export function expandSpeechMasksWithVad(
   const frameSize = Math.max(1, Math.round((sampleRate * frameMs) / 1000));
   const frameDurationSec = frameSize / sampleRate;
   const numFrames = Math.max(1, Math.ceil(length / frameSize));
-  const frameRms = new Float32Array(numFrames);
+  const frameSpeechRms = new Float32Array(numFrames);
+  const frameBassRms = new Float32Array(numFrames);
 
   const numChannels = originalBuffer.numberOfChannels;
   const ch0 = originalBuffer.getChannelData(0);
   const ch1 = numChannels > 1 ? originalBuffer.getChannelData(1) : null;
 
-  // Lightweight cascaded 2nd-order Butterworth IIR bandpass (300Hz–3200Hz)
+  // Lightweight cascaded 2nd-order Butterworth IIR bandpass (300Hz–3200Hz) for speech
   const hp = makeButterworthHighPassCoeffs(VAD_LOW_FREQ_HZ, sampleRate);
   const lp = makeButterworthLowPassCoeffs(
     Math.min(VAD_HIGH_FREQ_HZ, sampleRate * 0.44),
     sampleRate
   );
+  // Dedicated 2nd-order Butterworth low-pass (<160Hz) to detect bass-heavy music / speaker tests
+  const bassLp = makeButterworthLowPassCoeffs(CROSSOVER_FREQ_HZ, sampleRate);
 
   let hpZ1 = 0;
   let hpZ2 = 0;
   let lpZ1 = 0;
   let lpZ2 = 0;
+  let bassZ1 = 0;
+  let bassZ2 = 0;
 
   for (let f = 0; f < numFrames; f++) {
     const startIdx = f * frameSize;
     const endIdx = Math.min(length, startIdx + frameSize);
-    let sumSq = 0;
+    let speechSumSq = 0;
+    let bassSumSq = 0;
     const count = endIdx - startIdx;
 
     for (let i = startIdx; i < endIdx; i++) {
@@ -318,15 +335,28 @@ export function expandSpeechMasksWithVad(
       lpZ1 = lp.b1 * yHp - lp.a1 * yBp + lpZ2;
       lpZ2 = lp.b2 * yHp - lp.a2 * yBp;
 
-      sumSq += yBp * yBp;
+      const yBass = bassLp.b0 * mono + bassZ1;
+      bassZ1 = bassLp.b1 * mono - bassLp.a1 * yBass + bassZ2;
+      bassZ2 = bassLp.b2 * mono - bassLp.a2 * yBass;
+
+      speechSumSq += yBp * yBp;
+      bassSumSq += yBass * yBass;
     }
 
-    frameRms[f] = count > 0 ? Math.sqrt(sumSq / count) : 0;
+    frameSpeechRms[f] = count > 0 ? Math.sqrt(speechSumSq / count) : 0;
+    frameBassRms[f] = count > 0 ? Math.sqrt(bassSumSq / count) : 0;
   }
 
-  const globalNoiseFloor = computePercentile(frameRms, 0.15);
+  const globalNoiseFloor = computePercentile(frameSpeechRms, 0.15);
   const maxExpandFrames = Math.ceil(maxExpandSec / frameDurationSec);
-  const maxQuietGapFrames = 2; // Bridge brief 40ms plosive pauses without including silence
+  const silenceStopFrames = Math.max(1, Math.round(VAD_SILENCE_STOP_MS / frameMs)); // 12 frames @ 20ms = 240ms
+  const bassMusicStopFrames = 2; // 40ms of sustained <160Hz bass-dominant music stops expansion cleanly
+
+  const isBassDominantMusicFrame = (f: number): boolean => {
+    const bass = frameBassRms[f];
+    const speech = frameSpeechRms[f];
+    return bass >= VAD_BASS_DOMINANT_MIN_RMS && bass > speech * VAD_BASS_DOMINANT_RATIO;
+  };
 
   const expanded: SpeechMaskRange[] = [];
 
@@ -349,7 +379,9 @@ export function expandSpeechMasksWithVad(
     const scanHi = Math.min(numFrames - 1, baseEndFrame + maxExpandFrames);
     let localPeakRms = 0;
     for (let f = scanLo; f <= scanHi; f++) {
-      if (frameRms[f] > localPeakRms) localPeakRms = frameRms[f];
+      if (!isBassDominantMusicFrame(f) && frameSpeechRms[f] > localPeakRms) {
+        localPeakRms = frameSpeechRms[f];
+      }
     }
 
     const threshold =
@@ -360,28 +392,44 @@ export function expandSpeechMasksWithVad(
     // Walk backward from mask start up to maxExpandSec
     let expandedStartFrame = baseStartFrame;
     let quietRun = 0;
+    let bassMusicRun = 0;
     const minStartFrame = Math.max(0, baseStartFrame - maxExpandFrames);
     for (let f = baseStartFrame - 1; f >= minStartFrame; f--) {
-      if (frameRms[f] > threshold) {
+      if (isBassDominantMusicFrame(f)) {
+        bassMusicRun++;
+        if (bassMusicRun >= bassMusicStopFrames) break;
+        continue;
+      }
+      bassMusicRun = 0;
+
+      if (frameSpeechRms[f] > threshold) {
         expandedStartFrame = f;
         quietRun = 0;
       } else {
         quietRun++;
-        if (quietRun > maxQuietGapFrames) break;
+        if (quietRun >= silenceStopFrames) break;
       }
     }
 
     // Walk forward from mask end up to maxExpandSec
     let expandedEndFrame = baseEndFrame;
     quietRun = 0;
+    bassMusicRun = 0;
     const maxEndFrame = Math.min(numFrames - 1, baseEndFrame + maxExpandFrames);
     for (let f = baseEndFrame + 1; f <= maxEndFrame; f++) {
-      if (frameRms[f] > threshold) {
+      if (isBassDominantMusicFrame(f)) {
+        bassMusicRun++;
+        if (bassMusicRun >= bassMusicStopFrames) break;
+        continue;
+      }
+      bassMusicRun = 0;
+
+      if (frameSpeechRms[f] > threshold) {
         expandedEndFrame = f;
         quietRun = 0;
       } else {
         quietRun++;
-        if (quietRun > maxQuietGapFrames) break;
+        if (quietRun >= silenceStopFrames) break;
       }
     }
 
@@ -455,38 +503,76 @@ function resampleChannelLinear(
   return out;
 }
 
-function encodeBufferForVocalApi(buffer: AudioBuffer): ArrayBuffer {
-  const numChannels = Math.min(2, Math.max(1, buffer.numberOfChannels));
-  const estimatedRawBytes = 44 + buffer.length * numChannels * 2;
-  const shouldDownsample =
-    estimatedRawBytes > MAX_RAW_WAV_UPLOAD_BYTES && buffer.sampleRate > DEMUCS_DOWNSAMPLE_RATE;
-
-  const targetRate = shouldDownsample ? DEMUCS_DOWNSAMPLE_RATE : buffer.sampleRate;
-  const channels: Float32Array[] = [];
-  for (let ch = 0; ch < numChannels; ch++) {
-    const raw = buffer.getChannelData(ch);
-    channels.push(
-      shouldDownsample ? resampleChannelLinear(raw, buffer.sampleRate, targetRate) : raw
-    );
+function mixBufferToMono(buffer: AudioBuffer): Float32Array {
+  if (buffer.numberOfChannels <= 1) {
+    return buffer.getChannelData(0);
   }
-  return encodeWav16BitPcm(channels, targetRate);
+  const left = buffer.getChannelData(0);
+  const right = buffer.getChannelData(1);
+  const len = Math.min(left.length, right.length);
+  const mono = new Float32Array(len);
+  for (let i = 0; i < len; i++) {
+    mono[i] = (left[i] + right[i]) * 0.5;
+  }
+  return mono;
 }
 
-function uint8ArrayToBase64(bytes: Uint8Array): string {
-  if (typeof btoa !== 'function') {
-    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
-  }
-  const chunkSize = 0x8000;
-  const parts: string[] = [];
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const slice = bytes.subarray(i, Math.min(bytes.length, i + chunkSize));
-    let binary = '';
-    for (let j = 0; j < slice.length; j++) {
-      binary += String.fromCharCode(slice[j]);
+function estimateWavBytes(
+  sourceLength: number,
+  sourceRate: number,
+  targetRate: number,
+  channels: number
+): number {
+  const ratio = sourceRate / targetRate;
+  const outLength = Math.max(1, Math.round(sourceLength / ratio));
+  return 44 + outLength * channels * 2;
+}
+
+/**
+ * Encodes an AudioBuffer to 16-bit PCM WAV strictly optimized to stay <= 4.0 MB
+ * (safe under Vercel Serverless's 4.5 MB request body limit):
+ * - Mono / Dual-Mono (`!isTrueStereo`): Mono 16000 Hz -> 12000 Hz -> 8000 Hz.
+ * - True Stereo (`isTrueStereo`): Stereo 16000 Hz -> Stereo 12000 Hz -> Mono 16000 Hz -> 12000 Hz -> 8000 Hz.
+ */
+export function encodeBufferForVocalApi(
+  buffer: AudioBuffer,
+  maxBytes = MAX_VERCEL_BINARY_UPLOAD_BYTES
+): ArrayBuffer {
+  const srcRate = Math.max(8000, buffer.sampleRate || 44100);
+  const srcLen = buffer.length;
+  const stereo = isTrueStereo(buffer);
+
+  const candidates: Array<{ channels: 1 | 2; targetRate: number }> = stereo
+    ? [
+        { channels: 2, targetRate: Math.min(16000, srcRate) },
+        { channels: 2, targetRate: Math.min(12000, srcRate) },
+        { channels: 1, targetRate: Math.min(16000, srcRate) },
+        { channels: 1, targetRate: Math.min(12000, srcRate) },
+        { channels: 1, targetRate: Math.min(8000, srcRate) },
+      ]
+    : [
+        { channels: 1, targetRate: Math.min(16000, srcRate) },
+        { channels: 1, targetRate: Math.min(12000, srcRate) },
+        { channels: 1, targetRate: Math.min(8000, srcRate) },
+      ];
+
+  let chosen = candidates[candidates.length - 1];
+  for (const cand of candidates) {
+    if (estimateWavBytes(srcLen, srcRate, cand.targetRate, cand.channels) <= maxBytes) {
+      chosen = cand;
+      break;
     }
-    parts.push(binary);
   }
-  return btoa(parts.join(''));
+
+  if (chosen.channels === 2) {
+    const ch0 = resampleChannelLinear(buffer.getChannelData(0), srcRate, chosen.targetRate);
+    const ch1 = resampleChannelLinear(buffer.getChannelData(1), srcRate, chosen.targetRate);
+    return encodeWav16BitPcm([ch0, ch1], chosen.targetRate);
+  }
+
+  const mono = mixBufferToMono(buffer);
+  const resampledMono = resampleChannelLinear(mono, srcRate, chosen.targetRate);
+  return encodeWav16BitPcm([resampledMono], chosen.targetRate);
 }
 
 async function decodeReturnedInstrumentalBytes(
@@ -537,12 +623,33 @@ async function decodeReturnedInstrumentalBytes(
   throw new Error(`Không thể giải mã tệp instrumental (${mimeType || 'unknown'}).`);
 }
 
+async function readServerErrorDetail(res: Response): Promise<string> {
+  try {
+    const text = await res.text();
+    if (!text) return `HTTP ${res.status}`;
+    try {
+      const parsed = JSON.parse(text) as { error?: unknown; code?: unknown };
+      if (typeof parsed?.error === 'string' && parsed.error.trim()) {
+        return `HTTP ${res.status}: ${parsed.error.trim().slice(0, 280)}`;
+      }
+      if (typeof parsed?.code === 'string' && parsed.code.trim()) {
+        return `HTTP ${res.status}: ${parsed.code.trim()}`;
+      }
+    } catch {
+      // Non-JSON error body (e.g. Vercel HTML/plain error)
+    }
+    return `HTTP ${res.status}: ${text.replace(/\s+/g, ' ').trim().slice(0, 280)}`;
+  } catch {
+    return `HTTP ${res.status}`;
+  }
+}
+
 /**
  * Extracts a vocal-free instrumental track using the 2-tier automatic architecture:
  * - Cache hit (WeakMap<File>): instant 0ms return on re-mixes.
- * - Tier 1: AI Demucs via `POST /api/remove-vocals` when configured on the server.
+ * - Tier 1: AI Demucs via `POST /api/remove-vocals` (raw binary `audio/wav` <= 4.0 MB).
  * - Tier 2: Browser zero-cost Stereo Mid-Side Cancellation (`stereo_cancel`) for True Stereo
- *           or Speech-Band VAD Mute (`vad_mute`) for Mono clips.
+ *           or Speech-Band VAD Mute (`vad_mute`) for Mono clips, preserving `fallbackReason` for Admin diagnostics.
  */
 export async function extractInstrumentalTrack(
   file: File | null,
@@ -557,22 +664,30 @@ export async function extractInstrumentalTrack(
   }
 
   const preferAiDemucs = options.preferAiDemucs !== false;
-  const apiLikelyConfigured = options.hasVocalRemovalApi !== false;
+  const apiExplicitlyDisabled = options.hasVocalRemovalApi === false;
   const endpoint = options.apiEndpoint ?? '/api/remove-vocals';
 
-  // Tier 1: Server-side AI Vocal Separation (Demucs)
-  if (preferAiDemucs && apiLikelyConfigured && typeof fetch === 'function') {
+  let fallbackReason: string | undefined;
+
+  if (!preferAiDemucs) {
+    fallbackReason = 'Tách giọng AI Demucs đang tắt theo tùy chọn.';
+  } else if (apiExplicitlyDisabled) {
+    fallbackReason = 'Máy chủ báo chưa cấu hình REPLICATE_API_TOKEN (/api/health).';
+  } else if (vocalApiDisabledBy501InSession) {
+    fallbackReason =
+      'HTTP 501: REPLICATE_API_TOKEN chưa được cấu hình trên máy chủ (đã bỏ qua trong phiên).';
+  } else if (typeof fetch === 'function') {
+    // Tier 1: Server-side AI Vocal Separation (Demucs) via raw binary audio/wav
     try {
-      const wavArrayBuffer = encodeBufferForVocalApi(originalBuffer);
-      if (wavArrayBuffer.byteLength <= MAX_SERVER_UPLOAD_BYTES) {
-        const audioBase64 = uint8ArrayToBase64(new Uint8Array(wavArrayBuffer));
+      const wavArrayBuffer = encodeBufferForVocalApi(
+        originalBuffer,
+        MAX_VERCEL_BINARY_UPLOAD_BYTES
+      );
+      if (wavArrayBuffer.byteLength <= MAX_VERCEL_BINARY_UPLOAD_BYTES) {
         const res = await fetch(endpoint, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            audioBase64,
-            mimeType: 'audio/wav',
-          }),
+          headers: { 'Content-Type': 'audio/wav' },
+          body: wavArrayBuffer,
           signal: options.signal,
         });
 
@@ -581,12 +696,13 @@ export async function extractInstrumentalTrack(
             ok?: boolean;
             audioBase64?: string;
             mimeType?: string;
+            error?: string;
           };
           if (payload?.ok && typeof payload.audioBase64 === 'string' && payload.audioBase64) {
             const bytes = base64ToUint8Array(payload.audioBase64);
             const noVocalsBuffer = await decodeReturnedInstrumentalBytes(
               bytes,
-              payload.mimeType || 'audio/wav'
+              payload.mimeType || 'audio/mpeg'
             );
             const result: InstrumentalExtractionResult = {
               buffer: noVocalsBuffer,
@@ -597,45 +713,50 @@ export async function extractInstrumentalTrack(
             }
             return result;
           }
-        } else if (res.status === 501 || res.status === 404) {
-          addDiagnosticLog({
-            level: 'warn',
-            category: 'media',
-            message:
-              'API tách giọng AI Demucs chưa kích hoạt (HTTP ' +
-              res.status +
-              ') — tự động chuyển sang Tầng 2 (Lọc thoại trình duyệt VAD + Stereo).',
-          });
+          fallbackReason =
+            typeof payload?.error === 'string' && payload.error.trim()
+              ? payload.error.trim()
+              : 'Phản hồi Demucs thiếu dữ liệu âm thanh no_vocals.';
         } else {
+          const detail = await readServerErrorDetail(res);
+          fallbackReason = detail;
+          if (res.status === 501) {
+            vocalApiDisabledBy501InSession = true;
+          }
           addDiagnosticLog({
             level: 'warn',
             category: 'media',
             message:
-              'Tách giọng AI Demucs tạm lỗi (HTTP ' +
-              res.status +
-              ') — tự động chuyển sang Tầng 2 (Lọc thoại trình duyệt VAD + Stereo).',
+              res.status === 501 || res.status === 404
+                ? `API tách giọng AI Demucs chưa kích hoạt (${detail}) — tự động chuyển sang Tầng 2 (Lọc thoại trình duyệt VAD + Stereo).`
+                : `Tách giọng AI Demucs gặp lỗi (${detail}) — tự động chuyển sang Tầng 2 (Lọc thoại trình duyệt VAD + Stereo).`,
           });
         }
       } else {
+        const sizeMb = (wavArrayBuffer.byteLength / (1024 * 1024)).toFixed(2);
+        fallbackReason = `Âm thanh sau nén (${sizeMb} MB) vẫn vượt trần 4.0 MB của Vercel Serverless — chuyển sang Tầng 2.`;
         addDiagnosticLog({
           level: 'warn',
           category: 'media',
-          message:
-            'Âm thanh video vượt ngưỡng 19MB cho AI Demucs — tự động chuyển sang Tầng 2 (Lọc thoại trình duyệt VAD + Stereo).',
+          message: fallbackReason,
         });
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         throw err;
       }
+      const errMsg = err instanceof Error ? err.message : String(err);
+      fallbackReason = `Không kết nối được /api/remove-vocals: ${errMsg}`;
       addDiagnosticLog({
         level: 'warn',
         category: 'media',
         message:
           'Không kết nối được API tách giọng AI Demucs — tự động chuyển sang Tầng 2 (Lọc thoại trình duyệt VAD + Stereo).',
-        detail: err instanceof Error ? err.message : String(err),
+        detail: errMsg,
       });
     }
+  } else {
+    fallbackReason = 'Môi trường không hỗ trợ fetch cho API Demucs.';
   }
 
   // Tier 2: Browser Zero-Cost Fallback (Stereo Mid-Side Cancellation or Speech-Band VAD Mute)
@@ -645,11 +766,13 @@ export async function extractInstrumentalTrack(
     fallbackResult = {
       buffer: cancelledBuffer,
       mode: 'stereo_cancel',
+      fallbackReason,
     };
   } else {
     fallbackResult = {
       buffer: originalBuffer,
       mode: 'vad_mute',
+      fallbackReason,
     };
   }
 

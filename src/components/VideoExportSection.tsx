@@ -147,12 +147,12 @@ export const VideoExportSection: React.FC<VideoExportSectionProps> = ({
               <p className="text-xs font-bold text-amber-950 dark:text-amber-100">
                 {isPlanExpired
                   ? 'Gói tài khoản đã hết hạn'
-                  : 'Tính năng dành riêng cho gói Pro & Agency'}
+                  : 'Cần gia hạn gói để tiếp tục xuất Video .MP4'}
               </p>
               <p className="text-[11px] text-amber-800/90 dark:text-amber-200/85 leading-relaxed">
                 {isPlanExpired
-                  ? 'Gia hạn gói để tiếp tục ghép xuất Video .MP4 và tự động lưu vào thư mục. Lịch sử bản thu .WAV bên dưới vẫn có thể nghe & tải bình thường.'
-                  : 'Gói Dùng thử hỗ trợ xuất file .WAV miễn phí. Nâng cấp lên Pro để mở khóa Ghép & Xuất Video .MP4, Tự động lưu thư mục và không giới hạn độ dài video.'}
+                  ? 'Hết hạn dùng thử / gói dịch vụ. Vui lòng gia hạn hoặc nhập mã kích hoạt để tiếp tục ghép xuất Video .MP4 và tự động lưu vào thư mục. Lịch sử bản thu .WAV bên dưới vẫn có thể nghe & tải bình thường.'
+                  : 'Gia hạn gói để tiếp tục sử dụng tính năng Ghép & Xuất Video .MP4 và Tự động lưu vào thư mục.'}
               </p>
             </div>
           </div>
@@ -164,7 +164,7 @@ export const VideoExportSection: React.FC<VideoExportSectionProps> = ({
               className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold transition-colors"
             >
               <Crown className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>{isPlanExpired ? 'Nhập mã gia hạn ngay' : 'Nâng cấp Pro để mở khóa'}</span>
+              <span>{isPlanExpired ? 'Gia hạn / Nâng cấp ngay' : 'Nâng cấp gói ngay'}</span>
             </button>
           ) : null}
         </div>

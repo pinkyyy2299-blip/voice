@@ -128,10 +128,10 @@ export interface CommercialAccessSummary {
   isExpiringSoon: boolean;
   daysRemaining: number | null;
   expiresAtFormatted: string | null;
-  maxVideoDurationSec: number | null; // 60 for Free trial, null = unlimited
+  maxVideoDurationSec: number | null; // null = unlimited (unlocked for active 3-day trial & paid plans)
   canCreateNewContent: boolean; // false when expired or locked
-  canExportMp4: boolean; // true for active Pro/Agency/Admin
-  canUseAutoSaveFolder: boolean; // true for active Pro/Agency/Admin
+  canExportMp4: boolean; // true for active 3-day trial, Pro, Agency, Admin
+  canUseAutoSaveFolder: boolean; // true for active 3-day trial, Pro, Agency, Admin
   requiresSingleSession: boolean; // true for Free & Pro (non-admin); false for Agency & Admin
   planDisplayLabel: string;
 }
@@ -412,9 +412,9 @@ export function evaluateCommercialAccess(
     isAdmin || (!isLocked && !isExpired && (profile.plan === 'pro' || profile.plan === 'agency'));
 
   const canCreateNewContent = !isLocked && !isExpired;
-  const canExportMp4 = !isLocked && isPaidActive;
-  const canUseAutoSaveFolder = !isLocked && isPaidActive;
-  const maxVideoDurationSec = isTrialActive ? FREE_TRIAL_MAX_VIDEO_SEC : null;
+  const canExportMp4 = !isLocked && !isExpired && (isPaidActive || isTrialActive);
+  const canUseAutoSaveFolder = !isLocked && !isExpired && (isPaidActive || isTrialActive);
+  const maxVideoDurationSec = null;
 
   let planDisplayLabel: string;
   if (isAdmin) {

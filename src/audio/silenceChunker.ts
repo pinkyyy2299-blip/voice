@@ -2,9 +2,9 @@ import type { MediaAnalysisApiResponse } from '../types';
 import { encodeWav16BitPcm } from './wavEncoder';
 import { normalizeMediaAnalysisPayload } from '../utils/mediaResponseParser';
 
-export const LONG_MEDIA_CHUNK_THRESHOLD_SEC = 40; // Auto-split videos & audio > 40 seconds into parallel 25–35s slices
-export const DEFAULT_MIN_CHUNK_SEC = 25;
-export const DEFAULT_MAX_CHUNK_SEC = 35;
+export const LONG_MEDIA_CHUNK_THRESHOLD_SEC = 30; // Auto-split videos & audio > 30 seconds into parallel 18–24s slices
+export const DEFAULT_MIN_CHUNK_SEC = 18;
+export const DEFAULT_MAX_CHUNK_SEC = 24;
 
 export interface AudioChunkSlice {
   chunkIndex: number;
@@ -468,6 +468,34 @@ export function mergeChunkedMediaResponses(
       }
     }
 
+    const hasChunkDuration =
+      typeof item.durationSeconds === 'number' &&
+      Number.isFinite(item.durationSeconds) &&
+      item.durationSeconds > 0;
+
+    // Proportional clock-drift rescaling: if Gemini stretches its internal clock past
+    // `durationSeconds + 0.5s`, scale the whole chunk proportionally (0.65 <= scale < 0.99)
+    // to preserve relative spacing instead of cramming trailing lines into 0.25s.
+    let chunkTimeScale = 1.0;
+    if (hasChunkDuration && norm.segments.length > 0) {
+      let maxLocalEndSec = 0;
+      for (const s of norm.segments) {
+        const localEnd = parseFlexibleTimecodeToSeconds(s.endTime);
+        const localStart = parseFlexibleTimecodeToSeconds(s.startTime);
+        const candidateEnd =
+          localEnd !== null ? localEnd : localStart !== null ? localStart + 0.5 : 0;
+        if (candidateEnd > maxLocalEndSec) {
+          maxLocalEndSec = candidateEnd;
+        }
+      }
+      if (maxLocalEndSec > item.durationSeconds! + 0.5) {
+        const candidateScale = item.durationSeconds! / maxLocalEndSec;
+        if (candidateScale >= 0.65 && candidateScale < 0.99) {
+          chunkTimeScale = candidateScale;
+        }
+      }
+    }
+
     for (const seg of norm.segments) {
       // Map chunk speaker cleanly onto canonical character roster
       let matched: (typeof canonicalChars)[number] | undefined =
@@ -491,13 +519,11 @@ export function mergeChunkedMediaResponses(
 
       const rawStart = parseFlexibleTimecodeToSeconds(seg.startTime);
       const rawEnd = parseFlexibleTimecodeToSeconds(seg.endTime);
-      let startSec = item.offsetSeconds + (rawStart ?? 0);
-      let endSec = rawEnd !== null ? item.offsetSeconds + rawEnd : startSec + 3.0;
-
-      const hasChunkDuration =
-        typeof item.durationSeconds === 'number' &&
-        Number.isFinite(item.durationSeconds) &&
-        item.durationSeconds > 0;
+      const scaledLocalStart = rawStart !== null ? rawStart * chunkTimeScale : 0;
+      const scaledLocalEnd =
+        rawEnd !== null ? rawEnd * chunkTimeScale : scaledLocalStart + 3.0 * chunkTimeScale;
+      let startSec = item.offsetSeconds + scaledLocalStart;
+      let endSec = item.offsetSeconds + scaledLocalEnd;
 
       if (hasChunkDuration) {
         const chunkCeiling = item.offsetSeconds + item.durationSeconds! + 0.15;

@@ -43,7 +43,7 @@ function makeUser(overrides: Partial<UserProfile> = {}): UserProfile {
   };
 }
 
-test('commercialPlan: Free 3-day trial limits video to 60s and locks MP4 export while allowing WAV/TTS', () => {
+test('commercialPlan: Free 3-day trial unlocks 100% Pro features (unlimited video, MP4 export, auto-save) while active', () => {
   const nowMs = Date.parse('2026-12-11T00:00:00Z'); // 2 days left
   const freeUser = makeUser({
     plan: 'free',
@@ -56,15 +56,16 @@ test('commercialPlan: Free 3-day trial limits video to 60s and locks MP4 export 
   assert.equal(access.isLifetime, false);
   assert.equal(access.daysRemaining, 2);
   assert.equal(access.isExpiringSoon, true);
-  assert.equal(access.maxVideoDurationSec, FREE_TRIAL_MAX_VIDEO_SEC);
+  assert.equal(access.maxVideoDurationSec, null);
   assert.equal(access.canCreateNewContent, true);
-  assert.equal(access.canExportMp4, false);
-  assert.equal(access.canUseAutoSaveFolder, false);
+  assert.equal(access.canExportMp4, true);
+  assert.equal(access.canUseAutoSaveFolder, true);
   assert.equal(access.requiresSingleSession, true);
   assert.equal(access.planDisplayLabel, 'Gói Dùng thử (còn 2 ngày)');
 
   assert.equal(checkVideoDurationAllowance(55, access).allowed, true);
-  assert.equal(checkVideoDurationAllowance(75, access).allowed, false);
+  assert.equal(checkVideoDurationAllowance(600, access).allowed, true);
+  assert.equal(FREE_TRIAL_MAX_VIDEO_SEC, 60);
 });
 
 test('commercialPlan: Lifetime expiry (>50 years / 36500 days) displays PRO Vĩnh viễn and is excluded from expiring_soon', () => {
@@ -151,10 +152,24 @@ test('commercialPlan: Expired non-admin account locks creation buttons while adm
   const access = evaluateCommercialAccess(expiredUser, nowMs);
 
   assert.equal(access.isExpired, true);
+  assert.equal(access.isTrialActive, false);
   assert.equal(access.isLocked, false);
   assert.equal(access.canCreateNewContent, false);
   assert.equal(access.canExportMp4, false);
+  assert.equal(access.canUseAutoSaveFolder, false);
   assert.equal(access.expiresAtFormatted, '15/12/2026');
+  assert.equal(checkVideoDurationAllowance(30, access).allowed, false);
+
+  const lockedUser = makeUser({
+    plan: 'free',
+    status: 'locked',
+    expiresAt: '2026-12-25T00:00:00Z',
+  });
+  const lockedAccess = evaluateCommercialAccess(lockedUser, nowMs);
+  assert.equal(lockedAccess.isLocked, true);
+  assert.equal(lockedAccess.canCreateNewContent, false);
+  assert.equal(lockedAccess.canExportMp4, false);
+  assert.equal(lockedAccess.canUseAutoSaveFolder, false);
 
   const adminUser = makeUser({
     role: 'admin',

@@ -9,7 +9,7 @@ export const config = {
   api: {
     bodyParser: false,
   },
-  maxDuration: 120,
+  maxDuration: 60,
 };
 
 interface VercelLikeRequest extends IncomingMessage {
@@ -137,7 +137,7 @@ export default async function handler(
     return;
   }
 
-  const result = await runDemucsVocalRemoval(parsed.data);
+  const result = await runDemucsVocalRemoval(parsed.data, process.env, { maxPollMs: 52_000 });
   if (result.ok === false) {
     sendJson(res, result.status, {
       ok: false,

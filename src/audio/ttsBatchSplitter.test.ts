@@ -5,6 +5,7 @@ import {
   ensureBatchLineEndPunctuation,
   MAX_BATCH_CHARS,
   MAX_BATCH_LINES,
+  MAX_SPLIT_VALLEY_ENERGY,
   splitBatchAudioBufferIntoLineBuffers,
   type BatchableTtsTask,
 } from './ttsBatchSplitter';
@@ -119,11 +120,12 @@ function buildSineBatchAudio(params: {
   return buffer as unknown as AudioBuffer;
 }
 
-test('buildSpeakerBatchPlans groups 14 alternating 2-speaker lines cleanly under 8-line / 550-char caps while preserving speaker order', () => {
-  assert.equal(MAX_BATCH_LINES, 8);
-  assert.equal(MAX_BATCH_CHARS, 550);
+test('buildSpeakerBatchPlans groups 14 alternating 2-speaker lines cleanly under 4-line / 340-char caps while preserving speaker order', () => {
+  assert.equal(MAX_BATCH_LINES, 4);
+  assert.equal(MAX_BATCH_CHARS, 340);
+  assert.equal(MAX_SPLIT_VALLEY_ENERGY, 0.28);
 
-  // 14 alternating lines: 9 from Speaker A (exceeds 8 -> splits into 8 + 1) and 5 from Speaker B (fits in 1 batch)
+  // 14 alternating lines: 9 from Speaker A (splits into 4 + 4 + 1) and 5 from Speaker B (splits into 4 + 1)
   const tasks: BatchableTtsTask[] = [];
   let countA = 0;
   let countB = 0;
@@ -149,46 +151,60 @@ test('buildSpeakerBatchPlans groups 14 alternating 2-speaker lines cleanly under
 
   const plans = buildSpeakerBatchPlans(tasks);
 
-  // Speaker A (9 lines) -> 2 batches (8 + 1); Speaker B (5 lines) -> 1 batch (5) => 3 batches total (saved 11 calls = 78.6%!)
-  assert.equal(plans.length, 3);
+  // Speaker A (9 lines) -> 3 batches (4 + 4 + 1); Speaker B (5 lines) -> 2 batches (4 + 1) => 5 batches total
+  assert.equal(plans.length, 5);
 
   assert.equal(plans[0].speakerKey, 'char_a::Fenrir');
   assert.deepEqual(
     plans[0].tasks.map((t) => t.lineId),
-    ['a_1', 'a_2', 'a_3', 'a_4', 'a_5', 'a_6', 'a_7', 'a_8']
+    ['a_1', 'a_2', 'a_3', 'a_4']
   );
-  assert.equal(plans[0].savedCallsCount, 7);
+  assert.equal(plans[0].savedCallsCount, 3);
   assert.equal(plans[0].isAllShortExclamations, false);
   // Every member line normalized with Khmer sentence-end punctuation and joined by \n\n
-  assert.equal(plans[0].mergedBatchText.split('\n\n').length, 8);
+  assert.equal(plans[0].mergedBatchText.split('\n\n').length, 4);
   assert.ok(plans[0].mergedBatchText.split('\n\n').every((line) => /[។.!?៕]$/.test(line)));
 
   assert.equal(plans[1].speakerKey, 'char_a::Fenrir');
   assert.deepEqual(
     plans[1].tasks.map((t) => t.lineId),
-    ['a_9']
+    ['a_5', 'a_6', 'a_7', 'a_8']
   );
-  assert.equal(plans[1].savedCallsCount, 0);
+  assert.equal(plans[1].savedCallsCount, 3);
 
-  assert.equal(plans[2].speakerKey, 'char_b::Zephyr');
+  assert.equal(plans[2].speakerKey, 'char_a::Fenrir');
   assert.deepEqual(
     plans[2].tasks.map((t) => t.lineId),
-    ['b_1', 'b_2', 'b_3', 'b_4', 'b_5']
+    ['a_9']
   );
-  assert.equal(plans[2].savedCallsCount, 4);
+  assert.equal(plans[2].savedCallsCount, 0);
 
-  // Verify 550-char cap splits long lines cleanly even when line count <= 8
-  const longLines: BatchableTtsTask[] = Array.from({ length: 5 }, (_, idx) => ({
+  assert.equal(plans[3].speakerKey, 'char_b::Zephyr');
+  assert.deepEqual(
+    plans[3].tasks.map((t) => t.lineId),
+    ['b_1', 'b_2', 'b_3', 'b_4']
+  );
+  assert.equal(plans[3].savedCallsCount, 3);
+
+  assert.equal(plans[4].speakerKey, 'char_b::Zephyr');
+  assert.deepEqual(
+    plans[4].tasks.map((t) => t.lineId),
+    ['b_5']
+  );
+  assert.equal(plans[4].savedCallsCount, 0);
+
+  // Verify 340-char cap splits long lines cleanly even when line count <= 4
+  const longLines: BatchableTtsTask[] = Array.from({ length: 4 }, (_, idx) => ({
     lineId: `long_${idx + 1}`,
     speakerKey: 'char_a::Fenrir',
-    khmerText: `សួស្តីបងប្អូនទាំងអស់គ្នា `.repeat(10) + `ផ្នែកទី ${idx + 1}`,
+    khmerText: `សួស្តីបងប្អូនទាំងអស់គ្នា `.repeat(6) + `ផ្នែកទី ${idx + 1}`,
   }));
   const longPlans = buildSpeakerBatchPlans(longLines);
   assert.ok(longPlans.length >= 2);
   assert.ok(longPlans.every((p) => p.mergedBatchText.length <= MAX_BATCH_CHARS));
   assert.deepEqual(
     longPlans.flatMap((p) => p.tasks.map((t) => t.lineId)),
-    ['long_1', 'long_2', 'long_3', 'long_4', 'long_5']
+    ['long_1', 'long_2', 'long_3', 'long_4']
   );
 
   // Short exclamations (<= 4 words) are never mixed with normal sentences so Flash TTS priority is preserved
@@ -336,5 +352,43 @@ test('splitBatchAudioBufferIntoLineBuffers returns splitValid=false when batch a
     ]);
     assert.equal(skewedRes.splitValid, false);
     assert.equal(skewedRes.buffers.length, 0);
+
+    // Continuous speech with ZERO silence valley between sentences -> MUST reject with 'split_inside_active_speech'
+    const continuousSpeech = buildSineBatchAudio({
+      sampleRate,
+      leadingSilenceSec: 0.15,
+      trailingSilenceSec: 0.15,
+      interSegmentSilenceSec: 0,
+      segments: [
+        { durationSec: 1.8, freqHz: 260, amplitude: 0.42 },
+        { durationSec: 1.8, freqHz: 320, amplitude: 0.42 },
+      ],
+    });
+    const noValleyRes = splitBatchAudioBufferIntoLineBuffers(continuousSpeech, [
+      'ក'.repeat(24) + '។',
+      'ខ'.repeat(24) + '។',
+    ]);
+    assert.equal(noValleyRes.splitValid, false);
+    assert.equal(noValleyRes.reason, 'split_inside_active_speech');
+    assert.equal(noValleyRes.buffers.length, 0);
+
+    // Moderate weight-ratio mismatch: 2 equal-length 25-char sentences where line 2 gets < 30% of its 0.50 weight (< 15% total)
+    const ratioMismatchBatch = buildSineBatchAudio({
+      sampleRate,
+      leadingSilenceSec: 0.1,
+      trailingSilenceSec: 0.1,
+      interSegmentSilenceSec: 0.4,
+      segments: [
+        { durationSec: 3.4, freqHz: 260 },
+        { durationSec: 0.42, freqHz: 320 },
+      ],
+    });
+    const ratioMismatchRes = splitBatchAudioBufferIntoLineBuffers(ratioMismatchBatch, [
+      'ក'.repeat(25) + '។',
+      'ខ'.repeat(25) + '។',
+    ]);
+    assert.equal(ratioMismatchRes.splitValid, false);
+    assert.equal(ratioMismatchRes.buffers.length, 0);
   });
 });
+

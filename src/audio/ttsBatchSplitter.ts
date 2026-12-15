@@ -13,8 +13,9 @@ import { findSpeechTrimBounds, trimAudioBufferSilence } from './silenceTrimmer';
 import { isShortTtsExclamation } from '../utils/geminiModelSelector';
 import { hasPronounceableContent, sanitizeTtsText } from '../utils/ttsHelpers';
 
-export const MAX_BATCH_LINES = 8;
-export const MAX_BATCH_CHARS = 550;
+export const MAX_BATCH_LINES = 4;
+export const MAX_BATCH_CHARS = 340;
+export const MAX_SPLIT_VALLEY_ENERGY = 0.28;
 
 export const MIN_SPLIT_SEGMENT_SEC = 0.22;
 export const MIN_VALID_SLICE_DURATION_SEC = 0.15;
@@ -512,6 +513,18 @@ export function splitBatchAudioBufferIntoLineBuffers(
     }
   }
 
+  // Enforce real silence valley check: NEVER slice inside active speech when Gemini TTS runs sentences together
+  for (let m = 0; m < boundaryCount; m++) {
+    if (energyScore[chosenFrames[m]] > MAX_SPLIT_VALLEY_ENERGY) {
+      return {
+        buffers: [],
+        splitValid: false,
+        splitPointsSec: [],
+        reason: 'split_inside_active_speech',
+      };
+    }
+  }
+
   // 5. Slice batchBuffer into K AudioBuffers with 8ms edge fade + silence trim
   const sampleBoundaries: number[] = [speechStartFrame];
   const splitPointsSec: number[] = [];
@@ -582,8 +595,8 @@ export function splitBatchAudioBufferIntoLineBuffers(
     outputBuffers.push(trimmedSlice);
   }
 
-  // 6. Ratio anomaly guard: reject badly skewed splits (e.g., 1 line consuming >85% of total speech
-  //    or a long line squeezed under 0.18s) so caller cleanly falls back to per-line synthesis.
+  // 6. Ratio anomaly guard: reject badly skewed splits relative to pronounceable character weights
+  //    so one sentence can never swallow a neighboring line in a 2–4 line batch.
   const totalTrimmedDuration = outputBuffers.reduce((acc, buf) => acc + buf.duration, 0);
   const pronounceableCharCounts = lineTexts.map((text) => {
     const sanitized = sanitizeTtsText(text || '');
@@ -593,15 +606,25 @@ export function splitBatchAudioBufferIntoLineBuffers(
 
   for (let i = 0; i < K; i++) {
     const sliceDur = outputBuffers[i].duration;
-    const share = totalTrimmedDuration > 0 ? sliceDur / totalTrimmedDuration : 0;
+    const actualShare = totalTrimmedDuration > 0 ? sliceDur / totalTrimmedDuration : 0;
+    const expectedWeight = weights[i] ?? 1 / K;
     const charCount = pronounceableCharCounts[i];
 
-    if (share > MAX_SINGLE_SLICE_DURATION_SHARE) {
+    if (actualShare > Math.max(MAX_SINGLE_SLICE_DURATION_SHARE, expectedWeight * 2.5)) {
       return {
         buffers: [],
         splitValid: false,
         splitPointsSec,
-        reason: `abnormal_slice_share_${i}_${Math.round(share * 100)}pct`,
+        reason: `abnormal_slice_share_${i}_${Math.round(actualShare * 100)}pct`,
+      };
+    }
+
+    if (charCount >= 8 && actualShare < expectedWeight * 0.3) {
+      return {
+        buffers: [],
+        splitValid: false,
+        splitPointsSec,
+        reason: `abnormal_underweight_slice_${i}_${Math.round(actualShare * 100)}pct`,
       };
     }
 

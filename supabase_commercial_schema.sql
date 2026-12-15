@@ -426,26 +426,33 @@ declare
   v_order public.payment_orders%rowtype;
 begin
   if v_uid is null then
-    return jsonb_build_object('ok', false, 'error', 'Vui lòng đăng nhập để tạo đơn thanh toán.');
+    return jsonb_build_object('ok', false, 'success', false, 'error', 'Vui lòng đăng nhập để tạo đơn thanh toán.', 'message', 'Vui lòng đăng nhập để tạo đơn thanh toán.');
   end if;
 
   select * into v_profile from public.profiles where id = v_uid;
   if not found then
-    return jsonb_build_object('ok', false, 'error', 'Không tìm thấy hồ sơ tài khoản.');
+    return jsonb_build_object('ok', false, 'success', false, 'error', 'Không tìm thấy hồ sơ tài khoản.', 'message', 'Không tìm thấy hồ sơ tài khoản.');
   end if;
   if v_profile.status = 'locked' then
-    return jsonb_build_object('ok', false, 'error', 'Tài khoản đang bị tạm khóa.');
+    return jsonb_build_object('ok', false, 'success', false, 'error', 'Tài khoản đang bị tạm khóa.', 'message', 'Tài khoản đang bị tạm khóa.');
   end if;
 
   select * into v_settings from public.payment_settings where id = 'default';
   if not found or not v_settings.is_enabled or length(trim(coalesce(v_settings.account_number, ''))) = 0 then
-    return jsonb_build_object('ok', false, 'error', 'Cổng thanh toán VietQR hiện chưa được cấu hình. Vui lòng liên hệ Admin.');
+    return jsonb_build_object('ok', false, 'success', false, 'error', 'Admin chưa cấu hình thông tin ngân hàng VietQR.', 'message', 'Admin chưa cấu hình thông tin ngân hàng VietQR.');
   end if;
 
   select * into v_plan from public.pricing_plans where id = p_plan_id and is_active = true;
   if not found then
-    return jsonb_build_object('ok', false, 'error', 'Gói cước không tồn tại hoặc đang tạm ngưng.');
+    return jsonb_build_object('ok', false, 'success', false, 'error', 'Gói cước không tồn tại hoặc đang tạm ngưng.', 'message', 'Gói cước không tồn tại hoặc đang tạm ngưng.');
   end if;
+
+  -- Mark stale overdue pending orders for this user as expired cleanly
+  update public.payment_orders
+  set status = 'expired'
+  where user_id = v_uid
+    and status = 'pending'
+    and expires_at <= now();
 
   loop
     v_attempts := v_attempts + 1;
@@ -456,7 +463,7 @@ begin
 
     exit when not exists (select 1 from public.payment_orders where order_code = v_code);
     if v_attempts >= 20 then
-      return jsonb_build_object('ok', false, 'error', 'Không thể tạo mã đơn duy nhất. Vui lòng thử lại.');
+      return jsonb_build_object('ok', false, 'success', false, 'error', 'Không thể tạo mã đơn duy nhất. Vui lòng thử lại.', 'message', 'Không thể tạo mã đơn duy nhất. Vui lòng thử lại.');
     end if;
   end loop;
 
@@ -479,6 +486,7 @@ begin
 
   return jsonb_build_object(
     'ok', true,
+    'success', true,
     'order', to_jsonb(v_order)
   );
 end;

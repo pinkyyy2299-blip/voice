@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   AudioWaveform,
   Check,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Database,
   Download,
@@ -101,6 +103,7 @@ interface RenderAndHistoryPanelProps {
   isPlanExpired?: boolean;
   onOpenUpgradeModal?: () => void;
   isAdmin?: boolean;
+  collapsibleInStep3?: boolean;
 }
 
 export const RenderAndHistoryPanel: React.FC<RenderAndHistoryPanelProps> = ({
@@ -136,6 +139,7 @@ export const RenderAndHistoryPanel: React.FC<RenderAndHistoryPanelProps> = ({
   isPlanExpired = false,
   onOpenUpgradeModal,
   isAdmin = false,
+  collapsibleInStep3 = false,
 }) => {
   const isSplitMode = settings.synthesisMode === 'segmented';
   const isTimeSync = settings.videoTimeSync;
@@ -145,6 +149,7 @@ export const RenderAndHistoryPanel: React.FC<RenderAndHistoryPanelProps> = ({
   const [editingDraft, setEditingDraft] = useState<string>('');
   const [downloadMenuId, setDownloadMenuId] = useState<string | null>(null);
   const [confirmClearAll, setConfirmClearAll] = useState<boolean>(false);
+  const [isDrawerOpen, setIsDrawerOpen] = useState<boolean>(!collapsibleInStep3);
 
   const startRename = (item: StoredRecordingRecord) => {
     setEditingId(item.id);
@@ -171,29 +176,49 @@ export const RenderAndHistoryPanel: React.FC<RenderAndHistoryPanelProps> = ({
     <section
       id="render-studio"
       aria-labelledby="heading-render"
-      className="rounded-2xl bg-white dark:bg-slate-900/90 border border-slate-200 dark:border-white/10 shadow-sm dark:shadow-none p-4 space-y-4 transition-colors"
+      className="scroll-mt-20 rounded-2xl bg-white dark:bg-[#111A2E] border border-slate-200 dark:border-white/10 shadow-sm dark:shadow-[0_12px_36px_rgba(2,6,23,0.4)] overflow-hidden transition-colors"
     >
-      <div className="flex items-center justify-between gap-2">
-        <div>
+      <div
+        className={`px-4 py-3.5 flex items-center justify-between gap-2 ${
+          isDrawerOpen ? 'border-b border-slate-200/80 dark:border-white/10' : ''
+        }`}
+      >
+        <div className="min-w-0">
           <h2
             id="heading-render"
-            className="text-sm font-bold text-slate-900 dark:text-slate-100"
+            className="text-sm font-bold text-slate-900 dark:text-white truncate"
           >
-            Xuất file &amp; Lịch sử
+            Thành phẩm MP4, Thư mục lưu &amp; Lịch sử ({history.length}/{MAX_RECORDING_HISTORY})
           </h2>
-          <p className="text-[11px] text-slate-500 dark:text-slate-400">
-            {isTimeSync
-              ? 'Đang bật khớp chuẩn mốc thời gian Video (00:00 → hết video)'
-              : isAdmin
-                ? voiceMode === 'single'
-                  ? 'Mặc định gộp nguyên bài độc thoại vào 1 request (tiết kiệm Free Tier)'
-                  : 'Mặc định gộp hội thoại 2 vai vào 1 request Multi-Speaker'
-                : voiceMode === 'single'
-                  ? 'Tự động tạo giọng đọc liền mạch cho toàn bộ kịch bản'
-                  : 'Tự động tạo hội thoại 2 vai tự nhiên và liền mạch'}
+          <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+            {videoExport.exportedVideo
+              ? `Đã xuất: ${videoExport.exportedVideo.fileName}`
+              : isTimeSync
+                ? 'Khớp chuẩn mốc thời gian Video • Lưu tự động tối đa 10 bản thu'
+                : 'Quản lý file WAV, thư mục tự động lưu và lịch sử bản thu'}
           </p>
         </div>
+
+        {collapsibleInStep3 ? (
+          <button
+            type="button"
+            data-testid="toggle-step3-history-drawer"
+            onClick={() => setIsDrawerOpen((v) => !v)}
+            aria-expanded={isDrawerOpen}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-[#16213A] hover:bg-slate-200 dark:hover:bg-[#1e2d4f] border border-slate-200 dark:border-white/10 text-xs font-semibold text-slate-700 dark:text-cyan-200 transition-colors whitespace-nowrap shrink-0"
+          >
+            <span>{isDrawerOpen ? 'Thu gọn' : 'Mở rộng'}</span>
+            {isDrawerOpen ? (
+              <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
+            ) : (
+              <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+            )}
+          </button>
+        ) : null}
       </div>
+
+      {isDrawerOpen ? (
+        <div className="p-4 space-y-4">
 
       {/* Prominent Video Time-Sync Toggle Card */}
       <div
@@ -251,10 +276,10 @@ export const RenderAndHistoryPanel: React.FC<RenderAndHistoryPanelProps> = ({
             <label className="flex items-start justify-between gap-2.5 cursor-pointer">
               <div className="min-w-0">
                 <span className="block text-[11px] font-semibold text-slate-800 dark:text-slate-100">
-                  Tự co tốc độ vừa khung thời gian (tối đa 1.35x)
+                  Tự co tốc độ giữ nguyên cao độ giọng (tối đa 1.4x)
                 </span>
                 <span className="block text-[10px] text-slate-500 dark:text-slate-400 leading-snug">
-                  Tự động tăng nhẹ tốc độ câu quá dài để không bị tràn hoặc chồng giọng sang câu kế tiếp.
+                  Tự động nén mượt câu quá dài giữ nguyên tông giọng để không bị tràn hoặc chồng tiếng sang câu kế tiếp.
                 </span>
               </div>
               <input
@@ -782,6 +807,8 @@ export const RenderAndHistoryPanel: React.FC<RenderAndHistoryPanelProps> = ({
           </ul>
         )}
       </div>
+        </div>
+      ) : null}
     </section>
   );
 };

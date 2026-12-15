@@ -24,10 +24,12 @@ import {
 import type { SpeakerDetectionMode, VisualKeyframe } from './src/types.ts';
 import type { ModelTaskPurpose } from './src/utils/geminiModelSelector.ts';
 import {
+  fetchReplicateUsageSummary,
   hasConfiguredVocalRemovalApi,
   parseVocalRemovalInput,
   runDemucsVocalRemoval,
 } from './server/vocalRemovalEngine.ts';
+import { verifyAdminRequest } from './server/adminAuthGuard.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -89,6 +91,7 @@ app.use(express.json({ limit: '25mb' }));
 
 // Health check (never exposes GEMINI_API_KEY or REPLICATE_API_TOKEN)
 app.get('/api/health', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
   res.json({
     ok: true,
     hasApiKey: Boolean(process.env.GEMINI_API_KEY?.trim()),
@@ -140,6 +143,32 @@ app.post(
     res.json(result);
   }
 );
+
+// 0D. Admin-only Replicate Credit & Usage Summary Endpoint (never exposes REPLICATE_API_TOKEN)
+app.get('/api/replicate-usage', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const auth = await verifyAdminRequest(req.headers, process.env);
+  if (auth.ok === false) {
+    res.status(auth.status).json({
+      ok: false,
+      code: auth.status === 403 ? 'FORBIDDEN' : 'UNAUTHORIZED',
+      error: auth.error,
+    });
+    return;
+  }
+
+  const summary = await fetchReplicateUsageSummary({ maxPages: 4 }, process.env);
+  if (summary.ok === false) {
+    res.status(summary.status).json({
+      ok: false,
+      code: summary.code,
+      error: summary.error,
+    });
+    return;
+  }
+
+  res.json(summary);
+});
 
 // Public runtime config for browser Supabase initialization (only public URL + Anon/Publishable Key; never private secrets)
 app.get('/api/public-config', (_req: Request, res: Response) => {
@@ -241,6 +270,7 @@ app.post('/api/analyze-media', async (req: Request, res: Response) => {
       purpose,
       speakerContextHint,
       visualKeyframes,
+      mediaDurationSec,
     } = (req.body ?? {}) as {
       mediaBase64?: string;
       mimeType?: string;
@@ -257,11 +287,17 @@ app.post('/api/analyze-media', async (req: Request, res: Response) => {
       purpose?: ModelTaskPurpose;
       speakerContextHint?: string;
       visualKeyframes?: VisualKeyframe[];
+      mediaDurationSec?: number;
     };
 
     const safeExcludeModels = Array.isArray(excludeModels)
       ? excludeModels.filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
       : [];
+
+    const safeMediaDurationSec =
+      typeof mediaDurationSec === 'number' && Number.isFinite(mediaDurationSec) && mediaDurationSec > 0
+        ? mediaDurationSec
+        : undefined;
 
     const result = await serverAnalyzeMediaInline(customApiKey, {
       mediaBase64: typeof mediaBase64 === 'string' ? mediaBase64 : '',
@@ -280,6 +316,7 @@ app.post('/api/analyze-media', async (req: Request, res: Response) => {
       purpose,
       speakerContextHint: typeof speakerContextHint === 'string' ? speakerContextHint : undefined,
       visualKeyframes: Array.isArray(visualKeyframes) ? visualKeyframes : undefined,
+      mediaDurationSec: safeMediaDurationSec,
     });
     res.json(result);
   } catch (err) {

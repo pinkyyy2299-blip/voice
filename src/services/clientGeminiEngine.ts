@@ -1185,7 +1185,8 @@ function buildKeyframeInlineParts(keyframes?: VisualKeyframe[]): Array<Record<st
 
 const SPEAKER_DETECTION_STRICT_RULES = `NHẬN DIỆN NGƯỜI NÓI (Audio + Khung hình đính kèm nếu là video):
 - "single": chỉ 1 giọng đọc/thuyết minh/review chính (bỏ qua BGM, hát nền, tiếng cười ghép, SFX, tiếng ồn hậu cảnh).
-- "duo": 2 tông giọng đối đáp hoặc 2 người luân phiên nói (KỂ CẢ 2 NGƯỜI CÙNG GIỚI TÍNH nhưng khác cao độ/nhịp điệu/vai trò). Nếu >=3 người, ghi đúng speakerCount nhưng gom detectedMode="duo" theo 2 vai chính.`;
+- "duo": 2 tông giọng đối đáp hoặc 2 người luân phiên nói (KỂ CẢ 2 NGƯỜI CÙNG GIỚI TÍNH nhưng khác cao độ/nhịp điệu/vai trò). Nếu >=3 người, ghi đúng speakerCount nhưng gom detectedMode="duo" theo 2 vai chính.
+- Với video review sản phẩm / thuyết minh / giới thiệu loa có xen kẽ đoạn phát nhạc hoặc tiếng ca sĩ hát, TUYỆT ĐỐI KHÔNG tính tiếng hát/nhạc demo là người nói thứ 2 và KHÔNG dịch lời bài hát. Nếu xuyên suốt video chỉ có 1 giọng dẫn chuyện chính thì BẮT BUỘC đặt detectedMode: "single" và gán 100% câu thoại cho spk_1.`;
 
 const MULTI_SIGNAL_CHARACTER_ANALYSIS_RULES = `HỒ SƠ NHÂN VẬT CHUẨN XÁC (Âm sắc giọng + Khung hình + Xưng hô gốc):
 - PHÂN BIỆT VOICE-OVER VS NÓI TRỰC TIẾP: Nếu người trên hình khác giọng đọc thuyết minh (voice-over), LUÔN ưu tiên GIỚI TÍNH và ĐỘ TUỔI theo ÂM SẮC GIỌNG NÓI THỰC TẾ; dùng khung hình để xác nhận bối cảnh, nghề nghiệp, vai vế (socialRole) khi nhân vật nói trực tiếp.
@@ -1255,10 +1256,18 @@ Lưu ý: gender chỉ dùng "male" hoặc "female"; ageGroup chỉ dùng "child"
   };
 }
 
+function formatPromptDurationAnchor(sec: number): string {
+  const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
+  const mins = Math.floor(safe / 60);
+  const rem = safe - mins * 60;
+  return `${String(mins).padStart(2, '0')}:${rem.toFixed(1).padStart(4, '0')}`;
+}
+
 function buildMediaAnalysisPromptAndConfig(
   context: string | undefined,
   forcedSpeakerMode?: 'single' | 'duo',
-  hasVisualKeyframes = false
+  hasVisualKeyframes = false,
+  mediaDurationSec?: number
 ) {
   const contextDesc =
     CONTEXT_DESCRIPTIONS[context || 'daily_family'] || CONTEXT_DESCRIPTIONS.daily_family;
@@ -1274,20 +1283,28 @@ function buildMediaAnalysisPromptAndConfig(
     ? `\nKHUNG HÌNH THAM CHIẾU: Đính kèm tối đa 3 khung hình đại diện video giúp xác nhận bối cảnh, độ tuổi và vai vế — nhưng với video thuyết minh (Voice-Over), LUÔN lấy giới tính và độ tuổi theo ÂM SẮC GIỌNG NÓI thực tế.`
     : '';
 
+  const durationAnchorNote =
+    typeof mediaDurationSec === 'number' && Number.isFinite(mediaDurationSec) && mediaDurationSec > 0
+      ? `\nNEO MỐC THỜI GIAN TUYỆT ĐỐI: Đoạn âm thanh này dài CHÍNH XÁC ${mediaDurationSec.toFixed(1)} giây (từ 00:00.0 đến ${formatPromptDurationAnchor(mediaDurationSec)}). Mọi mốc s và e BẮT BUỘC nằm chính xác trong khoảng này, bám sát thời điểm giọng nói thật bắt đầu và kết thúc; tuyệt đối không bỏ sót câu nói nào và không tự tạo khoảng trống 1–3s khi nhân vật đang nói liên tục.`
+      : '';
+
   const systemInstruction = `Chuyên gia nghe bóc băng đa ngôn ngữ, đọc phụ đề video và chuyển thể khẩu ngữ Khmer bản xứ Campuchia (Phnom Penh).
 
-${SPEAKER_DETECTION_STRICT_RULES}${forcedModeNote}${keyframeNote}
+${SPEAKER_DETECTION_STRICT_RULES}${forcedModeNote}${keyframeNote}${durationAnchorNote}
 
 ${MULTI_SIGNAL_CHARACTER_ANALYSIS_RULES}
 
 QUY TẮC TÁCH THOẠI & DỊCH KHMER:
 - Nghe kỹ toàn bộ lời nói + đọc phụ đề (kể cả khi BGM lớn/nói nhanh); không trả về seg rỗng hoặc {} nếu có tiếng nói/phụ đề.
 - Đồng bộ xưng hô & kính ngữ Khmer theo vai vế: người lớn gọi ក្មួយ/អូន; người nhỏ xưng ខ្ញុំ/ក្មួយ gọi លោកពូ/អ្នកមីង/លោកតា/លោកយាយ/បង; đuôi lịch sự chuẩn giới: បាទ (Nam), ចាស/ចាស៎ (Nữ).
-- Chống gán nhầm speakerId ("spk_1"|"spk_2") khi duo. Dịch cô đọng khớp thời lượng (e - s), tự nhiên có từ đệm (ណា, ហ្នឹង, ទៅ, ម៉េចដែរ, ហ្មង, អញ្ចឹង) theo bối cảnh (${contextDesc}).`;
+- Chống gán nhầm speakerId ("spk_1"|"spk_2") khi duo. Tự nhiên có từ đệm (ណា, ហ្នឹង, ទៅ, ម៉េចដែរ, ហ្មង, អញ្ចឹង) theo bối cảnh (${contextDesc}).
+- DỊCH CÔ ĐỌNG KHỚP THỜI LƯỢNG (BẮT BUỘC): Mỗi giây thoại (e - s) chỉ dùng khoảng 3.5–4.5 từ tiếng Khmer (ngắn gọn, súc tích, đúng khẩu ngữ tự nhiên, lược bỏ từ lặp thừa) để đọc tốc độ 1.0x vừa khít khẩu hình gốc, không bị dài quá thời lượng nói gốc.`;
 
-  const promptText = `Nghe kỹ lời nói + đối chiếu khung hình/phụ đề (nếu có) theo bối cảnh "${contextDesc}". Trả về DUY NHẤT 1 JSON siêu gọn (không giải thích thừa):
+  const promptText = `Nghe kỹ lời nói + đối chiếu khung hình/phụ đề (nếu có) theo bối cảnh "${contextDesc}".${
+    durationAnchorNote ? ` ${durationAnchorNote.trim()}` : ''
+  } Trả về DUY NHẤT 1 JSON siêu gọn (không giải thích thừa):
 - "ch": nhân vật (id, n, g, a, ar, r, v, t [âm sắc + nhịp + thái độ], rs [1 câu căn cứ nhận diện] — khóa cứng giới tính & tuổi).
-- "seg": đủ tất cả câu thoại theo thời gian với khóa: s (MM:SS.s), e (MM:SS.s), p ("spk_1"|"spk_2"), k (Khmer khẩu ngữ chuẩn xưng hô បង/អូន/ពូ/មីង/បាទ/ចាស៎ vừa thời lượng), v (nghĩa Việt ngắn), m (1 từ trong [Tự nhiên, Vui vẻ, Thân thiện, Ngạc nhiên, Trầm lắng, Cười nhẹ, Hào hứng, Ấm áp, Hài hước]).
+- "seg": đủ tất cả câu thoại theo thời gian với khóa: s (MM:SS.s), e (MM:SS.s), p ("spk_1"|"spk_2"), k (Khmer khẩu ngữ chuẩn xưng hô បង/អូន/ពូ/មីង/បាទ/ចាស៎ cô đọng 3.5–4.5 từ/giây vừa khít thời lượng), v (nghĩa Việt ngắn), m (1 từ trong [Tự nhiên, Vui vẻ, Thân thiện, Ngạc nhiên, Trầm lắng, Cười nhẹ, Hào hứng, Ấm áp, Hài hước]).
 \`\`\`json
 {"detectedMode":"duo","speakerCount":2,"speakersSummary":"Nam 55-65 (Chú) & Nữ 22-28 (Bán hàng)","relationship":"Chú khách (bề trên) & Cô bán hàng (lễ phép)","title":"Hỏi mua hàng","detectedLanguage":"Tiếng Việt","contextSummary":"Chú gọi ក្មួយ, cô gọi លោកពូ dùng ចាស៎","ch":[{"id":"spk_1","n":"Chú khách","g":"male","a":"elder","ar":"55-65 tuổi","r":"Chú khách","v":"Charon","t":"Trầm khàn ấm, nhịp chậm, hiền hậu","rs":"Giọng nam trầm khàn chậm rãi, xưng chú gọi cháu"},{"id":"spk_2","n":"Cô bán hàng","g":"female","a":"young","ar":"22-28 tuổi","r":"Bán hàng","v":"Zephyr","t":"Tươi sáng, nhịp nhanh vừa, niềm nở lễ phép","rs":"Giọng nữ trẻ sáng, lễ phép chào khách trong cửa hàng"}],"seg":[{"s":"00:00.2","e":"00:03.6","p":"spk_1","k":"សួស្តីក្មួយ! របស់នេះលក់ម៉េចដែរ?","v":"Chào cháu! Món này bán sao?","m":"Thân thiện"},{"s":"00:03.8","e":"00:07.2","p":"spk_2","k":"ចាស៎ លោកពូ! តម្លៃធូរណាស់ ខ្ញុំជូនមើលណា។","v":"Dạ chú! Giá mềm lắm, cháu đưa xem nha.","m":"Vui vẻ"}]}
 \`\`\``;
@@ -1431,6 +1448,7 @@ async function uploadBlobToGeminiFilesApi(
           rawError: sentPayloadMeta
             ? formatMediaDiagnosticsRawError({
                 model: preferredModel || 'auto',
+                httpStatus: 504,
                 sentPayload: sentPayloadMeta,
                 finishReason: 'FILES_API_PROCESSING_TIMEOUT',
                 rawApiError: timeoutRaw,
@@ -1467,6 +1485,7 @@ async function uploadBlobToGeminiFilesApi(
         rawError: sentPayloadMeta
           ? formatMediaDiagnosticsRawError({
               model: preferredModel || 'auto',
+              httpStatus: 502,
               sentPayload: sentPayloadMeta,
               finishReason: `FILES_API_${fileMeta.state || 'FAILED'}`,
               rawApiError: failedRaw,
@@ -1509,6 +1528,7 @@ async function executeClientMediaAnalysisPipeline(params: {
   purpose?: ModelTaskPurpose;
   speakerContextHint?: string;
   visualKeyframes?: VisualKeyframe[];
+  mediaDurationSec?: number;
   signal?: AbortSignal;
 }): Promise<MediaAnalysisApiResponse> {
   throwIfAborted(params.signal);
@@ -1637,7 +1657,8 @@ async function executeClientMediaAnalysisPipeline(params: {
   const { promptText: basePromptText, config: baseConfig } = buildMediaAnalysisPromptAndConfig(
     params.context,
     params.forcedSpeakerMode,
-    keyframeParts.length > 0
+    keyframeParts.length > 0,
+    params.mediaDurationSec
   );
   const promptText = params.speakerContextHint
     ? `${basePromptText}\n\nLƯU Ý NHẤT QUÁN NHÂN VẬT TỪ ĐOẠN TRƯỚC: ${params.speakerContextHint}`
@@ -2479,6 +2500,7 @@ export async function clientAnalyzeMediaInline(
     purpose?: ModelTaskPurpose;
     speakerContextHint?: string;
     visualKeyframes?: VisualKeyframe[];
+    mediaDurationSec?: number;
     signal?: AbortSignal;
   }
 ): Promise<MediaAnalysisApiResponse> {
@@ -2581,6 +2603,7 @@ export async function clientAnalyzeMediaInline(
       purpose: params.purpose,
       speakerContextHint: params.speakerContextHint,
       visualKeyframes: params.visualKeyframes,
+      mediaDurationSec: params.mediaDurationSec,
       signal: params.signal,
     });
   } catch (err) {
@@ -2598,6 +2621,7 @@ export async function clientAnalyzeMediaInline(
     const fullRawApi = extractFullRawApiError(err);
     const enrichedRawError = formatMediaDiagnosticsRawError({
       model: formatted.modelAttempted || preferredModel || 'auto',
+      httpStatus: formatted.status,
       sentPayload: sentPayloadMeta,
       finishReason: `HTTP_${formatted.status}`,
       rawApiError: fullRawApi,
@@ -2726,6 +2750,7 @@ export async function clientAnalyzeMediaFileUpload(
     const fullRawApi = extractFullRawApiError(err);
     const enrichedRawError = formatMediaDiagnosticsRawError({
       model: formatted.modelAttempted || preferredModel || 'auto',
+      httpStatus: formatted.status,
       sentPayload: sentPayloadMeta,
       finishReason: `HTTP_${formatted.status}`,
       rawApiError: fullRawApi,

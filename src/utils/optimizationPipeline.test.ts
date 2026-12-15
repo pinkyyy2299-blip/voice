@@ -98,18 +98,18 @@ test('mergeAdjacentLinesForTts merges consecutive same-speaker lines (<0.7s gap,
   );
 });
 
-test('silenceChunker splits >40s mono audio into 25-35s chunks at RMS silence points and stitches shifted timestamps cleanly', () => {
-  assert.equal(LONG_MEDIA_CHUNK_THRESHOLD_SEC, 40);
-  assert.equal(DEFAULT_MIN_CHUNK_SEC, 25);
-  assert.equal(DEFAULT_MAX_CHUNK_SEC, 35);
+test('silenceChunker splits >30s mono audio into 18-24s chunks at RMS silence points and stitches shifted timestamps cleanly', () => {
+  assert.equal(LONG_MEDIA_CHUNK_THRESHOLD_SEC, 30);
+  assert.equal(DEFAULT_MIN_CHUNK_SEC, 18);
+  assert.equal(DEFAULT_MAX_CHUNK_SEC, 24);
 
   const sampleRate = 8000;
-  const totalSec = 90;
+  const totalSec = 60;
   const samples = new Float32Array(sampleRate * totalSec);
-  // Fill with steady speech-like amplitude except two clear 2-second silence pockets at 29..31s and 59..61s
+  // Fill with steady speech-like amplitude except two clear 2-second silence pockets at 19..21s and 39..41s
   for (let i = 0; i < samples.length; i++) {
     const t = i / sampleRate;
-    if ((t >= 29 && t <= 31) || (t >= 59 && t <= 61)) {
+    if ((t >= 19 && t <= 21) || (t >= 39 && t <= 41)) {
       samples[i] = 0;
     } else {
       samples[i] = Math.sin(i * 0.1) * 0.25;
@@ -118,24 +118,24 @@ test('silenceChunker splits >40s mono audio into 25-35s chunks at RMS silence po
 
   const splitPoints = findSilenceSplitPoints(samples, sampleRate);
   assert.equal(splitPoints.length, 2);
-  assert.ok(splitPoints[0] >= 28.5 && splitPoints[0] <= 31.5);
-  assert.ok(splitPoints[1] >= 58.5 && splitPoints[1] <= 61.5);
+  assert.ok(splitPoints[0] >= 18.5 && splitPoints[0] <= 21.5);
+  assert.ok(splitPoints[1] >= 38.5 && splitPoints[1] <= 41.5);
 
   const chunks = splitMonoSamplesIntoWavChunks(samples, sampleRate);
   assert.equal(chunks.length, 3);
   assert.equal(chunks[0].offsetSeconds, 0);
-  assert.ok(chunks[1].offsetSeconds >= 28.5 && chunks[1].offsetSeconds <= 31.5);
-  assert.ok(chunks[2].offsetSeconds >= 58.5 && chunks[2].offsetSeconds <= 61.5);
+  assert.ok(chunks[1].offsetSeconds >= 18.5 && chunks[1].offsetSeconds <= 21.5);
+  assert.ok(chunks[2].offsetSeconds >= 38.5 && chunks[2].offsetSeconds <= 41.5);
   assert.ok(chunks[0].sizeBytes > 44);
   assert.ok(chunks[1].sizeBytes > 44);
   assert.ok(chunks[2].sizeBytes > 44);
   assert.equal(chunks[0].sampleRate, 8000);
 
   // When source sampleRate > 12000 (e.g., 16kHz), chunks are linearly downsampled to 12000 Hz
-  const samples16k = new Float32Array(16000 * 62);
+  const samples16k = new Float32Array(16000 * 42);
   for (let i = 0; i < samples16k.length; i++) {
     const t = i / 16000;
-    samples16k[i] = t >= 30 && t <= 32 ? 0 : Math.sin(i * 0.05) * 0.25;
+    samples16k[i] = t >= 20 && t <= 22 ? 0 : Math.sin(i * 0.05) * 0.25;
   }
   const chunks12k = splitMonoSamplesIntoWavChunks(samples16k, 16000);
   assert.equal(chunks12k.length, 2);

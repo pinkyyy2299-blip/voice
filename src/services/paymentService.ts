@@ -28,7 +28,13 @@ import {
   type AuthStorageAdapters,
   type StorageLike,
 } from './authService';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import { addDiagnosticLog } from '../utils/diagnosticsLog';
 import { getSupabaseClient } from './supabaseClient';
+
+export interface PaymentServiceAdapters extends AuthStorageAdapters {
+  supabaseClient?: SupabaseClient | null;
+}
 
 export const LOCAL_PAYMENT_SETTINGS_KEY = 'khmer_studio_local_payment_settings_v1';
 export const LOCAL_PRICING_PLANS_KEY = 'khmer_studio_local_pricing_plans_v2';
@@ -74,17 +80,29 @@ export function getDefaultPaymentSettings(): PaymentSettings {
   };
 }
 
+export function getDefaultLocalDemoPaymentSettings(): PaymentSettings {
+  return {
+    id: 'default',
+    bankCode: 'MB',
+    accountNumber: '0000123456789',
+    accountName: 'TAI KHOAN DEMO VIETQR',
+    isEnabled: true,
+    updatedAt: new Date().toISOString(),
+    updatedBy: 'local_demo',
+  };
+}
+
 function cloneOfficialPlans(): PricingPlanRecord[] {
   return OFFICIAL_PRICING_PLANS.map((p) => ({ ...p }));
 }
 
 function readLocalPaymentSettings(storage: StorageLike | null): PaymentSettings {
-  if (!storage) return getDefaultPaymentSettings();
+  if (!storage) return getDefaultLocalDemoPaymentSettings();
   try {
     const raw = storage.getItem(LOCAL_PAYMENT_SETTINGS_KEY);
-    if (!raw) return getDefaultPaymentSettings();
+    if (!raw) return getDefaultLocalDemoPaymentSettings();
     const parsed = JSON.parse(raw) as Partial<PaymentSettings> | null;
-    if (!parsed || typeof parsed !== 'object') return getDefaultPaymentSettings();
+    if (!parsed || typeof parsed !== 'object') return getDefaultLocalDemoPaymentSettings();
     const bankCode: VietQrBankCode = isValidVietQrBankCode(parsed.bankCode) ? parsed.bankCode : 'MB';
     return {
       id: 'default',
@@ -103,7 +121,7 @@ function readLocalPaymentSettings(storage: StorageLike | null): PaymentSettings 
       updatedBy: typeof parsed.updatedBy === 'string' ? parsed.updatedBy : null,
     };
   } catch {
-    return getDefaultPaymentSettings();
+    return getDefaultLocalDemoPaymentSettings();
   }
 }
 
@@ -243,28 +261,172 @@ function mapSupabasePricingPlanRow(row: Record<string, unknown>): PricingPlanRec
   };
 }
 
-function mapSupabaseOrderRow(row: Record<string, unknown>): PaymentOrderRecord {
-  const rawPlan = String(row.plan ?? 'pro');
+function firstNonEmptyString(...values: unknown[]): string {
+  for (const v of values) {
+    if (typeof v === 'string' && v.trim().length > 0) {
+      return v.trim();
+    }
+  }
+  return '';
+}
+
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return Boolean(val && typeof val === 'object' && !Array.isArray(val));
+}
+
+export interface ParsedPaymentRpcPayload {
+  isSuccess: boolean;
+  errorMessage?: string;
+  successMessage?: string;
+  orderRow?: Record<string, unknown>;
+  profileRow?: Record<string, unknown>;
+  lookupOrderId?: string;
+  lookupOrderCode?: string;
+}
+
+/**
+ * Normalizes Supabase RPC JSON responses across both `{ ok, error, order }` and
+ * `{ success, message, order | data | flat-row }` schemas, including single-element arrays.
+ */
+export function parsePaymentRpcPayload(data: unknown): ParsedPaymentRpcPayload {
+  const unwrapped = Array.isArray(data) ? data[0] : data;
+  if (!isPlainRecord(unwrapped)) {
+    return { isSuccess: false };
+  }
+
+  const explicitFailure = unwrapped.ok === false || unwrapped.success === false;
+  if (explicitFailure) {
+    const errorMessage = firstNonEmptyString(
+      unwrapped.error,
+      unwrapped.message,
+      unwrapped.detail,
+      unwrapped.reason
+    );
+    return {
+      isSuccess: false,
+      errorMessage: errorMessage || undefined,
+    };
+  }
+
+  const nestedOrder = isPlainRecord(unwrapped.order)
+    ? unwrapped.order
+    : isPlainRecord(unwrapped.payment_order)
+      ? unwrapped.payment_order
+      : isPlainRecord(unwrapped.data)
+        ? unwrapped.data
+        : undefined;
+
+  const nestedProfile = isPlainRecord(unwrapped.profile) ? unwrapped.profile : undefined;
+
+  const hasFlatOrderFields = Boolean(
+    firstNonEmptyString(
+      unwrapped.order_code,
+      unwrapped.orderCode,
+      unwrapped.transfer_code,
+      unwrapped.transferCode
+    ) ||
+      (firstNonEmptyString(unwrapped.id, unwrapped.order_id, unwrapped.orderId) &&
+        (unwrapped.plan_id !== undefined ||
+          unwrapped.planId !== undefined ||
+          unwrapped.amount_vnd !== undefined ||
+          unwrapped.amountVnd !== undefined ||
+          unwrapped.amount !== undefined))
+  );
+
+  const orderRow = nestedOrder ?? (hasFlatOrderFields ? unwrapped : undefined);
+  const lookupOrderId = firstNonEmptyString(
+    orderRow?.id,
+    orderRow?.order_id,
+    orderRow?.orderId,
+    unwrapped.order_id,
+    unwrapped.orderId,
+    unwrapped.id
+  );
+  const lookupOrderCode = firstNonEmptyString(
+    orderRow?.order_code,
+    orderRow?.orderCode,
+    orderRow?.transfer_code,
+    orderRow?.transferCode,
+    unwrapped.order_code,
+    unwrapped.orderCode,
+    unwrapped.transfer_code,
+    unwrapped.transferCode
+  );
+
+  const explicitSuccess = unwrapped.ok === true || unwrapped.success === true;
+  if (explicitSuccess || Boolean(orderRow)) {
+    const successMessage = firstNonEmptyString(unwrapped.message);
+    return {
+      isSuccess: true,
+      successMessage: successMessage || undefined,
+      orderRow,
+      profileRow: nestedProfile,
+      lookupOrderId: lookupOrderId || undefined,
+      lookupOrderCode: lookupOrderCode || undefined,
+    };
+  }
+
+  const fallbackError = firstNonEmptyString(
+    unwrapped.error,
+    unwrapped.message,
+    unwrapped.detail,
+    unwrapped.reason
+  );
+  return {
+    isSuccess: false,
+    errorMessage: fallbackError || undefined,
+  };
+}
+
+function mapSupabaseOrderRow(
+  row: Record<string, unknown>,
+  fallbacks?: {
+    userId?: string;
+    userEmail?: string;
+    plan?: PricingPlanRecord | null;
+  }
+): PaymentOrderRecord {
+  const rawPlan = String(row.plan ?? fallbacks?.plan?.plan ?? 'pro');
   const plan: AccountPlan =
     rawPlan === 'agency' ? 'agency' : rawPlan === 'free' ? 'free' : 'pro';
   const rawStatus = String(row.status ?? 'pending');
   const status: PaymentOrderStatus =
     rawStatus === 'paid' ? 'paid' : rawStatus === 'expired' ? 'expired' : 'pending';
+
+  const nowMs = Date.now();
+  const createdAt =
+    firstNonEmptyString(row.created_at, row.createdAt) || new Date(nowMs).toISOString();
+  const expiresAt =
+    firstNonEmptyString(row.expires_at, row.expiresAt) ||
+    new Date(nowMs + PAYMENT_ORDER_TTL_MS).toISOString();
+
+  const rawDuration = Number(
+    row.duration_days ?? row.durationDays ?? fallbacks?.plan?.durationDays ?? 30
+  );
+  const rawAmount = Number(
+    row.amount_vnd ?? row.amountVnd ?? row.amount ?? fallbacks?.plan?.priceVnd ?? 0
+  );
+
   return {
-    id: String(row.id ?? ''),
-    orderCode: String(row.order_code ?? ''),
-    userId: String(row.user_id ?? ''),
-    userEmail: String(row.user_email ?? ''),
-    planId: String(row.plan_id ?? ''),
-    planName: String(row.plan_name ?? ''),
+    id: firstNonEmptyString(row.id, row.order_id, row.orderId),
+    orderCode: firstNonEmptyString(
+      row.order_code,
+      row.orderCode,
+      row.transfer_code,
+      row.transferCode
+    ),
+    userId: firstNonEmptyString(row.user_id, row.userId, fallbacks?.userId),
+    userEmail: firstNonEmptyString(row.user_email, row.userEmail, fallbacks?.userEmail),
+    planId: firstNonEmptyString(row.plan_id, row.planId, fallbacks?.plan?.id),
+    planName: firstNonEmptyString(row.plan_name, row.planName, fallbacks?.plan?.name),
     plan,
-    durationDays: Math.max(1, Number(row.duration_days ?? 30) || 30),
-    amountVnd: Math.max(0, Number(row.amount_vnd ?? 0) || 0),
+    durationDays: Math.max(1, Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : 30),
+    amountVnd: Math.max(0, Number.isFinite(rawAmount) && rawAmount >= 0 ? rawAmount : 0),
     status,
-    createdAt: typeof row.created_at === 'string' ? row.created_at : new Date().toISOString(),
-    expiresAt: typeof row.expires_at === 'string' ? row.expires_at : new Date().toISOString(),
-    paidAt: typeof row.paid_at === 'string' ? row.paid_at : null,
-    approvedBy: typeof row.approved_by === 'string' ? row.approved_by : null,
+    createdAt,
+    expiresAt,
+    paidAt: firstNonEmptyString(row.paid_at, row.paidAt) || null,
+    approvedBy: firstNonEmptyString(row.approved_by, row.approvedBy) || null,
   };
 }
 
@@ -469,38 +631,305 @@ export async function savePricingPlans(
 // 2. CUSTOMER VIETQR ORDER CREATION, POLLING & REALTIME SUBSCRIPTION
 // ============================================================================
 
+function formatSupabaseErrorDetail(err: {
+  code?: unknown;
+  message?: unknown;
+  details?: unknown;
+  hint?: unknown;
+}): string {
+  const parts: string[] = [];
+  if (typeof err.code === 'string' && err.code.trim()) parts.push(`code=${err.code.trim()}`);
+  if (typeof err.message === 'string' && err.message.trim()) parts.push(`message=${err.message.trim()}`);
+  if (typeof err.details === 'string' && err.details.trim()) parts.push(`details=${err.details.trim()}`);
+  if (typeof err.hint === 'string' && err.hint.trim()) parts.push(`hint=${err.hint.trim()}`);
+  return parts.join(' | ') || 'Unknown Supabase error';
+}
+
 export async function createPaymentOrder(
   user: UserProfile,
   planId: string,
-  adapters?: AuthStorageAdapters
+  adapters?: PaymentServiceAdapters
 ): Promise<PaymentServiceResult<PaymentOrderRecord>> {
   const mode: AuthBackendMode =
     adapters?.forceMode ?? user.authMode ?? resolveActiveAuthMode(adapters);
 
   if (mode === 'supabase') {
-    const supabase = getSupabaseClient();
-    if (!supabase) return { ok: false, error: 'Chưa kết nối được máy chủ Supabase.' };
-    const { data, error } = await supabase.rpc('create_payment_order', {
-      p_plan_id: planId,
-    });
-    if (error) {
-      return { ok: false, error: error.message || 'Không thể khởi tạo đơn thanh toán VietQR.' };
+    const supabase = adapters?.supabaseClient ?? getSupabaseClient();
+    if (!supabase) {
+      addDiagnosticLog({
+        level: 'error',
+        category: 'supabase',
+        message: 'Khởi tạo đơn VietQR thất bại',
+        detail: 'Supabase client chưa được khởi tạo.',
+      });
+      return { ok: false, error: 'Chưa kết nối được máy chủ Supabase.' };
     }
-    const payload = (data && typeof data === 'object' ? data : {}) as {
-      ok?: boolean;
-      error?: string;
-      order?: Record<string, unknown>;
-    };
-    if (!payload.ok || !payload.order) {
+
+    // Step 1: Ensure an active Supabase session exists and resolve authoritative auth.uid()
+    let sessionUserId = user.id;
+    let sessionUserEmail = user.email;
+    try {
+      let { data: sessionData } = await supabase.auth.getSession();
+      if (!sessionData?.session?.access_token && typeof supabase.auth.refreshSession === 'function') {
+        const refreshed = await supabase.auth.refreshSession().catch(() => ({ data: { session: null } }));
+        sessionData = refreshed.data;
+      }
+      if (!sessionData?.session?.access_token) {
+        addDiagnosticLog({
+          level: 'error',
+          category: 'supabase',
+          message: 'Khởi tạo đơn VietQR thất bại',
+          detail: `Thiếu access_token Supabase hợp lệ cho user=${user.email}, planId=${planId}.`,
+        });
+        return {
+          ok: false,
+          error: 'Phiên đăng nhập đã hết hạn. Vui lòng đăng xuất và đăng nhập lại để tạo mã VietQR.',
+        };
+      }
+      if (sessionData.session.user?.id) {
+        sessionUserId = sessionData.session.user.id;
+      }
+      if (sessionData.session.user?.email) {
+        sessionUserEmail = sessionData.session.user.email;
+      }
+    } catch (sessionErr) {
+      addDiagnosticLog({
+        level: 'error',
+        category: 'supabase',
+        message: 'Khởi tạo đơn VietQR thất bại',
+        detail: `Lỗi đọc phiên Supabase: ${sessionErr instanceof Error ? sessionErr.message : String(sessionErr)}`,
+      });
       return {
         ok: false,
-        error: payload.error || 'Không thể khởi tạo đơn thanh toán VietQR.',
+        error: 'Không xác minh được phiên đăng nhập hiện tại. Vui lòng tải lại trang hoặc đăng nhập lại.',
       };
     }
+
+    const fallbackPlan = OFFICIAL_PRICING_PLANS.find((p) => p.id === planId) ?? null;
+
+    // Step 2: Invoke server-authoritative RPC `create_payment_order` (retry once on 23505 duplicate key)
+    let rpcResult = await supabase.rpc('create_payment_order', {
+      p_plan_id: planId,
+    });
+    if (rpcResult.error?.code === '23505') {
+      addDiagnosticLog({
+        level: 'warn',
+        category: 'supabase',
+        message: 'Trùng mã đơn VietQR (23505), tự động thử lại lần 2',
+        detail: formatSupabaseErrorDetail(rpcResult.error),
+      });
+      rpcResult = await supabase.rpc('create_payment_order', {
+        p_plan_id: planId,
+      });
+    }
+
+    const { data, error } = rpcResult;
+
+    if (error) {
+      const detailText = formatSupabaseErrorDetail(error);
+      addDiagnosticLog({
+        level: 'error',
+        category: 'supabase',
+        message: 'Khởi tạo đơn VietQR thất bại',
+        detail: `RPC create_payment_order(plan=${planId}) lỗi: ${detailText}`,
+      });
+
+      // Fallback to direct insert ONLY if RPC does not exist on the target database (PGRST202 / 42883)
+      if (error.code === 'PGRST202' || error.code === '42883') {
+        try {
+          const settingsRes = await supabase
+            .from('payment_settings')
+            .select('*')
+            .eq('id', 'default')
+            .maybeSingle();
+          const bankSettings = settingsRes.data
+            ? mapSupabasePaymentSettingsRow(settingsRes.data as Record<string, unknown>)
+            : null;
+          if (!bankSettings || !bankSettings.isEnabled || !bankSettings.accountNumber) {
+            return {
+              ok: false,
+              error: 'Admin chưa cấu hình thông tin ngân hàng VietQR.',
+            };
+          }
+
+          const planRes = await supabase
+            .from('pricing_plans')
+            .select('*')
+            .eq('id', planId)
+            .eq('is_active', true)
+            .maybeSingle();
+          const resolvedPlan = planRes.data
+            ? mapSupabasePricingPlanRow(planRes.data as Record<string, unknown>)
+            : fallbackPlan;
+          if (!resolvedPlan) {
+            return { ok: false, error: 'Gói cước không tồn tại hoặc đang tạm ngưng.' };
+          }
+
+          const nowMs = Date.now();
+          const generatedCode = generatePaymentOrderCode();
+          const insertRes = await supabase
+            .from('payment_orders')
+            .insert({
+              order_code: generatedCode,
+              user_id: sessionUserId,
+              user_email: sessionUserEmail,
+              plan_id: resolvedPlan.id,
+              plan_name: resolvedPlan.name,
+              plan: resolvedPlan.plan,
+              duration_days: resolvedPlan.durationDays,
+              amount_vnd: resolvedPlan.priceVnd,
+              status: 'pending',
+              expires_at: new Date(nowMs + PAYMENT_ORDER_TTL_MS).toISOString(),
+            })
+            .select('*')
+            .single();
+
+          if (!insertRes.error && insertRes.data) {
+            const mapped = mapSupabaseOrderRow(insertRes.data as Record<string, unknown>, {
+              userId: sessionUserId,
+              userEmail: sessionUserEmail,
+              plan: resolvedPlan,
+            });
+            return {
+              ok: true,
+              data: mapped,
+              message: 'Đã tạo mã QR thanh toán thành công.',
+            };
+          }
+
+          if (insertRes.error) {
+            addDiagnosticLog({
+              level: 'error',
+              category: 'supabase',
+              message: 'Khởi tạo đơn VietQR thất bại (direct insert fallback)',
+              detail: formatSupabaseErrorDetail(insertRes.error),
+            });
+            return {
+              ok: false,
+              error:
+                insertRes.error.code === '42501'
+                  ? 'Thiếu quyền tạo đơn VietQR trên cơ sở dữ liệu (chưa cài đặt hàm create_payment_order hoặc RLS chặn INSERT). Vui lòng liên hệ Quản trị viên.'
+                  : insertRes.error.message || 'Không thể khởi tạo đơn thanh toán VietQR.',
+            };
+          }
+        } catch (fallbackErr) {
+          addDiagnosticLog({
+            level: 'error',
+            category: 'supabase',
+            message: 'Khởi tạo đơn VietQR thất bại (fallback exception)',
+            detail: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
+          });
+        }
+      }
+
+      const readableError =
+        error.code === '42501'
+          ? 'Không đủ quyền khởi tạo đơn thanh toán VietQR trên máy chủ (RLS/Permission).'
+          : error.message || 'Không thể khởi tạo đơn thanh toán VietQR.';
+      return {
+        ok: false,
+        error:
+          user.role === 'admin' && error.code
+            ? `${readableError} [${error.code}]`
+            : readableError,
+      };
+    }
+
+    // Step 3: Parse RPC response flexibly (supports both { ok, error, order } and { success, message, order | data | flat-row })
+    const parsed = parsePaymentRpcPayload(data);
+    if (!parsed.isSuccess) {
+      addDiagnosticLog({
+        level: 'error',
+        category: 'supabase',
+        message: 'Khởi tạo đơn VietQR thất bại',
+        detail: `RPC create_payment_order(plan=${planId}) trả về lỗi: ${parsed.errorMessage || JSON.stringify(data).slice(0, 300)}`,
+      });
+      return {
+        ok: false,
+        error: parsed.errorMessage || 'Không thể khởi tạo đơn thanh toán VietQR.',
+      };
+    }
+
+    let orderRecord = parsed.orderRow
+      ? mapSupabaseOrderRow(parsed.orderRow, {
+          userId: sessionUserId,
+          userEmail: sessionUserEmail,
+          plan: fallbackPlan,
+        })
+      : null;
+
+    // Step 4: If RPC succeeded (e.g. `{ success: true, order_code }` or `{ success: true, order_id }`)
+    // without embedding the full `payment_orders` row, hydrate the authoritative row from `payment_orders`
+    if (!orderRecord || !orderRecord.id || !orderRecord.orderCode) {
+      try {
+        let query = supabase
+          .from('payment_orders')
+          .select('*')
+          .eq('user_id', sessionUserId);
+        if (parsed.lookupOrderId) {
+          query = query.eq('id', parsed.lookupOrderId);
+        } else if (parsed.lookupOrderCode) {
+          query = query.eq('order_code', parsed.lookupOrderCode);
+        } else {
+          query = query.order('created_at', { ascending: false }).limit(1);
+        }
+        const { data: hydratedRows, error: hydrateErr } = await query;
+        if (hydrateErr) {
+          addDiagnosticLog({
+            level: 'warn',
+            category: 'supabase',
+            message: 'Không thể đọc lại dòng đơn VietQR vừa tạo',
+            detail: formatSupabaseErrorDetail(hydrateErr),
+          });
+        } else if (Array.isArray(hydratedRows) && hydratedRows.length > 0) {
+          orderRecord = mapSupabaseOrderRow(hydratedRows[0] as Record<string, unknown>, {
+            userId: sessionUserId,
+            userEmail: sessionUserEmail,
+            plan: fallbackPlan,
+          });
+        }
+      } catch (hydrateEx) {
+        addDiagnosticLog({
+          level: 'warn',
+          category: 'supabase',
+          message: 'Lỗi ngoại lệ khi đồng bộ lại đơn VietQR vừa tạo',
+          detail: hydrateEx instanceof Error ? hydrateEx.message : String(hydrateEx),
+        });
+      }
+    }
+
+    if (!orderRecord || !orderRecord.orderCode) {
+      addDiagnosticLog({
+        level: 'error',
+        category: 'supabase',
+        message: 'Khởi tạo đơn VietQR thất bại',
+        detail: `RPC báo thành công nhưng không có mã đơn hợp lệ (plan=${planId}): ${JSON.stringify(data).slice(0, 300)}`,
+      });
+      return {
+        ok: false,
+        error:
+          'Đơn VietQR đã gửi lên hệ thống nhưng không nhận được mã chuyển khoản hợp lệ. Vui lòng thử lại hoặc kiểm tra Lịch sử giao dịch bên dưới.',
+      };
+    }
+
+    if (!orderRecord.id) {
+      orderRecord = {
+        ...orderRecord,
+        id: parsed.lookupOrderId || `ord_${orderRecord.orderCode}`,
+      };
+    }
+
+    addDiagnosticLog({
+      level: 'success',
+      category: 'supabase',
+      message: `Đã khởi tạo đơn VietQR ${orderRecord.orderCode} (${orderRecord.planName})`,
+      detail: `planId=${orderRecord.planId}, amountVnd=${orderRecord.amountVnd}`,
+    });
+
     return {
       ok: true,
-      data: mapSupabaseOrderRow(payload.order),
-      message: 'Đã tạo mã QR thanh toán thành công.',
+      data: orderRecord,
+      message: parsed.successMessage || 'Đã tạo mã QR thanh toán thành công.',
     };
   }
 
@@ -511,7 +940,7 @@ export async function createPaymentOrder(
     return {
       ok: false,
       error:
-        'Cổng thanh toán VietQR chưa được cấu hình số tài khoản. Quản trị viên hãy thiết lập trong Bảng điều khiển Admin → Thanh toán VietQR.',
+        'Admin chưa cấu hình thông tin ngân hàng VietQR. Quản trị viên hãy thiết lập trong Bảng điều khiển Admin → Thanh toán VietQR.',
     };
   }
 
@@ -521,7 +950,15 @@ export async function createPaymentOrder(
     return { ok: false, error: 'Gói cước không tồn tại hoặc đang tạm ngưng.' };
   }
 
-  const existingOrders = readLocalPaymentOrders(storage);
+  const nowMs = Date.now();
+  // Cleanly expire any overdue pending orders for this user before creating a fresh one
+  const existingOrders = readLocalPaymentOrders(storage).map((o) => {
+    if (o.userId === user.id && o.status === 'pending' && Date.parse(o.expiresAt) <= nowMs) {
+      return { ...o, status: 'expired' as const };
+    }
+    return o;
+  });
+
   const usedCodes = new Set(existingOrders.map((o) => o.orderCode));
   let orderCode = generatePaymentOrderCode();
   let guard = 0;
@@ -530,7 +967,6 @@ export async function createPaymentOrder(
     guard++;
   }
 
-  const nowMs = Date.now();
   const order: PaymentOrderRecord = {
     id: `ord_${nowMs}_${generateRandomHex(4)}`,
     orderCode,
@@ -554,19 +990,28 @@ export async function createPaymentOrder(
 
 export async function fetchUserPaymentOrders(
   user: UserProfile,
-  adapters?: AuthStorageAdapters
+  adapters?: PaymentServiceAdapters
 ): Promise<PaymentOrderRecord[]> {
   const mode: AuthBackendMode =
     adapters?.forceMode ?? user.authMode ?? resolveActiveAuthMode(adapters);
 
   if (mode === 'supabase') {
-    const supabase = getSupabaseClient();
+    const supabase = adapters?.supabaseClient ?? getSupabaseClient();
     if (!supabase) return [];
     try {
+      let queryUserId = user.id;
+      try {
+        const { data: sessionData } = await supabase.auth.getSession();
+        if (sessionData?.session?.user?.id) {
+          queryUserId = sessionData.session.user.id;
+        }
+      } catch {
+        // Fallback to profile id
+      }
       const { data, error } = await supabase
         .from('payment_orders')
         .select('*')
-        .eq('user_id', user.id)
+        .eq('user_id', queryUserId)
         .order('created_at', { ascending: false })
         .limit(20);
       if (error || !Array.isArray(data)) return [];
@@ -816,7 +1261,7 @@ export async function fetchAdminPaymentOrders(
 export async function adminApprovePaymentOrder(
   adminUser: UserProfile,
   orderId: string,
-  adapters?: AuthStorageAdapters
+  adapters?: PaymentServiceAdapters
 ): Promise<PaymentServiceResult<OrderApprovalOutcome>> {
   if (adminUser.role !== 'admin') {
     return { ok: false, error: 'Truy cập bị từ chối: yêu cầu quyền Quản trị viên.' };
@@ -826,31 +1271,68 @@ export async function adminApprovePaymentOrder(
     adapters?.forceMode ?? adminUser.authMode ?? resolveActiveAuthMode(adapters);
 
   if (mode === 'supabase') {
-    const supabase = getSupabaseClient();
+    const supabase = adapters?.supabaseClient ?? getSupabaseClient();
     if (!supabase) return { ok: false, error: 'Chưa kết nối được máy chủ Supabase.' };
     const { data, error } = await supabase.rpc('admin_approve_order', {
       p_order_id: orderId,
     });
     if (error) {
+      addDiagnosticLog({
+        level: 'error',
+        category: 'supabase',
+        message: 'Duyệt tay đơn VietQR thất bại',
+        detail: formatSupabaseErrorDetail(error),
+      });
       return { ok: false, error: error.message || 'Không thể duyệt đơn hàng.' };
     }
-    const payload = (data && typeof data === 'object' ? data : {}) as {
-      ok?: boolean;
-      error?: string;
-      order?: Record<string, unknown>;
-      profile?: Record<string, unknown>;
-    };
-    if (!payload.ok || !payload.order) {
-      return { ok: false, error: payload.error || 'Duyệt đơn thất bại.' };
+
+    const parsed = parsePaymentRpcPayload(data);
+    if (!parsed.isSuccess) {
+      addDiagnosticLog({
+        level: 'error',
+        category: 'supabase',
+        message: 'Duyệt tay đơn VietQR thất bại',
+        detail: parsed.errorMessage || JSON.stringify(data).slice(0, 300),
+      });
+      return { ok: false, error: parsed.errorMessage || 'Duyệt đơn thất bại.' };
     }
-    const order = mapSupabaseOrderRow(payload.order);
-    const updatedProfile = payload.profile
-      ? mapSupabaseProfileRow(payload.profile)
+
+    let order = parsed.orderRow ? mapSupabaseOrderRow(parsed.orderRow) : null;
+    if (!order || !order.orderCode) {
+      const { data: fetchedOrder } = await supabase
+        .from('payment_orders')
+        .select('*')
+        .eq('id', orderId)
+        .maybeSingle();
+      if (fetchedOrder) {
+        order = mapSupabaseOrderRow(fetchedOrder as Record<string, unknown>);
+      }
+    }
+
+    if (!order) {
+      return { ok: false, error: 'Đã duyệt đơn nhưng không thể tải lại thông tin đơn hàng.' };
+    }
+
+    let updatedProfile = parsed.profileRow
+      ? mapSupabaseProfileRow(parsed.profileRow)
       : undefined;
+    if (!updatedProfile && order.userId) {
+      const { data: profRow } = await supabase
+        .from('profiles')
+        .select('id, email, full_name, role, plan, expires_at, status, active_session_token, created_at')
+        .eq('id', order.userId)
+        .maybeSingle();
+      if (profRow) {
+        updatedProfile = mapSupabaseProfileRow(profRow as Record<string, unknown>);
+      }
+    }
+
     return {
       ok: true,
       data: { order, updatedProfile },
-      message: `Đã duyệt tay đơn ${order.orderCode} và gia hạn cho ${order.userEmail}.`,
+      message:
+        parsed.successMessage ||
+        `Đã duyệt tay đơn ${order.orderCode} và gia hạn cho ${order.userEmail}.`,
     };
   }
 

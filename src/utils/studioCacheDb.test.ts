@@ -1,0 +1,42 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  clearAllStudioCacheFromDb,
+  clearMemoryStudioCacheForTesting,
+  getCachedAnalysisFromDb,
+  getCachedTtsAudioFromDb,
+  getStudioCacheStats,
+  saveCachedAnalysisToDb,
+  saveCachedTtsAudioToDb,
+} from './studioCacheDb';
+
+test('getStudioCacheStats and clearAllStudioCacheFromDb inspect and wipe both analysis and TTS caches cleanly', async () => {
+  clearMemoryStudioCacheForTesting();
+
+  await saveCachedAnalysisToDb('test_analysis_1', {
+    detectedMode: 'single',
+    speakerCount: 1,
+    title: 'Cache Test',
+    characters: [],
+    segments: [],
+  });
+  const sampleAudio = new Uint8Array(4096).buffer;
+  await saveCachedTtsAudioToDb('test_tts_1', sampleAudio, 24000, 'gemini-2.5-pro-preview-tts');
+
+  const statsBefore = await getStudioCacheStats();
+  assert.equal(statsBefore.analysisCount, 1);
+  assert.equal(statsBefore.ttsAudioCount, 1);
+  assert.ok(statsBefore.totalBytes >= 4096);
+
+  const cleared = await clearAllStudioCacheFromDb();
+  assert.equal(cleared.clearedAnalysis, 1);
+  assert.equal(cleared.clearedTts, 1);
+
+  const statsAfter = await getStudioCacheStats();
+  assert.equal(statsAfter.analysisCount, 0);
+  assert.equal(statsAfter.ttsAudioCount, 0);
+  assert.equal(statsAfter.totalBytes, 0);
+
+  assert.equal(await getCachedAnalysisFromDb('test_analysis_1'), null);
+  assert.equal(await getCachedTtsAudioFromDb('test_tts_1'), null);
+});

@@ -3,6 +3,7 @@ import {
   Activity,
   Check,
   Copy,
+  Cpu,
   Download,
   KeyRound,
   LayoutDashboard,
@@ -60,8 +61,9 @@ import {
   getDefaultPaymentSettings,
 } from '../services/paymentService';
 import { AdminVietQrTab } from './AdminVietQrTab';
+import { AdminReplicateUsageTab } from './AdminReplicateUsageTab';
 
-type AdminTabId = 'overview' | 'accounts' | 'licenses' | 'logs' | 'payments';
+type AdminTabId = 'overview' | 'accounts' | 'licenses' | 'logs' | 'payments' | 'replicate';
 
 interface AdminDashboardModalProps {
   open: boolean;
@@ -432,6 +434,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     { id: 'licenses', label: `Mã kích hoạt (${overviewStats.unusedLicenseKeys})`, Icon: KeyRound },
     { id: 'logs', label: `Nhật ký (${usageLogs.length})`, Icon: Activity },
     { id: 'payments', label: `Thanh toán VietQR (${paymentOrders.length})`, Icon: QrCode },
+    { id: 'replicate', label: 'Chi phí Replicate', Icon: Cpu },
   ];
 
   return (
@@ -1330,6 +1333,14 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                   syncProfileRow(updatedProfile);
                 }
               }}
+              onNotify={onNotify}
+            />
+          ) : null}
+
+          {/* ================= TAB 6: REPLICATE DEMUCS CREDIT USAGE ================= */}
+          {activeTab === 'replicate' ? (
+            <AdminReplicateUsageTab
+              authMode={adminUser.authMode}
               onNotify={onNotify}
             />
           ) : null}
