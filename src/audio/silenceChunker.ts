@@ -313,7 +313,11 @@ function normalizeSpeakerAgeGroup(raw?: string): 'child' | 'young' | 'middle' | 
  *   (c) voiceId or name, (d) unused canonical speaker / index fallback.
  */
 export function mergeChunkedMediaResponses(
-  chunkResults: Array<{ offsetSeconds: number; response: MediaAnalysisApiResponse }>
+  chunkResults: Array<{
+    offsetSeconds: number;
+    durationSeconds?: number;
+    response: MediaAnalysisApiResponse;
+  }>
 ): MediaAnalysisApiResponse {
   if (chunkResults.length === 0) {
     return {
@@ -330,6 +334,8 @@ export function mergeChunkedMediaResponses(
   const firstNorm = normalizeMediaAnalysisPayload(ordered[0].response);
   const canonicalChars = [...firstNorm.characters];
   const mergedSegments: NonNullable<MediaAnalysisApiResponse['segments']> = [];
+  let prevMergedStartSec: number | null = null;
+  let prevMergedEndSec: number | null = null;
 
   for (let chunkIdx = 0; chunkIdx < ordered.length; chunkIdx++) {
     const item = ordered[chunkIdx];
@@ -483,12 +489,49 @@ export function mergeChunkedMediaResponses(
         matched = canonicalChars[Math.min(idx, canonicalChars.length - 1)];
       }
 
-      const shiftedStart =
-        shiftTimecodeByOffset(seg.startTime, item.offsetSeconds) ??
-        formatSecondsToTimecode(item.offsetSeconds);
-      const shiftedEnd =
-        shiftTimecodeByOffset(seg.endTime, item.offsetSeconds) ??
-        formatSecondsToTimecode(item.offsetSeconds + 3.0);
+      const rawStart = parseFlexibleTimecodeToSeconds(seg.startTime);
+      const rawEnd = parseFlexibleTimecodeToSeconds(seg.endTime);
+      let startSec = item.offsetSeconds + (rawStart ?? 0);
+      let endSec = rawEnd !== null ? item.offsetSeconds + rawEnd : startSec + 3.0;
+
+      const hasChunkDuration =
+        typeof item.durationSeconds === 'number' &&
+        Number.isFinite(item.durationSeconds) &&
+        item.durationSeconds > 0;
+
+      if (hasChunkDuration) {
+        const chunkCeiling = item.offsetSeconds + item.durationSeconds! + 0.15;
+        const maxStart = Math.max(item.offsetSeconds, chunkCeiling - 0.25);
+        startSec = Math.max(item.offsetSeconds, Math.min(maxStart, startSec));
+        endSec = Math.min(chunkCeiling, Math.max(startSec + 0.25, endSec));
+        if (endSec < startSec + 0.25) {
+          endSec = startSec + 0.25;
+        }
+      } else {
+        startSec = Math.max(item.offsetSeconds, startSec);
+        endSec = Math.max(startSec + 0.25, endSec);
+      }
+
+      // Enforce smooth non-overlapping chronological boundary across consecutive segments/chunks
+      if (
+        mergedSegments.length > 0 &&
+        prevMergedEndSec !== null &&
+        prevMergedStartSec !== null &&
+        startSec < prevMergedEndSec
+      ) {
+        if (startSec >= prevMergedStartSec + 0.25) {
+          mergedSegments[mergedSegments.length - 1].endTime = formatSecondsToTimecode(startSec);
+          prevMergedEndSec = startSec;
+        } else {
+          startSec = prevMergedEndSec;
+          endSec = Math.max(endSec, startSec + 0.25);
+        }
+      }
+
+      const shiftedStart = formatSecondsToTimecode(startSec);
+      const shiftedEnd = formatSecondsToTimecode(endSec);
+      prevMergedStartSec = startSec;
+      prevMergedEndSec = endSec;
 
       mergedSegments.push({
         speakerId: matched?.id ?? seg.speakerId,

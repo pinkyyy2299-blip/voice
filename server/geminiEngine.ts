@@ -2153,6 +2153,7 @@ CHỈ TRẢ VỀ 1 OBJECT JSON HỢP LỆ (không kèm lời giải thích ngoà
           systemInstruction,
           responseMimeType: 'application/json',
           temperature: 0.2,
+          maxOutputTokens: 8192,
         },
       },
       preferredTranslateModel,
@@ -2304,15 +2305,22 @@ CHỈ TRẢ VỀ 1 OBJECT JSON HỢP LỆ gồm đúng các trường:
   ]
 }`;
 
+    const autoCastThinkingConfig = buildSafeThinkingConfig(
+      preferredModel && preferredModel !== 'auto' ? preferredModel : ANALYSIS_FLASH_MODEL,
+      'general_analysis'
+    );
+    const autoCastConfig: Record<string, unknown> = {
+      systemInstruction,
+      responseMimeType: 'application/json',
+      temperature: 0.2,
+      maxOutputTokens: 8192,
+      ...(autoCastThinkingConfig ? { thinkingConfig: autoCastThinkingConfig } : {}),
+    };
     const { response, modelUsed, autoFallbackUsed, fallbackReason } = await generateWithModelFallback(
       client,
       {
         contents: autoCastPrompt,
-        config: {
-          systemInstruction,
-          responseMimeType: 'application/json',
-          temperature: 0.2,
-        },
+        config: autoCastConfig,
       },
       preferredModel,
       clientManagedOverload,
@@ -2860,7 +2868,7 @@ export async function serverSynthesizeSingleLineTts(
   fallbackReason?: 'not_found' | 'overload';
 }> {
   const usedCustomKey = Boolean(customApiKey?.trim());
-  const fallbackModel = 'gemini-2.5-pro-preview-tts';
+  const fallbackModel = 'gemini-3.8-flash-tts';
   const requestedModel = params.ttsModel;
   try {
     if (typeof params.text !== 'string' || !params.text.trim()) {
@@ -3037,7 +3045,7 @@ export async function serverSynthesizeMultiSpeakerTts(
   fallbackReason?: 'not_found' | 'overload';
 }> {
   const usedCustomKey = Boolean(customApiKey?.trim());
-  const fallbackModel = 'gemini-2.5-pro-preview-tts';
+  const fallbackModel = 'gemini-3.8-flash-tts';
   const requestedModel = params.ttsModel;
   try {
     if (!Array.isArray(params.lines) || params.lines.length === 0) {

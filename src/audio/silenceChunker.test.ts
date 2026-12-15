@@ -7,6 +7,7 @@ import {
   downsampleMonoSamplesLinear,
   findSilenceSplitPoints,
   LONG_MEDIA_CHUNK_THRESHOLD_SEC,
+  mergeChunkedMediaResponses,
   splitMonoSamplesIntoWavChunks,
 } from './silenceChunker';
 
@@ -75,4 +76,80 @@ test('findSilenceSplitPoints splits 42s, 45s, and 50s audio cleanly without inve
     assert.ok(chunks[0].durationSeconds >= 15 && chunks[0].durationSeconds <= 35);
     assert.ok(chunks[1].durationSeconds >= 15 && chunks[1].durationSeconds <= 35);
   }
+});
+
+test('mergeChunkedMediaResponses clamps hallucinated chunk timestamps to durationSeconds and prevents cross-chunk overlap', () => {
+  const parseSec = (mmss: string): number => {
+    const [m, s] = mmss.split(':').map(Number);
+    return m * 60 + s;
+  };
+
+  const merged = mergeChunkedMediaResponses([
+    {
+      offsetSeconds: 0,
+      durationSeconds: 30,
+      response: {
+        detectedMode: 'single',
+        speakerCount: 1,
+        title: 'Chunk Clamp Test',
+        characters: [{ id: 'spk_1', name: 'MC', gender: 'female', ageGroup: 'young', voiceId: 'Kore' }],
+        segments: [
+          {
+            speakerId: 'spk_1',
+            startTime: '00:28.5',
+            // Hallucinated +4s past chunk end (30s)
+            endTime: '00:34.0',
+            khmerText: 'សួស្តីបងប្អូន!',
+            vietnameseText: 'Xin chào mọi người!',
+          },
+        ],
+      },
+    },
+    {
+      offsetSeconds: 30,
+      durationSeconds: 28,
+      response: {
+        detectedMode: 'single',
+        speakerCount: 1,
+        characters: [{ id: 'spk_1', name: 'MC', gender: 'female', ageGroup: 'young', voiceId: 'Kore' }],
+        segments: [
+          {
+            speakerId: 'spk_1',
+            startTime: '00:00.0',
+            endTime: '00:02.5',
+            khmerText: 'ថ្ងៃនេះយើងមានផលិតផលថ្មី។',
+            vietnameseText: 'Hôm nay chúng ta có sản phẩm mới.',
+          },
+          {
+            speakerId: 'spk_1',
+            // Hallucinated start/end beyond chunk 2 duration (30 + 28 = 58s)
+            startTime: '00:29.5',
+            endTime: '00:35.0',
+            khmerText: 'អរគុណច្រើន!',
+            vietnameseText: 'Cảm ơn nhiều!',
+          },
+        ],
+      },
+    },
+  ]);
+
+  assert.equal(merged.segments?.length, 3);
+  const seg0Start = parseSec(merged.segments![0].startTime!);
+  const seg0End = parseSec(merged.segments![0].endTime!);
+  const seg1Start = parseSec(merged.segments![1].startTime!);
+  const seg1End = parseSec(merged.segments![1].endTime!);
+  const seg2Start = parseSec(merged.segments![2].startTime!);
+  const seg2End = parseSec(merged.segments![2].endTime!);
+
+  // Chunk 1 segment end clamped <= 30.15s (and smoothed cleanly against Chunk 2 start at 30.0s)
+  assert.ok(seg0End <= 30.2, `Expected seg0End <= 30.2s, got ${seg0End}`);
+  assert.ok(seg0End >= seg0Start + 0.25);
+  // Zero overlap across Chunk 1 -> Chunk 2 boundary
+  assert.ok(seg1Start >= seg0End - 0.01, `Expected non-overlapping boundary: seg0End=${seg0End}, seg1Start=${seg1Start}`);
+  assert.ok(seg1End >= seg1Start + 0.25);
+  // Chunk 2 tail segment clamped near 30 + 28 + 0.15 = 58.15s with >= 0.25s span
+  assert.ok(seg2Start <= 58.2, `Expected seg2Start <= 58.2s, got ${seg2Start}`);
+  assert.ok(seg2End <= 58.5, `Expected seg2End <= 58.5s, got ${seg2End}`);
+  // After 0.1s MM:SS.d formatting (57.90 -> 57.9, 58.15 -> 58.1), span is >= 0.2s
+  assert.ok(seg2End >= seg2Start + 0.19, `Expected seg2 span >= 0.20s, got ${(seg2End - seg2Start).toFixed(3)}s`);
 });

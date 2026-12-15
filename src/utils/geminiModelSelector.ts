@@ -1096,13 +1096,21 @@ export function clearSessionTimeoutDeprioritizedModels(): void {
 // Consecutive 429 Counter per (Key + Model) Pair (Escalates to 15-min Daily Cooldown)
 // =============================================================================
 
-const consecutive429ByPair = new Map<string, number>();
+export const CONSECUTIVE_429_WINDOW_MS = 10 * 60 * 1000; // 10-minute rolling window
 
-export function recordConsecutive429ForPair(keyId: string, modelName: string): number {
+const consecutive429ByPair = new Map<string, { count: number; lastAtMs: number }>();
+
+export function recordConsecutive429ForPair(
+  keyId: string,
+  modelName: string,
+  nowMs = Date.now()
+): number {
   const pairId = makeKeyModelPairId(keyId, modelName);
-  const next = (consecutive429ByPair.get(pairId) ?? 0) + 1;
-  consecutive429ByPair.set(pairId, next);
-  return next;
+  const prev = consecutive429ByPair.get(pairId);
+  const nextCount =
+    prev && nowMs - prev.lastAtMs <= CONSECUTIVE_429_WINDOW_MS ? prev.count + 1 : 1;
+  consecutive429ByPair.set(pairId, { count: nextCount, lastAtMs: nowMs });
+  return nextCount;
 }
 
 export function resetConsecutive429ForPair(keyId: string, modelName: string): void {

@@ -11,6 +11,7 @@ import {
   clearKeyModelQuotasForKey,
   clearSessionTimeoutDeprioritizedModels,
   clearSessionZeroQuotaDeprioritizedModels,
+  CONSECUTIVE_429_WINDOW_MS,
   countTtsWords,
   DAILY_COOLDOWN_SEC,
   DEFAULT_ANALYSIS_PRO_MODEL,
@@ -44,6 +45,7 @@ import {
   rankAnalysisRescueModels,
   rankProPriorityAnalysisModels,
   rankProPriorityTtsModels,
+  recordConsecutive429ForPair,
   recordTimeoutHitForModel,
   recordZeroQuotaHitForModel,
   RPM_COOLDOWN_SEC,
@@ -656,6 +658,23 @@ test('RAM-only session timeout tracker deprioritizes 3.x after 1 hit, requires >
   clearAllKeyModelQuotas();
   assert.equal(isModelDeprioritizedForTimeoutSession('gemini-3.8-flash'), false);
   assert.equal(isModelDeprioritizedForTimeoutSession('gemini-2.5-flash'), false);
+});
+
+test('recordConsecutive429ForPair uses a 10-minute rolling window and resets count to 1 after expiry', () => {
+  clearAllKeyModelQuotas();
+  assert.equal(CONSECUTIVE_429_WINDOW_MS, 10 * 60 * 1000);
+
+  const T0 = 1_770_500_000_000;
+  assert.equal(recordConsecutive429ForPair('k1', 'gemini-2.5-flash', T0), 1);
+  // 2nd hit within 10 minutes -> increments to 2
+  assert.equal(recordConsecutive429ForPair('k1', 'gemini-2.5-flash', T0 + 5 * 60 * 1000), 2);
+  // 3rd hit within 10 minutes of 2nd hit -> increments to 3
+  assert.equal(recordConsecutive429ForPair('k1', 'gemini-2.5-flash', T0 + 10 * 60 * 1000), 3);
+  // Hit after > 10 minutes since last hit -> resets cleanly to 1
+  assert.equal(
+    recordConsecutive429ForPair('k1', 'gemini-2.5-flash', T0 + 10 * 60 * 1000 + CONSECUTIVE_429_WINDOW_MS + 1),
+    1
+  );
 });
 
 

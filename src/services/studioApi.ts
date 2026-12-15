@@ -376,6 +376,7 @@ export const TIMEOUT_TTS_MS = 40_000;
 export const FAST_OVERLOAD_RETRY_DELAY_MS = 300;
 export const MAX_OVERLOAD_KEYS_PER_MODEL = 2;
 export const MAX_NETWORK_FAILURES_PER_MODEL = 4;
+let activeAutoWaiters = 0;
 
 export function createStudioAbortError(message = 'The operation was aborted.'): Error {
   if (typeof DOMException !== 'undefined') {
@@ -1718,12 +1719,19 @@ export async function executeWithProPriorityAcrossKeys<T>(
                 break;
               }
 
-              const pair429Count = recordConsecutive429ForPair(candidate.id, candidateModel);
+              const pair429Count = recordConsecutive429ForPair(
+                candidate.id,
+                candidateModel,
+                errNowMs
+              );
               let cooldownSec = classifyCooldownSeconds(
                 `${apiErr.message} ${apiErr.detail} ${apiErr.rawError ?? ''}`,
                 apiErr.retryAfterSec
               );
-              if (pair429Count >= 2) {
+              if (
+                pair429Count >= 2 &&
+                (!apiErr.retryAfterSec || apiErr.retryAfterSec > 90)
+              ) {
                 cooldownSec = Math.max(cooldownSec, DAILY_COOLDOWN_SEC);
               }
               markKeyModelCooldown(
@@ -2155,9 +2163,16 @@ export async function executeWithProPriorityAcrossKeys<T>(
       }
     }
 
-    // Auto-Wait & Resume: when waitCycle 0 hits minute-scoped 429 RPM/TPM (<= 75s) across valid keys,
-    // wait with a +4s rolling-window buffer and pacing, then resume automatically.
-    if (waitCycle === 0 && sawRateLimit && !lastError?.isTimeout) {
+    // Auto-Wait & Resume: when waitCycle 0 hits minute-scoped 429 RPM/TPM (<= 75s) across valid keys
+    // (including sibling parallel workers arriving while all keys are already in short cooldown),
+    // wait with a +4s rolling-window buffer and staggered pacing, then resume automatically.
+    const enteredAllCooldownWithoutErrors =
+      totalAttempts === 0 && !sawModelUnavailable && !sawTransientOverload;
+    if (
+      waitCycle === 0 &&
+      (sawRateLimit || enteredAllCooldownWithoutErrors) &&
+      !lastError?.isTimeout
+    ) {
       const cycleEndNowMs = getNow();
       if (validCandidateIdsNow.length > 0) {
         const shortestRemainingMs = getEarliestTierRecoveryMs(
@@ -2171,46 +2186,54 @@ export async function executeWithProPriorityAcrossKeys<T>(
             : 0;
 
         if (rawWaitSec > 0 && rawWaitSec <= 75) {
+          const waiterSlot = activeAutoWaiters;
+          activeAutoWaiters += 1;
+          const staggerMs = (waiterSlot % 3) * 1500;
           const waitSec = rawWaitSec + 4;
-          const recoveryTargetMs = cycleEndNowMs + waitSec * 1000;
+          const totalWaitMs = waitSec * 1000 + staggerMs;
+          const recoveryTargetMs = cycleEndNowMs + totalWaitMs;
           const displayModel =
             lastRateLimitError?.modelAttempted || allPlannedModelsNow[0] || 'Gemini';
           addDiagnosticLog({
             level: 'warn',
             category: 'rotation',
-            message: `Chạm giới hạn phút (429) trên toàn bộ ${validCandidateIdsNow.length} Key — tự động chờ ${waitSec}s rồi tiếp tục`,
+            message: `Chạm giới hạn phút (429) trên toàn bộ ${validCandidateIdsNow.length} Key — tự động chờ ${Math.ceil(totalWaitMs / 1000)}s${staggerMs > 0 ? ` (giãn nhịp +${(staggerMs / 1000).toFixed(1)}s)` : ''} rồi tiếp tục`,
             detail: lastRateLimitError?.rawError || lastRateLimitError?.message,
           });
 
-          let lastReportedSec = -1;
-          const maxTicks = Math.ceil((waitSec * 1000) / 500) + 4;
-          for (let tick = 0; tick < maxTicks; tick++) {
-            if (options?.signal?.aborted) {
-              throw createStudioAbortError();
+          try {
+            let lastReportedSec = -1;
+            const maxTicks = Math.ceil(totalWaitMs / 500) + 4;
+            for (let tick = 0; tick < maxTicks; tick++) {
+              if (options?.signal?.aborted) {
+                throw createStudioAbortError();
+              }
+              const currentMs = getNow();
+              const remMs = recoveryTargetMs - currentMs;
+              if (remMs <= 0) {
+                break;
+              }
+              const remSec = Math.max(1, Math.ceil(remMs / 1000));
+              if (remSec !== lastReportedSec) {
+                lastReportedSec = remSec;
+                ctx?.onTransientStatus?.({
+                  kind: config.kind,
+                  model: displayModel,
+                  status: 429,
+                  message: `Chạm giới hạn phút (429) — tự động tiếp tục sau ${remSec}s...`,
+                });
+              }
+              await sleepFn(Math.min(500, remMs));
+              if (options?.signal?.aborted) {
+                throw createStudioAbortError();
+              }
+              // Unit-test compatibility guard: if mock clock did not advance after sleepFn, exit countdown immediately
+              if (getNow() <= currentMs) {
+                break;
+              }
             }
-            const currentMs = getNow();
-            const remMs = recoveryTargetMs - currentMs;
-            if (remMs <= 0) {
-              break;
-            }
-            const remSec = Math.max(1, Math.ceil(remMs / 1000));
-            if (remSec !== lastReportedSec) {
-              lastReportedSec = remSec;
-              ctx?.onTransientStatus?.({
-                kind: config.kind,
-                model: displayModel,
-                status: 429,
-                message: `Chạm giới hạn phút (429) — tự động tiếp tục sau ${remSec}s...`,
-              });
-            }
-            await sleepFn(Math.min(500, remMs));
-            if (options?.signal?.aborted) {
-              throw createStudioAbortError();
-            }
-            // Unit-test compatibility guard: if mock clock did not advance after sleepFn, exit countdown immediately
-            if (getNow() <= currentMs) {
-              break;
-            }
+          } finally {
+            activeAutoWaiters = Math.max(0, activeAutoWaiters - 1);
           }
 
           // Unit-test compatibility guard: only resume in waitCycle 1 if clock actually reached cooldown recovery
@@ -2229,7 +2252,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
           addDiagnosticLog({
             level: 'info',
             category: 'rotation',
-            message: `Đã hết thời gian chờ giới hạn phút (${waitSec}s) — tự động tiếp tục xử lý`,
+            message: `Đã hết thời gian chờ giới hạn phút (${Math.ceil(totalWaitMs / 1000)}s) — tự động tiếp tục xử lý`,
           });
           continue;
         }

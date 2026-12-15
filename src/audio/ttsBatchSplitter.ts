@@ -18,6 +18,9 @@ export const MAX_BATCH_CHARS = 550;
 
 export const MIN_SPLIT_SEGMENT_SEC = 0.22;
 export const MIN_VALID_SLICE_DURATION_SEC = 0.15;
+export const MIN_LONG_TEXT_SLICE_DURATION_SEC = 0.18;
+export const LONG_TEXT_CHAR_THRESHOLD = 10;
+export const MAX_SINGLE_SLICE_DURATION_SHARE = 0.85;
 export const SPLIT_EDGE_FADE_SEC = 0.008;
 export const RMS_FRAME_SEC = 0.01; // 10ms frame resolution
 export const RMS_CONTEXT_HALF_FRAMES = 7; // 150ms total context window (ignores ~80ms intra-sentence micro-pauses)
@@ -577,6 +580,42 @@ export function splitBatchAudioBufferIntoLineBuffers(
     }
 
     outputBuffers.push(trimmedSlice);
+  }
+
+  // 6. Ratio anomaly guard: reject badly skewed splits (e.g., 1 line consuming >85% of total speech
+  //    or a long line squeezed under 0.18s) so caller cleanly falls back to per-line synthesis.
+  const totalTrimmedDuration = outputBuffers.reduce((acc, buf) => acc + buf.duration, 0);
+  const pronounceableCharCounts = lineTexts.map((text) => {
+    const sanitized = sanitizeTtsText(text || '');
+    const matches = sanitized.match(PRONOUNCEABLE_CHAR_GLOBAL_RE);
+    return matches ? matches.length : sanitized.length;
+  });
+
+  for (let i = 0; i < K; i++) {
+    const sliceDur = outputBuffers[i].duration;
+    const share = totalTrimmedDuration > 0 ? sliceDur / totalTrimmedDuration : 0;
+    const charCount = pronounceableCharCounts[i];
+
+    if (share > MAX_SINGLE_SLICE_DURATION_SHARE) {
+      return {
+        buffers: [],
+        splitValid: false,
+        splitPointsSec,
+        reason: `abnormal_slice_share_${i}_${Math.round(share * 100)}pct`,
+      };
+    }
+
+    if (
+      sliceDur < MIN_LONG_TEXT_SLICE_DURATION_SEC &&
+      charCount >= LONG_TEXT_CHAR_THRESHOLD
+    ) {
+      return {
+        buffers: [],
+        splitValid: false,
+        splitPointsSec,
+        reason: `abnormal_short_slice_${i}_${sliceDur.toFixed(3)}s_${charCount}chars`,
+      };
+    }
   }
 
   return {

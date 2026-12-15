@@ -318,5 +318,23 @@ test('splitBatchAudioBufferIntoLineBuffers returns splitValid=false when batch a
     assert.equal(singlePass.splitValid, true);
     assert.equal(singlePass.buffers.length, 1);
     assert.equal(singlePass.buffers[0], singleValid);
+
+    // Abnormal skew: one segment eats >85% of total speech while a long text line gets <0.18s -> MUST return splitValid=false
+    const skewedBatch = buildSineBatchAudio({
+      sampleRate,
+      leadingSilenceSec: 0.1,
+      trailingSilenceSec: 0.1,
+      interSegmentSilenceSec: 0.35,
+      segments: [
+        { durationSec: 4.5, freqHz: 280 },
+        { durationSec: 0.12, freqHz: 340 },
+      ],
+    });
+    const skewedRes = splitBatchAudioBufferIntoLineBuffers(skewedBatch, [
+      'ក'.repeat(30) + '។',
+      'ខ'.repeat(25) + '។',
+    ]);
+    assert.equal(skewedRes.splitValid, false);
+    assert.equal(skewedRes.buffers.length, 0);
   });
 });

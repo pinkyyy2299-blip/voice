@@ -51,8 +51,11 @@ import {
   clearAllKeyModelQuotas,
   clearDiscoveredModelsCache,
   clearSessionZeroQuotaDeprioritizedModels,
+  DAILY_COOLDOWN_SEC,
+  getKeyModelQuotaStatus,
   isKeyModelAvailable,
   isModelDeprioritizedForZeroQuotaSession,
+  RPM_COOLDOWN_SEC,
 } from '../utils/geminiModelSelector';
 
 function createAsyncIterable<T>(items: T[]): AsyncIterable<T> {
@@ -3035,6 +3038,197 @@ test('Passive 404 Rescue NEVER triggers when model #1 hits 429 or Timeout even i
     clearAllKeyModelQuotas();
     setClientGeminiFactoryForTesting(null);
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('consecutive 429 with short retryAfterSec <= 90 stays on short RPM cooldown instead of escalating to 15m DAILY_COOLDOWN_SEC', async () => {
+  clearAllKeyModelQuotas();
+  clearDiscoveredModelsCache();
+  resetKeyLoadTracker();
+  setServerHasSystemApiKey(false);
+
+  let fakeNow = T0;
+  const state: ApiKeyState = {
+    activeKeyId: 'k1',
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [
+      { id: 'k1', label: 'Key #1', key: 'AIzaSyShortRetryKey000001', addedAt: '2026-01-01', status: 'ready' },
+    ],
+  };
+
+  try {
+    // 1st 429 with retryAfterSec = 45 -> 45s cooldown
+    await assert.rejects(() =>
+      executeWithProPriorityAcrossKeys(
+        async (_c, model) => {
+          throw new StudioApiError({
+            message: '429 RPM',
+            status: 429,
+            isRateLimit: true,
+            retryAfterSec: 45,
+            modelAttempted: model,
+          });
+        },
+        { kind: 'tts', purpose: 'tts_main', preferredModel: 'gemini-3.8-flash-tts', excludeModels: ['gemini-2.5-flash-preview-tts'] },
+        {
+          getKeyState: () => state,
+          now: () => fakeNow,
+          sleep: async () => {},
+        }
+      )
+    );
+    const afterFirst = getKeyModelQuotaStatus('k1', 'gemini-3.8-flash-tts', fakeNow);
+    assert.equal(afterFirst.status, 'cooldown');
+    assert.equal(afterFirst.remainingMs, 45_000);
+
+    // Advance 60s so cooldown expires, hit 2nd 429 with retryAfterSec = 50 (still <= 90s) -> MUST NOT escalate to 900s!
+    fakeNow += 60_000;
+    await assert.rejects(() =>
+      executeWithProPriorityAcrossKeys(
+        async (_c, model) => {
+          throw new StudioApiError({
+            message: '429 RPM',
+            status: 429,
+            isRateLimit: true,
+            retryAfterSec: 50,
+            modelAttempted: model,
+          });
+        },
+        { kind: 'tts', purpose: 'tts_main', preferredModel: 'gemini-3.8-flash-tts', excludeModels: ['gemini-2.5-flash-preview-tts'] },
+        {
+          getKeyState: () => state,
+          now: () => fakeNow,
+          sleep: async () => {},
+        }
+      )
+    );
+    const afterSecondShort = getKeyModelQuotaStatus('k1', 'gemini-3.8-flash-tts', fakeNow);
+    assert.equal(afterSecondShort.status, 'cooldown');
+    assert.equal(afterSecondShort.remainingMs, 50_000);
+
+    // Advance 60s, hit 3rd 429 WITHOUT retryAfterSec (within 10-min rolling window) -> escalates to DAILY_COOLDOWN_SEC (900s)
+    fakeNow += 60_000;
+    await assert.rejects(() =>
+      executeWithProPriorityAcrossKeys(
+        async (_c, model) => {
+          throw new StudioApiError({
+            message: '429 RESOURCE_EXHAUSTED',
+            status: 429,
+            isRateLimit: true,
+            modelAttempted: model,
+          });
+        },
+        { kind: 'tts', purpose: 'tts_main', preferredModel: 'gemini-3.8-flash-tts', excludeModels: ['gemini-2.5-flash-preview-tts'] },
+        {
+          getKeyState: () => state,
+          now: () => fakeNow,
+          sleep: async () => {},
+        }
+      )
+    );
+    const afterEscalated = getKeyModelQuotaStatus('k1', 'gemini-3.8-flash-tts', fakeNow);
+    assert.equal(afterEscalated.status, 'cooldown');
+    assert.equal(afterEscalated.remainingMs, DAILY_COOLDOWN_SEC * 1000);
+    assert.ok(RPM_COOLDOWN_SEC < DAILY_COOLDOWN_SEC);
+  } finally {
+    clearAllKeyModelQuotas();
+  }
+});
+
+test('concurrent Auto-Wait workers stagger wakeup delays (+1500ms per waiter slot) to avoid thundering herd', async () => {
+  clearAllKeyModelQuotas();
+  clearDiscoveredModelsCache();
+  resetKeyLoadTracker();
+  setServerHasSystemApiKey(false);
+
+  const state: ApiKeyState = {
+    activeKeyId: 'k1',
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [
+      { id: 'k1', label: 'Key #1', key: 'AIzaSyStaggerWaitKey00001', addedAt: '2026-01-01', status: 'ready' },
+    ],
+  };
+
+  let clockA = T0;
+  let clockB = T0;
+  let waitedMsA = 0;
+  let waitedMsB = 0;
+  let attemptCountA = 0;
+  let attemptCountB = 0;
+  let bothEnteredSleep!: () => void;
+  const bothReadyPromise = new Promise<void>((resolve) => {
+    bothEnteredSleep = resolve;
+  });
+  let enteredFirstTickCount = 0;
+
+  const makeWorkerSleep = (worker: 'A' | 'B') => async (ms: number) => {
+    if (worker === 'A') {
+      waitedMsA += ms;
+      clockA += ms;
+    } else {
+      waitedMsB += ms;
+      clockB += ms;
+    }
+    if ((worker === 'A' && waitedMsA === ms) || (worker === 'B' && waitedMsB === ms)) {
+      enteredFirstTickCount += 1;
+      if (enteredFirstTickCount === 2) {
+        bothEnteredSleep();
+      }
+      await bothReadyPromise;
+    } else {
+      await Promise.resolve();
+    }
+  };
+
+  try {
+    const workerA = executeWithProPriorityAcrossKeys(
+      async (_c, model) => {
+        attemptCountA += 1;
+        if (attemptCountA === 1) {
+          throw new StudioApiError({
+            message: '429 RPM',
+            status: 429,
+            isRateLimit: true,
+            retryAfterSec: 10,
+            modelAttempted: model,
+          });
+        }
+        return 'okA';
+      },
+      { kind: 'tts', purpose: 'tts_main', preferredModel: 'gemini-3.8-flash-tts', excludeModels: ['gemini-2.5-flash-preview-tts'] },
+      { getKeyState: () => state, now: () => clockA, sleep: makeWorkerSleep('A') }
+    );
+
+    const workerB = executeWithProPriorityAcrossKeys(
+      async (_c, model) => {
+        attemptCountB += 1;
+        if (attemptCountB === 1 && clockB === T0) {
+          throw new StudioApiError({
+            message: '429 RPM',
+            status: 429,
+            isRateLimit: true,
+            retryAfterSec: 10,
+            modelAttempted: model,
+          });
+        }
+        return 'okB';
+      },
+      { kind: 'tts', purpose: 'tts_main', preferredModel: 'gemini-3.8-flash-tts', excludeModels: ['gemini-2.5-flash-preview-tts'] },
+      { getKeyState: () => state, now: () => clockB, sleep: makeWorkerSleep('B') }
+    );
+
+    const [resA, resB] = await Promise.all([workerA, workerB]);
+    assert.equal(resA, 'okA');
+    assert.equal(resB, 'okB');
+    // classifyCooldownSeconds clamps minimum retryAfterSec to 15s -> slot 0 waits (15 + 4)s = 19000ms, slot 1 waits 20500ms (+1500ms stagger)
+    const sorted = [waitedMsA, waitedMsB].sort((a, b) => a - b);
+    assert.equal(sorted[0], 19_000);
+    assert.equal(sorted[1], 20_500);
+    assert.equal(sorted[1] - sorted[0], 1500);
+  } finally {
+    clearAllKeyModelQuotas();
   }
 });
 

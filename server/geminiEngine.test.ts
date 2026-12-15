@@ -415,7 +415,74 @@ test('serverTranslateVietnameseToKhmer and serverAutoCastCharacters omit thinkin
       assert.equal('thinkingConfig' in cfg, false);
       assert.equal('responseSchema' in cfg, false);
       assert.equal(cfg.responseMimeType, 'application/json');
+      assert.equal(cfg.maxOutputTokens, 8192);
     }
+  } finally {
+    setServerGeminiClientFactoryForTesting(null);
+  }
+});
+
+test('serverAutoCastCharacters passes thinkingBudget=0 on gemini-2.5-flash and serverSynthesizeSingleLineTts falls back to gemini-3.8-flash-tts', async () => {
+  const seenAutoCastConfigs: Array<{ model: string; config: Record<string, unknown> }> = [];
+  const seenTtsModels: string[] = [];
+
+  setServerGeminiClientFactoryForTesting((_apiKey, mode) => ({
+    models: {
+      generateContent: async (req: { model: string; config: Record<string, unknown> }) => {
+        if (mode === 'text') {
+          seenAutoCastConfigs.push({ model: req.model, config: req.config });
+          return {
+            text: JSON.stringify({
+              rationale: 'Fast cast',
+              assignments: [{ characterId: 'char_1', voiceId: 'Puck', defaultTone: 'Vui vẻ', defaultActingNote: 'Tự nhiên' }],
+            }),
+          };
+        }
+        seenTtsModels.push(req.model);
+        if (req.model === 'gemini-2.5-flash-preview-tts') {
+          throw Object.assign(new Error('Model not found'), { status: 404 });
+        }
+        return {
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'audio/L16;codec=pcm;rate=24000',
+                      data: Buffer.alloc(64, 0).toString('base64'),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      },
+    },
+  }) as never);
+
+  try {
+    await serverAutoCastCharacters('AIzaSyAutoCastFlash000001', {
+      characterNames: ['A'],
+      lines: [{ characterName: 'A', khmerText: 'សួស្តី!', vietnameseMeaning: 'Xin chào' }],
+      analysisModel: 'gemini-2.5-flash',
+      strictModel: true,
+    });
+    assert.equal(seenAutoCastConfigs.length, 1);
+    assert.equal(seenAutoCastConfigs[0].model, 'gemini-2.5-flash');
+    assert.equal(seenAutoCastConfigs[0].config.maxOutputTokens, 8192);
+    assert.deepEqual(seenAutoCastConfigs[0].config.thinkingConfig, { thinkingBudget: 0 });
+
+    const ttsOut = await serverSynthesizeSingleLineTts('AIzaSyTtsFallbackKey00001', {
+      text: 'សួស្តីបងប្អូន',
+      voiceName: 'Kore',
+      ttsModel: 'gemini-2.5-flash-preview-tts',
+      strictModel: false,
+    });
+    assert.equal(ttsOut.modelUsed, 'gemini-3.8-flash-tts');
+    assert.deepEqual(seenTtsModels, ['gemini-2.5-flash-preview-tts', 'gemini-3.8-flash-tts']);
   } finally {
     setServerGeminiClientFactoryForTesting(null);
   }

@@ -1990,6 +1990,7 @@ CHỈ TRẢ VỀ 1 OBJECT JSON HỢP LỆ (không kèm lời giải thích ngoà
           systemInstruction,
           responseMimeType: 'application/json',
           temperature: 0.2,
+          maxOutputTokens: 8192,
           ...(params.signal ? { abortSignal: params.signal } : {}),
         },
       },
@@ -2142,16 +2143,23 @@ CHỈ TRẢ VỀ 1 OBJECT JSON HỢP LỆ gồm đúng các trường:
   ]
 }`;
 
+    const autoCastThinkingConfig = buildSafeThinkingConfig(
+      preferredModel && preferredModel !== 'auto' ? preferredModel : ANALYSIS_FLASH_MODEL,
+      'general_analysis'
+    );
+    const autoCastConfig: Record<string, unknown> = {
+      systemInstruction,
+      responseMimeType: 'application/json',
+      temperature: 0.2,
+      maxOutputTokens: 8192,
+      ...(autoCastThinkingConfig ? { thinkingConfig: autoCastThinkingConfig } : {}),
+      ...(params.signal ? { abortSignal: params.signal } : {}),
+    };
     const { response, modelUsed, autoFallbackUsed, fallbackReason } = await generateWithModelFallback(
       client,
       {
         contents: autoCastPrompt,
-        config: {
-          systemInstruction,
-          responseMimeType: 'application/json',
-          temperature: 0.2,
-          ...(params.signal ? { abortSignal: params.signal } : {}),
-        },
+        config: autoCastConfig,
       },
       preferredModel,
       clientManagedOverload,
@@ -2706,7 +2714,7 @@ export async function clientSynthesizeSingleLineTts(
   autoFallbackUsed?: boolean;
   fallbackReason?: 'not_found' | 'overload';
 }> {
-  const fallbackModel = 'gemini-2.5-pro-preview-tts';
+  const fallbackModel = 'gemini-3.8-flash-tts';
   const requestedModel = params.ttsModel;
   try {
     if (typeof params.text !== 'string' || !params.text.trim()) {
@@ -2879,7 +2887,7 @@ export async function clientSynthesizeMultiSpeakerTts(
   autoFallbackUsed?: boolean;
   fallbackReason?: 'not_found' | 'overload';
 }> {
-  const fallbackModel = 'gemini-2.5-pro-preview-tts';
+  const fallbackModel = 'gemini-3.8-flash-tts';
   const requestedModel = params.ttsModel;
   try {
     if (!Array.isArray(params.lines) || params.lines.length === 0) {
