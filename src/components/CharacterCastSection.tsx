@@ -43,6 +43,7 @@ interface CharacterCastSectionProps {
   playingPreviewCharacterId: string | null;
   cachedPreviewKeys: Set<string>;
   isCreationLocked?: boolean;
+  isAdmin?: boolean;
 }
 
 export const CharacterCastSection: React.FC<CharacterCastSectionProps> = ({
@@ -58,6 +59,7 @@ export const CharacterCastSection: React.FC<CharacterCastSectionProps> = ({
   playingPreviewCharacterId,
   cachedPreviewKeys,
   isCreationLocked = false,
+  isAdmin = false,
 }) => {
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
@@ -88,7 +90,7 @@ export const CharacterCastSection: React.FC<CharacterCastSectionProps> = ({
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {voiceMode === 'single'
-                ? 'Khóa chuẩn Giới tính · Độ tuổi · Vai vế để tự chọn Voice ID và tông diễn xuất Khmer tự nhiên.'
+                ? 'Khóa chuẩn Giới tính · Độ tuổi · Vai vế để tự chọn giọng đọc và tông diễn xuất Khmer tự nhiên.'
                 : 'Khóa chuẩn Giới tính · Độ tuổi · Vai vế cho từng vai; đổi giới tính hoặc độ tuổi sẽ tự cập nhật giọng đọc khớp nhất.'}
             </p>
           </div>
@@ -236,7 +238,9 @@ export const CharacterCastSection: React.FC<CharacterCastSectionProps> = ({
                     aria-label={`Nghe thử giọng ${char.name}`}
                     title={
                       isCached
-                        ? 'Nghe thử giọng (đã lưu sẵn bộ nhớ tạm, không tốn lượt API)'
+                        ? isAdmin
+                          ? 'Nghe thử giọng (đã lưu sẵn bộ nhớ tạm, không tốn lượt API)'
+                          : 'Nghe thử giọng (đã lưu sẵn, phát ngay)'
                         : 'Nghe thử một câu chào tiếng Khmer ngắn'
                     }
                     className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed ${
@@ -363,7 +367,7 @@ export const CharacterCastSection: React.FC<CharacterCastSectionProps> = ({
                       htmlFor={`char-voice-${char.id}`}
                       className="text-[11px] font-medium text-slate-500 dark:text-slate-400"
                     >
-                      Giọng đọc (Voice ID)
+                      {isAdmin ? 'Giọng đọc (Voice ID)' : 'Giọng đọc'}
                     </label>
                     {voiceMeta ? (
                       <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">
@@ -518,14 +522,19 @@ export const CharacterCastSection: React.FC<CharacterCastSectionProps> = ({
                     ) : null}
                   </div>
 
-                  <div className="sm:col-span-2 lg:col-span-4 rounded-lg bg-slate-100/80 dark:bg-slate-900/80 border border-slate-200 dark:border-white/10 px-3 py-2">
-                    <p className="text-[11px] text-slate-600 dark:text-slate-300">
-                      <span className="font-semibold text-slate-800 dark:text-slate-100">
-                        Chỉ dẫn TTS tự động:
-                      </span>{' '}
-                      {liveActingPrompt}
-                    </p>
-                  </div>
+                  {isAdmin ? (
+                    <div
+                      data-testid="character-tts-acting-prompt-box"
+                      className="sm:col-span-2 lg:col-span-4 rounded-lg bg-slate-100/80 dark:bg-slate-900/80 border border-slate-200 dark:border-white/10 px-3 py-2"
+                    >
+                      <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                        <span className="font-semibold text-slate-800 dark:text-slate-100">
+                          Chỉ dẫn TTS tự động:
+                        </span>{' '}
+                        {liveActingPrompt}
+                      </p>
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
             </div>

@@ -250,8 +250,13 @@ export interface MixerSettings {
   videoTimeSync: boolean;
   autoFitToSlot: boolean;
   keepOriginalVideoAudio: boolean; // default true — keep original video audio outside speech slots
-  originalAudioVolume: number; // 0 to 100, default 100
-  originalSpeechDuckLevel: number; // 0 to 30, default 0
+  originalAudioVolume: number; // 0 to 100, default 90
+  originalSpeechDuckLevel: number; // 0 to 50, default 25
+}
+
+export interface VisualKeyframe {
+  base64: string;
+  mimeType: 'image/jpeg';
 }
 
 export interface LineTimingMetrics {

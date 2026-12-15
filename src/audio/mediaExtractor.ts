@@ -3,6 +3,7 @@ import { computeAudioAmplitudeMetrics } from '../utils/mediaResponseParser';
 import { seedDecodedAudioCache } from './mixer';
 import { LONG_MEDIA_CHUNK_THRESHOLD_SEC } from './silenceChunker';
 import { extractCompressedAudioViaFfmpeg, isFfmpegWasmReady, isValidMp3Bytes } from './videoMuxer';
+import type { VisualKeyframe } from '../types';
 
 export { isValidMp3Bytes };
 
@@ -644,3 +645,138 @@ export async function prepareMediaPayloadForAnalysis(
  * Alias matching the Step 1 audio-extraction pipeline contract (`extractAudioForGemini`).
  */
 export const extractAudioForGemini = prepareMediaPayloadForAnalysis;
+
+const DEFAULT_KEYFRAME_RATIOS = [0.15, 0.5, 0.8] as const;
+
+/**
+ * Extracts up to 3 lightweight JPEG keyframes (at 15%, 50%, 80% of video duration, maxWidth=320px, quality=0.55)
+ * to give Gemini visual context for speaker age, gender, and social role without sending the full video file.
+ * Strictly bounded by `totalTimeoutMs` (default 2500ms) and safely returns `[]` for audio files, SSR/Node, or decode errors.
+ */
+export async function extractVideoKeyframesBase64(
+  file: File,
+  options?: {
+    maxWidth?: number;
+    quality?: number;
+    totalTimeoutMs?: number;
+  }
+): Promise<VisualKeyframe[]> {
+  if (
+    typeof window === 'undefined' ||
+    typeof document === 'undefined' ||
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function' ||
+    !file ||
+    !isVideoMedia(file.name, file.type)
+  ) {
+    return [];
+  }
+
+  const maxWidth = Math.max(160, Math.min(640, Math.round(options?.maxWidth ?? 320)));
+  const quality = Math.max(0.35, Math.min(0.85, options?.quality ?? 0.55));
+  const totalTimeoutMs = Math.max(600, Math.min(8000, Math.round(options?.totalTimeoutMs ?? 2500)));
+  const deadline = Date.now() + totalTimeoutMs;
+
+  const objectUrl = URL.createObjectURL(file);
+  const video = document.createElement('video');
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = 'auto';
+  video.crossOrigin = 'anonymous';
+
+  const waitForEvent = (eventName: string, timeoutMs: number): Promise<boolean> =>
+    new Promise((resolve) => {
+      if (timeoutMs <= 50) {
+        resolve(false);
+        return;
+      }
+      let settled = false;
+      const done = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        video.removeEventListener(eventName, onOk);
+        video.removeEventListener('error', onErr);
+        resolve(ok);
+      };
+      const onOk = () => done(true);
+      const onErr = () => done(false);
+      const timer = window.setTimeout(() => done(false), timeoutMs);
+      video.addEventListener(eventName, onOk, { once: true });
+      video.addEventListener('error', onErr, { once: true });
+    });
+
+  const frames: VisualKeyframe[] = [];
+
+  try {
+    const metadataReady = waitForEvent('loadedmetadata', Math.max(200, deadline - Date.now()));
+    video.src = objectUrl;
+    video.load();
+    const okMeta = await metadataReady;
+    if (!okMeta) return [];
+
+    const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+    const rawW = video.videoWidth || 0;
+    const rawH = video.videoHeight || 0;
+    if (duration <= 0.1 || rawW <= 0 || rawH <= 0) {
+      return [];
+    }
+
+    const scale = rawW > maxWidth ? maxWidth / rawW : 1;
+    const targetW = Math.max(16, Math.round(rawW * scale));
+    const targetH = Math.max(16, Math.round(rawH * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return [];
+
+    const targetTimes = DEFAULT_KEYFRAME_RATIOS.map((ratio) =>
+      Math.max(0.05, Math.min(duration - 0.05, duration * ratio))
+    );
+
+    for (const targetTime of targetTimes) {
+      const remaining = deadline - Date.now();
+      if (remaining < 150) break;
+
+      const seekPromise = waitForEvent('seeked', Math.min(900, remaining));
+      try {
+        video.currentTime = targetTime;
+      } catch {
+        break;
+      }
+      const seekOk = await seekPromise;
+      if (!seekOk) continue;
+
+      try {
+        ctx.drawImage(video, 0, 0, targetW, targetH);
+        const dataUrl = canvas.toDataURL('image/jpeg', quality);
+        const commaIdx = dataUrl.indexOf(',');
+        const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1).trim() : '';
+        if (base64.length >= 100 && base64.length <= 350_000) {
+          frames.push({ base64, mimeType: 'image/jpeg' });
+        }
+      } catch {
+        // Ignore tainted/unreadable frame and continue
+      }
+    }
+
+    return frames;
+  } catch {
+    return frames;
+  } finally {
+    try {
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+    } catch {
+      // ignore cleanup error
+    }
+    try {
+      URL.revokeObjectURL(objectUrl);
+    } catch {
+      // ignore cleanup error
+    }
+  }
+}

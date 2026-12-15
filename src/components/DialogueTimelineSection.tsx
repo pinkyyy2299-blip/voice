@@ -36,6 +36,7 @@ interface DialogueTimelineSectionProps {
   onUpdateLine: (id: string, patch: Partial<DialogueLine>) => void;
   onDeleteLine: (id: string) => void;
   onMoveLine: (index: number, direction: 'up' | 'down') => void;
+  isAdmin?: boolean;
 }
 
 export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = ({
@@ -50,6 +51,7 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = (
   onUpdateLine,
   onDeleteLine,
   onMoveLine,
+  isAdmin = false,
 }) => {
   const mainCharacter = characters[0];
 
@@ -85,7 +87,11 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = (
               type="button"
               data-testid="toggle-merge-adjacent-tts"
               onClick={() => onToggleMergeAdjacentTts(!mergeAdjacentTtsEnabled)}
-              title="Đọc gộp cụm dài & tự cắt câu (Tiết kiệm 70%–85% lượt API TTS)"
+              title={
+                isAdmin
+                  ? 'Đọc gộp cụm dài & tự cắt câu (Tiết kiệm 70%–85% lượt API TTS)'
+                  : 'Tối ưu tốc độ tạo giọng tự động cho các câu thoại liền kề'
+              }
               className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold transition-colors text-left ${
                 mergeAdjacentTtsEnabled
                   ? 'bg-emerald-500/12 border-emerald-500/40 text-emerald-700 dark:text-emerald-300'
@@ -94,8 +100,11 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = (
             >
               <Layers className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
               <span>
-                Đọc gộp cụm dài &amp; tự cắt câu (Tiết kiệm 70%–85% lượt API TTS):{' '}
-                {mergeAdjacentTtsEnabled ? 'BẬT' : 'TẮT'}
+                {isAdmin
+                  ? `Đọc gộp cụm dài & tự cắt câu (Tiết kiệm 70%–85% lượt API TTS): ${
+                      mergeAdjacentTtsEnabled ? 'BẬT' : 'TẮT'
+                    }`
+                  : `Tối ưu tốc độ tạo giọng: ${mergeAdjacentTtsEnabled ? 'BẬT' : 'TẮT'}`}
               </span>
             </button>
           ) : null}

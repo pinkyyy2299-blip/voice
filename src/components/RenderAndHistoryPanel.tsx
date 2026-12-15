@@ -100,6 +100,7 @@ interface RenderAndHistoryPanelProps {
   canUseAutoSaveFolder?: boolean;
   isPlanExpired?: boolean;
   onOpenUpgradeModal?: () => void;
+  isAdmin?: boolean;
 }
 
 export const RenderAndHistoryPanel: React.FC<RenderAndHistoryPanelProps> = ({
@@ -134,6 +135,7 @@ export const RenderAndHistoryPanel: React.FC<RenderAndHistoryPanelProps> = ({
   canUseAutoSaveFolder = true,
   isPlanExpired = false,
   onOpenUpgradeModal,
+  isAdmin = false,
 }) => {
   const isSplitMode = settings.synthesisMode === 'segmented';
   const isTimeSync = settings.videoTimeSync;
@@ -182,9 +184,13 @@ export const RenderAndHistoryPanel: React.FC<RenderAndHistoryPanelProps> = ({
           <p className="text-[11px] text-slate-500 dark:text-slate-400">
             {isTimeSync
               ? 'Đang bật khớp chuẩn mốc thời gian Video (00:00 → hết video)'
-              : voiceMode === 'single'
-                ? 'Mặc định gộp nguyên bài độc thoại vào 1 request (tiết kiệm Free Tier)'
-                : 'Mặc định gộp hội thoại 2 vai vào 1 request Multi-Speaker'}
+              : isAdmin
+                ? voiceMode === 'single'
+                  ? 'Mặc định gộp nguyên bài độc thoại vào 1 request (tiết kiệm Free Tier)'
+                  : 'Mặc định gộp hội thoại 2 vai vào 1 request Multi-Speaker'
+                : voiceMode === 'single'
+                  ? 'Tự động tạo giọng đọc liền mạch cho toàn bộ kịch bản'
+                  : 'Tự động tạo hội thoại 2 vai tự nhiên và liền mạch'}
           </p>
         </div>
       </div>
@@ -272,82 +278,90 @@ export const RenderAndHistoryPanel: React.FC<RenderAndHistoryPanelProps> = ({
       </div>
 
       {/* Quota-Saving Toggle (Classic Mode) + Smart Cache / API Cost Indicator */}
-      <div className="rounded-xl bg-slate-50/80 dark:bg-slate-800/60 border border-slate-200 dark:border-white/10 p-3 space-y-2">
-        {!isTimeSync ? (
-          <label className="flex items-start justify-between gap-2.5 cursor-pointer">
-            <div className="min-w-0">
-              <span className="block text-xs font-semibold text-slate-800 dark:text-slate-100">
-                Tách từng câu để tinh chỉnh nhịp đọc
-              </span>
-              <span className="block text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
-                Tắt (mặc định): Gộp toàn bộ kịch bản vào <strong>1 lượt gọi API</strong> duy nhất. Bật: Gọi riêng từng câu để điều chỉnh khoảng nghỉ giữa các đoạn.
-              </span>
-            </div>
-            <input
-              type="checkbox"
-              checked={isSplitMode}
-              onChange={(e) =>
-                onUpdateSettings({
-                  synthesisMode: e.target.checked ? 'segmented' : 'seamless',
-                })
-              }
-              className="h-4 w-4 mt-0.5 accent-amber-500 rounded shrink-0"
-            />
-          </label>
-        ) : null}
-
-        {/* Clear API Request & Smart Cache Indicator */}
-        {canRender ? (
-          <div
-            data-testid="api-cost-indicator"
-            className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium border ${
-              apiEstimate.requestCount === 0
-                ? 'bg-emerald-50 dark:bg-emerald-500/12 border-emerald-300 dark:border-emerald-500/40 text-emerald-700 dark:text-emerald-300'
-                : usesMultipleCalls
-                  ? 'bg-amber-50 dark:bg-amber-500/12 border-amber-300 dark:border-amber-500/40 text-amber-800 dark:text-amber-200'
-                  : 'bg-emerald-50 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/35 text-emerald-700 dark:text-emerald-300'
-            }`}
-          >
-            {apiEstimate.requestCount === 0 ? (
-              <>
-                <Database className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>
-                  Dùng lại 100% cache ({apiEstimate.cachedLineCount} câu) · <strong>0 lượt gọi API</strong>
+      {!isTimeSync || (isAdmin && canRender) ? (
+        <div className="rounded-xl bg-slate-50/80 dark:bg-slate-800/60 border border-slate-200 dark:border-white/10 p-3 space-y-2">
+          {!isTimeSync ? (
+            <label className="flex items-start justify-between gap-2.5 cursor-pointer">
+              <div className="min-w-0">
+                <span className="block text-xs font-semibold text-slate-800 dark:text-slate-100">
+                  Tách từng câu để tinh chỉnh nhịp đọc
                 </span>
-              </>
-            ) : usesMultipleCalls ? (
-              <>
-                <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>
-                  Sẽ dùng <strong>{apiEstimate.requestCount} lượt gọi API</strong>
-                  {apiEstimate.cachedLineCount > 0
-                    ? ` (đã lưu sẵn ${apiEstimate.cachedLineCount} câu)`
-                    : isTimeSync
-                      ? ' (tách từng câu để khớp mốc giờ)'
-                      : !isSplitMode && apiEstimate.hasSingleModeOverride
-                        ? ' (do có đoạn đổi giọng riêng)'
-                        : ''}
-                </span>
-              </>
-            ) : (
-              <>
-                <Zap className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>
-                  {apiEstimate.cachedLineCount > 0 ? (
+                <span className="block text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
+                  {isAdmin ? (
                     <>
-                      Chỉ gọi <strong>1 lượt API</strong> (tái sử dụng {apiEstimate.cachedLineCount} câu từ cache)
+                      Tắt (mặc định): Gộp toàn bộ kịch bản vào <strong>1 lượt gọi API</strong> duy nhất. Bật: Gọi riêng từng câu để điều chỉnh khoảng nghỉ giữa các đoạn.
                     </>
                   ) : (
-                    <>
-                      Tiết kiệm hạn mức: <strong>Chỉ dùng 1 lượt gọi API</strong>
-                    </>
+                    'Tắt (mặc định): Đọc liền mạch tự nhiên cả đoạn. Bật: Tách riêng từng câu để điều chỉnh khoảng nghỉ.'
                   )}
                 </span>
-              </>
-            )}
-          </div>
-        ) : null}
-      </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={isSplitMode}
+                onChange={(e) =>
+                  onUpdateSettings({
+                    synthesisMode: e.target.checked ? 'segmented' : 'seamless',
+                  })
+                }
+                className="h-4 w-4 mt-0.5 accent-amber-500 rounded shrink-0"
+              />
+            </label>
+          ) : null}
+
+          {/* Clear API Request & Smart Cache Indicator (Admin Only) */}
+          {isAdmin && canRender ? (
+            <div
+              data-testid="api-cost-indicator"
+              className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-medium border ${
+                apiEstimate.requestCount === 0
+                  ? 'bg-emerald-50 dark:bg-emerald-500/12 border-emerald-300 dark:border-emerald-500/40 text-emerald-700 dark:text-emerald-300'
+                  : usesMultipleCalls
+                    ? 'bg-amber-50 dark:bg-amber-500/12 border-amber-300 dark:border-amber-500/40 text-amber-800 dark:text-amber-200'
+                    : 'bg-emerald-50 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/35 text-emerald-700 dark:text-emerald-300'
+              }`}
+            >
+              {apiEstimate.requestCount === 0 ? (
+                <>
+                  <Database className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    Dùng lại 100% cache ({apiEstimate.cachedLineCount} câu) · <strong>0 lượt gọi API</strong>
+                  </span>
+                </>
+              ) : usesMultipleCalls ? (
+                <>
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    Sẽ dùng <strong>{apiEstimate.requestCount} lượt gọi API</strong>
+                    {apiEstimate.cachedLineCount > 0
+                      ? ` (đã lưu sẵn ${apiEstimate.cachedLineCount} câu)`
+                      : isTimeSync
+                        ? ' (tách từng câu để khớp mốc giờ)'
+                        : !isSplitMode && apiEstimate.hasSingleModeOverride
+                          ? ' (do có đoạn đổi giọng riêng)'
+                          : ''}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Zap className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    {apiEstimate.cachedLineCount > 0 ? (
+                      <>
+                        Chỉ gọi <strong>1 lượt API</strong> (tái sử dụng {apiEstimate.cachedLineCount} câu từ cache)
+                      </>
+                    ) : (
+                      <>
+                        Tiết kiệm hạn mức: <strong>Chỉ dùng 1 lượt gọi API</strong>
+                      </>
+                    )}
+                  </span>
+                </>
+              )}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {/* Prominent Subtle-Gradient Render CTA */}
       <div className="space-y-1.5">
@@ -415,7 +429,8 @@ export const RenderAndHistoryPanel: React.FC<RenderAndHistoryPanelProps> = ({
             Chưa có bản thu nào đang chọn
           </p>
           <p className="text-[11px] text-slate-500 dark:text-slate-400 max-w-xs mx-auto">
-            Bấm &ldquo;{isTimeSync ? 'Tạo lồng tiếng khớp Video & Xuất WAV' : 'Tạo lồng tiếng & Mix âm thanh'}&rdquo; để xem sóng âm, tự lưu vào lịch sử và tải file WAV 16-bit PCM.
+            Bấm &ldquo;{isTimeSync ? 'Tạo lồng tiếng khớp Video & Xuất WAV' : 'Tạo lồng tiếng & Mix âm thanh'}&rdquo; để xem sóng âm, tự lưu vào lịch sử và tải file{' '}
+            {isAdmin ? 'WAV 16-bit PCM' : 'âm thanh .WAV chất lượng cao'}.
           </p>
         </div>
       )}
@@ -430,6 +445,7 @@ export const RenderAndHistoryPanel: React.FC<RenderAndHistoryPanelProps> = ({
         canUseAutoSaveFolder={canUseAutoSaveFolder}
         isPlanExpired={isPlanExpired}
         onOpenUpgradeModal={onOpenUpgradeModal}
+        isAdmin={isAdmin}
         {...videoExport}
       />
 

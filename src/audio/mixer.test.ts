@@ -483,7 +483,7 @@ test('renderStudioMix preserves 100% original video audio outside speech masks, 
   }
 });
 
-test('renderStudioMix in demucs mode keeps 100% vocal-free background and smoothly ducks to ~55% (-5dB) during speech without hard-muting', async () => {
+test('renderStudioMix in demucs mode uses unified 90%/25% gains (baseGain=0.90, speechGain=0.225) without hard-muting', async () => {
   const mock = installMockOfflineAudioContext();
   try {
     // Demucs no_vocals stem has steady +0.6 instrumental energy across the full 6s video
@@ -503,8 +503,8 @@ test('renderStudioMix in demucs mode keeps 100% vocal-free background and smooth
       settings: {
         ...BASE_MIXER_SETTINGS,
         keepOriginalVideoAudio: true,
-        originalAudioVolume: 100,
-        originalSpeechDuckLevel: 0, // Even if duck slider is 0, Demucs stem should duck smoothly to ~56%, NOT mute to 0!
+        originalAudioVolume: 90,
+        originalSpeechDuckLevel: 25,
       },
       customBgmList: [],
       videoDurationSec: 6.0,
@@ -514,7 +514,7 @@ test('renderStudioMix in demucs mode keeps 100% vocal-free background and smooth
 
     assert.equal(result.hasOriginalVideoAudioMixed, true);
     assert.equal(result.instrumentalMode, 'demucs');
-    // No weak peaking EQ biquad filter should be created
+    // Demucs stem is already vocal-free so no speech-band peaking filter is needed
     const masterCtxRecord = mock.createdContexts[0];
     assert.equal(masterCtxRecord.biquadFilters.length, 0);
 
@@ -528,26 +528,25 @@ test('renderStudioMix in demucs mode keeps 100% vocal-free background and smooth
       return view.getInt16(byteOffset, true) / 32768;
     };
 
-    // Outside speech (1.0s & 5.0s): full +0.60 instrumental preserved
-    assert.ok(Math.abs(readSampleAtSec(1.0) - 0.6) < 0.015);
-    assert.ok(Math.abs(readSampleAtSec(5.0) - 0.6) < 0.015);
+    // Outside speech (1.0s & 5.0s): 0.60 * 0.90 = 0.54
+    assert.ok(Math.abs(readSampleAtSec(1.0) - 0.54) < 0.015);
+    assert.ok(Math.abs(readSampleAtSec(5.0) - 0.54) < 0.015);
 
-    // Inside speech (2.6s): smoothly ducked to ~56% of 0.6 (= 0.336), NOT muted to 0!
+    // Inside speech (2.6s): 0.60 * (0.90 * 0.25) = 0.135
     const insideAmp = readSampleAtSec(2.6);
     assert.ok(
-      insideAmp > 0.3 && insideAmp < 0.38,
-      `Expected Demucs auto-ducked amplitude ~0.336 (-5dB), got ${insideAmp}`
+      Math.abs(insideAmp - 0.135) < 0.015,
+      `Expected Demucs ducked amplitude ~0.135 (90% * 25% of 0.6), got ${insideAmp}`
     );
   } finally {
     mock.restore();
   }
 });
 
-test('renderStudioMix in vad_mute mode expands speech mask via VAD and forces exact 0.0 even when originalSpeechDuckLevel > 0', async () => {
+test('renderStudioMix in vad_mute mode expands speech mask via VAD and forces exact 0.0 when originalSpeechDuckLevel === 0', async () => {
   const mock = installMockOfflineAudioContext();
   try {
     // Speech (1000Hz) extends 0.25s PAST Gemini targetEndSec (3.0 -> 3.25s) and 0.25s BEFORE targetStartSec (2.0 -> 1.75s)
-    // Ambient DC/low rumble (+0.4) outside speech isn't in speech band, while 1000Hz speech sits at [1.75s, 3.25s]
     const origBuf = makeFakeAudioBuffer(
       44100,
       6.0,
@@ -574,8 +573,8 @@ test('renderStudioMix in vad_mute mode expands speech mask via VAD and forces ex
       settings: {
         ...BASE_MIXER_SETTINGS,
         keepOriginalVideoAudio: true,
-        originalAudioVolume: 100,
-        originalSpeechDuckLevel: 25, // vad_mute MUST ignore >0 duck and force exact 0.0
+        originalAudioVolume: 90,
+        originalSpeechDuckLevel: 0,
       },
       customBgmList: [],
       videoDurationSec: 6.0,
@@ -597,9 +596,9 @@ test('renderStudioMix in vad_mute mode expands speech mask via VAD and forces ex
       return view.getInt16(byteOffset, true) / 32768;
     };
 
-    // Outside speech (0.8s & 5.0s): ambient +0.4 preserved
-    assert.ok(Math.abs(readSampleAtSec(0.8) - 0.4) < 0.015);
-    assert.ok(Math.abs(readSampleAtSec(5.0) - 0.4) < 0.015);
+    // Outside speech (0.8s & 5.0s): ambient 0.4 * 0.90 = 0.36 preserved
+    assert.ok(Math.abs(readSampleAtSec(0.8) - 0.36) < 0.015);
+    assert.ok(Math.abs(readSampleAtSec(5.0) - 0.36) < 0.015);
 
     // Inside shifted speech head (1.80s), middle (2.50s), AND shifted tail (3.20s): forced to exact 0.0!
     assert.ok(Math.abs(readSampleAtSec(1.8)) < 0.002, `Head bleed at 1.8s: ${readSampleAtSec(1.8)}`);
@@ -610,18 +609,89 @@ test('renderStudioMix in vad_mute mode expands speech mask via VAD and forces ex
   }
 });
 
-test('computeInstrumentalGainEnvelope caps stereo_cancel speech gain at <= 15% even when slider is 30%', () => {
-  const env = computeInstrumentalGainEnvelope({
+test('renderStudioMix in vad_mute mode with originalSpeechDuckLevel = 25 cascades 1100Hz (-20dB) + 2600Hz (-14dB) peaking filters with unified speechGain', async () => {
+  const mock = installMockOfflineAudioContext();
+  try {
+    const origBuf = makeFakeAudioBuffer(44100, 6.0, () => 0.4, 1);
+    const silentVoiceProbe = makeFakeAudioBuffer(24000, 1.0, () => 0.0, 1);
+
+    const result = await renderStudioMix({
+      voiceSegments: [
+        {
+          id: 'line_1',
+          buffer: silentVoiceProbe,
+          targetStartSec: 2.0,
+          targetEndSec: 3.0,
+          alreadyTrimmed: true,
+        },
+      ],
+      settings: {
+        ...BASE_MIXER_SETTINGS,
+        keepOriginalVideoAudio: true,
+        originalAudioVolume: 90,
+        originalSpeechDuckLevel: 25,
+      },
+      customBgmList: [],
+      videoDurationSec: 6.0,
+      originalVideoAudioBuffer: origBuf,
+      instrumentalMode: 'vad_mute',
+    });
+
+    assert.equal(result.instrumentalMode, 'vad_mute');
+    const filters = mock.createdContexts[0].biquadFilters;
+    assert.equal(filters.length, 2);
+    assert.equal(filters[0].type, 'peaking');
+    assert.equal(filters[0].frequency.value, 1100);
+    assert.ok(Math.abs(filters[0].Q.value - 0.65) < 0.001);
+    assert.equal(filters[0].gain.evaluateAt(0.5), 0);
+    assert.equal(filters[0].gain.evaluateAt(2.5), -20);
+    assert.equal(filters[0].gain.evaluateAt(5.0), 0);
+
+    assert.equal(filters[1].type, 'peaking');
+    assert.equal(filters[1].frequency.value, 2600);
+    assert.ok(Math.abs(filters[1].Q.value - 0.8) < 0.001);
+    assert.equal(filters[1].gain.evaluateAt(0.5), 0);
+    assert.equal(filters[1].gain.evaluateAt(2.5), -14);
+    assert.equal(filters[1].gain.evaluateAt(5.0), 0);
+
+    const mixedWav = new Uint8Array(await result.mixedBlob.arrayBuffer());
+    const view = new DataView(mixedWav.buffer);
+    const sampleRate = view.getUint32(24, true);
+    const numChannels = view.getUint16(22, true);
+    const readSampleAtSec = (sec: number): number => {
+      const frame = Math.floor(sec * sampleRate);
+      const byteOffset = 44 + frame * numChannels * 2;
+      return view.getInt16(byteOffset, true) / 32768;
+    };
+
+    // Outside speech: 0.4 * 0.90 = 0.36; inside speech: 0.4 * (0.90 * 0.25) = 0.09
+    assert.ok(Math.abs(readSampleAtSec(0.5) - 0.36) < 0.015);
+    assert.ok(Math.abs(readSampleAtSec(2.5) - 0.09) < 0.015);
+  } finally {
+    mock.restore();
+  }
+});
+
+test('computeInstrumentalGainEnvelope uses unified baseGain/speechGain across demucs, stereo_cancel, and vad_mute (up to 50%, no old 15% cap)', () => {
+  const stereoEnv = computeInstrumentalGainEnvelope({
+    mode: 'stereo_cancel',
+    masks: [{ start: 2.0, end: 3.5 }],
+    totalDurationSec: 6.0,
+    originalAudioVolume: 90,
+    originalSpeechDuckLevel: 25,
+  });
+  assert.ok(Math.abs(sampleEnvelopeAtTime(stereoEnv, 0.5) - 0.9) < 0.0001);
+  assert.ok(Math.abs(sampleEnvelopeAtTime(stereoEnv, 2.5) - 0.225) < 0.0001);
+  assert.ok(Math.abs(sampleEnvelopeAtTime(stereoEnv, 5.0) - 0.9) < 0.0001);
+
+  const stereoHighEnv = computeInstrumentalGainEnvelope({
     mode: 'stereo_cancel',
     masks: [{ start: 2.0, end: 3.5 }],
     totalDurationSec: 6.0,
     originalAudioVolume: 100,
-    originalSpeechDuckLevel: 30,
+    originalSpeechDuckLevel: 45,
   });
-
-  assert.equal(sampleEnvelopeAtTime(env, 0.5), 1.0);
-  assert.equal(sampleEnvelopeAtTime(env, 2.5), 0.15);
-  assert.equal(sampleEnvelopeAtTime(env, 5.0), 1.0);
+  assert.ok(Math.abs(sampleEnvelopeAtTime(stereoHighEnv, 2.5) - 0.45) < 0.0001);
 });
 
 test('getOrDecodeCachedAudioBuffer returns seeded buffer in 0ms without re-decoding', async () => {

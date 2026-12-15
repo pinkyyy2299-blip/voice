@@ -174,11 +174,35 @@ test('dual-speaker same-gender anti-collision selects next best voice of the SAM
   );
 
   assert.equal(first.voiceId, 'Zephyr');
-  assert.notEqual(second.voiceId, first.voiceId);
+  assert.equal(second.voiceId, 'Kore');
   assert.ok(FEMALE_VOICES.includes(second.voiceId), 'Second voice must still be female');
+
+  // Two young/energetic males should get high-contrast Puck <-> Charon
+  const male1 = resolveCharacterVoiceProfile({
+    name: 'Nam reviewer 1',
+    gender: 'male',
+    ageGroup: 'young',
+    ageRange: '18–24 tuổi',
+    socialRole: 'Reviewer hào hứng',
+    toneStyle: 'Nhanh nhẹn, năng động, sôi nổi',
+  });
+  const male2 = resolveCharacterVoiceProfile(
+    {
+      name: 'Nam reviewer 2',
+      gender: 'male',
+      ageGroup: 'young',
+      ageRange: '20–26 tuổi',
+      socialRole: 'Bạn đồng hành',
+      toneStyle: 'Năng động, thân thiện',
+    },
+    [male1.voiceId]
+  );
+  assert.equal(male1.voiceId, 'Puck');
+  assert.equal(male2.voiceId, 'Charon');
+  assert.ok(MALE_VOICES.includes(male2.voiceId), 'Second male voice must still be male');
 });
 
-test('ttsActingPrompt is generated cleanly and injected into Gemini TTS style prompts', () => {
+test('ttsActingPrompt is generated cleanly with natural pacing cues and injected into Gemini TTS style prompts', () => {
   const prompt = buildTtsActingPrompt({
     genderCode: 'male',
     ageGroupCode: 'elder',
@@ -190,6 +214,25 @@ test('ttsActingPrompt is generated cleanly and injected into Gemini TTS style pr
   assert.match(prompt, /giọng nam khoảng 55–65 tuổi/i);
   assert.match(prompt, /Chú lớn tuổi/i);
   assert.match(prompt, /trầm ấm, hiền hậu/i);
+  assert.match(prompt, /nhịp hơi chậm rãi/i);
+
+  const elderAutoPacePrompt = buildTtsActingPrompt({
+    genderCode: 'male',
+    ageGroupCode: 'elder',
+    ageRange: '60–68 tuổi',
+    socialRole: 'Ông nội',
+    toneStyle: 'Trầm ấm, hiền hậu',
+  });
+  assert.match(elderAutoPacePrompt, /nhịp thong thả trầm tĩnh/i);
+
+  const salesPrompt = buildTtsActingPrompt({
+    genderCode: 'female',
+    ageGroupCode: 'young',
+    ageRange: '22–28 tuổi',
+    socialRole: 'Cô nhân viên bán hàng',
+    toneStyle: 'Tươi sáng, nhiệt tình',
+  });
+  assert.match(salesPrompt, /nhịp nhanh vừa giàu năng lượng/i);
 
   const lineStyle = buildSpeechStylePrompt(INITIAL_CHARACTERS[0], 'Thân thiện', 'Cười nhẹ');
   assert.match(lineStyle, /Acting style directive:/);

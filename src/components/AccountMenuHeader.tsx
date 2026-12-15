@@ -29,6 +29,7 @@ interface AccountMenuHeaderProps {
   onSyncNow: () => Promise<void>;
   onOpenLicenseModal: () => void;
   onOpenDiagnosticsModal?: () => void;
+  isAdmin?: boolean;
   onSignOut: () => Promise<void>;
   onNotify: (
     tone: 'success' | 'error' | 'info' | 'warning',
@@ -59,6 +60,7 @@ export const AccountMenuHeader: React.FC<AccountMenuHeaderProps> = ({
   onSyncNow,
   onOpenLicenseModal,
   onOpenDiagnosticsModal,
+  isAdmin = false,
   onSignOut,
   onNotify,
 }) => {
@@ -261,7 +263,9 @@ export const AccountMenuHeader: React.FC<AccountMenuHeaderProps> = ({
                 )}
                 <span>
                   {profile.authMode === 'supabase'
-                    ? 'Đã đồng bộ Cloud (AES-GCM)'
+                    ? isAdmin
+                      ? 'Đã đồng bộ Cloud (AES-GCM)'
+                      : 'Đã đồng bộ Cloud'
                     : 'Lưu theo tài khoản cục bộ'}
                 </span>
                 {formattedSyncTime ? (
@@ -319,7 +323,7 @@ export const AccountMenuHeader: React.FC<AccountMenuHeaderProps> = ({
                 <span>Đồng bộ Key ngay</span>
               </button>
 
-              {onOpenDiagnosticsModal ? (
+              {isAdmin && onOpenDiagnosticsModal ? (
                 <button
                   type="button"
                   role="menuitem"

@@ -291,6 +291,107 @@ export function getSuggestedToneForProfile(
   return 'Ấm áp, dịu dàng, truyền cảm, chậm rãi';
 }
 
+const MALE_HIGH_CONTRAST_PARTNER: Record<string, GeminiVoiceId> = {
+  Puck: 'Charon',
+  Charon: 'Puck',
+  Orus: 'Puck',
+  Fenrir: 'Charon',
+};
+
+const FEMALE_HIGH_CONTRAST_PARTNER: Record<string, GeminiVoiceId> = {
+  Zephyr: 'Kore',
+  Kore: 'Zephyr',
+  Leda: 'Aoede',
+  Aoede: 'Zephyr',
+};
+
+interface VoiceMatrixSpec {
+  id: GeminiVoiceId;
+  idealAgeGroups: readonly AgeGroupCode[];
+  secondaryAgeGroups: readonly AgeGroupCode[];
+  idealMinAge: number;
+  idealMaxAge: number;
+  idealCenterAge: number;
+}
+
+const MALE_VOICE_SPECS: readonly VoiceMatrixSpec[] = [
+  {
+    id: 'Puck',
+    idealAgeGroups: ['child', 'young'],
+    secondaryAgeGroups: [],
+    idealMinAge: 5,
+    idealMaxAge: 28,
+    idealCenterAge: 19,
+  },
+  {
+    id: 'Fenrir',
+    idealAgeGroups: ['young', 'middle'],
+    secondaryAgeGroups: [],
+    idealMinAge: 25,
+    idealMaxAge: 45,
+    idealCenterAge: 34,
+  },
+  {
+    id: 'Charon',
+    idealAgeGroups: ['middle', 'elder'],
+    secondaryAgeGroups: [],
+    idealMinAge: 40,
+    idealMaxAge: 65,
+    idealCenterAge: 55,
+  },
+  {
+    id: 'Orus',
+    idealAgeGroups: ['elder'],
+    secondaryAgeGroups: ['middle'],
+    idealMinAge: 50,
+    idealMaxAge: 85,
+    idealCenterAge: 66,
+  },
+];
+
+const FEMALE_VOICE_SPECS: readonly VoiceMatrixSpec[] = [
+  {
+    id: 'Leda',
+    idealAgeGroups: ['child', 'young'],
+    secondaryAgeGroups: [],
+    idealMinAge: 5,
+    idealMaxAge: 24,
+    idealCenterAge: 16,
+  },
+  {
+    id: 'Zephyr',
+    idealAgeGroups: ['young'],
+    secondaryAgeGroups: ['child'],
+    idealMinAge: 18,
+    idealMaxAge: 32,
+    idealCenterAge: 25,
+  },
+  {
+    id: 'Kore',
+    idealAgeGroups: ['middle'],
+    secondaryAgeGroups: ['young'],
+    idealMinAge: 28,
+    idealMaxAge: 48,
+    idealCenterAge: 38,
+  },
+  {
+    id: 'Aoede',
+    idealAgeGroups: ['elder'],
+    secondaryAgeGroups: ['middle'],
+    idealMinAge: 45,
+    idealMaxAge: 85,
+    idealCenterAge: 60,
+  },
+];
+
+/**
+ * 3-Dimensional Voice Selection Matrix (+ High-Contrast Same-Gender Dual Bonus):
+ * - Dim 1 (Hard Gender Lock): strictly restricts candidate pool to MALE_VOICES or FEMALE_VOICES.
+ * - Dim 2 (Age Group & Midpoint Age Fit): scores each voice against its acoustic age band.
+ * - Dim 3 (Energy & Social Role Fit): matches sales/review, expert/authority, warm storyteller, or youthful cues.
+ * - Dim 4 (Same-Gender High-Contrast Bonus): when `excludedVoiceIds` already uses a same-gender voice,
+ *   elevates an acoustically contrasting partner (e.g. Puck <-> Charon, Zephyr <-> Kore, Leda <-> Aoede).
+ */
 function rankVoicesForProfile(params: {
   genderCode: GenderCode;
   ageGroupCode: AgeGroupCode;
@@ -298,14 +399,50 @@ function rankVoicesForProfile(params: {
   socialRole: string;
   toneStyle: string;
   name: string;
+  excludedVoiceIds?: ReadonlySet<string>;
 }): GeminiVoiceId[] {
-  const { genderCode, ageGroupCode, midpointAge, socialRole, toneStyle, name } = params;
+  const { genderCode, ageGroupCode, midpointAge, socialRole, toneStyle, name, excludedVoiceIds } = params;
   const combinedText = `${name} ${socialRole} ${toneStyle}`
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/đ/g, 'd');
 
+  // Dim 1: Hard Gender Lock
+  const specs = genderCode === 'male' ? MALE_VOICE_SPECS : FEMALE_VOICE_SPECS;
+  const scores = new Map<GeminiVoiceId, number>();
+
+  for (const spec of specs) {
+    let score = 0;
+
+    // Dim 2: Age Group & Midpoint Age Band Fit
+    if (spec.idealAgeGroups.includes(ageGroupCode)) {
+      score += 40;
+    } else if (spec.secondaryAgeGroups.includes(ageGroupCode)) {
+      score += 20;
+    }
+
+    if (midpointAge !== null) {
+      if (midpointAge >= spec.idealMinAge && midpointAge <= spec.idealMaxAge) {
+        const dist = Math.abs(midpointAge - spec.idealCenterAge);
+        score += Math.max(8, 26 - dist * 0.8);
+      } else {
+        const outDist =
+          midpointAge < spec.idealMinAge
+            ? spec.idealMinAge - midpointAge
+            : midpointAge - spec.idealMaxAge;
+        score -= Math.min(28, outDist * 1.1);
+      }
+    }
+
+    scores.set(spec.id, score);
+  }
+
+  const add = (id: GeminiVoiceId, delta: number) => {
+    scores.set(id, (scores.get(id) ?? 0) + delta);
+  };
+
+  // Dim 3: Energy & Social Role Fit
   if (genderCode === 'male') {
     const hasWarmGentleUncleCue =
       /\b(hien|hien hau|tram am|khan am|diem dam|chu|bac|cha|bo|ba|ke chuyen|tung trai|gan gui|am ap|than tinh)\b/.test(
@@ -315,117 +452,113 @@ function rankVoicesForProfile(params: {
       /\b(ong|cu|lao|nghiem|nghiem nghi|uy tin|bac si|chuyen gia|giam doc|sau|chung chac|be tren|giao su)\b/.test(
         combinedText
       );
+    const hasStrictAuthorityCue = /\b(nghiem|nghiem nghi|bac si|chuyen gia|giam doc|giao su|uy tin)\b/.test(
+      combinedText
+    );
     const hasAssertiveAdultCue =
       /\b(tu van|nhan vien|giai thich|dut khoat|ro rang|ro chu|chuyen nghiep|anh|mc|huong dan|quan ly|chu quan)\b/.test(
         combinedText
       );
     const hasYouthLivelyCue =
-      /\b(ban be|ban than|chau|chau trai|em trai|soi noi|nang dong|review|hai huoc|nhi nhanh|tre trung|sang|hoc sinh|sinh vien)\b/.test(
+      /\b(ban be|ban than|chau|chau trai|em trai|soi noi|nang dong|review|hai huoc|nhi nhanh|tre trung|sang|hoc sinh|sinh vien|ban hang)\b/.test(
         combinedText
       );
 
     if (ageGroupCode === 'child') {
-      return ['Puck', 'Fenrir', 'Charon', 'Orus'];
+      add('Puck', 35);
+      add('Fenrir', 6);
+    } else if (ageGroupCode === 'young') {
+      add('Puck', 12);
+      if (hasYouthLivelyCue) add('Puck', 24);
+      if (hasAssertiveAdultCue && !hasYouthLivelyCue) add('Fenrir', 26);
+      if (midpointAge !== null && midpointAge >= 27 && !hasYouthLivelyCue) add('Fenrir', 18);
+    } else if (ageGroupCode === 'middle') {
+      if (hasWarmGentleUncleCue) add('Charon', 28);
+      if (hasAuthorityDeepCue && !hasWarmGentleUncleCue) add('Orus', 24);
+      if (hasStrictAuthorityCue) add('Orus', 16);
+      if (hasAssertiveAdultCue && (midpointAge === null || midpointAge <= 43)) add('Fenrir', 22);
+      if (midpointAge !== null && midpointAge >= 48 && hasAuthorityDeepCue && !hasWarmGentleUncleCue) {
+        add('Orus', 18);
+      }
+      if (midpointAge !== null && midpointAge <= 39 && !hasWarmGentleUncleCue) add('Fenrir', 14);
+      add('Charon', 6);
+    } else {
+      // elder (56+)
+      if (hasWarmGentleUncleCue && !hasStrictAuthorityCue) {
+        add('Charon', 30);
+        if (midpointAge !== null && midpointAge >= 70 && /\b(ong|cu|lao)\b/.test(combinedText)) {
+          add('Orus', 38);
+        }
+      } else if (hasAuthorityDeepCue || hasStrictAuthorityCue) {
+        add('Orus', 34);
+      } else if (midpointAge !== null && midpointAge <= 63) {
+        add('Charon', 18);
+      } else {
+        add('Orus', 16);
+      }
     }
+  } else {
+    // Female voices: Leda (5–24), Zephyr (18–32), Kore (28–48), Aoede (45+)
+    const hasSalesBrightCue =
+      /\b(ban hang|nhan vien|tu van|review|tuoi sang|nhanh nhen|niem no|le phep|nang luong|chu quan|mc|chao moi|soi noi|vui tuoi)\b/.test(
+        combinedText
+      );
+    const hasSweetYoungCue =
+      /\b(chau|chau gai|em gai|be|ngot ngao|de thuong|mem|nhi nhanh|khach hang tre|hoc sinh|sinh vien|tre em)\b/.test(
+        combinedText
+      );
+    const hasMatureClearCue =
+      /\b(chi|co giao|huong dan|ro net|dinh dac|dang tin|chuyen nghiep|quan ly|bien tap|tin cay|bac si|chuyen gia)\b/.test(
+        combinedText
+      );
+    const hasWarmElderCue =
+      /\b(me|ma|ba|co|di|bac gai|am ap|diu dang|truyen cam|hien|lon tuoi|cao tuoi|ke chuyen|trung nien)\b/.test(
+        combinedText
+      );
 
-    if (ageGroupCode === 'young') {
-      if (hasAssertiveAdultCue && !hasYouthLivelyCue) {
-        return ['Fenrir', 'Puck', 'Charon', 'Orus'];
-      }
-      if (midpointAge !== null && midpointAge >= 27 && !hasYouthLivelyCue) {
-        return ['Fenrir', 'Puck', 'Charon', 'Orus'];
-      }
-      return ['Puck', 'Fenrir', 'Charon', 'Orus'];
+    if (ageGroupCode === 'child') {
+      add('Leda', 38);
+      add('Zephyr', 8);
+    } else if (ageGroupCode === 'young') {
+      add('Zephyr', 14);
+      if (hasSalesBrightCue) add('Zephyr', 28);
+      if (hasSweetYoungCue && (midpointAge === null || midpointAge <= 24)) add('Leda', 28);
+      if (hasMatureClearCue && midpointAge !== null && midpointAge >= 27) add('Kore', 30);
+      if (midpointAge !== null && midpointAge <= 20 && !hasSalesBrightCue) add('Leda', 20);
+    } else if (ageGroupCode === 'middle') {
+      add('Kore', 14);
+      if (hasMatureClearCue) add('Kore', 24);
+      if (hasWarmElderCue && !hasMatureClearCue) add('Aoede', 28);
+      if (midpointAge !== null && midpointAge >= 47 && !hasMatureClearCue) add('Aoede', 22);
+    } else {
+      // elder (56+)
+      add('Aoede', 36);
+      if (hasMatureClearCue && !hasWarmElderCue) add('Kore', 12);
     }
-
-    if (ageGroupCode === 'middle') {
-      if (hasAuthorityDeepCue && !hasWarmGentleUncleCue && (midpointAge === null || midpointAge >= 48)) {
-        return ['Orus', 'Charon', 'Fenrir', 'Puck'];
-      }
-      if (hasWarmGentleUncleCue) {
-        return ['Charon', 'Orus', 'Fenrir', 'Puck'];
-      }
-      if (hasAssertiveAdultCue && (midpointAge === null || midpointAge <= 43)) {
-        return ['Fenrir', 'Charon', 'Orus', 'Puck'];
-      }
-      if (midpointAge !== null && midpointAge <= 39) {
-        return ['Fenrir', 'Charon', 'Orus', 'Puck'];
-      }
-      return ['Charon', 'Fenrir', 'Orus', 'Puck'];
-    }
-
-    // elder (56+ tuổi)
-    // Gentle / warm / uncle / kindly -> Charon (40–65) first; strict / doctor / expert / grandfather authority -> Orus (50+) first
-    if (hasWarmGentleUncleCue && !/\b(nghiem nghi|bac si|chuyen gia|uy tin)\b/.test(combinedText)) {
-      if (midpointAge !== null && midpointAge >= 70 && /\b(ong|cu|lao)\b/.test(combinedText)) {
-        return ['Orus', 'Charon', 'Fenrir', 'Puck'];
-      }
-      return ['Charon', 'Orus', 'Fenrir', 'Puck'];
-    }
-    if (hasAuthorityDeepCue) {
-      return ['Orus', 'Charon', 'Fenrir', 'Puck'];
-    }
-    if (midpointAge !== null && midpointAge <= 63) {
-      return ['Charon', 'Orus', 'Fenrir', 'Puck'];
-    }
-    return ['Orus', 'Charon', 'Fenrir', 'Puck'];
   }
 
-  // Female voices: Leda (5–25), Zephyr (18–32), Kore (28–48), Aoede (45+)
-  const hasSalesBrightCue =
-    /\b(ban hang|nhan vien|tu van|review|tuoi sang|nhanh nhen|niem no|le phep|nang luong|chu quan|mc|chao moi|soi noi|vui tuoi)\b/.test(
-      combinedText
-    );
-  const hasSweetYoungCue =
-    /\b(chau|chau gai|em gai|be|ngot ngao|de thuong|mem|nhi nhanh|khach hang tre|hoc sinh|sinh vien|tre em)\b/.test(
-      combinedText
-    );
-  const hasMatureClearCue =
-    /\b(chi|co giao|huong dan|ro net|dinh dac|dang tin|chuyen nghiep|quan ly|bien tap|tin cay)\b/.test(
-      combinedText
-    );
-  const hasWarmElderCue =
-    /\b(me|ma|ba|co|di|bac gai|am ap|diu dang|truyen cam|hien|lon tuoi|cao tuoi|ke chuyen|trung nien)\b/.test(
-      combinedText
-    );
-
-  if (ageGroupCode === 'child') {
-    return ['Leda', 'Zephyr', 'Kore', 'Aoede'];
+  // Dim 4: Same-Gender High-Contrast Dual Bonus (maximizes vocal separation when 2 speakers share gender)
+  if (excludedVoiceIds && excludedVoiceIds.size > 0) {
+    const contrastMap = genderCode === 'male' ? MALE_HIGH_CONTRAST_PARTNER : FEMALE_HIGH_CONTRAST_PARTNER;
+    for (const usedVoice of excludedVoiceIds) {
+      if (isVoiceMatchingGender(usedVoice, genderCode)) {
+        const contrastPartner = contrastMap[usedVoice];
+        if (contrastPartner && !excludedVoiceIds.has(contrastPartner)) {
+          add(contrastPartner, 62);
+        }
+      }
+    }
   }
 
-  if (ageGroupCode === 'young') {
-    if (hasSalesBrightCue) {
-      return ['Zephyr', 'Leda', 'Kore', 'Aoede'];
-    }
-    if (hasSweetYoungCue && (midpointAge === null || midpointAge <= 24)) {
-      return ['Leda', 'Zephyr', 'Kore', 'Aoede'];
-    }
-    if (hasMatureClearCue && midpointAge !== null && midpointAge >= 27) {
-      return ['Kore', 'Zephyr', 'Leda', 'Aoede'];
-    }
-    if (midpointAge !== null && midpointAge <= 20) {
-      return ['Leda', 'Zephyr', 'Kore', 'Aoede'];
-    }
-    return ['Zephyr', 'Leda', 'Kore', 'Aoede'];
-  }
-
-  if (ageGroupCode === 'middle') {
-    if (hasWarmElderCue && !hasMatureClearCue) {
-      return ['Aoede', 'Kore', 'Zephyr', 'Leda'];
-    }
-    if (midpointAge !== null && midpointAge >= 47) {
-      return ['Aoede', 'Kore', 'Zephyr', 'Leda'];
-    }
-    return ['Kore', 'Aoede', 'Zephyr', 'Leda'];
-  }
-
-  // elder (56+ tuổi)
-  return ['Aoede', 'Kore', 'Zephyr', 'Leda'];
+  // Deterministic tie-breaker preserving spec order
+  return [...specs]
+    .sort((a, b) => (scores.get(b.id) ?? 0) - (scores.get(a.id) ?? 0))
+    .map((s) => s.id);
 }
 
 /**
- * Generates a concise, natural TTS acting directive combining gender, ageRange, socialRole, and toneStyle
- * so Gemini TTS renders age, status, and vocal cadence authentically in Cambodian Khmer.
+ * Generates a concise, natural TTS acting directive combining gender, ageRange, socialRole,
+ * timbre, pace, and attitude so Gemini TTS renders age, status, and vocal cadence authentically in Khmer.
  */
 export function buildTtsActingPrompt(params: {
   genderCode: GenderCode;
@@ -442,6 +575,27 @@ export function buildTtsActingPrompt(params: {
     (params.toneStyle || '').trim() ||
     getSuggestedToneForProfile(params.genderCode, params.ageGroupCode, roleText);
 
+  const normalizedHints = `${roleText} ${toneText}`
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd');
+
+  // Synthesize natural pacing cue if toneStyle doesn't already specify speed/cadence
+  const alreadyMentionsPace = /\b(cham|nhanh|nhip|toc do|thong tha|dut khoat)\b/.test(normalizedHints);
+  let pacingCue = '';
+  if (!alreadyMentionsPace) {
+    if (params.ageGroupCode === 'elder') {
+      pacingCue = 'nhịp thong thả trầm tĩnh';
+    } else if (/\b(ban hang|review|chao moi|mc|soi noi|nang dong|hao hung)\b/.test(normalizedHints)) {
+      pacingCue = 'nhịp nhanh vừa giàu năng lượng';
+    } else if (/\b(bac si|chuyen gia|giam doc|co giao|huong dan|tu van)\b/.test(normalizedHints)) {
+      pacingCue = 'nhịp rõ chữ, điềm tĩnh đáng tin cậy';
+    } else if (params.ageGroupCode === 'child') {
+      pacingCue = 'nhịp tươi vui, trong trẻo';
+    }
+  }
+
   const clauses = [`Đọc bằng giọng ${genderWord} khoảng ${ageText}`];
   if (roleText) {
     clauses.push(`vai ${roleText}`);
@@ -452,7 +606,9 @@ export function buildTtsActingPrompt(params: {
       cleanTone.length > 1
         ? cleanTone.charAt(0).toLowerCase() + cleanTone.slice(1)
         : cleanTone.toLowerCase();
-    clauses.push(`${lowerFirst} và tự nhiên`);
+    clauses.push(pacingCue ? `${lowerFirst}, ${pacingCue} và tự nhiên` : `${lowerFirst} và tự nhiên`);
+  } else if (pacingCue) {
+    clauses.push(`${pacingCue} và tự nhiên`);
   }
   return clauses.join(', ');
 }
@@ -501,6 +657,7 @@ export function resolveCharacterVoiceProfile(
     socialRole,
     toneStyle: options.refreshSuggestedTone ? '' : rawTone,
     name: (character.name || '').trim(),
+    excludedVoiceIds: excluded,
   });
 
   const proposedVoiceRaw = (character.voiceId || character.voiceName || '').trim();
@@ -514,8 +671,10 @@ export function resolveCharacterVoiceProfile(
 
   let chosenVoice: GeminiVoiceId = bestVoice;
 
+  const hasSameGenderExclusion = [...excluded].some((v) => isVoiceMatchingGender(v, genderCode));
+
   // If AI provided a same-gender, non-excluded voice that is already among the top-2 best fits
-  // for this age/role AND forceReselectVoice is not requested, keep it; otherwise enforce the #1 optimal voice.
+  // for this age/role AND forceReselectVoice is not requested (and no same-gender high-contrast override needed), keep it.
   if (
     !options.forceReselectVoice &&
     proposedMatchesGender &&
@@ -528,7 +687,11 @@ export function resolveCharacterVoiceProfile(
         (character.socialRole && character.socialRole.trim()) ||
         (character.toneStyle && character.toneStyle.trim())
     );
-    if (!hasRichProfileSignals) {
+    if (hasSameGenderExclusion) {
+      if (proposedId === bestVoice) {
+        chosenVoice = proposedId;
+      }
+    } else if (!hasRichProfileSignals) {
       // Minimal profile without rich signals: still keep top-2 same-gender voices so age tier stays sensible
       if (rankIdx >= 0 && rankIdx <= 1) {
         chosenVoice = proposedId;

@@ -8,6 +8,7 @@ import type {
   SpeakerDetectionApiResponse,
   SpeakerDetectionMode,
   TtsModelId,
+  VisualKeyframe,
 } from '../types';
 import type { RawTranslatedLine } from '../utils/scriptHelpers';
 import {
@@ -2867,6 +2868,7 @@ export function analyzeMediaInline(params: {
   preferStableFallbackModel?: boolean;
   purpose?: ModelTaskPurpose;
   speakerContextHint?: string;
+  visualKeyframes?: VisualKeyframe[];
   loadBalance?: 'round_robin';
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -2891,6 +2893,7 @@ export function analyzeMediaInline(params: {
             preferStableFallbackModel: params.preferStableFallbackModel,
             purpose: params.purpose ?? 'analyze_short_combined',
             speakerContextHint: params.speakerContextHint,
+            visualKeyframes: params.visualKeyframes,
             strictModel: true,
             clientManagedOverload: true,
             signal: sig,
@@ -2912,6 +2915,7 @@ export function analyzeMediaInline(params: {
               preferStableFallbackModel: params.preferStableFallbackModel,
               purpose: params.purpose ?? 'analyze_short_combined',
               speakerContextHint: params.speakerContextHint,
+              visualKeyframes: params.visualKeyframes,
               strictModel: true,
             },
             apiKey,
@@ -2952,6 +2956,7 @@ export function analyzeMediaFileUpload(params: {
   preferStableFallbackModel?: boolean;
   purpose?: ModelTaskPurpose;
   speakerContextHint?: string;
+  visualKeyframes?: VisualKeyframe[];
   signal?: AbortSignal;
 }): Promise<MediaAnalysisApiResponse> {
   return executeWithProPriorityAcrossKeys<MediaAnalysisApiResponse>(
@@ -2974,6 +2979,7 @@ export function analyzeMediaFileUpload(params: {
             preferStableFallbackModel: params.preferStableFallbackModel,
             purpose: params.purpose ?? 'analyze_short_combined',
             speakerContextHint: params.speakerContextHint,
+            visualKeyframes: params.visualKeyframes,
             strictModel: true,
             clientManagedOverload: true,
             signal: sig,
@@ -3161,6 +3167,7 @@ export function detectMediaSpeakersInline(params: {
   mediaBase64: string;
   mimeType: string;
   analysisModel?: string;
+  visualKeyframes?: VisualKeyframe[];
   signal?: AbortSignal;
 }): Promise<SpeakerDetectionApiResponse> {
   return executeWithProPriorityAcrossKeys<SpeakerDetectionApiResponse>(
@@ -3173,6 +3180,7 @@ export function detectMediaSpeakersInline(params: {
             mediaBase64: params.mediaBase64,
             mimeType: params.mimeType,
             analysisModel: selectedModel,
+            visualKeyframes: params.visualKeyframes,
             strictModel: true,
             clientManagedOverload: true,
             signal: sig,
@@ -3184,6 +3192,7 @@ export function detectMediaSpeakersInline(params: {
               mediaBase64: params.mediaBase64,
               mimeType: params.mimeType,
               analysisModel: selectedModel,
+              visualKeyframes: params.visualKeyframes,
               strictModel: true,
             },
             apiKey,
@@ -3207,6 +3216,7 @@ export function detectMediaSpeakersFileUpload(params: {
   mimeType: string;
   fileName: string;
   analysisModel?: string;
+  visualKeyframes?: VisualKeyframe[];
   signal?: AbortSignal;
 }): Promise<SpeakerDetectionApiResponse> {
   return executeWithProPriorityAcrossKeys<SpeakerDetectionApiResponse>(
@@ -3219,6 +3229,7 @@ export function detectMediaSpeakersFileUpload(params: {
             blob: params.blob,
             mimeType: params.mimeType,
             analysisModel: selectedModel,
+            visualKeyframes: params.visualKeyframes,
             strictModel: true,
             clientManagedOverload: true,
             signal: sig,

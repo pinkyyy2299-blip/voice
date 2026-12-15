@@ -36,6 +36,7 @@ import type {
   ToastTone,
   TtsModelId,
   UserProfile,
+  VisualKeyframe,
   VoiceMode,
 } from './types';
 import {
@@ -247,6 +248,7 @@ import {
 import {
   blobToBase64,
   extractMono16kWavFromFile,
+  extractVideoKeyframesBase64,
   isVideoMedia,
   MAX_DIRECT_INLINE_BYTES,
   MAX_ORIGINAL_VIDEO_RETRY_BYTES,
@@ -293,8 +295,8 @@ const DEFAULT_MIXER_SETTINGS: MixerSettings = {
   videoTimeSync: false,
   autoFitToSlot: true,
   keepOriginalVideoAudio: true,
-  originalAudioVolume: 100,
-  originalSpeechDuckLevel: 0,
+  originalAudioVolume: 90,
+  originalSpeechDuckLevel: 25,
 };
 
 /**
@@ -494,6 +496,10 @@ export default function App() {
   const preparedMediaCacheRef = useRef<{
     file: File;
     payload: PreparedMediaPayload;
+  } | null>(null);
+  const visualKeyframesCacheRef = useRef<{
+    file: File;
+    frames: VisualKeyframe[];
   } | null>(null);
   const sawRateLimitInRenderRef = useRef(false);
 
@@ -1736,27 +1742,34 @@ export default function App() {
     setHasRetryAction(false);
   }, []);
 
-  // Unified error reporter (highlights 503 overload + pool exhaustion + countdown + raw API error details)
+  // Unified error reporter (highlights 503 overload + pool exhaustion + countdown + raw API error details for Admins)
   const reportApiError = useCallback(
     (fallbackTitle: string, err: unknown, retryAction?: () => void) => {
       lastFailedActionRef.current = retryAction ?? null;
       setHasRetryAction(Boolean(retryAction));
+      const isAdminUser = currentUserRef.current?.role === 'admin';
 
       if (err instanceof StudioApiError) {
         if (err.isTimeout) {
           setProgress({
             stage: 'error',
-            message: err.message,
-            detail: err.detail || undefined,
-            rawError: err.rawError || `[HTTP ${err.status}] ${err.detail || err.message}`,
-            statusCode: err.status,
+            message: isAdminUser
+              ? err.message
+              : 'Kết nối xử lý hơi lâu hơn dự kiến. Vui lòng bấm Thử lại ngay.',
+            detail: isAdminUser ? err.detail || undefined : undefined,
+            rawError: isAdminUser
+              ? err.rawError || `[HTTP ${err.status}] ${err.detail || err.message}`
+              : undefined,
+            statusCode: isAdminUser ? err.status : undefined,
             isTransientOverload: false,
-            triedModels: err.triedModels,
+            triedModels: isAdminUser ? err.triedModels : undefined,
           });
           pushToast(
             'error',
-            'Hết thời gian chờ phản hồi từ AI',
-            err.message,
+            'Hết thời gian chờ phản hồi',
+            isAdminUser
+              ? err.message
+              : 'Đường truyền xử lý bị chậm tạm thời. Vui lòng bấm Thử lại ngay.',
             retryAction
               ? {
                   label: 'Thử lại ngay',
@@ -1770,17 +1783,25 @@ export default function App() {
         if (err.isTransientOverload) {
           setProgress({
             stage: 'error',
-            message: err.message,
-            detail: err.detail || undefined,
-            rawError: err.rawError || `[HTTP ${err.status}] ${err.detail || err.message}`,
-            statusCode: err.status,
+            message: isAdminUser
+              ? err.message
+              : 'Hệ thống AI đang bận tạm thời. Vui lòng đợi vài giây rồi bấm Thử lại ngay.',
+            detail: isAdminUser ? err.detail || undefined : undefined,
+            rawError: isAdminUser
+              ? err.rawError || `[HTTP ${err.status}] ${err.detail || err.message}`
+              : undefined,
+            statusCode: isAdminUser ? err.status : undefined,
             isTransientOverload: true,
-            triedModels: err.triedModels,
+            triedModels: isAdminUser ? err.triedModels : undefined,
           });
           pushToast(
             'error',
-            `Máy chủ Gemini quá tải tạm thời (${err.status})`,
-            'Vui lòng đợi 15–30 giây rồi bấm thử lại hoặc đổi model khác ở thanh phía trên.',
+            isAdminUser
+              ? `Máy chủ Gemini quá tải tạm thời (${err.status})`
+              : 'Hệ thống AI đang bận tạm thời',
+            isAdminUser
+              ? 'Vui lòng đợi 15–30 giây rồi bấm thử lại hoặc đổi model khác ở thanh phía trên.'
+              : 'Vui lòng đợi 15–30 giây rồi bấm Thử lại ngay nhé.',
             retryAction
               ? {
                   label: 'Thử lại ngay',
@@ -1794,13 +1815,23 @@ export default function App() {
         setProgress({
           stage: 'error',
           message: err.exhaustedPool
-            ? err.message
+            ? isAdminUser
+              ? err.message
+              : 'Tất cả API Key hiện tại đều đang tạm hết lượt. Vui lòng thêm API Key mới hoặc đợi hồi lại.'
             : err.isRateLimit
-              ? `${fallbackTitle} — Giới hạn lượt gọi (429)`
+              ? isAdminUser
+                ? `${fallbackTitle} — Giới hạn lượt gọi (429)`
+                : `${fallbackTitle} — API Key đang chạm giới hạn lượt dùng`
               : fallbackTitle,
-          detail: err.detail || err.message,
-          rawError: err.rawError || `[HTTP ${err.status}] ${err.detail || err.message}`,
-          statusCode: err.status,
+          detail: isAdminUser
+            ? err.detail || err.message
+            : err.isInvalidKey
+              ? 'API Key hiện tại không hợp lệ hoặc đã bị thu hồi. Vui lòng kiểm tra trong Kho API Key.'
+              : 'Vui lòng kiểm tra kết nối hoặc bấm Thử lại ngay.',
+          rawError: isAdminUser
+            ? err.rawError || `[HTTP ${err.status}] ${err.detail || err.message}`
+            : undefined,
+          statusCode: isAdminUser ? err.status : undefined,
           isRateLimit: err.isRateLimit,
           retryAfterSec: err.retryAfterSec,
           exhaustedPool: err.exhaustedPool,
@@ -1815,12 +1846,16 @@ export default function App() {
               )}.`
             : err.retryAfterSec
               ? `Cần chờ khoảng ${err.retryAfterSec}s hoặc thêm API Key mới.`
-              : 'Hãy thêm API Key mới vào kho hoặc đổi Model TTS.';
+              : isAdminUser
+                ? 'Hãy thêm API Key mới vào kho hoặc đổi Model TTS.'
+                : 'Hãy thêm API Key mới vào Kho API Key để tiếp tục ngay.';
           pushToast(
             'error',
             err.exhaustedPool
               ? `Toàn bộ ${err.triedKeyCount ?? 1} API Key đều hết lượt`
-              : 'Chạm giới hạn API (429)',
+              : isAdminUser
+                ? 'Chạm giới hạn API (429)'
+                : 'API Key đang chạm giới hạn lượt dùng',
             waitText,
             {
               label: 'Thêm Key mới',
@@ -1828,7 +1863,26 @@ export default function App() {
             }
           );
         } else {
-          pushToast('error', fallbackTitle, err.detail || err.message);
+          pushToast(
+            'error',
+            fallbackTitle,
+            isAdminUser
+              ? err.detail || err.message
+              : err.isInvalidKey
+                ? 'API Key chưa đúng hoặc đã hết hiệu lực. Mở Kho API Key để cập nhật.'
+                : 'Vui lòng thử lại sau giây lát.',
+            err.isInvalidKey
+              ? {
+                  label: 'Mở Kho API Key',
+                  onClick: () => openApiKeyModal('single'),
+                }
+              : retryAction
+                ? {
+                    label: 'Thử lại ngay',
+                    onClick: retryAction,
+                  }
+                : undefined
+          );
         }
         return;
       }
@@ -1837,10 +1891,20 @@ export default function App() {
       setProgress({
         stage: 'error',
         message: fallbackTitle,
-        detail: msg,
-        rawError: msg,
+        detail: isAdminUser ? msg : 'Đã có sự cố xử lý tạm thời. Vui lòng bấm Thử lại ngay.',
+        rawError: isAdminUser ? msg : undefined,
       });
-      pushToast('error', fallbackTitle, msg);
+      pushToast(
+        'error',
+        fallbackTitle,
+        isAdminUser ? msg : 'Đã có sự cố xử lý tạm thời. Vui lòng thử lại.',
+        retryAction
+          ? {
+              label: 'Thử lại ngay',
+              onClick: retryAction,
+            }
+          : undefined
+      );
     },
     [pushToast, openApiKeyModal]
   );
@@ -2413,6 +2477,22 @@ export default function App() {
     }
   };
 
+  // Helper: Reuse up to 3 lightweight JPEG keyframes per video file for visual character recognition
+  const getOrExtractVisualKeyframes = async (
+    targetFile: File
+  ): Promise<VisualKeyframe[]> => {
+    if (visualKeyframesCacheRef.current?.file === targetFile) {
+      return visualKeyframesCacheRef.current.frames;
+    }
+    const frames = await extractVideoKeyframesBase64(targetFile, {
+      maxWidth: 320,
+      quality: 0.55,
+      totalTimeoutMs: 2500,
+    });
+    visualKeyframesCacheRef.current = { file: targetFile, frames };
+    return frames;
+  };
+
   // Helper: Reuse prepared payload (inline base64 / extracted WAV / Files API blob) for the same file
   const getOrPrepareMediaPayload = async (
     targetFile: File
@@ -2482,27 +2562,35 @@ export default function App() {
     setMediaError(null);
     setMediaRawError(null);
 
-    const sendDetectionPayload = (payload: PreparedMediaPayload) =>
+    const sendDetectionPayload = (
+      payload: PreparedMediaPayload,
+      keyframes: VisualKeyframe[]
+    ) =>
       payload.transport === 'inline'
         ? detectMediaSpeakersInline({
             mediaBase64: payload.base64,
             mimeType: payload.mimeType,
             analysisModel: 'auto',
+            visualKeyframes: keyframes.length > 0 ? keyframes : undefined,
           })
         : detectMediaSpeakersFileUpload({
             blob: payload.blob,
             mimeType: payload.mimeType,
             fileName: payload.fileName,
             analysisModel: 'auto',
+            visualKeyframes: keyframes.length > 0 ? keyframes : undefined,
           });
 
     try {
-      const prepared = await getOrPrepareMediaPayload(targetFile);
+      const [prepared, visualKeyframes] = await Promise.all([
+        getOrPrepareMediaPayload(targetFile),
+        getOrExtractVisualKeyframes(targetFile),
+      ]);
       if (jobSeq !== mediaJobSeqRef.current || isAnalyzingMediaRef.current) return;
 
       let result;
       try {
-        result = await sendDetectionPayload(prepared);
+        result = await sendDetectionPayload(prepared, visualKeyframes);
       } catch (sendErr) {
         if (
           !prepared.extractedAudio &&
@@ -2511,7 +2599,7 @@ export default function App() {
         ) {
           const fallbackPayload = await buildExtractedWavFallbackPayload(targetFile);
           if (jobSeq !== mediaJobSeqRef.current || isAnalyzingMediaRef.current) return;
-          result = await sendDetectionPayload(fallbackPayload);
+          result = await sendDetectionPayload(fallbackPayload, visualKeyframes);
         } else {
           throw sendErr;
         }
@@ -2594,6 +2682,7 @@ export default function App() {
     manualModeOverrideForMediaRef.current = false;
     clearInstrumentalTrackCache(mediaFile);
     preparedMediaCacheRef.current = null;
+    visualKeyframesCacheRef.current = null;
 
     if (mediaPreviewUrlRef.current) {
       URL.revokeObjectURL(mediaPreviewUrlRef.current);
@@ -2629,6 +2718,7 @@ export default function App() {
     manualModeOverrideForMediaRef.current = false;
     clearInstrumentalTrackCache(mediaFile);
     preparedMediaCacheRef.current = null;
+    visualKeyframesCacheRef.current = null;
     if (mediaPreviewUrlRef.current) {
       URL.revokeObjectURL(mediaPreviewUrlRef.current);
     }
@@ -2716,9 +2806,14 @@ export default function App() {
         excludeModels?: string[];
         preferStableFallbackModel?: boolean;
         forceFilesApiUpload?: boolean;
+        visualKeyframes?: VisualKeyframe[];
       }
     ) => {
       const targetModel = opts?.modelOverride ?? 'auto';
+      const safeFrames =
+        opts?.visualKeyframes && opts.visualKeyframes.length > 0
+          ? opts.visualKeyframes
+          : undefined;
       if (opts?.forceFilesApiUpload || payload.transport === 'files_api') {
         const uploadBlob =
           payload.transport === 'files_api'
@@ -2748,6 +2843,7 @@ export default function App() {
           clientManagedRescue: opts?.clientManagedRescue,
           excludeModels: opts?.excludeModels,
           preferStableFallbackModel: opts?.preferStableFallbackModel,
+          visualKeyframes: safeFrames,
           signal,
         });
       }
@@ -2764,6 +2860,7 @@ export default function App() {
         excludeModels: opts?.excludeModels,
         preferStableFallbackModel: opts?.preferStableFallbackModel,
         purpose: 'analyze_short_combined',
+        visualKeyframes: safeFrames,
         signal,
       });
     };
@@ -2904,14 +3001,18 @@ export default function App() {
         totalSteps: 3,
       });
 
+      const isAdminUser = currentUserRef.current?.role === 'admin';
       const prepStartedAt = performance.now();
-      const prepared = await getOrPrepareMediaPayload(targetFile);
+      const [prepared, visualKeyframes] = await Promise.all([
+        getOrPrepareMediaPayload(targetFile),
+        getOrExtractVisualKeyframes(targetFile),
+      ]);
       if (signal.aborted) return { ok: false };
       activePayloadUsed = prepared;
       addDiagnosticLog({
         level: 'info',
         category: 'media',
-        message: `Bước 1/3 tách audio xong (${prepared.extractedAudio ? 'WAV 16kHz Mono' : prepared.mimeType} · ${(prepared.originalSizeBytes / (1024 * 1024)).toFixed(2)} MB)`,
+        message: `Bước 1/3 tách audio xong (${prepared.extractedAudio ? 'WAV 16kHz Mono' : prepared.mimeType} · ${(prepared.originalSizeBytes / (1024 * 1024)).toFixed(2)} MB${visualKeyframes.length > 0 ? ` · ${visualKeyframes.length} khung hình` : ''})`,
         durationMs: Math.max(0, performance.now() - prepStartedAt),
       });
 
@@ -2997,33 +3098,46 @@ export default function App() {
 
       const resolvedDurationForStrategy = detectedSec ?? prepared.durationSec ?? 0;
 
-      const buildCompactSpeakerContextHint = (
+      const buildLockedSpeakerContextHint = (
         sliceRes: MediaAnalysisApiResponse
       ): string => {
         const parts: string[] = [];
         if (Array.isArray(sliceRes.characters) && sliceRes.characters.length > 0) {
           const castText = sliceRes.characters
             .slice(0, 4)
-            .map((ch) => {
-              const bits = [ch.name?.trim(), ch.gender?.trim(), ch.socialRole?.trim()].filter(
-                Boolean
-              );
-              return bits.join(' / ');
+            .map((ch, i) => {
+              const idTag = ch.id?.trim() || `spk_${i + 1}`;
+              const genderCode = normalizeGenderCode(ch.gender);
+              const politeSuffix = genderCode === 'male' ? 'បាទ' : 'ចាស៎';
+              const bits = [
+                `${idTag}: ${ch.name?.trim() || `Nhân vật ${i + 1}`}`,
+                genderCode,
+                ch.ageGroup?.trim(),
+                ch.ageRange?.trim(),
+                ch.socialRole?.trim(),
+                ch.toneStyle?.trim(),
+                ch.voiceId?.trim() || ch.voiceName?.trim(),
+                `đuôi ${politeSuffix}`,
+              ].filter(Boolean);
+              return `[${bits.join(' | ')}]`;
             })
             .filter(Boolean)
             .join('; ');
-          if (castText) parts.push(`Nhân vật: ${castText}`);
+          if (castText) parts.push(`KHÓA HỒ SƠ NHÂN VẬT TỪ ĐOẠN 1: ${castText}`);
         }
         if (sliceRes.relationship?.trim()) {
-          parts.push(`Xưng hô: ${sliceRes.relationship.trim()}`);
+          parts.push(`Mối quan hệ & xưng hô: ${sliceRes.relationship.trim()}`);
         }
         if (sliceRes.contextSummary?.trim()) {
           parts.push(`Bối cảnh: ${sliceRes.contextSummary.trim()}`);
         }
-        return parts.join(' | ').replace(/\s+/g, ' ').trim().slice(0, 220);
+        parts.push(
+          'BẮT BUỘC giữ đúng ID (spk_1/spk_2), giới tính, độ tuổi, vai vế và đại từ xưng hô Khmer cho các nhân vật cũ ở đoạn tiếp theo; KHÔNG đảo vai hay đổi giới tính.'
+        );
+        return parts.join(' | ').replace(/\s+/g, ' ').trim().slice(0, 620);
       };
 
-      // Progress Step 2/3: Long-video parallel silence chunking (>40s) OR 1-call Combined Analysis (<=40s)
+      // Progress Step 2/3: Long-video Chunk-0 Character Lock + Parallel Remaining Chunks (>40s) OR 1-call Combined Analysis (<=40s)
       if (!built) {
         if (signal.aborted) return { ok: false };
         setMediaStepIndex(2);
@@ -3038,25 +3152,80 @@ export default function App() {
           );
           if (chunks.length >= 2) {
             const livePool = summarizePoolHealth(apiKeyStateRef.current, Date.now());
-            const chunkConcurrency = Math.min(2, chunks.length, Math.max(1, livePool.ready));
+            const chunkConcurrency = Math.min(2, chunks.length - 1, Math.max(1, livePool.ready));
             const chunkStaggerMs = Math.max(600, computeTtsLaunchStaggerMs(livePool.ready));
 
             setMediaStepLabel(
-              `2/3: Video dài (${Math.round(resolvedDurationForStrategy)}s) -> Chia ${chunks.length} đoạn & xử lý song song ${chunkConcurrency} luồng...`
+              isAdminUser
+                ? `2/3: Video dài (${Math.round(resolvedDurationForStrategy)}s) -> Khóa hồ sơ nhân vật đoạn 1/${chunks.length}, sau đó chạy song song ${chunks.length - 1} đoạn (${chunkConcurrency} luồng)...`
+                : `2/3: Đang nhận diện nhân vật & dịch phần 1/${chunks.length} của video...`
             );
             setProgress({
               stage: 'translating',
-              message: `2/3: Đang nghe & dịch song song ${chunks.length} đoạn (${chunkConcurrency} luồng)...`,
+              message: isAdminUser
+                ? `2/3: Đang phân tích & khóa nhân vật đoạn 1/${chunks.length}...`
+                : `2/3: Đang nhận diện nhân vật & dịch phần 1/${chunks.length}...`,
               currentStep: 2,
               totalSteps: 3,
             });
 
             sawRateLimitInRenderRef.current = false;
-            let firstChunkContextHint = '';
 
             try {
-              const allChunksOutcome = await runAdaptiveParallelPool(
-                chunks,
+              // Phase A: Run Chunk 0 FIRST (with visual keyframes) to lock character roster & Khmer pronouns
+              const chunk0 = chunks[0];
+              const chunk0StartedAt = performance.now();
+              const chunk0Base64 = await blobToBase64(chunk0.wavBlob);
+              if (signal.aborted) return { ok: false };
+              analysisApiCallsUsed += 1;
+              const chunk0Res = await analyzeMediaInline({
+                mediaBase64: chunk0Base64,
+                mimeType: chunk0.mimeType,
+                context: selectedContext,
+                analysisModel: 'auto',
+                forcedSpeakerMode,
+                usedAudioExtraction: true,
+                responseFormat: 'json_markdown',
+                purpose: 'analyze_short_combined',
+                visualKeyframes: visualKeyframes.length > 0 ? visualKeyframes : undefined,
+                loadBalance: 'round_robin',
+                signal,
+                timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
+              });
+              if (signal.aborted) return { ok: false };
+
+              const firstChunkContextHint = buildLockedSpeakerContextHint(chunk0Res);
+              addDiagnosticLog({
+                level: 'success',
+                category: 'media',
+                message: `Đoạn 1/${chunks.length} (Khóa nhân vật${visualKeyframes.length > 0 ? ` + ${visualKeyframes.length} khung hình` : ''}) hoàn tất bằng ${chunk0Res.modelUsed || 'auto'}`,
+                durationMs: Math.max(0, performance.now() - chunk0StartedAt),
+              });
+
+              const chunk0Outcome = {
+                offsetSeconds: chunk0.offsetSeconds,
+                durationSeconds: chunk0.durationSeconds,
+                response: chunk0Res,
+              };
+
+              setMediaStepLabel(
+                isAdminUser
+                  ? `2/3: Đã khóa nhân vật đoạn 1/${chunks.length} -> Đang dịch song song ${chunks.length - 1} đoạn còn lại (${chunkConcurrency} luồng)...`
+                  : `2/3: Đang dịch tiếp các phần còn lại (1/${chunks.length})...`
+              );
+              setProgress({
+                stage: 'translating',
+                message: isAdminUser
+                  ? `2/3: Đã xong 1/${chunks.length} đoạn — đang dịch song song các đoạn còn lại (${chunkConcurrency} luồng)...`
+                  : `2/3: Đã dịch 1/${chunks.length} phần của video...`,
+                currentStep: 2,
+                totalSteps: 3,
+              });
+
+              // Phase B: Run remaining Chunks 1..N in parallel with locked character roster (no keyframes resent)
+              const remainingChunks = chunks.slice(1);
+              const restOutcome = await runAdaptiveParallelPool(
+                remainingChunks,
                 async (slice, _idx, workerSignal) => {
                   const sliceStartedAt = performance.now();
                   const sliceBase64 = await blobToBase64(slice.wavBlob);
@@ -3075,12 +3244,6 @@ export default function App() {
                     signal: workerSignal,
                     timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
                   });
-                  if (!firstChunkContextHint) {
-                    const builtHint = buildCompactSpeakerContextHint(sliceRes);
-                    if (builtHint) {
-                      firstChunkContextHint = builtHint;
-                    }
-                  }
                   addDiagnosticLog({
                     level: 'success',
                     category: 'media',
@@ -3108,11 +3271,14 @@ export default function App() {
                   },
                   isRateLimitError: (err) =>
                     err instanceof StudioApiError ? err.isRateLimit || err.status === 429 : false,
-                  onItemComplete: (doneCount, totalCount) => {
+                  onItemComplete: (doneCount) => {
                     if (signal.aborted) return;
+                    const completedTotal = doneCount + 1;
                     setProgress({
                       stage: 'translating',
-                      message: `2/3: Đã dịch song song ${doneCount}/${totalCount} đoạn âm thanh...`,
+                      message: isAdminUser
+                        ? `2/3: Đã dịch song song ${completedTotal}/${chunks.length} đoạn âm thanh...`
+                        : `2/3: Đã dịch ${completedTotal}/${chunks.length} phần của video...`,
                       currentStep: 2,
                       totalSteps: 3,
                     });
@@ -3121,7 +3287,7 @@ export default function App() {
               );
 
               if (signal.aborted) return { ok: false };
-              const stitched = mergeChunkedMediaResponses(allChunksOutcome.results);
+              const stitched = mergeChunkedMediaResponses([chunk0Outcome, ...restOutcome.results]);
               const builtStitched = buildCastAndLinesFromMediaAnalysis(stitched);
               if (builtStitched.lines.length > 0) {
                 result = stitched;
@@ -3145,14 +3311,18 @@ export default function App() {
         }
       }
 
-      // --- ATTEMPT 1: Combined 1-Call Analysis (<= 90s) or Standard Fallback ---
+      // --- ATTEMPT 1: Combined 1-Call Analysis (<= 40s) or Standard Fallback ---
       if (!built) {
         if (signal.aborted) return { ok: false };
         setMediaStepIndex(2);
-        setMediaStepLabel('2/3: AI đang nhận diện người nói, nghe & dịch tiếng Khmer (1 lượt gọn)...');
+        setMediaStepLabel(
+          isAdminUser
+            ? '2/3: AI đang nhận diện người nói, nghe & dịch tiếng Khmer (1 lượt gọn)...'
+            : '2/3: AI đang nhận diện nhân vật & dịch tiếng Khmer...'
+        );
         setProgress({
           stage: 'translating',
-          message: '2/3: AI đang nhận diện người nói, nghe & dịch tiếng Khmer...',
+          message: '2/3: AI đang nhận diện nhân vật & dịch tiếng Khmer...',
           currentStep: 2,
           totalSteps: 3,
         });
@@ -3162,6 +3332,7 @@ export default function App() {
           const res1 = await sendPreparedPayload(prepared, {
             responseFormat: 'json_markdown',
             clientManagedRescue: true,
+            visualKeyframes,
           });
           const built1 = buildCastAndLinesFromMediaAnalysis(res1);
           if (built1.lines.length > 0) {
@@ -3206,15 +3377,19 @@ export default function App() {
 
         setMediaStepIndex(2);
         setMediaStepLabel(
-          attempt1UsedNonWavAudio
-            ? '2/3: Bước cứu 1 — Chuyển từ audio/mpeg sang audio/wav chuẩn (16kHz Mono PCM) & thử lại...'
-            : '2/3: Bước cứu 1 — Đang tách nhanh âm thanh WAV nhẹ (Mono 16kHz) & thử lại định dạng văn bản thuần...'
+          isAdminUser
+            ? attempt1UsedNonWavAudio
+              ? '2/3: Bước cứu 1 — Chuyển từ audio/mpeg sang audio/wav chuẩn (16kHz Mono PCM) & thử lại...'
+              : '2/3: Bước cứu 1 — Đang tách nhanh âm thanh WAV nhẹ (Mono 16kHz) & thử lại định dạng văn bản thuần...'
+            : '2/3: Đang tối ưu âm thanh và phân tích lại lời thoại...'
         );
         setProgress({
           stage: 'translating',
-          message: attempt1UsedNonWavAudio
-            ? '2/3: Bước cứu 1 — Tự chuyển sang audio/wav (16kHz Mono PCM) & trích xuất văn bản thuần...'
-            : '2/3: Bước cứu 1 — Tách âm thanh WAV nhẹ (Mono 16kHz) & trích xuất văn bản thuần...',
+          message: isAdminUser
+            ? attempt1UsedNonWavAudio
+              ? '2/3: Bước cứu 1 — Tự chuyển sang audio/wav (16kHz Mono PCM) & trích xuất văn bản thuần...'
+              : '2/3: Bước cứu 1 — Tách âm thanh WAV nhẹ (Mono 16kHz) & trích xuất văn bản thuần...'
+            : '2/3: Đang tối ưu âm thanh và phân tích lại lời thoại...',
           currentStep: 2,
           totalSteps: 3,
         });
@@ -3264,6 +3439,7 @@ export default function App() {
           const resRescue1 = await sendPreparedPayload(step1Payload, {
             responseFormat: 'plain_text',
             clientManagedRescue: true,
+            visualKeyframes,
           });
           const builtRescue1 = buildCastAndLinesFromMediaAnalysis(resRescue1);
           if (builtRescue1.lines.length > 0) {
@@ -3322,11 +3498,15 @@ export default function App() {
 
         setMediaStepIndex(2);
         setMediaStepLabel(
-          `2/3: Bước cứu 2 — Đang tự đổi sang model ổn định (${rescueModel === 'auto' ? 'Flash ổn định khác' : rescueModel}) & tải qua Files API...`
+          isAdminUser
+            ? `2/3: Bước cứu 2 — Đang tự đổi sang model ổn định (${rescueModel === 'auto' ? 'Flash ổn định khác' : rescueModel}) & tải qua Files API...`
+            : '2/3: Đang thử phương án nhận diện dự phòng cho video...'
         );
         setProgress({
           stage: 'translating',
-          message: `2/3: Bước cứu 2 — Đổi model ổn định (${rescueModel === 'auto' ? 'tự chọn' : rescueModel}) + Files API...`,
+          message: isAdminUser
+            ? `2/3: Bước cứu 2 — Đổi model ổn định (${rescueModel === 'auto' ? 'tự chọn' : rescueModel}) + Files API...`
+            : '2/3: Đang thử phương án nhận diện dự phòng cho video...',
           currentStep: 2,
           totalSteps: 3,
         });
@@ -3339,6 +3519,7 @@ export default function App() {
             excludeModels: excludedList,
             preferStableFallbackModel: true,
             forceFilesApiUpload: true,
+            visualKeyframes,
           });
           const builtRescue2 = buildCastAndLinesFromMediaAnalysis(resRescue2);
           if (builtRescue2.lines.length > 0) {
@@ -3432,10 +3613,13 @@ export default function App() {
         });
 
         throw new StudioApiError({
-          message:
-            'AI không tách được câu thoại nào từ file này sau cả 3 bước phân tích & tự phục hồi. Vui lòng bấm "Xem chi tiết lỗi gốc" để xem log từng bước từ Gemini.',
+          message: isAdminUser
+            ? 'AI không tách được câu thoại nào từ file này sau cả 3 bước phân tích & tự phục hồi. Vui lòng bấm "Xem chi tiết lỗi gốc" để xem log từng bước từ Gemini.'
+            : 'Không tìm thấy lời thoại rõ ràng trong file này. Vui lòng kiểm tra âm thanh video hoặc thử lại.',
           status: 502,
-          detail: `Đã thử ${diagnosticAttempts.length} bước (finishReason: ${realApiFinishReason ?? 'UNKNOWN'}${realBlockReason ? `, blockReason: ${realBlockReason}` : ''}).`,
+          detail: isAdminUser
+            ? `Đã thử ${diagnosticAttempts.length} bước (finishReason: ${realApiFinishReason ?? 'UNKNOWN'}${realBlockReason ? `, blockReason: ${realBlockReason}` : ''}).`
+            : 'Video có thể chỉ có nhạc nền hoặc âm thanh quá nhỏ.',
           rawError: realDiag,
           rawErrorMessage: lastRawApiError,
           modelAttempted: reportedModel,
@@ -3496,17 +3680,23 @@ export default function App() {
         videoTimeSync: true,
       }));
       setCastingRationale(
-        `${
-          forcedSpeakerMode ? 'Chế độ chọn tay' : 'AI tự nhận diện'
-        } ${built.voiceMode === 'single' ? '1 người nói' : '2 người nói'} (${
-          built.detectionBadge.speakersSummary
-        } · ${built.detectedLanguage}) và đã tự bật chế độ Khớp mốc thời gian Video${
-          analysisCacheHit
-            ? ' · Trúng Cache IndexedDB (0 lượt API)'
-            : result.modelUsed
-              ? ` · Model: ${result.modelUsed}`
-              : ''
-        }.`
+        isAdminUser
+          ? `${
+              forcedSpeakerMode ? 'Chế độ chọn tay' : 'AI tự nhận diện'
+            } ${built.voiceMode === 'single' ? '1 người nói' : '2 người nói'} (${
+              built.detectionBadge.speakersSummary
+            } · ${built.detectedLanguage}) và đã tự bật chế độ Khớp mốc thời gian Video${
+              analysisCacheHit
+                ? ' · Trúng Cache IndexedDB (0 lượt API)'
+                : result.modelUsed
+                  ? ` · Model: ${result.modelUsed}`
+                  : ''
+            }.`
+          : `${
+              forcedSpeakerMode ? 'Chế độ chọn tay' : 'AI tự nhận diện'
+            } ${built.voiceMode === 'single' ? '1 người nói' : '2 người nói'} (${
+              built.detectionBadge.speakersSummary
+            } · ${built.detectedLanguage}) và đã tự bật chế độ Khớp mốc thời gian Video.`
       );
       clearFailedAction();
       // Now that Step 1 succeeded on a video file, warm FFmpeg WASM in background so Step 3 MP4 mux is instant
@@ -3515,21 +3705,31 @@ export default function App() {
       }
       setProgress({
         stage: 'idle',
-        message: analysisCacheHit
-          ? `Đã nạp tức thì ${built.lines.length} câu thoại từ Cache IndexedDB (0 lượt API) cho "${targetFile.name}".`
-          : `Đã tách ${built.lines.length} câu thoại trong ${elapsedSec}s từ "${targetFile.name}"${result.modelUsed ? ` (${result.modelUsed})` : ''}.`,
+        message: isAdminUser
+          ? analysisCacheHit
+            ? `Đã nạp tức thì ${built.lines.length} câu thoại từ Cache IndexedDB (0 lượt API) cho "${targetFile.name}".`
+            : `Đã tách ${built.lines.length} câu thoại trong ${elapsedSec}s từ "${targetFile.name}"${result.modelUsed ? ` (${result.modelUsed})` : ''}.`
+          : `Đã tách & dịch xong ${built.lines.length} câu thoại cho "${targetFile.name}".`,
       });
 
       pushToast(
         'success',
-        analysisCacheHit
-          ? `Nạp tức thì ${built.lines.length} câu thoại từ Cache (0 lượt API)`
-          : `Đã tách ${built.lines.length} câu thoại trong ${elapsedSec}s`,
-        `${
-          forcedSpeakerMode
-            ? `Chế độ ${built.voiceMode === 'single' ? '1 Người nói' : '2 Người nói'}`
-            : `AI nhận diện: ${built.voiceMode === 'single' ? '1 Người nói' : '2 Người nói'} (${built.detectionBadge.speakersSummary})`
-        }${result.rescueStepUsed ? ` · ${result.rescueStepUsed}` : result.usedPlainTextFallback ? ' · Đã phục hồi văn bản thuần' : ''} · Đã bật Khớp mốc thời gian Video`
+        isAdminUser
+          ? analysisCacheHit
+            ? `Nạp tức thì ${built.lines.length} câu thoại từ Cache (0 lượt API)`
+            : `Đã tách ${built.lines.length} câu thoại trong ${elapsedSec}s`
+          : `Đã tách & dịch xong ${built.lines.length} câu thoại`,
+        isAdminUser
+          ? `${
+              forcedSpeakerMode
+                ? `Chế độ ${built.voiceMode === 'single' ? '1 Người nói' : '2 Người nói'}`
+                : `AI nhận diện: ${built.voiceMode === 'single' ? '1 Người nói' : '2 Người nói'} (${built.detectionBadge.speakersSummary})`
+            }${result.rescueStepUsed ? ` · ${result.rescueStepUsed}` : result.usedPlainTextFallback ? ' · Đã phục hồi văn bản thuần' : ''} · Đã bật Khớp mốc thời gian Video`
+          : `${
+              forcedSpeakerMode
+                ? `Chế độ ${built.voiceMode === 'single' ? '1 Người nói' : '2 Người nói'}`
+                : `Nhận diện: ${built.voiceMode === 'single' ? '1 Người nói' : '2 Người nói'} (${built.detectionBadge.speakersSummary})`
+            } · Đã bật Khớp mốc thời gian Video`
       );
 
       addDiagnosticLog({
@@ -4713,6 +4913,7 @@ export default function App() {
             }
           };
 
+          const isAdminRenderUser = currentUserRef.current?.role === 'admin';
           const plannedSavedByBatch = Math.max(0, uncachedTasks.length - batchPlans.length);
           const batchHint =
             mergeAdjacentTtsEnabled && plannedSavedByBatch > 0
@@ -4721,7 +4922,9 @@ export default function App() {
 
           setProgress({
             stage: 'synthesizing',
-            message: `Đã tạo ${completedLines} / ${activeLineTotal} câu${batchHint} · ${concurrency} luồng`,
+            message: isAdminRenderUser
+              ? `Đã tạo ${completedLines} / ${activeLineTotal} câu${batchHint} · ${concurrency} luồng`
+              : `Đang tạo giọng lồng tiếng (${completedLines} / ${activeLineTotal} câu)...`,
             currentStep: completedLines,
             totalSteps: activeLineTotal,
           });
@@ -4865,7 +5068,9 @@ export default function App() {
                   savedByMerge > 0 ? ` (đã tiết kiệm ${savedByMerge} lượt)` : '';
                 setProgress({
                   stage: 'synthesizing',
-                  message: `Đã tạo ${completedLines} / ${activeLineTotal} câu · ${completedBatches}/${totalInPool} cụm${liveSavedHint} · ${activeConcurrency} luồng`,
+                  message: isAdminRenderUser
+                    ? `Đã tạo ${completedLines} / ${activeLineTotal} câu · ${completedBatches}/${totalInPool} cụm${liveSavedHint} · ${activeConcurrency} luồng`
+                    : `Đang tạo giọng lồng tiếng (${completedLines} / ${activeLineTotal} câu)...`,
                   currentStep: completedLines,
                   totalSteps: activeLineTotal,
                 });
@@ -4904,8 +5109,10 @@ export default function App() {
             skippedSilentLineNumbers.sort((a, b) => a - b);
             pushToast(
               'warning',
-              `Đã chèn khoảng lặng cho ${skippedSilentLineNumbers.length} câu thoại bị Gemini từ chối đọc`,
-              `Câu số ${skippedSilentLineNumbers.join(', ')} trả về trống sau 3 tầng thử lại nên được giữ nhịp bằng khoảng lặng để không gián đoạn toàn bộ video.`
+              `Đã chèn khoảng lặng cho ${skippedSilentLineNumbers.length} câu thoại trống`,
+              isAdminRenderUser
+                ? `Câu số ${skippedSilentLineNumbers.join(', ')} trả về trống sau 3 tầng thử lại nên được giữ nhịp bằng khoảng lặng để không gián đoạn toàn bộ video.`
+                : `Câu số ${skippedSilentLineNumbers.join(', ')} được chèn khoảng lặng ngắn để giữ đúng nhịp video.`
             );
           }
         }
@@ -4921,11 +5128,16 @@ export default function App() {
       const ttsMs = Math.max(0, ttsFinishedAt - renderStartedAt);
 
       // Mix voices + Auto-Ducked BGM via OfflineAudioContext (exact Video Time-Sync when enabled)
+      const isAdminMixUser = currentUserRef.current?.role === 'admin';
       setProgress({
         stage: 'mixing',
-        message: effectiveMixerSettings.videoTimeSync
-          ? 'Đang cắt im lặng thừa, căn khớp từng mốc giờ Video & xuất WAV 16-bit...'
-          : 'Đang trộn giọng lồng tiếng và nhạc nền Auto-Ducking (WAV 16-bit)...',
+        message: isAdminMixUser
+          ? effectiveMixerSettings.videoTimeSync
+            ? 'Đang cắt im lặng thừa, căn khớp từng mốc giờ Video & xuất WAV 16-bit...'
+            : 'Đang trộn giọng lồng tiếng và nhạc nền Auto-Ducking (WAV 16-bit)...'
+          : effectiveMixerSettings.videoTimeSync
+            ? 'Đang căn khớp giọng lồng tiếng với từng mốc thời gian video...'
+            : 'Đang trộn giọng lồng tiếng và âm thanh nền...',
       });
 
       const mixStartedAt = performance.now();
@@ -4973,9 +5185,13 @@ export default function App() {
 
       setProgress({
         stage: 'mixing',
-        message: effectiveMixerSettings.videoTimeSync
-          ? 'Đang cắt im lặng thừa, căn khớp từng mốc giờ Video & xuất WAV 16-bit...'
-          : 'Đang trộn giọng lồng tiếng và âm thanh nền (WAV 16-bit)...',
+        message: isAdminMixUser
+          ? effectiveMixerSettings.videoTimeSync
+            ? 'Đang cắt im lặng thừa, căn khớp từng mốc giờ Video & xuất WAV 16-bit...'
+            : 'Đang trộn giọng lồng tiếng và âm thanh nền (WAV 16-bit)...'
+          : effectiveMixerSettings.videoTimeSync
+            ? 'Đang hoàn tất bản lồng tiếng khớp mốc thời gian video...'
+            : 'Đang hoàn tất bản thu âm lồng tiếng...',
       });
 
       const mixResult = await renderStudioMix({
@@ -5102,20 +5318,28 @@ export default function App() {
       clearFailedAction();
       setProgress({
         stage: 'done',
-        message: effectiveMixerSettings.videoTimeSync
-          ? `Tạo & mix xong WAV khớp Video (${mixResult.durationSec.toFixed(1)}s) trong ${renderElapsedSec}s — Đã dùng ${apiCallsUsed} lượt API${apiCallsSaved > 0 ? ` (tiết kiệm ${apiCallsSaved} lượt)` : ''}.`
-          : `Tạo & mix xong WAV (${mixResult.durationSec.toFixed(1)}s) trong ${renderElapsedSec}s — Đã lưu lịch sử (${nextHistory.length}/${MAX_RECORDING_HISTORY}).`,
+        message: isAdminMixUser
+          ? effectiveMixerSettings.videoTimeSync
+            ? `Tạo & mix xong WAV khớp Video (${mixResult.durationSec.toFixed(1)}s) trong ${renderElapsedSec}s — Đã dùng ${apiCallsUsed} lượt API${apiCallsSaved > 0 ? ` (tiết kiệm ${apiCallsSaved} lượt)` : ''}.`
+            : `Tạo & mix xong WAV (${mixResult.durationSec.toFixed(1)}s) trong ${renderElapsedSec}s — Đã lưu lịch sử (${nextHistory.length}/${MAX_RECORDING_HISTORY}).`
+          : effectiveMixerSettings.videoTimeSync
+            ? `Đã tạo xong bản lồng tiếng khớp Video (${mixResult.durationSec.toFixed(1)}s).`
+            : `Đã tạo xong bản thu âm lồng tiếng (${mixResult.durationSec.toFixed(1)}s).`,
         timingSummary,
       });
       if (!overrides?.isAutoPilot) {
         pushToast(
           'success',
-          `Tạo & mix xong WAV trong ${renderElapsedSec}s`,
+          isAdminMixUser
+            ? `Tạo & mix xong WAV trong ${renderElapsedSec}s`
+            : 'Đã tạo xong bản thu âm lồng tiếng',
           saveResult.unavailable
             ? `Thời lượng ${mixResult.durationSec.toFixed(1)}s · Trình duyệt đang ở chế độ ẩn danh nên chỉ lưu tạm trong phiên.`
             : evictedIds.length > 0
               ? `Thời lượng ${mixResult.durationSec.toFixed(1)}s · Đã lưu lịch sử (${nextHistory.length}/${MAX_RECORDING_HISTORY}) và giải phóng bản cũ nhất.`
-              : `Thời lượng ${mixResult.durationSec.toFixed(1)}s · Đã dùng ${apiCallsUsed} lượt API${apiCallsSaved > 0 ? ` (tiết kiệm ${apiCallsSaved} lượt)` : ''} · ${modelUsed || 'Gemini TTS'}`
+              : isAdminMixUser
+                ? `Thời lượng ${mixResult.durationSec.toFixed(1)}s · Đã dùng ${apiCallsUsed} lượt API${apiCallsSaved > 0 ? ` (tiết kiệm ${apiCallsSaved} lượt)` : ''} · ${modelUsed || 'Gemini TTS'}`
+                : `Thời lượng ${mixResult.durationSec.toFixed(1)}s · Sẵn sàng nghe lại hoặc xuất video MP4.`
         );
       }
       const activeUser = currentUserRef.current;
@@ -5689,6 +5913,7 @@ export default function App() {
             {/* Authenticated User Profile & Sync Menu */}
             <AccountMenuHeader
               profile={currentUser}
+              isAdmin={commercialAccess.isAdmin}
               syncState={accountSyncState}
               lastSyncedAtIso={lastSyncedAtIso}
               onSyncNow={handleManualSyncKeysNow}
@@ -5860,6 +6085,7 @@ export default function App() {
               isCreationLocked={isCreationLocked}
               maxVideoDurationSec={commercialAccess.maxVideoDurationSec}
               onOpenUpgradeModal={() => setIsLicenseModalOpen(true)}
+              isAdmin={commercialAccess.isAdmin}
             />
 
             <CharacterCastSection
@@ -5875,6 +6101,7 @@ export default function App() {
               playingPreviewCharacterId={playingPreviewCharacterId}
               cachedPreviewKeys={cachedPreviewKeys}
               isCreationLocked={isCreationLocked}
+              isAdmin={commercialAccess.isAdmin}
             />
 
             <DialogueTimelineSection
@@ -5889,6 +6116,7 @@ export default function App() {
               onUpdateLine={handleUpdateLine}
               onDeleteLine={handleDeleteLine}
               onMoveLine={handleMoveLine}
+              isAdmin={commercialAccess.isAdmin}
             />
           </div>
 
@@ -5896,6 +6124,7 @@ export default function App() {
           <aside className="space-y-4 lg:sticky lg:top-[72px] lg:max-h-[calc(100vh-88px)] lg:overflow-y-auto studio-scroll lg:pr-0.5 min-w-0">
             <PipelineStatusBar
               progress={progress}
+              isAdmin={commercialAccess.isAdmin}
               analysisStartedAtMs={analysisStartedAtMs}
               onCancelAnalysis={mediaStepIndex !== null ? handleCancelAnalysis : undefined}
               onDismissError={() => {
@@ -5925,11 +6154,13 @@ export default function App() {
               uploadError={uploadError}
               hasSourceMedia={Boolean(mediaFile)}
               hasVocalRemovalApi={hasVocalRemovalApi}
+              isAdmin={commercialAccess.isAdmin}
             />
 
             <RenderAndHistoryPanel
               voiceMode={voiceMode}
               theme={theme}
+              isAdmin={commercialAccess.isAdmin}
               settings={mixerSettings}
               apiEstimate={apiEstimate}
               mediaDurationSec={mediaDurationSec}
@@ -5996,19 +6227,21 @@ export default function App() {
         </div>
       </main>
 
-      {/* Compact Subtle Footer with Diagnostics Button */}
+      {/* Compact Subtle Footer with Admin-only Diagnostics Button */}
       <footer className="max-w-[1440px] w-full mx-auto px-4 sm:px-6 pb-4 pt-1 flex items-center justify-between gap-3 text-[11px] text-slate-400 dark:text-slate-500">
         <span>Khmer AI Voice Studio Pro</span>
-        <button
-          type="button"
-          onClick={() => setIsDiagnosticsModalOpen(true)}
-          data-testid="footer-open-diagnostics-button"
-          title="Mở Nhật ký hệ thống (Diagnostics)"
-          className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg hover:bg-slate-200/70 dark:hover:bg-slate-800/80 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 transition-colors"
-        >
-          <Terminal className="w-3.5 h-3.5" aria-hidden="true" />
-          <span>Nhật ký hệ thống</span>
-        </button>
+        {commercialAccess.isAdmin ? (
+          <button
+            type="button"
+            onClick={() => setIsDiagnosticsModalOpen(true)}
+            data-testid="footer-open-diagnostics-button"
+            title="Mở Nhật ký hệ thống (Diagnostics)"
+            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg hover:bg-slate-200/70 dark:hover:bg-slate-800/80 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 transition-colors"
+          >
+            <Terminal className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Nhật ký hệ thống</span>
+          </button>
+        ) : null}
       </footer>
 
       {/* API Key Pool & Auto-Failover Modal */}
@@ -6069,14 +6302,16 @@ export default function App() {
         lineTimingMetrics={lineTimingMetrics}
       />
 
-      {/* Session Diagnostics & Activity Log Modal */}
-      <DiagnosticsModal
-        open={isDiagnosticsModalOpen}
-        onClose={() => setIsDiagnosticsModalOpen(false)}
-        authMode={currentUser.authMode}
-        activeModel={lastUsedAnalysisModel}
-        onNotify={(tone, title, desc) => pushToast(tone, title, desc)}
-      />
+      {/* Session Diagnostics & Activity Log Modal (Admin only) */}
+      {commercialAccess.isAdmin ? (
+        <DiagnosticsModal
+          open={isDiagnosticsModalOpen}
+          onClose={() => setIsDiagnosticsModalOpen(false)}
+          authMode={currentUser.authMode}
+          activeModel={lastUsedAnalysisModel}
+          onNotify={(tone, title, desc) => pushToast(tone, title, desc)}
+        />
+      ) : null}
 
       {/* Corner Toast Notifications */}
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />

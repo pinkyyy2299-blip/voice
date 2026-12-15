@@ -28,6 +28,7 @@ interface AudioMixerPanelProps {
   uploadError: string | null;
   hasSourceMedia?: boolean;
   hasVocalRemovalApi?: boolean;
+  isAdmin?: boolean;
 }
 
 const CATEGORY_BADGE_STYLES: Record<string, string> = {
@@ -49,6 +50,7 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
   uploadError,
   hasSourceMedia = false,
   hasVocalRemovalApi = false,
+  isAdmin = false,
 }) => {
   const bgmInputRef = useRef<HTMLInputElement | null>(null);
   const lastPickerOpenRef = useRef<number>(0);
@@ -111,7 +113,9 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
             Phòng thu &amp; Mixer
           </h2>
           <p className="text-[11px] text-slate-500 dark:text-slate-400">
-            Nhạc nền Auto-Ducking, tốc độ đọc &amp; Model TTS
+            {isAdmin
+              ? 'Nhạc nền Auto-Ducking, tốc độ đọc & Model TTS'
+              : 'Âm thanh nền, nhạc nền & tốc độ đọc'}
           </p>
         </div>
       </div>
@@ -149,26 +153,34 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
                   }`}
                   aria-hidden="true"
                 />
-                <span>Âm thanh gốc của Video (Giữ nền, thay lời thoại)</span>
-              </label>
-              <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                <span
-                  data-testid="vocal-removal-mode-badge"
-                  className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[10px] font-semibold leading-tight ${
-                    hasVocalRemovalApi
-                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35'
-                      : 'bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 border-cyan-500/30'
-                  }`}
-                >
-                  {hasVocalRemovalApi
-                    ? 'Tách giọng AI Demucs (Sạch 99%)'
-                    : 'Lọc thoại trình duyệt (VAD + Stereo)'}
+                <span>
+                  {isAdmin
+                    ? 'Âm thanh gốc của Video (Giữ nền, thay lời thoại)'
+                    : 'Giữ âm thanh nền gốc, thay lời thoại mới'}
                 </span>
-              </div>
+              </label>
+              {isAdmin ? (
+                <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                  <span
+                    data-testid="vocal-removal-mode-badge"
+                    className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[10px] font-semibold leading-tight ${
+                      hasVocalRemovalApi
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35'
+                        : 'bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 border-cyan-500/30'
+                    }`}
+                  >
+                    {hasVocalRemovalApi
+                      ? 'Tách giọng AI Demucs (Sạch 99%)'
+                      : 'Lọc thoại trình duyệt (VAD + Stereo)'}
+                  </span>
+                </div>
+              ) : null}
               <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-1 leading-snug">
-                {hasVocalRemovalApi
-                  ? 'AI Demucs tách sạch lời thoại gốc xuyên suốt video, giữ nguyên nhạc nền & tiếng động và tự hạ -5 dB khi có giọng Khmer.'
-                  : 'Giữ nguyên nhạc nền & tiếng động video gốc; tự quét giọng nói thực tế (VAD 300–3200Hz) & triệt kênh giữa Stereo để thay sạch bằng giọng Khmer.'}
+                {isAdmin
+                  ? hasVocalRemovalApi
+                    ? 'AI Demucs tách sạch lời thoại gốc xuyên suốt video, giữ nguyên nhạc nền & tiếng động và tự hạ xuống mức nền đã chọn khi có giọng Khmer.'
+                    : 'Giữ nguyên nhạc nền & tiếng động video gốc; tự quét giọng nói thực tế (VAD 300–3200Hz), triệt kênh giữa Stereo hoặc lọc dải tần thoại để thay sạch bằng giọng Khmer.'
+                  : 'Giữ lại nhạc nền và tiếng động tự nhiên của video gốc, tự động thay thế phần lời thoại bằng giọng Khmer mới.'}
               </p>
             </div>
             <button
@@ -243,7 +255,7 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
                   data-testid="original-speech-duck-slider"
                   type="range"
                   min={0}
-                  max={30}
+                  max={50}
                   step={1}
                   value={settings.originalSpeechDuckLevel}
                   onChange={(e) =>
@@ -254,7 +266,9 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
                   className="w-full studio-slider"
                 />
                 <p className="text-[10px] text-slate-500 dark:text-slate-400 mt-1 leading-snug">
-                  0% = tắt sạch tiếng gốc lúc thoại; video Stereo hỗ trợ giữ nhẹ tối đa 15% nền đã triệt giọng giữa (Demucs tự giữ nền &amp; duck -5 dB).
+                  {isAdmin
+                    ? 'Mặc định 25% trên nền gốc 90%: Demucs/Stereo hạ mượt về mức này, Mono VAD lọc sâu dải thoại (1.1kHz -20dB, 2.6kHz -14dB); đặt 0% để tắt sạch tuyệt đối.'
+                    : 'Mặc định 25% để giữ không gian nền tự nhiên khi có giọng đọc; kéo về 0% để tắt hẳn tiếng gốc lúc đang nói.'}
                 </p>
               </div>
             </div>
@@ -503,7 +517,7 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
           </label>
           <label className="flex items-center justify-between gap-2 rounded-lg bg-white dark:bg-slate-900/70 border border-slate-200 dark:border-white/10 px-2.5 py-1.5 cursor-pointer">
             <span className="text-[11px] font-medium text-slate-700 dark:text-slate-200 truncate">
-              Auto-Ducking
+              {isAdmin ? 'Auto-Ducking' : 'Tự hạ nhạc khi nói'}
             </span>
             <input
               type="checkbox"
@@ -569,38 +583,40 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
           </div>
         </div>
 
-        {/* TTS Model Selector Dropdown */}
-        <div className="pt-2 border-t border-slate-200 dark:border-white/10 space-y-1">
-          <div className="flex items-center justify-between gap-2">
-            <label
-              htmlFor="tts-model-select"
-              className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200"
+        {/* TTS Model Selector Dropdown (Admin Only) */}
+        {isAdmin ? (
+          <div className="pt-2 border-t border-slate-200 dark:border-white/10 space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="tts-model-select"
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200"
+              >
+                <Cpu className="w-3.5 h-3.5 text-cyan-600 dark:text-amber-400" aria-hidden="true" />
+                Model TTS Gemini
+              </label>
+              <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                Đổi khi chạm hạn mức ngày
+              </span>
+            </div>
+            <select
+              id="tts-model-select"
+              value={settings.ttsModel}
+              onChange={(e) =>
+                onUpdateSettings({ ttsModel: e.target.value as TtsModelId })
+              }
+              className="w-full rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-white/10 px-2.5 py-1.5 text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:border-cyan-500 dark:focus:border-amber-500"
             >
-              <Cpu className="w-3.5 h-3.5 text-cyan-600 dark:text-amber-400" aria-hidden="true" />
-              Model TTS Gemini
-            </label>
-            <span className="text-[10px] text-slate-500 dark:text-slate-400">
-              Đổi khi chạm hạn mức ngày
-            </span>
+              {TTS_MODEL_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              {selectedModelMeta.hint}
+            </p>
           </div>
-          <select
-            id="tts-model-select"
-            value={settings.ttsModel}
-            onChange={(e) =>
-              onUpdateSettings({ ttsModel: e.target.value as TtsModelId })
-            }
-            className="w-full rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-white/10 px-2.5 py-1.5 text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:border-cyan-500 dark:focus:border-amber-500"
-          >
-            {TTS_MODEL_OPTIONS.map((opt) => (
-              <option key={opt.id} value={opt.id}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-          <p className="text-[11px] text-slate-500 dark:text-slate-400">
-            {selectedModelMeta.hint}
-          </p>
-        </div>
+        ) : null}
       </div>
     </section>
   );

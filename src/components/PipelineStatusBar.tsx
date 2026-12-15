@@ -21,6 +21,7 @@ interface PipelineStatusBarProps {
   onRetry?: () => void;
   analysisStartedAtMs?: number | null;
   onCancelAnalysis?: () => void;
+  isAdmin?: boolean;
 }
 
 const STEPS: Array<{ key: PipelineStage; label: string }> = [
@@ -58,6 +59,7 @@ export const PipelineStatusBar: React.FC<PipelineStatusBarProps> = ({
   onRetry,
   analysisStartedAtMs,
   onCancelAnalysis,
+  isAdmin = false,
 }) => {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [showRawError, setShowRawError] = useState(false);
@@ -118,7 +120,7 @@ export const PipelineStatusBar: React.FC<PipelineStatusBarProps> = ({
         })}
       </div>
 
-      {progress.activeKeyLabel && progress.activeModelName ? (
+      {isAdmin && progress.activeKeyLabel && progress.activeModelName ? (
         <div
           data-testid="pipeline-active-key-model"
           className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] ${
@@ -169,7 +171,8 @@ export const PipelineStatusBar: React.FC<PipelineStatusBarProps> = ({
                   </p>
                 ) : null}
 
-                {progress.isTransientOverload &&
+                {isAdmin &&
+                progress.isTransientOverload &&
                 !progress.detail &&
                 progress.triedModels &&
                 progress.triedModels.length > 0 ? (
@@ -238,7 +241,7 @@ export const PipelineStatusBar: React.FC<PipelineStatusBarProps> = ({
               {progress.exhaustedPool ? 'Thêm API Key mới vào kho' : 'Mở Kho API Key'}
             </button>
 
-            {progress.rawError ? (
+            {isAdmin && progress.rawError ? (
               <button
                 type="button"
                 data-testid="toggle-pipeline-raw-error"
@@ -251,7 +254,7 @@ export const PipelineStatusBar: React.FC<PipelineStatusBarProps> = ({
             ) : null}
           </div>
 
-          {showRawError && progress.rawError ? (
+          {isAdmin && showRawError && progress.rawError ? (
             <div className="pl-6">
               <pre
                 data-testid="pipeline-raw-error-pre"
@@ -310,7 +313,7 @@ export const PipelineStatusBar: React.FC<PipelineStatusBarProps> = ({
         </div>
       )}
 
-      {progress.stage === 'done' && progress.timingSummary ? (
+      {isAdmin && progress.stage === 'done' && progress.timingSummary ? (
         <div
           data-testid="pipeline-timing-summary"
           className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-emerald-500/8 dark:bg-emerald-500/12 border border-emerald-500/30 px-3 py-2 text-[11px] text-emerald-800 dark:text-emerald-200"

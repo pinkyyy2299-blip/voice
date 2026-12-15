@@ -409,53 +409,52 @@ export function buildMaskTransitionEnvelope(params: {
 }
 
 /**
- * Computes the original/instrumental gain envelope for the 2-tier vocal separation pipeline:
- * - `'demucs'`: Keeps full `originalAudioVolume` across the video and smoothly Auto-Ducks
- *   down `-5 dB` (`~55%`, multiplier `0.56`) during Khmer speech without hard-muting.
- * - `'stereo_cancel'`: Caps gain inside VAD-expanded speech masks to `min(0.15, duckLevel/100)`
- *   with crisp `0.06s` fade-out / `0.09s` fade-in transitions.
- * - `'vad_mute'`: Forces exact `0.0` gain inside VAD-expanded speech masks with `0.06s` / `0.09s`
- *   edges so zero original dialogue can bleed through.
+ * Computes the original/instrumental gain envelope using unified commercial volume math:
+ * - `baseGain = clamp(originalAudioVolume / 100, 0, 1)` (default `0.90`)
+ * - `speechGain = baseGain * clamp(originalSpeechDuckLevel / 100, 0, 0.5)` (default `0.90 * 0.25 = 0.225`)
+ * - `'demucs'`: Holds `baseGain` outside speech and smoothly ducks to `speechGain` during Khmer speech.
+ * - `'stereo_cancel'`: Holds `baseGain` outside speech and smoothly ducks to `speechGain` inside VAD-expanded masks (no 0.15 cap).
+ * - `'vad_mute'`: Forces exact `0.0` when `originalSpeechDuckLevel === 0`; when `> 0`, uses `speechGain` paired with dual vocal-cut peaking filters.
  */
 export function computeInstrumentalGainEnvelope(params: {
   mode: InstrumentalMode;
   masks: SpeechMaskInterval[];
   totalDurationSec: number;
-  originalAudioVolume: number; // 0..100
-  originalSpeechDuckLevel: number; // 0..30
+  originalAudioVolume: number; // 0..100 (default 90)
+  originalSpeechDuckLevel: number; // 0..50 (default 25)
 }): EnvelopePoint[] {
   const baseGain = clamp(params.originalAudioVolume / 100, 0, 1);
+  const duckRatio = clamp(params.originalSpeechDuckLevel / 100, 0, 0.5);
+  const speechGain = baseGain * duckRatio;
 
   if (params.mode === 'demucs') {
-    const demucsDuckGain = baseGain * 0.56; // ~ -5 dB smooth ducking over vocal-free stem
     return buildMaskTransitionEnvelope({
       masks: params.masks,
       totalDurationSec: params.totalDurationSec,
       outsideValue: baseGain,
-      insideValue: demucsDuckGain,
+      insideValue: speechGain,
       fadeOutSec: 0.08,
       fadeInSec: 0.14,
     });
   }
 
   if (params.mode === 'stereo_cancel') {
-    const cappedDuckRatio = Math.min(0.15, clamp(params.originalSpeechDuckLevel / 100, 0, 0.3));
     return buildMaskTransitionEnvelope({
       masks: params.masks,
       totalDurationSec: params.totalDurationSec,
       outsideValue: baseGain,
-      insideValue: baseGain * cappedDuckRatio,
+      insideValue: speechGain,
       fadeOutSec: 0.06,
       fadeInSec: 0.09,
     });
   }
 
-  // 'vad_mute': force absolute 0.0 inside VAD-expanded speech masks
+  // 'vad_mute': exact 0.0 when duck === 0; otherwise smooth speechGain paired with dual vocal-cut EQ filters
   return buildMaskTransitionEnvelope({
     masks: params.masks,
     totalDurationSec: params.totalDurationSec,
     outsideValue: baseGain,
-    insideValue: 0,
+    insideValue: duckRatio <= 0 ? 0 : speechGain,
     fadeOutSec: 0.06,
     fadeInSec: 0.09,
   });
@@ -468,12 +467,12 @@ export function computeOriginalAudioGainEnvelope(params: {
   masks: SpeechMaskInterval[];
   totalDurationSec: number;
   originalAudioVolume: number; // 0..100
-  originalSpeechDuckLevel: number; // 0..30
+  originalSpeechDuckLevel: number; // 0..50
   fadeOutSec?: number;
   fadeInSec?: number;
 }): EnvelopePoint[] {
   const baseGain = clamp(params.originalAudioVolume / 100, 0, 1);
-  const speechGain = baseGain * clamp(params.originalSpeechDuckLevel / 100, 0, 0.3);
+  const speechGain = baseGain * clamp(params.originalSpeechDuckLevel / 100, 0, 0.5);
   return buildMaskTransitionEnvelope({
     masks: params.masks,
     totalDurationSec: params.totalDurationSec,
@@ -680,11 +679,15 @@ export async function renderStudioMix(params: {
   masterCompressor.connect(masterCtx.destination);
 
   // Track A (Optional): Original/Instrumental Video Audio using 2-Tier Vocal Separation
-  // - 'demucs': Keeps 100% vocal-free instrumental with smooth -5dB (~55%) ducking during Khmer speech.
-  // - 'stereo_cancel': Expands masks via Speech-Band VAD and caps speech-window gain to <= 15%.
-  // - 'vad_mute': Expands masks via Speech-Band VAD and forces exact 0.0 inside speech masks.
-  const originalBaseGain = clamp((settings.originalAudioVolume ?? 100) / 100, 0, 1);
-  const originalSpeechDuckPct = clamp(settings.originalSpeechDuckLevel ?? 0, 0, 30);
+  // Unified gain math: baseGain = originalAudioVolume / 100 (default 0.90),
+  // speechGain = baseGain * clamp(originalSpeechDuckLevel / 100, 0, 0.5) (default 0.90 * 0.25 = 0.225).
+  // - 'demucs': holds baseGain outside speech, ducks smoothly to speechGain during Khmer speech.
+  // - 'stereo_cancel': uses speechGain directly with VAD-expanded masks (no 0.15 cap).
+  // - 'vad_mute': forces exact 0.0 when duck === 0; when duck > 0, cascades two vocal-cut peaking EQ filters
+  //   (1100Hz Q=0.65 -20dB + 2600Hz Q=0.8 -14dB) inside VAD masks alongside speechGain.
+  const originalAudioVolumePct = clamp(settings.originalAudioVolume ?? 90, 0, 100);
+  const originalBaseGain = originalAudioVolumePct / 100;
+  const originalSpeechDuckPct = clamp(settings.originalSpeechDuckLevel ?? 25, 0, 50);
   let hasOriginalVideoAudioMixed = false;
   let appliedInstrumentalMode: InstrumentalMode | undefined;
 
@@ -716,7 +719,7 @@ export async function renderStudioMix(params: {
         mode: instrumentalMode,
         masks: effectiveSpeechMasks,
         totalDurationSec,
-        originalAudioVolume: settings.originalAudioVolume ?? 100,
+        originalAudioVolume: originalAudioVolumePct,
         originalSpeechDuckLevel: originalSpeechDuckPct,
       });
 
@@ -726,7 +729,50 @@ export async function renderStudioMix(params: {
       const originalGain = masterCtx.createGain();
       applyAudioParamEnvelope(originalGain.gain, originalGainEnvelope);
 
-      originalSource.connect(originalGain).connect(masterCompressor);
+      if (
+        instrumentalMode === 'vad_mute' &&
+        originalSpeechDuckPct > 0 &&
+        effectiveSpeechMasks.length > 0
+      ) {
+        const vocalCutLow = masterCtx.createBiquadFilter();
+        vocalCutLow.type = 'peaking';
+        vocalCutLow.frequency.value = 1100;
+        vocalCutLow.Q.value = 0.65;
+        applyAudioParamEnvelope(
+          vocalCutLow.gain,
+          computeVocalCutFilterEnvelope({
+            masks: effectiveSpeechMasks,
+            totalDurationSec,
+            cutDb: -20,
+            fadeOutSec: 0.06,
+            fadeInSec: 0.09,
+          })
+        );
+
+        const vocalCutHigh = masterCtx.createBiquadFilter();
+        vocalCutHigh.type = 'peaking';
+        vocalCutHigh.frequency.value = 2600;
+        vocalCutHigh.Q.value = 0.8;
+        applyAudioParamEnvelope(
+          vocalCutHigh.gain,
+          computeVocalCutFilterEnvelope({
+            masks: effectiveSpeechMasks,
+            totalDurationSec,
+            cutDb: -14,
+            fadeOutSec: 0.06,
+            fadeInSec: 0.09,
+          })
+        );
+
+        originalSource
+          .connect(vocalCutLow)
+          .connect(vocalCutHigh)
+          .connect(originalGain)
+          .connect(masterCompressor);
+      } else {
+        originalSource.connect(originalGain).connect(masterCompressor);
+      }
+
       originalSource.start(0);
     }
   }

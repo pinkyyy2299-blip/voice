@@ -9,6 +9,7 @@ import type {
   SpeakerDetectionApiResponse,
   SpeakerDetectionMode,
   TtsModelId,
+  VisualKeyframe,
 } from '../src/types.ts';
 import {
   buildInitialModelQueue,
@@ -1254,20 +1255,47 @@ async function generateTtsWithModelFallback(
   throw lastError ?? new Error('Không tìm thấy Model Gemini TTS khả dụng cho API Key này.');
 }
 
-const SPEAKER_DETECTION_STRICT_RULES = `NHẬN DIỆN NGƯỜI NÓI (Audio + Visual nếu là video):
+function sanitizeVisualKeyframes(raw: unknown): VisualKeyframe[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const valid: VisualKeyframe[] = [];
+  for (const item of raw) {
+    if (valid.length >= 3) break;
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    if (rec.mimeType !== 'image/jpeg' || typeof rec.base64 !== 'string') continue;
+    const cleaned = sanitizeBase64Payload(rec.base64);
+    if (cleaned.length >= 100 && cleaned.length <= 400_000) {
+      valid.push({ base64: cleaned, mimeType: 'image/jpeg' });
+    }
+  }
+  return valid;
+}
+
+function buildKeyframeInlineParts(keyframes?: VisualKeyframe[]): Array<Record<string, unknown>> {
+  const safe = sanitizeVisualKeyframes(keyframes);
+  return safe.map((frame) => ({
+    inlineData: {
+      mimeType: 'image/jpeg',
+      data: frame.base64,
+    },
+  }));
+}
+
+const SPEAKER_DETECTION_STRICT_RULES = `NHẬN DIỆN NGƯỜI NÓI (Audio + Khung hình đính kèm nếu là video):
 - "single": chỉ 1 giọng đọc/thuyết minh/review chính (bỏ qua BGM, hát nền, tiếng cười ghép, SFX, tiếng ồn hậu cảnh).
-- "duo": 2 tông giọng đối đáp hoặc 2 người luân phiên nói. Nếu >=3 người, ghi đúng speakerCount nhưng gom detectedMode="duo" theo 2 vai chính.`;
+- "duo": 2 tông giọng đối đáp hoặc 2 người luân phiên nói (KỂ CẢ 2 NGƯỜI CÙNG GIỚI TÍNH nhưng khác cao độ/nhịp điệu/vai trò). Nếu >=3 người, ghi đúng speakerCount nhưng gom detectedMode="duo" theo 2 vai chính.`;
 
-const MULTI_SIGNAL_CHARACTER_ANALYSIS_RULES = `HỒ SƠ NHÂN VẬT (âm sắc giọng + hình ảnh nếu có + xưng hô gốc):
-- gender: CHỈ "male" | "female" (voice-over ưu tiên giới tính giọng thực tế; KHÓA CỨNG GIỚI TÍNH, cấm chọn giọng trái giới).
+const MULTI_SIGNAL_CHARACTER_ANALYSIS_RULES = `HỒ SƠ NHÂN VẬT CHUẨN XÁC (Âm sắc giọng + Khung hình + Xưng hô gốc):
+- PHÂN BIỆT VOICE-OVER VS NÓI TRỰC TIẾP: Nếu người trên hình khác giọng đọc thuyết minh (voice-over), LUÔN ưu tiên GIỚI TÍNH và ĐỘ TUỔI theo ÂM SẮC GIỌNG NÓI THỰC TẾ; dùng khung hình để xác nhận bối cảnh, nghề nghiệp, vai vế (socialRole) khi nhân vật nói trực tiếp.
+- CHỐNG NHẦM GIỚI TÍNH GIỌNG RANH GIỚI (nữ trầm / nam thanh / trẻ em): Đối chiếu chéo âm sắc giọng với từ xưng hô trong lời nói (Việt: anh/chú/ông/em/chị/cô/bà; Thái: ครับ/ค่ะ/พี่/น้อง; Trung: 哥/姐/叔/阿姨; Khmer: បាទ/ចាស៎). KHÓA CỨNG GIỚI TÍNH: gender CHỈ "male" | "female", cấm chọn giọng trái giới.
+- 2 NGƯỜI CÙNG GIỚI: Nếu 2 người cùng giới đối đáp, BẮT BUỘC detectedMode="duo" và chọn 2 voiceId TƯƠNG PHẢN RÕ RỆT (Nam: Puck & Charon hoặc Orus & Puck; Nữ: Zephyr & Kore hoặc Leda & Aoede).
 - ageGroup: CHỈ "child" (5–14) | "young" (15–30) | "middle" (31–55) | "elder" (56+).
-- Điền gọn: ageRange (VD "22–28 tuổi"), socialRole, relationship (khi duo), toneStyle, analysisReason (1 câu ngắn).
+- Điền đủ và gọn: ageRange (VD "22–28 tuổi"), socialRole, relationship (khi duo), toneStyle (mô tả cụ thể âm sắc + nhịp nói + thái độ, VD "Trầm khàn ấm, nhịp chậm, hiền hậu"), analysisReason/rs (1 câu nêu căn cứ âm thanh/hình ảnh/xưng hô).
 - Giọng Gemini CHUẨN:
-  • Nam ("male"): Puck (trẻ 5–28, năng động), Fenrir (25–45, rõ dứt khoát), Charon (40–65, trầm ấm), Orus (50+, sâu uy tín).
-  • Nữ ("female"): Leda (trẻ 5–25, ngọt), Zephyr (18–32, tươi sáng bán hàng), Kore (28–48, rõ đĩnh đạc), Aoede (45+, ấm dịu).
-  • Chế độ "duo" BẮT BUỘC 2 voiceId khác nhau kể cả cùng giới.`;
+  • Nam ("male"): Puck (trẻ 5–28, sáng năng động/review), Fenrir (25–45, rõ dứt khoát/tư vấn), Charon (40–65, trầm ấm/kể chuyện/chú hiền), Orus (50+, sâu uy tín/bác sĩ/chuyên gia/ông).
+  • Nữ ("female"): Leda (trẻ 5–25, ngọt mềm/em gái), Zephyr (18–32, tươi sáng/bán hàng/review), Kore (28–48, rõ đĩnh đạc/cô giáo/chuyên gia), Aoede (45+, ấm dịu/mẹ/bà/kể chuyện).`;
 
-function buildSpeakerDetectionPromptAndConfig() {
+function buildSpeakerDetectionPromptAndConfig(hasVisualKeyframes = false) {
   const systemInstruction = `Bạn là chuyên gia phân tích âm thanh & hình ảnh đa phương tiện (Speaker Diarization & Audio-Visual Analysis).
 Nhiệm vụ của bạn là quét nhanh file video/âm thanh để xác định chính xác đây là nội dung 1 người nói ("single") hay 2 người nói đối đáp ("duo"), đồng thời xác định chính xác Giới tính, Khoảng độ tuổi, Vai vế / Mối quan hệ và Tông giọng của từng người nói.
 
@@ -1275,7 +1303,11 @@ ${SPEAKER_DETECTION_STRICT_RULES}
 
 ${MULTI_SIGNAL_CHARACTER_ANALYSIS_RULES}`;
 
-  const promptText = `Hãy quét nhanh cả âm thanh, hình ảnh (nếu có) và ngữ cảnh xưng hô trong file đính kèm để xác định chính xác 1 người nói ("single") hay 2 người nói đối đáp ("duo"), kèm hồ sơ Giới tính ("male"/"female"), Độ tuổi ("child"/"young"/"middle"/"elder" + ageRange), Vai vế (socialRole), Mối quan hệ (relationship), Tông giọng (toneStyle) và lý do nhận diện (analysisReason). Bỏ qua nhạc nền, tiếng cười ghép và tiếng động hậu cảnh.
+  const keyframeNote = hasVisualKeyframes
+    ? '\nĐã đính kèm tối đa 3 khung hình đại diện của video để đối chiếu bối cảnh, độ tuổi và vai vế — nhưng với video thuyết minh (Voice-Over), LUÔN lấy giới tính và độ tuổi theo ÂM SẮC GIỌNG NÓI thực tế.'
+    : '';
+
+  const promptText = `Hãy quét nhanh cả âm thanh, hình ảnh (nếu có) và ngữ cảnh xưng hô trong file đính kèm để xác định chính xác 1 người nói ("single") hay 2 người nói đối đáp ("duo"), kèm hồ sơ Giới tính ("male"/"female"), Độ tuổi ("child"/"young"/"middle"/"elder" + ageRange), Vai vế (socialRole), Mối quan hệ (relationship), Tông giọng (toneStyle: âm sắc + nhịp + thái độ) và lý do nhận diện (analysisReason). Bỏ qua nhạc nền, tiếng cười ghép và tiếng động hậu cảnh.${keyframeNote}
 
 CHỈ TRẢ VỀ ĐÚNG 1 KHỐI JSON TRONG \`\`\`json ... \`\`\` THEO MẪU SAU (không giải thích thêm ngoài khối JSON):
 \`\`\`json
@@ -1309,7 +1341,7 @@ CHỈ TRẢ VỀ ĐÚNG 1 KHỐI JSON TRONG \`\`\`json ... \`\`\` THEO MẪU SAU
   ]
 }
 \`\`\`
-Lưu ý: gender chỉ dùng "male" hoặc "female"; ageGroup chỉ dùng "child" | "young" | "middle" | "elder"; voiceName BẮT BUỘC khớp đúng giới tính trong [Puck, Fenrir, Charon, Orus] (Nam) hoặc [Leda, Zephyr, Kore, Aoede] (Nữ). Nếu "duo" phải có đủ 2 phần tử speakers với 2 voiceName khác nhau.`;
+Lưu ý: gender chỉ dùng "male" hoặc "female"; ageGroup chỉ dùng "child" | "young" | "middle" | "elder"; voiceName BẮT BUỘC khớp đúng giới tính trong [Puck, Fenrir, Charon, Orus] (Nam) hoặc [Leda, Zephyr, Kore, Aoede] (Nữ). Nếu "duo" phải có đủ 2 phần tử speakers với 2 voiceName tương phản khác nhau.`;
 
   return {
     promptText,
@@ -1323,7 +1355,8 @@ Lưu ý: gender chỉ dùng "male" hoặc "female"; ageGroup chỉ dùng "child"
 
 function buildMediaAnalysisPromptAndConfig(
   context: string | undefined,
-  forcedSpeakerMode?: 'single' | 'duo'
+  forcedSpeakerMode?: 'single' | 'duo',
+  hasVisualKeyframes = false
 ) {
   const contextDesc =
     CONTEXT_DESCRIPTIONS[context || 'daily_family'] || CONTEXT_DESCRIPTIONS.daily_family;
@@ -1332,12 +1365,16 @@ function buildMediaAnalysisPromptAndConfig(
     forcedSpeakerMode === 'single'
       ? `\nCHẾ ĐỘ CHỌN TAY: Bắt buộc detectedMode="single", 1 nhân vật "spk_1", mọi câu gán p="spk_1".`
       : forcedSpeakerMode === 'duo'
-        ? `\nCHẾ ĐỘ CHỌN TAY: Bắt buộc detectedMode="duo", đúng 2 nhân vật "spk_1" & "spk_2" với 2 voiceId khác nhau.`
+        ? `\nCHẾ ĐỘ CHỌN TAY: Bắt buộc detectedMode="duo", đúng 2 nhân vật "spk_1" & "spk_2" với 2 voiceId tương phản khác nhau.`
         : '';
+
+  const keyframeNote = hasVisualKeyframes
+    ? `\nKHUNG HÌNH THAM CHIẾU: Đính kèm tối đa 3 khung hình đại diện video giúp xác nhận bối cảnh, độ tuổi và vai vế — nhưng với video thuyết minh (Voice-Over), LUÔN lấy giới tính và độ tuổi theo ÂM SẮC GIỌNG NÓI thực tế.`
+    : '';
 
   const systemInstruction = `Chuyên gia nghe bóc băng đa ngôn ngữ, đọc phụ đề video và chuyển thể khẩu ngữ Khmer bản xứ Campuchia (Phnom Penh).
 
-${SPEAKER_DETECTION_STRICT_RULES}${forcedModeNote}
+${SPEAKER_DETECTION_STRICT_RULES}${forcedModeNote}${keyframeNote}
 
 ${MULTI_SIGNAL_CHARACTER_ANALYSIS_RULES}
 
@@ -1346,11 +1383,11 @@ QUY TẮC TÁCH THOẠI & DỊCH KHMER:
 - Đồng bộ xưng hô & kính ngữ Khmer theo vai vế: người lớn gọi ក្មួយ/អូន; người nhỏ xưng ខ្ញុំ/ក្មួយ gọi លោកពូ/អ្នកមីង/លោកតា/លោកយាយ/បង; đuôi lịch sự chuẩn giới: បាទ (Nam), ចាស/ចាស៎ (Nữ).
 - Chống gán nhầm speakerId ("spk_1"|"spk_2") khi duo. Dịch cô đọng khớp thời lượng (e - s), tự nhiên có từ đệm (ណា, ហ្នឹង, ទៅ, ម៉េចដែរ, ហ្មង, អញ្ចឹង) theo bối cảnh (${contextDesc}).`;
 
-  const promptText = `Nghe kỹ lời nói + đọc phụ đề theo bối cảnh "${contextDesc}". Trả về DUY NHẤT 1 JSON siêu gọn (không giải thích thừa):
-- "ch": nhân vật (id, n, g, a, ar, r, v, t — khóa cứng giới tính & tuổi).
+  const promptText = `Nghe kỹ lời nói + đối chiếu khung hình/phụ đề (nếu có) theo bối cảnh "${contextDesc}". Trả về DUY NHẤT 1 JSON siêu gọn (không giải thích thừa):
+- "ch": nhân vật (id, n, g, a, ar, r, v, t [âm sắc + nhịp + thái độ], rs [1 câu căn cứ nhận diện] — khóa cứng giới tính & tuổi).
 - "seg": đủ tất cả câu thoại theo thời gian với khóa: s (MM:SS.s), e (MM:SS.s), p ("spk_1"|"spk_2"), k (Khmer khẩu ngữ chuẩn xưng hô បង/អូន/ពូ/មីង/បាទ/ចាស៎ vừa thời lượng), v (nghĩa Việt ngắn), m (1 từ trong [Tự nhiên, Vui vẻ, Thân thiện, Ngạc nhiên, Trầm lắng, Cười nhẹ, Hào hứng, Ấm áp, Hài hước]).
 \`\`\`json
-{"detectedMode":"duo","speakerCount":2,"speakersSummary":"Nam 55-65 (Chú) & Nữ 22-28 (Bán hàng)","relationship":"Chú khách (bề trên) & Cô bán hàng (lễ phép)","title":"Hỏi mua hàng","detectedLanguage":"Tiếng Việt","contextSummary":"Chú gọi ក្មួយ, cô gọi លោកពូ dùng ចាស៎","ch":[{"id":"spk_1","n":"Chú khách","g":"male","a":"elder","ar":"55-65 tuổi","r":"Chú khách","v":"Charon","t":"Trầm ấm"},{"id":"spk_2","n":"Cô bán hàng","g":"female","a":"young","ar":"22-28 tuổi","r":"Bán hàng","v":"Zephyr","t":"Tươi sáng"}],"seg":[{"s":"00:00.2","e":"00:03.6","p":"spk_1","k":"សួស្តីក្មួយ! របស់នេះលក់ម៉េចដែរ?","v":"Chào cháu! Món này bán sao?","m":"Thân thiện"},{"s":"00:03.8","e":"00:07.2","p":"spk_2","k":"ចាស៎ លោកពូ! តម្លៃធូរណាស់ ខ្ញុំជូនមើលណា។","v":"Dạ chú! Giá mềm lắm, cháu đưa xem nha.","m":"Vui vẻ"}]}
+{"detectedMode":"duo","speakerCount":2,"speakersSummary":"Nam 55-65 (Chú) & Nữ 22-28 (Bán hàng)","relationship":"Chú khách (bề trên) & Cô bán hàng (lễ phép)","title":"Hỏi mua hàng","detectedLanguage":"Tiếng Việt","contextSummary":"Chú gọi ក្មួយ, cô gọi លោកពូ dùng ចាស៎","ch":[{"id":"spk_1","n":"Chú khách","g":"male","a":"elder","ar":"55-65 tuổi","r":"Chú khách","v":"Charon","t":"Trầm khàn ấm, nhịp chậm, hiền hậu","rs":"Giọng nam trầm khàn chậm rãi, xưng chú gọi cháu"},{"id":"spk_2","n":"Cô bán hàng","g":"female","a":"young","ar":"22-28 tuổi","r":"Bán hàng","v":"Zephyr","t":"Tươi sáng, nhịp nhanh vừa, niềm nở lễ phép","rs":"Giọng nữ trẻ sáng, lễ phép chào khách trong cửa hàng"}],"seg":[{"s":"00:00.2","e":"00:03.6","p":"spk_1","k":"សួស្តីក្មួយ! របស់នេះលក់ម៉េចដែរ?","v":"Chào cháu! Món này bán sao?","m":"Thân thiện"},{"s":"00:03.8","e":"00:07.2","p":"spk_2","k":"ចាស៎ លោកពូ! តម្លៃធូរណាស់ ខ្ញុំជូនមើលណា។","v":"Dạ chú! Giá mềm lắm, cháu đưa xem nha.","m":"Vui vẻ"}]}
 \`\`\``;
 
   return {
@@ -1371,7 +1408,8 @@ async function runPlainTextMediaRescueFallback(
   forcedSpeakerMode?: 'single' | 'duo',
   clientManagedOverload = true,
   excludeModels: string[] = [],
-  strictModel = false
+  strictModel = false,
+  keyframeParts: Array<Record<string, unknown>> = []
 ): Promise<ModelFallbackResult> {
   const contextDesc =
     CONTEXT_DESCRIPTIONS[context || 'daily_family'] || CONTEXT_DESCRIPTIONS.daily_family;
@@ -1409,7 +1447,7 @@ Hãy liệt kê ĐẦY ĐỦ mọi câu thoại từ đầu đến cuối file, 
       contents: [
         {
           role: 'user',
-          parts: [mediaPart, { text: rescuePrompt }],
+          parts: [mediaPart, ...keyframeParts, { text: rescuePrompt }],
         },
       ],
       config: {
@@ -1584,10 +1622,12 @@ async function executeServerMediaAnalysisPipeline(params: {
   strictModel?: boolean;
   purpose?: ModelTaskPurpose;
   speakerContextHint?: string;
+  visualKeyframes?: VisualKeyframe[];
 }): Promise<MediaAnalysisApiResponse> {
   const attempts: MediaAnalysisAttemptDiagnostic[] = [];
   const excludedModels = [...(params.excludeModels ?? [])];
   const responseFormat = params.responseFormat === 'plain_text' ? 'plain_text' : 'json_markdown';
+  const keyframeParts = buildKeyframeInlineParts(params.visualKeyframes);
 
   let effectivePreferredModel = params.preferredModel;
   if (params.preferStableFallbackModel && !params.strictModel) {
@@ -1614,7 +1654,8 @@ async function executeServerMediaAnalysisPipeline(params: {
       params.forcedSpeakerMode,
       params.clientManagedOverload,
       excludedModels,
-      Boolean(params.strictModel)
+      Boolean(params.strictModel),
+      keyframeParts
     );
     const meta = extractResponseMeta(plainRun.response);
     const parsedFromPlain = parsePlainTextDialogueFallback(meta.rawModelText);
@@ -1707,7 +1748,8 @@ async function executeServerMediaAnalysisPipeline(params: {
   // Primary Attempt: JSON output with maxOutputTokens: 8192 and safe thinkingConfig (only on gemini-2.5-flash)
   const { promptText: basePromptText, config: baseConfig } = buildMediaAnalysisPromptAndConfig(
     params.context,
-    params.forcedSpeakerMode
+    params.forcedSpeakerMode,
+    keyframeParts.length > 0
   );
   const promptText = params.speakerContextHint
     ? `${basePromptText}\n\nLƯU Ý NHẤT QUÁN NHÂN VẬT TỪ ĐOẠN TRƯỚC: ${params.speakerContextHint}`
@@ -1729,7 +1771,7 @@ async function executeServerMediaAnalysisPipeline(params: {
       contents: [
         {
           role: 'user',
-          parts: [params.mediaPart, { text: promptText }],
+          parts: [params.mediaPart, ...keyframeParts, { text: promptText }],
         },
       ],
       config: primaryConfig,
@@ -1829,7 +1871,8 @@ async function executeServerMediaAnalysisPipeline(params: {
       params.forcedSpeakerMode,
       params.clientManagedOverload,
       [],
-      Boolean(params.strictModel)
+      Boolean(params.strictModel),
+      keyframeParts
     );
     const meta1 = extractResponseMeta(rescue1.response);
     const rescued1 = parsePlainTextDialogueFallback(meta1.rawModelText);
@@ -2357,6 +2400,7 @@ export async function serverDetectMediaSpeakersInline(
     analysisModel?: string;
     strictModel?: boolean;
     clientManagedOverload?: boolean;
+    visualKeyframes?: VisualKeyframe[];
   }
 ): Promise<SpeakerDetectionApiResponse> {
   const usedCustomKey = Boolean(customApiKey?.trim());
@@ -2398,11 +2442,13 @@ export async function serverDetectMediaSpeakersInline(
         analysisModel: params.analysisModel,
         strictModel: params.strictModel,
         clientManagedOverload: params.clientManagedOverload,
+        visualKeyframes: params.visualKeyframes,
       });
     }
 
     const client = getTextClient(customApiKey, 'detectMediaSpeakersInline');
-    const { promptText, config } = buildSpeakerDetectionPromptAndConfig();
+    const keyframeParts = buildKeyframeInlineParts(params.visualKeyframes);
+    const { promptText, config } = buildSpeakerDetectionPromptAndConfig(keyframeParts.length > 0);
     const { response, modelUsed, autoFallbackUsed, fallbackReason } = await generateWithModelFallback(
       client,
       {
@@ -2416,6 +2462,7 @@ export async function serverDetectMediaSpeakersInline(
                   data: cleanBase64,
                 },
               },
+              ...keyframeParts,
               { text: promptText },
             ],
           },
@@ -2465,6 +2512,7 @@ export async function serverDetectMediaSpeakersFileUpload(
     analysisModel?: string;
     strictModel?: boolean;
     clientManagedOverload?: boolean;
+    visualKeyframes?: VisualKeyframe[];
   }
 ): Promise<SpeakerDetectionApiResponse> {
   const usedCustomKey = Boolean(customApiKey?.trim());
@@ -2501,7 +2549,8 @@ export async function serverDetectMediaSpeakersFileUpload(
     uploadedFileName = uploaded.fileName;
     tempFilePath = uploaded.tempFilePath;
 
-    const { promptText, config } = buildSpeakerDetectionPromptAndConfig();
+    const keyframeParts = buildKeyframeInlineParts(params.visualKeyframes);
+    const { promptText, config } = buildSpeakerDetectionPromptAndConfig(keyframeParts.length > 0);
     const { response, modelUsed, autoFallbackUsed, fallbackReason } = await generateWithModelFallback(
       client,
       {
@@ -2515,6 +2564,7 @@ export async function serverDetectMediaSpeakersFileUpload(
                   mimeType: uploaded.resolvedMimeType,
                 },
               },
+              ...keyframeParts,
               { text: promptText },
             ],
           },
@@ -2588,6 +2638,7 @@ export async function serverAnalyzeMediaInline(
     clientManagedOverload?: boolean;
     purpose?: ModelTaskPurpose;
     speakerContextHint?: string;
+    visualKeyframes?: VisualKeyframe[];
   }
 ): Promise<MediaAnalysisApiResponse> {
   const usedCustomKey = Boolean(customApiKey?.trim());
@@ -2647,6 +2698,7 @@ export async function serverAnalyzeMediaInline(
         clientManagedOverload: params.clientManagedOverload,
         purpose: params.purpose,
         speakerContextHint: params.speakerContextHint,
+        visualKeyframes: params.visualKeyframes,
       });
     }
 
@@ -2686,6 +2738,7 @@ export async function serverAnalyzeMediaInline(
       strictModel: Boolean(params.strictModel),
       purpose: params.purpose,
       speakerContextHint: params.speakerContextHint,
+      visualKeyframes: params.visualKeyframes,
     });
   } catch (err) {
     if (err instanceof ServerGeminiEngineError) {
@@ -2730,6 +2783,7 @@ export async function serverAnalyzeMediaFileUpload(
     clientManagedOverload?: boolean;
     purpose?: ModelTaskPurpose;
     speakerContextHint?: string;
+    visualKeyframes?: VisualKeyframe[];
   }
 ): Promise<MediaAnalysisApiResponse> {
   const usedCustomKey = Boolean(customApiKey?.trim());
@@ -2806,6 +2860,7 @@ export async function serverAnalyzeMediaFileUpload(
       strictModel: Boolean(params.strictModel),
       purpose: params.purpose,
       speakerContextHint: params.speakerContextHint,
+      visualKeyframes: params.visualKeyframes,
     });
   } catch (err) {
     hadError = true;

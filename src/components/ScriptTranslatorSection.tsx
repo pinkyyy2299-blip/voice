@@ -84,6 +84,7 @@ interface ScriptTranslatorSectionProps {
   isCreationLocked?: boolean;
   maxVideoDurationSec?: number | null;
   onOpenUpgradeModal?: () => void;
+  isAdmin?: boolean;
 }
 
 const MODE_CARDS: Array<{
@@ -91,20 +92,25 @@ const MODE_CARDS: Array<{
   title: string;
   subtitle: string;
   desc: string;
+  adminDesc: string;
   Icon: React.ComponentType<{ className?: string; 'aria-hidden'?: boolean }>;
 }> = [
   {
     id: 'single',
     title: '1 Người nói',
     subtitle: 'Đơn thoại · Kể chuyện · Review',
-    desc: 'Một giọng đọc xuyên suốt (1 lượt API), hỗ trợ đổi sắc thái hoặc giọng riêng từng đoạn.',
+    desc: 'Một giọng đọc xuyên suốt, hỗ trợ đổi sắc thái hoặc giọng riêng cho từng đoạn.',
+    adminDesc:
+      'Một giọng đọc xuyên suốt (1 lượt API), hỗ trợ đổi sắc thái hoặc giọng riêng từng đoạn.',
     Icon: User,
   },
   {
     id: 'dual',
     title: '2 Người nói',
     subtitle: 'Hội thoại · Đối đáp',
-    desc: 'Hai nhân vật tương tác tự nhiên chuẩn vai vế Campuchia (gộp 1 lượt Multi-Speaker).',
+    desc: 'Hai nhân vật tương tác tự nhiên, phân vai rõ ràng chuẩn xưng hô Campuchia.',
+    adminDesc:
+      'Hai nhân vật tương tác tự nhiên chuẩn vai vế Campuchia (gộp 1 lượt Multi-Speaker).',
     Icon: Users,
   },
 ];
@@ -159,6 +165,7 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
   isCreationLocked = false,
   maxVideoDurationSec = null,
   onOpenUpgradeModal,
+  isAdmin = false,
 }) => {
   const [isDragging, setIsDragging] = useState(false);
   const [showMediaRawError, setShowMediaRawError] = useState(false);
@@ -370,7 +377,7 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                         </div>
                       ) : null}
                       <p className="text-xs text-slate-600 dark:text-slate-400 mt-1.5 leading-relaxed">
-                        {card.desc}
+                        {isAdmin ? card.adminDesc : card.desc}
                       </p>
                     </div>
                   </div>
@@ -457,43 +464,45 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
             </div>
           </div>
 
-          {/* Shared Active AI Model Bar (Unified Automatic Flow + Live Discovery Refresh) */}
-          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl bg-slate-50/90 dark:bg-slate-950/70 border border-slate-200 dark:border-white/10 px-3 py-2">
-            <div className="flex flex-wrap items-center gap-2 min-w-0">
-              <Cpu
-                className="w-3.5 h-3.5 text-cyan-600 dark:text-amber-400 shrink-0"
-                aria-hidden="true"
-              />
-              <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                Model AI tự động:
-              </span>
-              <span
-                data-testid="active-analysis-model-label"
-                className="inline-flex items-center text-[11px] font-mono text-cyan-700 dark:text-amber-300 bg-cyan-500/10 dark:bg-amber-500/10 border border-cyan-500/25 dark:border-amber-500/25 rounded-md px-1.5 py-0.5 truncate max-w-[260px]"
-                title={`Model đang dùng: ${effectiveModelLabel}`}
-              >
-                Model đang dùng: {effectiveModelLabel}
-              </span>
-            </div>
-
-            <div className="flex items-center gap-1.5 ml-auto">
-              <button
-                type="button"
-                onClick={onRefreshModels}
-                disabled={isLoadingModels || isBusy}
-                data-testid="refresh-models-button"
-                title="Xóa cache cũ và dò lại danh sách Model Gemini sống của API Key đang dùng"
-                aria-label="Làm mới danh sách Model Gemini khả dụng"
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-white/10 text-[11px] font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
-              >
-                <RefreshCw
-                  className={`w-3.5 h-3.5 ${isLoadingModels ? 'animate-spin' : ''}`}
+          {/* Shared Active AI Model Bar (Admin Only) */}
+          {isAdmin ? (
+            <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl bg-slate-50/90 dark:bg-slate-950/70 border border-slate-200 dark:border-white/10 px-3 py-2">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <Cpu
+                  className="w-3.5 h-3.5 text-cyan-600 dark:text-amber-400 shrink-0"
                   aria-hidden="true"
                 />
-                <span>Làm mới Model</span>
-              </button>
+                <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                  Model AI tự động:
+                </span>
+                <span
+                  data-testid="active-analysis-model-label"
+                  className="inline-flex items-center text-[11px] font-mono text-cyan-700 dark:text-amber-300 bg-cyan-500/10 dark:bg-amber-500/10 border border-cyan-500/25 dark:border-amber-500/25 rounded-md px-1.5 py-0.5 truncate max-w-[260px]"
+                  title={`Model đang dùng: ${effectiveModelLabel}`}
+                >
+                  Model đang dùng: {effectiveModelLabel}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-1.5 ml-auto">
+                <button
+                  type="button"
+                  onClick={onRefreshModels}
+                  disabled={isLoadingModels || isBusy}
+                  data-testid="refresh-models-button"
+                  title="Xóa cache cũ và dò lại danh sách Model Gemini sống của API Key đang dùng"
+                  aria-label="Làm mới danh sách Model Gemini khả dụng"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-white/10 text-[11px] font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${isLoadingModels ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>Làm mới Model</span>
+                </button>
+              </div>
             </div>
-          </div>
+          ) : null}
 
           {/* TAB 1: VIETNAMESE TEXT INPUT */}
           {activeTab === 'text' ? (
@@ -703,9 +712,11 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                   </label>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
                     {autoPilotEnabled
-                      ? 'Auto-Pilot đang bật: thả file sẽ tự động chạy trọn gói cả 4 bước.'
+                      ? 'Chế độ trọn gói đang bật: thả file sẽ tự động xử lý cả 4 bước.'
                       : autoAnalyzeOnDrop
-                        ? 'Đang bật: tách nhanh âm thanh Mono 16kHz & dịch khẩu ngữ Khmer ngay khi thả file.'
+                        ? isAdmin
+                          ? 'Đang bật: tách nhanh âm thanh Mono 16kHz & dịch khẩu ngữ Khmer ngay khi thả file.'
+                          : 'Đang bật: tự động phân tích và dịch thoại tiếng Khmer ngay khi thả file.'
                         : 'Đang tắt: tự quét nhanh 1 hay 2 người nói ngay khi tải file, chờ bạn bấm nút mới dịch thoại.'}
                   </p>
                 </div>
@@ -831,28 +842,30 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                               </span>
                             </>
                           ) : null}
-                          {isSelectedVideo ? (
-                            <>
-                              <span>·</span>
-                              <span className="text-cyan-700 dark:text-amber-300 font-medium">
-                                Audio-First: Tách siêu nhẹ Mono 16kHz (~1.9 MB/phút)
-                              </span>
-                            </>
-                          ) : willAutoExtract ? (
-                            <>
-                              <span>·</span>
-                              <span className="text-cyan-700 dark:text-amber-300 font-medium">
-                                &gt;10 MB: Tự nén âm thanh nhẹ (Mono 16kHz) trước khi gửi
-                              </span>
-                            </>
-                          ) : (
-                            <>
-                              <span>·</span>
-                              <span className="text-emerald-700 dark:text-emerald-300 font-medium">
-                                File âm thanh nhẹ: Gửi trực tiếp
-                              </span>
-                            </>
-                          )}
+                          {isAdmin ? (
+                            isSelectedVideo ? (
+                              <>
+                                <span>·</span>
+                                <span className="text-cyan-700 dark:text-amber-300 font-medium">
+                                  Audio-First: Tách siêu nhẹ Mono 16kHz (~1.9 MB/phút)
+                                </span>
+                              </>
+                            ) : willAutoExtract ? (
+                              <>
+                                <span>·</span>
+                                <span className="text-cyan-700 dark:text-amber-300 font-medium">
+                                  &gt;10 MB: Tự nén âm thanh nhẹ (Mono 16kHz) trước khi gửi
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <span>·</span>
+                                <span className="text-emerald-700 dark:text-emerald-300 font-medium">
+                                  File âm thanh nhẹ: Gửi trực tiếp
+                                </span>
+                              </>
+                            )
+                          ) : null}
                         </div>
                       </div>
                     </div>
@@ -967,7 +980,7 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                         Thử lại ngay
                       </button>
                     ) : null}
-                    {mediaRawError ? (
+                    {isAdmin && mediaRawError ? (
                       <button
                         type="button"
                         data-testid="toggle-media-raw-error"
@@ -979,7 +992,7 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                       </button>
                     ) : null}
                   </div>
-                  {showMediaRawError && mediaRawError ? (
+                  {isAdmin && showMediaRawError && mediaRawError ? (
                     <pre
                       data-testid="media-raw-error-pre"
                       className="rounded-lg bg-slate-900 text-red-200 dark:bg-slate-950 border border-red-500/30 p-2.5 text-[11px] font-mono whitespace-pre-wrap break-words max-h-36 overflow-y-auto"
@@ -1028,11 +1041,16 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
               {/* Media Action Row */}
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pt-1">
                 <p className="text-xs text-slate-500 dark:text-slate-400 flex-1 min-w-0 leading-relaxed">
-                  Model đang dùng:{' '}
-                  <span className="font-mono text-cyan-700 dark:text-amber-300 font-semibold">
-                    {effectiveModelLabel}
-                  </span>{' '}
-                  · Phím tắt: <span className="font-mono">Ctrl+Enter</span> dịch ·{' '}
+                  {isAdmin ? (
+                    <>
+                      Model đang dùng:{' '}
+                      <span className="font-mono text-cyan-700 dark:text-amber-300 font-semibold">
+                        {effectiveModelLabel}
+                      </span>{' '}
+                      ·{' '}
+                    </>
+                  ) : null}
+                  Phím tắt: <span className="font-mono">Ctrl+Enter</span> dịch ·{' '}
                   <span className="font-mono">Ctrl+Shift+G</span> tạo giọng ·{' '}
                   <span className="font-mono">Ctrl+Shift+E</span> xuất MP4
                 </p>

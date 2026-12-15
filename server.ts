@@ -21,7 +21,7 @@ import {
   serverTranslateVietnameseToKhmer,
   type TranscribedMediaStageResult,
 } from './server/geminiEngine.ts';
-import type { SpeakerDetectionMode } from './src/types.ts';
+import type { SpeakerDetectionMode, VisualKeyframe } from './src/types.ts';
 import type { ModelTaskPurpose } from './src/utils/geminiModelSelector.ts';
 import {
   hasConfiguredVocalRemovalApi,
@@ -240,6 +240,7 @@ app.post('/api/analyze-media', async (req: Request, res: Response) => {
       strictModel,
       purpose,
       speakerContextHint,
+      visualKeyframes,
     } = (req.body ?? {}) as {
       mediaBase64?: string;
       mimeType?: string;
@@ -255,6 +256,7 @@ app.post('/api/analyze-media', async (req: Request, res: Response) => {
       strictModel?: boolean;
       purpose?: ModelTaskPurpose;
       speakerContextHint?: string;
+      visualKeyframes?: VisualKeyframe[];
     };
 
     const safeExcludeModels = Array.isArray(excludeModels)
@@ -277,6 +279,7 @@ app.post('/api/analyze-media', async (req: Request, res: Response) => {
       clientManagedOverload: isClientManagedOverloadRequest(req),
       purpose,
       speakerContextHint: typeof speakerContextHint === 'string' ? speakerContextHint : undefined,
+      visualKeyframes: Array.isArray(visualKeyframes) ? visualKeyframes : undefined,
     });
     res.json(result);
   } catch (err) {
@@ -442,11 +445,12 @@ app.post(
 app.post('/api/detect-speakers', async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
   try {
-    const { mediaBase64, mimeType, analysisModel, strictModel } = (req.body ?? {}) as {
+    const { mediaBase64, mimeType, analysisModel, strictModel, visualKeyframes } = (req.body ?? {}) as {
       mediaBase64?: string;
       mimeType?: string;
       analysisModel?: string;
       strictModel?: boolean;
+      visualKeyframes?: VisualKeyframe[];
     };
 
     const result = await serverDetectMediaSpeakersInline(customApiKey, {
@@ -455,6 +459,7 @@ app.post('/api/detect-speakers', async (req: Request, res: Response) => {
       analysisModel,
       strictModel: Boolean(strictModel || isStrictModelHeader(req)),
       clientManagedOverload: isClientManagedOverloadRequest(req),
+      visualKeyframes: Array.isArray(visualKeyframes) ? visualKeyframes : undefined,
     });
     res.json(result);
   } catch (err) {

@@ -288,5 +288,44 @@ test('normalizeSegmentTimeRange repairs reversed, zero-length, and missing times
   assert.equal(normalizedPayload.segments[0].endTime, '00:12.0');
 });
 
+test('normalizeMediaAnalysisPayload maps compact ch JSON rs field to analysisReason and preserves toneStyle', () => {
+  const compact = normalizeMediaAnalysisPayload({
+    m: 'single',
+    rel: 'Chủ shop review sản phẩm trực tiếp trước ống kính',
+    ch: [
+      {
+        id: 's1',
+        n: 'Nữ chủ shop trẻ',
+        g: 'female',
+        a: 'young',
+        ar: '22–28 tuổi',
+        r: 'Chủ shop bán hàng',
+        t: 'Tươi sáng, nhiệt tình, nhịp nhanh vừa',
+        v: 'Zephyr',
+        rs: 'Giọng nữ cao sáng khớp hình ảnh cô gái trẻ cầm sản phẩm trên khung hình',
+      },
+    ],
+    sg: [
+      {
+        s: 's1',
+        st: '00:00.3',
+        et: '00:03.6',
+        kh: 'សួស្តីបងប្អូនទាំងអស់គ្នា!',
+        vi: 'Chào cả nhà thân yêu!',
+        em: 'Hào hứng',
+      },
+    ],
+  });
+
+  assert.equal(compact.detectedMode, 'single');
+  assert.equal(compact.characters.length, 1);
+  assert.equal(
+    compact.characters[0].analysisReason,
+    'Giọng nữ cao sáng khớp hình ảnh cô gái trẻ cầm sản phẩm trên khung hình'
+  );
+  assert.equal(compact.characters[0].toneStyle, 'Tươi sáng, nhiệt tình, nhịp nhanh vừa');
+  assert.equal(compact.characters[0].voiceId, 'Zephyr');
+});
+
 
 

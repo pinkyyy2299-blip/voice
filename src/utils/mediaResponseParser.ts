@@ -287,7 +287,7 @@ export function normalizeMediaAnalysisPayload(
         readFirstNonEmptyString(item, ['relationship', 'rel', 'relation']) || topLevelRelationship,
       toneStyle,
       analysisReason:
-        readFirstNonEmptyString(item, ['analysisReason', 'reason', 'detectionReason']) || undefined,
+        readFirstNonEmptyString(item, ['rs', 'analysisReason', 'reason', 'detectionReason']) || undefined,
       voiceId,
       voiceName: voiceId,
       defaultTone: toneStyle,

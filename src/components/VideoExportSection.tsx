@@ -61,6 +61,7 @@ interface VideoExportSectionProps {
   canUseAutoSaveFolder?: boolean;
   isPlanExpired?: boolean;
   onOpenUpgradeModal?: () => void;
+  isAdmin?: boolean;
 }
 
 export const VideoExportSection: React.FC<VideoExportSectionProps> = ({
@@ -97,6 +98,7 @@ export const VideoExportSection: React.FC<VideoExportSectionProps> = ({
   canUseAutoSaveFolder = true,
   isPlanExpired = false,
   onOpenUpgradeModal,
+  isAdmin = false,
 }) => {
   const canStartExport =
     canExportMp4 && hasVideoSource && hasActiveAudio && !isExportingVideo;
@@ -483,13 +485,15 @@ export const VideoExportSection: React.FC<VideoExportSectionProps> = ({
               </p>
               <p className="text-[10px] font-mono text-slate-500 dark:text-slate-400 mt-0.5">
                 {formatVideoFileSize(exportedVideo.sizeBytes)}
-                {exportedVideo.engine === 'ffmpeg'
-                  ? exportedVideo.muxMode === 'ultrafast_transcode'
-                    ? ' · FFmpeg (libx264 ultrafast)'
-                    : ' · FFmpeg (-c:v copy)'
-                  : exportedVideo.engine === 'browser_fallback'
-                    ? ' · Trình duyệt gốc'
-                    : ''}
+                {isAdmin
+                  ? exportedVideo.engine === 'ffmpeg'
+                    ? exportedVideo.muxMode === 'ultrafast_transcode'
+                      ? ' · FFmpeg (libx264 ultrafast)'
+                      : ' · FFmpeg (-c:v copy)'
+                    : exportedVideo.engine === 'browser_fallback'
+                      ? ' · Trình duyệt gốc'
+                      : ''
+                  : ''}
               </p>
             </div>
             <button
