@@ -3,6 +3,7 @@ import {
   AudioLines,
   CalendarClock,
   CheckCircle2,
+  ExternalLink,
   LogOut,
   Mail,
   Moon,
@@ -11,6 +12,10 @@ import {
 } from 'lucide-react';
 import type { ThemeMode, UserProfile } from '../types';
 import type { AccountAccessEvaluation } from '../utils/authCrypto';
+import {
+  AUTHOR_SUPPORT_FACEBOOK_URL,
+  AUTHOR_SUPPORT_NAME,
+} from '../utils/commercialPlan';
 
 interface AccountStatusGateProps {
   profile: UserProfile;
@@ -117,6 +122,17 @@ export const AccountStatusGate: React.FC<AccountStatusGateProps> = ({
               <Mail className="w-4 h-4" aria-hidden="true" />
               <span>{isLocked ? 'Liên hệ quản trị viên' : 'Liên hệ gia hạn gói'}</span>
             </button>
+
+            <a
+              href={AUTHOR_SUPPORT_FACEBOOK_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="account-status-facebook-support-link"
+              className="w-full py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+            >
+              <span>Facebook hỗ trợ ({AUTHOR_SUPPORT_NAME})</span>
+              <ExternalLink className="w-4 h-4 shrink-0" aria-hidden="true" />
+            </a>
 
             <button
               type="button"

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -77,6 +77,15 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = (
   const [searchQuery, setSearchQuery] = useState('');
   const [speakerFilter, setSpeakerFilter] = useState<string>('all');
   const [pacingOnly, setPacingOnly] = useState(false);
+
+  useEffect(() => {
+    if (
+      speakerFilter !== 'all' &&
+      (voiceMode === 'single' || !characters.some((c) => c.id === speakerFilter))
+    ) {
+      setSpeakerFilter('all');
+    }
+  }, [characters, speakerFilter, voiceMode]);
 
   const linePacingMap = useMemo(() => {
     const map = new Map<string, boolean>();

@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'http';
+import { verifyActiveUserRequest } from '../server/adminAuthGuard.ts';
 import {
   MAX_VOCAL_REMOVAL_BYTES,
   parseVocalRemovalInput,
@@ -71,6 +72,19 @@ export default async function handler(
   if (req.method !== 'POST') {
     res.setHeader('Allow', 'POST');
     sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
+    return;
+  }
+
+  const auth = await verifyActiveUserRequest(req.headers, process.env);
+  if (auth.ok === false) {
+    if (auth.retryAfterSec) {
+      res.setHeader('Retry-After', String(auth.retryAfterSec));
+    }
+    sendJson(res, auth.status, {
+      ok: false,
+      code: auth.code,
+      error: auth.error,
+    });
     return;
   }
 

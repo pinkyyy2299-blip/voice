@@ -612,7 +612,7 @@ export function estimateTtsApiCalls(params: {
       const resolved = resolveLineEffectiveVoice(line, voiceMode, visibleCharacters);
       const voiceProfileStyle = resolveCharacterLiveActingPrompt(resolved.character);
       const isShort = isShortTtsExclamation(line.khmerText);
-      const effectiveTierModel = isShort ? 'gemini-2.5-flash-preview-tts' : ttsModel;
+      const effectiveTierModel = isShort ? 'gemini-3.8-flash-lite-tts' : ttsModel;
 
       let isCached = false;
       if (cachedKeys && cachedKeys.size > 0) {

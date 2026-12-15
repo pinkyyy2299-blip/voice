@@ -1244,7 +1244,7 @@ CHỈ TRẢ VỀ ĐÚNG 1 KHỐI JSON TRONG \`\`\`json ... \`\`\` THEO MẪU SAU
   ]
 }
 \`\`\`
-Lưu ý: gender chỉ dùng "male" hoặc "female"; ageGroup chỉ dùng "child" | "young" | "middle" | "elder"; voiceName BẮT BUỘC khớp đúng giới tính trong [Puck, Fenrir, Charon, Orus] (Nam) hoặc [Leda, Zephyr, Kore, Aoede] (Nữ). Nếu "duo" phải có đủ 2 phần tử speakers với 2 voiceName tương phản khác nhau.`;
+Lưu ý: gender chỉ dùng "male" hoặc "female"; ageGroup chỉ dùng "child" | "young" | "middle" | "elder"; voiceName BẮT BUỘC khớp đúng giới tính trong [Puck, Fenrir, Charon, Orus] (Nam) hoặc [Leda, Zephyr, Kore, Aoede] (Nữ). Nếu "duo" phải có đủ 2 phần tử speakers với 2 voiceName tương phản khác nhau. Trả về DUY NHẤT 1 JSON Object \`{...}\` ở cấp ngoài cùng, TUYỆT ĐỐI KHÔNG bọc trong mảng \`[ {...} ]\`.`;
 
   return {
     promptText,
@@ -1302,7 +1302,7 @@ QUY TẮC TÁCH THOẠI & DỊCH KHMER:
 
   const promptText = `Nghe kỹ lời nói + đối chiếu khung hình/phụ đề (nếu có) theo bối cảnh "${contextDesc}".${
     durationAnchorNote ? ` ${durationAnchorNote.trim()}` : ''
-  } Trả về DUY NHẤT 1 JSON siêu gọn (không giải thích thừa):
+  } Trả về DUY NHẤT 1 JSON Object \`{...}\` siêu gọn ở cấp ngoài cùng, TUYỆT ĐỐI KHÔNG bọc trong mảng \`[ {...} ]\` (không giải thích thừa):
 - "ch": nhân vật (id, n, g, a, ar, r, v, t [âm sắc + nhịp + thái độ], rs [1 câu căn cứ nhận diện] — khóa cứng giới tính & tuổi).
 - "seg": đủ tất cả câu thoại theo thời gian với khóa: s (MM:SS.s), e (MM:SS.s), p ("spk_1"|"spk_2"), k (Khmer khẩu ngữ chuẩn xưng hô បង/អូន/ពូ/មីង/បាទ/ចាស៎ cô đọng 3.5–4.5 từ/giây vừa khít thời lượng), v (nghĩa Việt ngắn), m (1 từ trong [Tự nhiên, Vui vẻ, Thân thiện, Ngạc nhiên, Trầm lắng, Cười nhẹ, Hào hứng, Ấm áp, Hài hước]).
 \`\`\`json
@@ -3320,7 +3320,7 @@ export async function clientTranscribeMediaAudioInline(
 ${modeRule}${hintBlock}
 Chọn voiceId phù hợp giọng gốc từ: ${VALID_GEMINI_VOICES_LIST}.
 
-Trả về DUY NHẤT JSON siêu gọn:
+Trả về DUY NHẤT 1 JSON Object \`{...}\` siêu gọn ở cấp ngoài cùng, TUYỆT ĐỐI KHÔNG bọc trong mảng \`[ {...} ]\`:
 {
   "detectedMode": "single|duo",
   "speakerCount": 1,
@@ -3494,7 +3494,7 @@ Chuyển thể toàn bộ danh sách câu thoại dưới đây sang tiếng Khm
 Bối cảnh: ${contextDesc}
 Vai vế: ${params.transcript.relationship || 'Tự nhiên theo ngữ cảnh'}${hintBlock}
 
-GIỮ NGUYÊN CHÍNH XÁC số lượng câu, thứ tự, s, e, p. Trả về DUY NHẤT JSON gọn:
+GIỮ NGUYÊN CHÍNH XÁC số lượng câu, thứ tự, s, e, p. Trả về DUY NHẤT 1 JSON Object \`{...}\` gọn ở cấp ngoài cùng, TUYỆT ĐỐI KHÔNG bọc trong mảng \`[ {...} ]\`:
 {
   "title": "${(params.transcript.title || 'Kịch bản lồng tiếng').replace(/"/g, "'")}",
   "contextSummary": "Tóm tắt ngắn tiếng Việt",

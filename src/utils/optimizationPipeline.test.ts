@@ -302,7 +302,7 @@ test('studioCacheDb persists Step 1 analysis (SHA-256) and Step 2 TTS ArrayBuffe
   });
   const keyDifferentPromptVer = await buildAnalysisCacheKey(audioBytes, {
     context: 'daily_family',
-    promptVersion: 'v4',
+    promptVersion: 'v5',
   });
   assert.notEqual(key1, keyDifferentContext);
   assert.notEqual(key1, keyDifferentPromptVer);

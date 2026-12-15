@@ -563,3 +563,127 @@ begin
   );
 end;
 $$;
+
+-- ============================================================================
+-- RPC 5: Automated VietQR Webhook Payment Confirmation (Atomic + Idempotent, service_role ONLY)
+-- ============================================================================
+create or replace function public.system_confirm_payment_order(
+  p_order_code text,
+  p_paid_amount integer,
+  p_provider text default 'vietqr_webhook'
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_clean_code text := upper(trim(coalesce(p_order_code, '')));
+  v_provider text := coalesce(nullif(trim(coalesce(p_provider, '')), ''), 'vietqr_webhook');
+  v_order public.payment_orders%rowtype;
+  v_profile public.profiles%rowtype;
+  v_base_time timestamptz;
+  v_next_expiry timestamptz;
+  v_next_plan text;
+begin
+  if length(v_clean_code) = 0 then
+    return jsonb_build_object('ok', false, 'code', 'INVALID_ORDER_CODE', 'error', 'Thiếu mã đơn thanh toán.');
+  end if;
+
+  if coalesce(p_paid_amount, 0) <= 0 then
+    return jsonb_build_object('ok', false, 'code', 'INVALID_AMOUNT', 'error', 'Số tiền thanh toán không hợp lệ.');
+  end if;
+
+  select * into v_order
+  from public.payment_orders
+  where upper(order_code) = v_clean_code
+  for update;
+
+  if not found then
+    return jsonb_build_object('ok', false, 'code', 'ORDER_NOT_FOUND', 'error', 'Không tìm thấy đơn thanh toán khớp mã đơn.');
+  end if;
+
+  if v_order.status = 'paid' then
+    return jsonb_build_object(
+      'ok', true,
+      'already_paid', true,
+      'order', to_jsonb(v_order)
+    );
+  end if;
+
+  if v_order.status <> 'pending' then
+    return jsonb_build_object(
+      'ok', false,
+      'code', 'ORDER_NOT_PENDING',
+      'error', 'Đơn thanh toán không còn ở trạng thái chờ thanh toán.',
+      'status', v_order.status
+    );
+  end if;
+
+  if p_paid_amount < v_order.amount_vnd then
+    return jsonb_build_object(
+      'ok', false,
+      'code', 'INSUFFICIENT_AMOUNT',
+      'error', 'Số tiền chuyển khoản thấp hơn giá trị đơn hàng.',
+      'expected_amount', v_order.amount_vnd,
+      'paid_amount', p_paid_amount
+    );
+  end if;
+
+  select * into v_profile from public.profiles where id = v_order.user_id for update;
+  if not found then
+    return jsonb_build_object('ok', false, 'code', 'PROFILE_NOT_FOUND', 'error', 'Không tìm thấy tài khoản khách hàng.');
+  end if;
+
+  if v_order.duration_days >= 36500 or (v_profile.expires_at is not null and v_profile.expires_at > now() + interval '50 years') then
+    v_next_expiry := now() + interval '36500 days';
+  else
+    v_base_time := greatest(coalesce(v_profile.expires_at, now()), now());
+    v_next_expiry := v_base_time + make_interval(days => v_order.duration_days);
+  end if;
+
+  v_next_plan := case
+    when v_order.plan = 'agency' then 'agency'
+    when v_profile.plan = 'agency' and v_profile.expires_at > now() then 'agency'
+    else v_order.plan
+  end;
+
+  update public.payment_orders
+  set status = 'paid',
+      paid_at = now(),
+      approved_by = v_provider
+  where id = v_order.id
+  returning * into v_order;
+
+  update public.profiles
+  set plan = v_next_plan,
+      expires_at = v_next_expiry,
+      updated_at = now()
+  where id = v_profile.id
+  returning * into v_profile;
+
+  return jsonb_build_object(
+    'ok', true,
+    'already_paid', false,
+    'order', to_jsonb(v_order),
+    'profile', to_jsonb(v_profile)
+  );
+end;
+$$;
+
+-- ============================================================================
+-- EXPLICIT RPC EXECUTION GRANTS (Least Privilege)
+-- ============================================================================
+grant execute on function
+  public.register_session_token(text),
+  public.redeem_license_key(text),
+  public.create_payment_order(text),
+  public.admin_approve_order(uuid)
+to authenticated;
+
+revoke all on function public.system_confirm_payment_order(text, integer, text)
+from public, anon, authenticated;
+
+grant execute on function public.system_confirm_payment_order(text, integer, text)
+to service_role;
+

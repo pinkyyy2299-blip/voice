@@ -124,6 +124,7 @@ import {
 } from './utils/apiKeyManager';
 import {
   clearAllKeyModelQuotas,
+  clearDiscoveredModelsCache,
   clearKeyModelQuotasForKey,
   clearSessionTimeoutDeprioritizedModels,
   clearSessionZeroQuotaDeprioritizedModels,
@@ -232,6 +233,7 @@ import {
 } from './audio/synthLibrary';
 import {
   base64GeminiAudioToWavBlob,
+  clearDecodedAudioCache,
   createSilentAudioBuffer,
   decodeArrayBufferGeminiAudio,
   decodeBase64GeminiAudio,
@@ -1186,7 +1188,7 @@ export default function App() {
       const resolved = resolveLineEffectiveVoice(line, voiceMode, visibleCharacters);
       const voiceProfileStyle = resolveCharacterLiveActingPrompt(resolved.character);
       const effectiveTierModel = isShortTtsExclamation(line.khmerText)
-        ? 'gemini-2.5-flash-preview-tts'
+        ? 'gemini-3.8-flash-lite-tts'
         : mixerSettings.ttsModel;
       const segKey = buildTtsSegmentCacheKey({
         khmerText: line.khmerText,
@@ -1602,6 +1604,10 @@ export default function App() {
         }
 
         const exportMs = Math.max(0, performance.now() - exportStartedAt);
+        const resolvedDurationSec =
+          result.durationSec > 0
+            ? result.durationSec
+            : targetDurationSec || targetRecord.durationSec || 0;
         const asset: ExportedVideoAsset = {
           blob: result.blob,
           url: objectUrl,
@@ -1610,7 +1616,7 @@ export default function App() {
           extension: result.extension,
           engine: result.engine,
           muxMode: result.muxMode,
-          durationSec: result.durationSec,
+          durationSec: resolvedDurationSec,
           sizeBytes: result.blob.size,
           savedMode,
           savedFolderName,
@@ -1649,18 +1655,24 @@ export default function App() {
         };
         lastStageTimingRef.current = timingSummary;
 
+        const isAdminUser = Boolean(
+          currentUserRef.current && evaluateCommercialAccess(currentUserRef.current).isAdmin
+        );
+
         setProgress((prev) => ({
           ...prev,
           stage: 'done',
           message: overrides?.isAutoPilot
             ? `Auto-Pilot hoàn tất xuất ${fileName} (${(exportMs / 1000).toFixed(1)}s xuất MP4)!`
-            : `Đã ghép xuất xong ${fileName} trong ${(exportMs / 1000).toFixed(1)}s (${
-                result.muxMode === 'ultrafast_transcode'
-                  ? 'FFmpeg libx264 ultrafast'
-                  : result.engine === 'ffmpeg'
-                    ? 'FFmpeg -c:v copy'
-                    : 'Trình duyệt'
-              }).`,
+            : isAdminUser
+              ? `Đã ghép xuất xong ${fileName} trong ${(exportMs / 1000).toFixed(1)}s (${
+                  result.muxMode === 'ultrafast_transcode'
+                    ? 'FFmpeg libx264 ultrafast'
+                    : result.engine === 'ffmpeg'
+                      ? 'FFmpeg -c:v copy'
+                      : 'Trình duyệt'
+                }).`
+              : `Đã xuất xong video ${fileName} trong ${(exportMs / 1000).toFixed(1)}s.`,
           timingSummary,
         }));
 
@@ -1670,7 +1682,7 @@ export default function App() {
             userId: activeUser.id,
             userEmail: activeUser.email,
             action: 'export_video',
-            videoDurationSec: result.durationSec,
+            videoDurationSec: resolvedDurationSec,
             detail: `${fileName} (${result.engine}${result.muxMode ? `:${result.muxMode}` : ''})`,
             authMode: activeUser.authMode,
           });
@@ -2156,6 +2168,11 @@ export default function App() {
     setPlayingAudioKey(null);
     setPlayingPreviewCharacterId(null);
     setPlayingHistoryTakeId(null);
+    setPlayingLineId(null);
+    setPreviewingLineId(null);
+    setPlayingVoiceId(null);
+    setPreviewingVoiceId(null);
+    setActiveVideoLineId(null);
     setIsExportingVideo(false);
     setIsDetectingSpeakers(false);
 
@@ -2175,6 +2192,7 @@ export default function App() {
     synthesizedLineCacheRef.current.clear();
     voicePreviewCache.clear();
     clearInstrumentalTrackCache();
+    clearDecodedAudioCache();
     preparedMediaCacheRef.current = null;
     lastFailedActionRef.current = null;
     lastMediaActionRef.current = null;
@@ -2204,6 +2222,7 @@ export default function App() {
     setRelationshipSummary(INITIAL_CHARACTERS[0]?.relationship || '');
     setVoiceMode('dual');
     setStep1Tab('text');
+    setActiveStep(1);
     setMediaFile(null);
     setMediaPreviewUrl(null);
     setMediaDurationSec(null);
@@ -4448,7 +4467,7 @@ export default function App() {
     const voiceProfileStyle = resolveCharacterLiveActingPrompt(resolved.character);
     const isShortLine = isShortTtsExclamation(cleanText);
     const effectiveTierModel = isShortLine
-      ? 'gemini-2.5-flash-preview-tts'
+      ? 'gemini-3.8-flash-lite-tts'
       : mixerSettings.ttsModel;
     const segCacheKey = buildTtsSegmentCacheKey({
       khmerText: line.khmerText,
@@ -4530,9 +4549,13 @@ export default function App() {
       });
       recordUsedTtsModel(res.modelUsed, res.autoFallbackUsed, res.fallbackReason);
 
-      const rawBytes = base64ToArrayBuffer(res.audioBase64);
-      const buffer = decodeBase64GeminiAudio(res.audioBase64, res.sampleRate);
-      synthesizedLineCacheRef.current.set(segCacheKey, buffer, res.modelUsed);
+      const rawDecoded = decodeBase64GeminiAudio(res.audioBase64, res.sampleRate);
+      const trimmedBuffer = trimAudioBufferSilence(rawDecoded, { threshold: 0.01 });
+      const trimmedWavBytes = encodeWav16BitPcm(
+        [trimmedBuffer.getChannelData(0)],
+        trimmedBuffer.sampleRate
+      );
+      synthesizedLineCacheRef.current.set(segCacheKey, trimmedBuffer, res.modelUsed);
       setCachedLineKeys((prev) => {
         const next = new Set(prev);
         next.add(segCacheKey);
@@ -4541,12 +4564,12 @@ export default function App() {
       setCacheRevision((n) => n + 1);
       void saveCachedTtsAudioToDb(
         persistentCacheKey,
-        rawBytes,
-        res.sampleRate || 24000,
+        trimmedWavBytes,
+        trimmedBuffer.sampleRate,
         res.modelUsed
       );
 
-      playResolvedBuffer(buffer);
+      playResolvedBuffer(trimmedBuffer);
       if (isAdminUser) {
         pushToast(
           'success',
@@ -4572,12 +4595,31 @@ export default function App() {
   };
 
   const handleClearAllStudioCache = async () => {
+    const isRenderingNow =
+      progress.stage === 'synthesizing' || progress.stage === 'mixing';
+    if (
+      isAnalyzingMediaRef.current ||
+      isRenderingNow ||
+      isExportingVideo ||
+      isRunningAutoPilotRef.current
+    ) {
+      pushToast(
+        'warning',
+        'Đang có tác vụ xử lý',
+        'Vui lòng đợi tác vụ hiện tại hoàn tất trước khi xóa bộ nhớ đệm.'
+      );
+      return;
+    }
+
     setIsClearingCache(true);
     try {
       previewPlayer.stop();
       setPlayingAudioKey(null);
       setPlayingPreviewCharacterId(null);
       setPlayingLineId(null);
+      setPreviewingLineId(null);
+      setPlayingVoiceId(null);
+      setPreviewingVoiceId(null);
 
       const clearedDb = await clearAllStudioCacheFromDb();
       const clearedRamVoices = synthesizedLineCacheRef.current.size;
@@ -4588,6 +4630,11 @@ export default function App() {
       setCachedPreviewKeys(new Set());
 
       clearInstrumentalTrackCache();
+      clearDecodedAudioCache();
+      clearDiscoveredModelsCache();
+      clearSessionTimeoutDeprioritizedModels();
+      clearSessionZeroQuotaDeprioritizedModels();
+      setLineTimingMetrics({});
       preparedMediaCacheRef.current = null;
       visualKeyframesCacheRef.current = null;
       setCacheRevision((n) => n + 1);
@@ -5112,7 +5159,7 @@ export default function App() {
           const voiceProfileStyle = resolveCharacterLiveActingPrompt(resolved.character);
           const isShortLine = isShortTtsExclamation(line.khmerText);
           const effectiveTierModel = isShortLine
-            ? 'gemini-2.5-flash-preview-tts'
+            ? 'gemini-3.8-flash-lite-tts'
             : activeTtsModel;
 
           const segCacheKey = buildTtsSegmentCacheKey({
@@ -5884,6 +5931,7 @@ export default function App() {
       const liveAccess = currentUserRef.current
         ? evaluateCommercialAccess(currentUserRef.current)
         : null;
+      const isAdminUser = Boolean(liveAccess?.isAdmin);
 
       if (isVideoFile && targetPreviewUrl && liveAccess?.canExportMp4) {
         const exportOutcome = await handleExportDubbedVideo({
@@ -5912,11 +5960,13 @@ export default function App() {
           pushToast(
             'success',
             `Auto-Pilot hoàn tất trọn gói trong ${totalSec}s!`,
-            `Đã dùng ${renderOutcome.apiCallsUsed} lượt API${renderOutcome.apiCallsSaved > 0 ? ` (tiết kiệm ${renderOutcome.apiCallsSaved} lượt)` : ''} · Xuất ${exportOutcome.asset.fileName}.`
+            isAdminUser
+              ? `Đã dùng ${renderOutcome.apiCallsUsed} lượt API${renderOutcome.apiCallsSaved > 0 ? ` (tiết kiệm ${renderOutcome.apiCallsSaved} lượt)` : ''} · Xuất ${exportOutcome.asset.fileName}.`
+              : `Đã xuất xong video ${exportOutcome.asset.fileName}.`
           );
         }
       } else {
-        // Audio-only file OR Free Trial account -> finish cleanly by auto-downloading WAV mix
+        // Audio-only file OR account without MP4 export access -> finish cleanly by auto-downloading WAV mix
         const wavName = sanitizeWavDownloadFilename(renderOutcome.record.title, 'mix');
         triggerBrowserDownload(renderOutcome.record.audioBlob, wavName);
         const totalMs = Math.max(0, performance.now() - autoPilotStartedAt);
@@ -5947,8 +5997,12 @@ export default function App() {
           'success',
           `Auto-Pilot hoàn tất trong ${(totalMs / 1000).toFixed(1)}s`,
           !isVideoFile
-            ? `Đã dùng ${renderOutcome.apiCallsUsed} lượt API${renderOutcome.apiCallsSaved > 0 ? ` (tiết kiệm ${renderOutcome.apiCallsSaved} lượt)` : ''} · Tự tải ${wavName}.`
-            : `Đã tự động tải file WAV ${wavName} (nâng cấp Pro để tự động xuất thêm Video .MP4).`
+            ? isAdminUser
+              ? `Đã dùng ${renderOutcome.apiCallsUsed} lượt API${renderOutcome.apiCallsSaved > 0 ? ` (tiết kiệm ${renderOutcome.apiCallsSaved} lượt)` : ''} · Tự tải ${wavName}.`
+              : `Đã tự động tải bản thu âm ${wavName}.`
+            : !liveAccess?.canExportMp4
+              ? `Đã tự động tải file WAV ${wavName} (gia hạn gói để tự động xuất thêm Video .MP4).`
+              : `Đã tự động tải file WAV ${wavName}.`
         );
       }
     } finally {

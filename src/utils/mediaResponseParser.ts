@@ -195,18 +195,177 @@ export function normalizeSegmentTimeRange(
   };
 }
 
+const CONTAINER_ARRAY_KEYS = [
+  'seg',
+  'segments',
+  'dialogues',
+  'lines',
+  'transcript',
+  'items',
+  'utterances',
+  'script',
+] as const;
+
+const CONTAINER_CHAR_KEYS = ['ch', 'characters', 'speakers'] as const;
+
+const KHMER_SCRIPT_REGEX = /[\u1780-\u17FF]/;
+
+const KHMER_FALLBACK_SKIP_KEYS = new Set([
+  'id',
+  'p',
+  'speakerid',
+  'speaker_id',
+  'characterid',
+  'character_id',
+  's',
+  'e',
+  'starttime',
+  'start_time',
+  'start',
+  'from',
+  'endtime',
+  'end_time',
+  'end',
+  'to',
+  'm',
+  'emotion',
+  'mood',
+  'tone',
+  'voiceid',
+  'voicename',
+  'v',
+  'vietnamesetext',
+  'vietnamese_text',
+  'vietnamesemeaning',
+  'vietnamese_meaning',
+  'vietnamese',
+  'vi',
+  'vn',
+  'vi_text',
+]);
+
+function hasDirectDialogueText(obj: Record<string, unknown>): boolean {
+  const k = obj.k;
+  const khmerText = obj.khmerText;
+  return (
+    (typeof k === 'string' && k.trim().length > 0) ||
+    (typeof khmerText === 'string' && khmerText.trim().length > 0)
+  );
+}
+
+function isMediaAnalysisContainerObject(val: unknown): val is Record<string, unknown> {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
+  const obj = val as Record<string, unknown>;
+  if (hasDirectDialogueText(obj)) return false;
+
+  for (const key of CONTAINER_ARRAY_KEYS) {
+    if (Array.isArray(obj[key])) return true;
+  }
+  for (const key of CONTAINER_CHAR_KEYS) {
+    if (Array.isArray(obj[key])) return true;
+  }
+  if (typeof obj.detectedMode === 'string' || typeof obj.speakerMode === 'string') {
+    return true;
+  }
+  return false;
+}
+
+function extractContainerArray(
+  obj: Record<string, unknown>,
+  keys: readonly string[]
+): unknown[] {
+  for (const key of keys) {
+    const val = obj[key];
+    if (Array.isArray(val) && val.length > 0) {
+      return val;
+    }
+  }
+  return [];
+}
+
 /**
- * Extracts raw segment objects from any JSON structure Gemini may return:
- * `segments || dialogues || lines || transcript || items || (Array.isArray(parsed) ? parsed : [])`.
+ * Unwraps array-wrapped top-level container responses such as `[{ detectedMode, ch: [...], seg: [...] }]`
+ * (or merges multiple container elements when Gemini splits a single chunk into `[{ seg: [...] }, { seg: [...] }]`).
+ * Genuine arrays of dialogue lines (`[{ k: '...', v: '...' }, ...]`) are returned untouched.
  */
-export function extractRawSegmentEntries(parsed: unknown): unknown[] {
-  if (Array.isArray(parsed)) {
+function unwrapContainerPayload(parsed: unknown): unknown {
+  if (!Array.isArray(parsed) || parsed.length === 0) {
     return parsed;
   }
-  if (!parsed || typeof parsed !== 'object') {
+  if (!isMediaAnalysisContainerObject(parsed[0])) {
+    return parsed;
+  }
+  if (parsed.length === 1) {
+    return parsed[0];
+  }
+
+  const first = parsed[0];
+  const merged: Record<string, unknown> = { ...first };
+  const mergedChars: unknown[] = [];
+  const seenCharKeys = new Set<string>();
+  const mergedSegs: unknown[] = [];
+
+  for (const elem of parsed) {
+    if (!isMediaAnalysisContainerObject(elem)) continue;
+
+    const chars = extractContainerArray(elem, CONTAINER_CHAR_KEYS);
+    for (const c of chars) {
+      if (c && typeof c === 'object') {
+        const cRec = c as Record<string, unknown>;
+        const dedupeKey = String(
+          cRec.id ?? cRec.p ?? cRec.name ?? cRec.n ?? ''
+        )
+          .trim()
+          .toLowerCase();
+        if (dedupeKey && seenCharKeys.has(dedupeKey)) continue;
+        if (dedupeKey) seenCharKeys.add(dedupeKey);
+      }
+      mergedChars.push(c);
+    }
+
+    const segs = extractContainerArray(elem, CONTAINER_ARRAY_KEYS);
+    if (segs.length > 0) {
+      mergedSegs.push(...segs);
+    }
+  }
+
+  for (const key of CONTAINER_ARRAY_KEYS) {
+    delete merged[key];
+  }
+  for (const key of CONTAINER_CHAR_KEYS) {
+    delete merged[key];
+  }
+  merged.ch = mergedChars;
+  merged.seg = mergedSegs;
+  return merged;
+}
+
+function findFallbackKhmerUnicodeValue(item: Record<string, unknown>): string {
+  for (const [key, val] of Object.entries(item)) {
+    if (typeof val !== 'string') continue;
+    if (KHMER_FALLBACK_SKIP_KEYS.has(key.toLowerCase())) continue;
+    const trimmed = val.trim();
+    if (trimmed && KHMER_SCRIPT_REGEX.test(trimmed)) {
+      return trimmed;
+    }
+  }
+  return '';
+}
+
+/**
+ * Extracts raw segment objects from any JSON structure Gemini may return:
+ * `segments || dialogues || lines || transcript || items || (Array.isArray(parsed) ? parsed : [])`,
+ * transparently unwrapping container arrays `[{ seg: [...] }]`.
+ */
+export function extractRawSegmentEntries(parsed: unknown): unknown[] {
+  const unwrapped = unwrapContainerPayload(parsed);
+  if (Array.isArray(unwrapped)) {
+    return unwrapped;
+  }
+  if (!unwrapped || typeof unwrapped !== 'object') {
     return [];
   }
-  const rec = parsed as Record<string, unknown>;
+  const rec = unwrapped as Record<string, unknown>;
   const candidates = [
     rec.seg,
     rec.segments,
@@ -235,18 +394,19 @@ export function extractRawSegmentEntries(parsed: unknown): unknown[] {
 }
 
 /**
- * Normalizes any Gemini media-analysis JSON (unified `segments`/`characters` OR legacy `lines`/`dialogues`/`transcript`/`items`)
- * into a rock-solid canonical structure without dropping valid segments when optional fields are missing.
+ * Normalizes any Gemini media-analysis JSON (unified `segments`/`characters` OR legacy `lines`/`dialogues`/`transcript`/`items`
+ * OR array-wrapped container `[{ ch, seg }]`) into a rock-solid canonical structure without dropping valid segments.
  */
 export function normalizeMediaAnalysisPayload(
   parsed: unknown
 ): NormalizedMediaPayload {
+  const unwrapped = unwrapContainerPayload(parsed);
   const rec: Record<string, unknown> =
-    parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
+    unwrapped && typeof unwrapped === 'object' && !Array.isArray(unwrapped)
+      ? (unwrapped as Record<string, unknown>)
       : {};
 
-  const rawEntries = extractRawSegmentEntries(parsed);
+  const rawEntries = extractRawSegmentEntries(unwrapped);
   const rawChars = Array.isArray(rec.ch)
     ? rec.ch
     : Array.isArray(rec.characters)
@@ -328,22 +488,28 @@ export function normalizeMediaAnalysisPayload(
     const item = rawItem as Record<string, unknown>;
 
     // Flexible text aliases + compact keys (`k`, `v`, `p`, `s`, `e`, `m`, `n`) + full/snake_case keys
-    const primaryText = readFirstNonEmptyString(item, [
-      'k',
-      'khmerText',
-      'khmer_text',
-      'khmer',
-      'khmerTranslation',
-      'khmer_translation',
-      'text',
-      'content',
-      'dialogue',
-      'line',
-      'transcript',
-      'speech',
-      'subtitle',
-      'utterance',
-    ]);
+    const primaryText =
+      readFirstNonEmptyString(item, [
+        'k',
+        'khmerText',
+        'khmer_text',
+        'khmer',
+        'km',
+        'kh',
+        'khmer_script',
+        'khmerTranslation',
+        'khmer_translation',
+        'translation_khmer',
+        'spoken_text',
+        'text',
+        'content',
+        'dialogue',
+        'line',
+        'transcript',
+        'speech',
+        'subtitle',
+        'utterance',
+      ]) || findFallbackKhmerUnicodeValue(item);
     const vietnameseText = readFirstNonEmptyString(item, [
       'v',
       'vietnameseText',
@@ -352,6 +518,8 @@ export function normalizeMediaAnalysisPayload(
       'vietnamese_meaning',
       'vietnamese',
       'vi',
+      'vn',
+      'vi_text',
       'meaning',
       'translation',
       'sourceText',

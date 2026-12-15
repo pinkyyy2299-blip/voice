@@ -327,5 +327,71 @@ test('normalizeMediaAnalysisPayload maps compact ch JSON rs field to analysisRea
   assert.equal(compact.characters[0].voiceId, 'Zephyr');
 });
 
+test('normalizeMediaAnalysisPayload unwraps array-wrapped container [{ ch, seg }] and merges multi-container arrays', () => {
+  const singleWrapped = normalizeMediaAnalysisPayload([
+    {
+      detectedMode: 'duo',
+      title: 'Khách hỏi giá',
+      ch: [
+        { id: 'spk_1', n: 'Chú khách', g: 'male', a: 'elder', v: 'Charon' },
+        { id: 'spk_2', n: 'Cô bán hàng', g: 'female', a: 'young', v: 'Zephyr' },
+      ],
+      seg: [
+        { s: '00:00.2', e: '00:03.0', p: 'spk_1', k: 'សួស្តីក្មួយ!', v: 'Chào cháu!' },
+        { s: '00:03.2', e: '00:06.1', p: 'spk_2', k: 'ចាស៎ លោកពូ!', v: 'Dạ chú!' },
+      ],
+    },
+  ]);
+
+  assert.equal(singleWrapped.detectedMode, 'duo');
+  assert.equal(singleWrapped.title, 'Khách hỏi giá');
+  assert.equal(singleWrapped.characters.length, 2);
+  assert.equal(singleWrapped.segments.length, 2);
+  assert.equal(singleWrapped.segments[0].khmerText, 'សួស្តីក្មួយ!');
+  assert.equal(singleWrapped.segments[1].characterName, 'Cô bán hàng');
+
+  const multiWrapped = normalizeMediaAnalysisPayload([
+    {
+      detectedMode: 'single',
+      ch: [{ id: 'spk_1', n: 'Người dẫn', g: 'female', v: 'Kore' }],
+      seg: [{ s: '00:00.0', e: '00:02.5', p: 'spk_1', k: 'សួស្តីបងប្អូន!', v: 'Chào cả nhà!' }],
+    },
+    {
+      ch: [{ id: 'spk_1', n: 'Người dẫn', g: 'female', v: 'Kore' }],
+      segments: [{ s: '00:02.6', e: '00:05.0', p: 'spk_1', k: 'ថ្ងៃនេះមានប្រូម៉ូសិន!', v: 'Hôm nay có khuyến mãi!' }],
+    },
+  ]);
+
+  assert.equal(multiWrapped.characters.length, 1);
+  assert.equal(multiWrapped.segments.length, 2);
+  assert.equal(multiWrapped.segments[1].khmerText, 'ថ្ងៃនេះមានប្រូម៉ូសិន!');
+});
+
+test('normalizeMediaAnalysisPayload supports extended text aliases (km, kh, khmer_script, translation_khmer, spoken_text, vn, vi_text) and Khmer Unicode fallback', () => {
+  const payload = normalizeMediaAnalysisPayload({
+    detectedMode: 'single',
+    seg: [
+      { s: '00:00.0', e: '00:02.0', km: 'សួស្តី!', vn: 'Xin chào!' },
+      { s: '00:02.1', e: '00:04.0', kh: 'អរគុណច្រើន!', vi_text: 'Cảm ơn nhiều!' },
+      { s: '00:04.1', e: '00:06.0', khmer_script: 'តម្លៃពិសេសណាស់!', vn: 'Giá đặc biệt lắm!' },
+      { s: '00:06.1', e: '00:08.0', translation_khmer: 'កម្ម៉ង់ឥឡូវនេះ!', vi_text: 'Đặt ngay lúc này!' },
+      { s: '00:08.1', e: '00:10.0', spoken_text: 'ដឹកជញ្ជូនដល់ផ្ទះ!', v: 'Giao tận nhà!' },
+      { s: '00:10.1', e: '00:12.0', custom_unexpected_field: 'សូមអរគុណបងប្អូន!', vn: 'Cảm ơn anh chị!' },
+    ],
+  });
+
+  assert.equal(payload.segments.length, 6);
+  assert.equal(payload.segments[0].khmerText, 'សួស្តី!');
+  assert.equal(payload.segments[0].vietnameseText, 'Xin chào!');
+  assert.equal(payload.segments[1].khmerText, 'អរគុណច្រើន!');
+  assert.equal(payload.segments[1].vietnameseText, 'Cảm ơn nhiều!');
+  assert.equal(payload.segments[2].khmerText, 'តម្លៃពិសេសណាស់!');
+  assert.equal(payload.segments[3].khmerText, 'កម្ម៉ង់ឥឡូវនេះ!');
+  assert.equal(payload.segments[4].khmerText, 'ដឹកជញ្ជូនដល់ផ្ទះ!');
+  assert.equal(payload.segments[5].khmerText, 'សូមអរគុណបងប្អូន!');
+  assert.equal(payload.segments[5].vietnameseText, 'Cảm ơn anh chị!');
+});
+
+
 
 

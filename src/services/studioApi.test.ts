@@ -1575,7 +1575,7 @@ test('analyzeMediaFileUpload re-uploads file with Key #2 via direct client SDK w
   }
 });
 
-test('synthesizeSingleLineTts with auto exhausts gemini-3.8-flash-tts across ALL Keys before dropping to gemini-2.5-flash-preview-tts (direct client SDK)', async () => {
+test('synthesizeSingleLineTts with auto exhausts gemini-3.8-flash-tts across ALL Keys before dropping to gemini-3.8-flash-lite-tts (direct client SDK)', async () => {
   clearAllKeyModelQuotas();
   clearDiscoveredModelsCache();
   resetKeyLoadTracker();
@@ -1638,9 +1638,9 @@ test('synthesizeSingleLineTts with auto exhausts gemini-3.8-flash-tts across ALL
     assert.deepEqual(trace, [
       'k1::gemini-3.8-flash-tts',
       'k2::gemini-3.8-flash-tts',
-      'k1::gemini-2.5-flash-preview-tts',
+      'k1::gemini-3.8-flash-lite-tts',
     ]);
-    assert.equal(out.modelUsed, 'gemini-2.5-flash-preview-tts');
+    assert.equal(out.modelUsed, 'gemini-3.8-flash-lite-tts');
   } finally {
     setClientGeminiFactoryForTesting(null);
     globalThis.fetch = originalFetch;
@@ -2226,10 +2226,10 @@ test('two-environment adaptive routing: PROXY_GENERATION_DISABLED flips to local
 
 test('withTimeout aborts hung promises with StudioApiError(504, isTransientOverload=true, isTimeout=true) and propagates modelAttempted while distinguishing external AbortSignal cleanly', async () => {
   assert.equal(TIMEOUT_LIST_TEST_MS, 10_000);
-  assert.equal(TIMEOUT_MEDIA_CHUNK_MS, 50_000);
-  assert.equal(TIMEOUT_MEDIA_ANALYSIS_MS, 65_000);
-  assert.equal(TIMEOUT_TEXT_MS, 35_000);
-  assert.equal(TIMEOUT_TTS_MS, 40_000);
+  assert.equal(TIMEOUT_MEDIA_CHUNK_MS, 75_000);
+  assert.equal(TIMEOUT_MEDIA_ANALYSIS_MS, 90_000);
+  assert.equal(TIMEOUT_TEXT_MS, 55_000);
+  assert.equal(TIMEOUT_TTS_MS, 65_000);
   assert.equal(FAST_OVERLOAD_RETRY_DELAY_MS, 1400);
   assert.equal(MAX_OVERLOAD_KEYS_PER_MODEL, 3);
   assert.equal(MAX_NETWORK_FAILURES_PER_MODEL, 4);
@@ -3225,7 +3225,7 @@ test('concurrent Auto-Wait workers stagger wakeup delays (+1500ms per waiter slo
         }
         return 'okA';
       },
-      { kind: 'tts', purpose: 'tts_main', preferredModel: 'gemini-3.8-flash-tts', excludeModels: ['gemini-2.5-flash-preview-tts'] },
+      { kind: 'tts', purpose: 'tts_main', preferredModel: 'gemini-3.8-flash-tts', excludeModels: ['gemini-3.8-flash-lite-tts'] },
       { getKeyState: () => state, now: () => clockA, sleep: makeWorkerSleep('A') }
     );
 
@@ -3243,7 +3243,7 @@ test('concurrent Auto-Wait workers stagger wakeup delays (+1500ms per waiter slo
         }
         return 'okB';
       },
-      { kind: 'tts', purpose: 'tts_main', preferredModel: 'gemini-3.8-flash-tts', excludeModels: ['gemini-2.5-flash-preview-tts'] },
+      { kind: 'tts', purpose: 'tts_main', preferredModel: 'gemini-3.8-flash-tts', excludeModels: ['gemini-3.8-flash-lite-tts'] },
       { getKeyState: () => state, now: () => clockB, sleep: makeWorkerSleep('B') }
     );
 
@@ -3418,6 +3418,75 @@ test('analyzeMediaInline embeds accurate httpStatus: 503 inside diagnostics rawE
     clearAllKeyModelQuotas();
   }
 });
+
+test('executeWithProPriorityAcrossKeys preserves 502 / isEmptyModelResponse instead of overwriting into 503 after an earlier 503 model', async () => {
+  clearAllKeyModelQuotas();
+  clearDiscoveredModelsCache();
+  resetKeyLoadTracker();
+  setServerHasSystemApiKey(false);
+
+  const state: ApiKeyState = {
+    activeKeyId: 'k1',
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [
+      { id: 'k1', label: 'Key #1', key: 'AIzaSyNoOverwrite502Key0001', addedAt: '2026-01-01', status: 'ready' },
+    ],
+  };
+
+  let callIdx = 0;
+  try {
+    await assert.rejects(
+      () =>
+        executeWithProPriorityAcrossKeys(
+          async (_candidate, model) => {
+            callIdx += 1;
+            if (callIdx === 1) {
+              throw new StudioApiError({
+                message: '503 UNAVAILABLE',
+                status: 503,
+                isTransientOverload: true,
+                modelAttempted: model,
+              });
+            }
+            throw new StudioApiError({
+              message: 'Phản hồi JSON rỗng từ model (502)',
+              status: 502,
+              detail: 'ZERO_SEGMENTS',
+              isEmptyModelResponse: true,
+              isTransientOverload: false,
+              apiFinishReason: 'STOP',
+              rawModelTextSnippet: '[{}]',
+              modelAttempted: model,
+            });
+          },
+          {
+            kind: 'analysis',
+            purpose: 'translate_khmer',
+            preferredModel: 'auto',
+          },
+          {
+            getKeyState: () => state,
+            now: () => T0,
+            sleep: async () => {},
+          }
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof StudioApiError);
+        assert.equal(err.status, 502);
+        assert.equal(err.isEmptyModelResponse, true);
+        assert.equal(err.isTransientOverload, false);
+        assert.equal(err.apiFinishReason, 'STOP');
+        assert.equal(err.rawModelTextSnippet, '[{}]');
+        assert.deepEqual(err.triedModels, ['gemini-2.5-flash', 'gemini-2.5-pro']);
+        return true;
+      }
+    );
+  } finally {
+    clearAllKeyModelQuotas();
+  }
+});
+
 
 
 

@@ -371,10 +371,10 @@ export interface KeyFailoverExecutionOptions {
 }
 
 export const TIMEOUT_LIST_TEST_MS = 10_000;
-export const TIMEOUT_MEDIA_CHUNK_MS = 50_000;
-export const TIMEOUT_MEDIA_ANALYSIS_MS = 65_000;
-export const TIMEOUT_TEXT_MS = 35_000;
-export const TIMEOUT_TTS_MS = 40_000;
+export const TIMEOUT_MEDIA_CHUNK_MS = 75_000;
+export const TIMEOUT_MEDIA_ANALYSIS_MS = 90_000;
+export const TIMEOUT_TEXT_MS = 55_000;
+export const TIMEOUT_TTS_MS = 65_000;
 export const FAST_OVERLOAD_RETRY_DELAY_MS = 1400;
 export const MAX_OVERLOAD_KEYS_PER_MODEL = 3;
 export const MAX_NETWORK_FAILURES_PER_MODEL = 4;
@@ -2351,7 +2351,40 @@ export async function executeWithProPriorityAcrossKeys<T>(
     });
   }
 
-  if (sawTransientOverload && lastError) {
+  const lastErrorIsEmptyOr502 = Boolean(
+    lastError && (lastError.status === 502 || lastError.isEmptyModelResponse)
+  );
+  const lastErrorIsTransientOverload = Boolean(
+    lastError &&
+      !lastErrorIsEmptyOr502 &&
+      (lastError.isTransientOverload || isTransientUnavailableError(lastError))
+  );
+
+  if (lastErrorIsEmptyOr502 && lastError) {
+    throw new StudioApiError({
+      message: lastError.message,
+      status: lastError.status,
+      detail: lastError.detail,
+      rawError: lastError.rawError,
+      rawErrorMessage: lastError.rawErrorMessage,
+      isRateLimit: false,
+      isInvalidKey: false,
+      isTransientOverload: false,
+      isTtsEmptyAudio: lastError.isTtsEmptyAudio,
+      isEmptyModelResponse: lastError.isEmptyModelResponse,
+      retryAfterSec: lastError.retryAfterSec,
+      exhaustedModels: triedModels.length > 1,
+      triedModels,
+      modelAttempted: lastError.modelAttempted,
+      apiFinishReason: lastError.apiFinishReason,
+      blockReason: lastError.blockReason,
+      candidatesCount: lastError.candidatesCount,
+      rawModelTextSnippet: lastError.rawModelTextSnippet,
+      attempts: lastError.attempts,
+    });
+  }
+
+  if (sawTransientOverload && lastError && lastErrorIsTransientOverload) {
     const code = extractTransientStatusCode(lastError);
     throw new StudioApiError({
       message: buildAllModelsOverloadedMessage(code),

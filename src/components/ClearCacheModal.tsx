@@ -62,8 +62,7 @@ export const ClearCacheModal: React.FC<ClearCacheModalProps> = ({
 
   const totalSavedItems =
     (stats?.analysisCount ?? 0) +
-    (stats?.ttsAudioCount ?? 0) +
-    inMemoryVoiceCount +
+    Math.max(stats?.ttsAudioCount ?? 0, inMemoryVoiceCount) +
     inMemoryPreviewCount +
     (hasInstrumentalCache ? 1 : 0);
 

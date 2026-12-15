@@ -72,7 +72,7 @@ export const MEDIA_ANALYSIS_TIER2_FLASH_LITE_MODELS = [
 ] as const;
 export const MEDIA_ANALYSIS_TIER3_PRO_RESCUE_MODELS = ['gemini-2.5-pro'] as const;
 export const PINNED_TEXT_ANALYSIS_MODELS = ['gemini-2.5-flash', 'gemini-2.5-pro'] as const;
-export const PINNED_TTS_MODELS = ['gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts'] as const;
+export const PINNED_TTS_MODELS = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'] as const;
 
 /**
  * Models prone to >35–60s hanging timeouts on audio/video media analysis.
@@ -1313,6 +1313,7 @@ const FLASH_TRACKED_MODELS = [
   ANALYSIS_FLASH_MODEL,
   'gemini-2.5-flash-lite',
   'gemini-3.8-flash-tts',
+  'gemini-3.8-flash-lite-tts',
   TTS_FLASH_MODEL,
 ];
 

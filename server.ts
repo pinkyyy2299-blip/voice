@@ -29,7 +29,8 @@ import {
   parseVocalRemovalInput,
   runDemucsVocalRemoval,
 } from './server/vocalRemovalEngine.ts';
-import { verifyAdminRequest } from './server/adminAuthGuard.ts';
+import { verifyActiveUserRequest, verifyAdminRequest } from './server/adminAuthGuard.ts';
+import { processVietqrWebhookRequest } from './server/vietqrWebhookEngine.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -102,6 +103,21 @@ app.get('/api/health', (_req: Request, res: Response) => {
 // 0C. AI Vocal Separation Endpoint via Demucs (supports JSON { audioBase64, mimeType } or raw binary audio <= 20MB)
 app.post(
   '/api/remove-vocals',
+  async (req: Request, res: Response, next: NextFunction) => {
+    const auth = await verifyActiveUserRequest(req.headers, process.env);
+    if (auth.ok === false) {
+      if (auth.retryAfterSec) {
+        res.setHeader('Retry-After', String(auth.retryAfterSec));
+      }
+      res.status(auth.status).json({
+        ok: false,
+        code: auth.code,
+        error: auth.error,
+      });
+      return;
+    }
+    next();
+  },
   express.raw({ type: ['audio/*', 'application/octet-stream'], limit: '20mb' }),
   async (req: Request, res: Response) => {
     if (!hasConfiguredVocalRemovalApi()) {
@@ -168,6 +184,13 @@ app.get('/api/replicate-usage', async (req: Request, res: Response) => {
   }
 
   res.json(summary);
+});
+
+// 0E. Automated VietQR Payment Webhook Endpoint (SePay + Casso -> atomic Supabase RPC)
+app.post('/api/vietqr-webhook', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const result = await processVietqrWebhookRequest(req.headers, req.body, process.env);
+  res.status(result.status).json(result.payload);
 });
 
 // Public runtime config for browser Supabase initialization (only public URL + Anon/Publishable Key; never private secrets)

@@ -114,54 +114,14 @@ export const CharacterCastSection: React.FC<CharacterCastSectionProps> = ({
   );
 
   const handleGenderChange = (char: CharacterProfile, nextGender: GenderCode) => {
-    const currentAge = normalizeAgeGroupCode(char.ageGroup, char.ageRange, char.socialRole);
-    const otherVoices = characters
-      .filter((c) => c.id !== char.id && c.voiceId)
-      .map((c) => c.voiceId);
-    const resolved = resolveCharacterVoiceProfile(
-      {
-        gender: nextGender,
-        ageGroup: currentAge,
-        ageRange: char.ageRange,
-        socialRole: char.socialRole,
-        toneStyle: char.toneStyle || char.defaultTone,
-        voiceId: char.voiceId,
-      },
-      otherVoices,
-      { forceReselectVoice: true }
-    );
     onUpdateCharacter(char.id, {
       gender: genderCodeToVietnamese(nextGender),
-      voiceId: resolved.voiceId,
-      ttsActingPrompt: resolved.ttsActingPrompt,
-      ageGroup: ageGroupCodeToVietnamese(currentAge),
-      ageRange: char.ageRange?.trim() || getDefaultAgeRangeForGroup(currentAge),
     });
   };
 
   const handleAgeGroupChange = (char: CharacterProfile, nextAge: AgeGroupCode) => {
-    const currentGender = normalizeGenderCode(char.gender);
-    const nextAgeRange = getDefaultAgeRangeForGroup(nextAge);
-    const otherVoices = characters
-      .filter((c) => c.id !== char.id && c.voiceId)
-      .map((c) => c.voiceId);
-    const resolved = resolveCharacterVoiceProfile(
-      {
-        gender: currentGender,
-        ageGroup: nextAge,
-        ageRange: nextAgeRange,
-        socialRole: char.socialRole,
-        toneStyle: char.toneStyle || char.defaultTone,
-        voiceId: char.voiceId,
-      },
-      otherVoices,
-      { forceReselectVoice: true }
-    );
     onUpdateCharacter(char.id, {
       ageGroup: ageGroupCodeToVietnamese(nextAge),
-      ageRange: nextAgeRange,
-      voiceId: resolved.voiceId,
-      ttsActingPrompt: resolved.ttsActingPrompt,
     });
   };
 

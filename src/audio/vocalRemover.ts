@@ -13,6 +13,7 @@ import {
   parseGeminiAudioBytes,
 } from './wavEncoder';
 import { addDiagnosticLog } from '../utils/diagnosticsLog';
+import { getSupabaseClient } from '../services/supabaseClient';
 
 export type InstrumentalMode = 'demucs' | 'stereo_cancel' | 'vad_mute';
 
@@ -684,9 +685,25 @@ export async function extractInstrumentalTrack(
         MAX_VERCEL_BINARY_UPLOAD_BYTES
       );
       if (wavArrayBuffer.byteLength <= MAX_VERCEL_BINARY_UPLOAD_BYTES) {
+        const requestHeaders: Record<string, string> = { 'Content-Type': 'audio/wav' };
+        const supabase = getSupabaseClient();
+        if (supabase) {
+          try {
+            const { data } = await supabase.auth.getSession();
+            const accessToken = data?.session?.access_token?.trim();
+            if (accessToken) {
+              requestHeaders['Authorization'] = `Bearer ${accessToken}`;
+            }
+          } catch {
+            // Proceed without Bearer header so server rejects cleanly with 401
+          }
+        } else {
+          requestHeaders['x-local-demo-user'] = '1';
+        }
+
         const res = await fetch(endpoint, {
           method: 'POST',
-          headers: { 'Content-Type': 'audio/wav' },
+          headers: requestHeaders,
           body: wavArrayBuffer,
           signal: options.signal,
         });

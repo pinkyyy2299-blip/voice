@@ -236,7 +236,7 @@ test('buildTieredModelPlan enforces Pinned 2-Model-Per-Task in auto mode and pre
   assert.equal(ANALYSIS_FLASH_MODEL, 'gemini-2.5-flash');
   assert.deepEqual([...PINNED_MEDIA_ANALYSIS_MODELS], ['gemini-2.5-flash', 'gemini-3.5-flash']);
   assert.deepEqual([...PINNED_TEXT_ANALYSIS_MODELS], ['gemini-2.5-flash', 'gemini-2.5-pro']);
-  assert.deepEqual([...PINNED_TTS_MODELS], ['gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts']);
+  assert.deepEqual([...PINNED_TTS_MODELS], ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts']);
 
   // 1. translate_khmer / general_analysis in auto: strictly Tier 1 flash ['gemini-2.5-flash'], Tier 2 pro ['gemini-2.5-pro']
   //    (NEVER appends discoveredAnalysisModels!)
@@ -295,7 +295,7 @@ test('buildTieredModelPlan enforces Pinned 2-Model-Per-Task in auto mode and pre
   assert.equal(flatShortCombined.includes('gemini-3.7-flash'), false);
   assert.equal(flatShortCombined.includes('gemini-3.8-flash'), false);
 
-  // 3. TTS in auto (both tts_main & tts_short): strictly 1 flash tier ['gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts']
+  // 3. TTS in auto (both tts_main & tts_short): strictly 1 flash tier ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts']
   //    (zero gemini-2.5-pro-preview-tts spam, NEVER appends discoveredTtsModels, respects excludeModels)
   const ttsMainAuto = buildTieredModelPlan('tts', {
     purpose: 'tts_main',
@@ -303,7 +303,7 @@ test('buildTieredModelPlan enforces Pinned 2-Model-Per-Task in auto mode and pre
     discoveredTtsModels: ['gemini-2.5-pro-preview-tts', 'gemini-3.0-pro-tts', 'gemini-3.8-flash-tts'],
   });
   assert.deepEqual(ttsMainAuto, [
-    { tier: 'flash', models: ['gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts'] },
+    { tier: 'flash', models: ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'] },
   ]);
 
   const ttsShortAuto = buildTieredModelPlan('tts', {
@@ -311,7 +311,7 @@ test('buildTieredModelPlan enforces Pinned 2-Model-Per-Task in auto mode and pre
     preferredModel: 'auto',
   });
   assert.deepEqual(ttsShortAuto, [
-    { tier: 'flash', models: ['gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts'] },
+    { tier: 'flash', models: ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'] },
   ]);
 
   const ttsExcluded = buildTieredModelPlan('tts', {
@@ -320,7 +320,7 @@ test('buildTieredModelPlan enforces Pinned 2-Model-Per-Task in auto mode and pre
     excludeModels: ['gemini-3.8-flash-tts'],
   });
   assert.deepEqual(ttsExcluded, [
-    { tier: 'flash', models: ['gemini-2.5-flash-preview-tts'] },
+    { tier: 'flash', models: ['gemini-3.8-flash-lite-tts'] },
   ]);
 
   // 4. Explicit preferredModel: [rawPreferred] + at most 1 matching backup from PINNED_* (max 2 models total)
@@ -502,12 +502,12 @@ test('unified purpose routing, 24h discovery cache TTL, short TTS detection, and
 
   const shortTtsPlan = buildTieredModelPlan('tts', { purpose: 'tts_short' });
   assert.deepEqual(shortTtsPlan, [
-    { tier: 'flash', models: ['gemini-3.8-flash-tts', TTS_FLASH_MODEL] },
+    { tier: 'flash', models: ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'] },
   ]);
 
   const mainTtsPlan = buildTieredModelPlan('tts', { purpose: 'tts_main' });
   assert.deepEqual(mainTtsPlan, [
-    { tier: 'flash', models: ['gemini-3.8-flash-tts', TTS_FLASH_MODEL] },
+    { tier: 'flash', models: ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'] },
   ]);
 
   // Strict thinkingConfig guard:
