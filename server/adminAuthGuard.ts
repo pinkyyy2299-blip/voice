@@ -30,13 +30,20 @@ export interface AdminAuthFailure {
 
 export type AdminAuthResult = AdminAuthSuccess | AdminAuthFailure;
 
-export interface HeaderLookupInput {
-  authorization?: string | string[] | undefined;
-  'x-local-admin-demo'?: string | string[] | undefined;
-  [key: string]: string | string[] | undefined;
-}
+export type HeaderLookupInput =
+  | Headers
+  | {
+      authorization?: string | string[] | undefined;
+      'x-local-admin-demo'?: string | string[] | undefined;
+      [key: string]: string | string[] | undefined;
+    };
 
 function readHeaderValue(headers: HeaderLookupInput, name: string): string {
+  if (!headers) return '';
+  if (typeof (headers as Headers).get === 'function') {
+    const val = (headers as Headers).get(name);
+    return typeof val === 'string' ? val.trim() : '';
+  }
   const lower = name.toLowerCase();
   for (const [key, val] of Object.entries(headers)) {
     if (key.toLowerCase() !== lower) continue;
@@ -44,6 +51,51 @@ function readHeaderValue(headers: HeaderLookupInput, name: string): string {
     return typeof val === 'string' ? val.trim() : '';
   }
   return '';
+}
+
+/**
+ * Returns true only for legacy JWT-formatted Supabase keys (starting with `eyJ`
+ * and having 3 non-empty dot-separated segments). Modern opaque secret keys
+ * (`sb_secret_...`) return false and MUST NOT be placed in `Authorization: Bearer`.
+ */
+export function isJwtLikeSupabaseKey(key: string): boolean {
+  const trimmed = key.trim();
+  if (!trimmed || trimmed.startsWith('sb_secret_')) return false;
+  if (!trimmed.startsWith('eyJ')) return false;
+  const parts = trimmed.split('.');
+  return parts.length === 3 && parts.every((part) => part.trim().length > 0);
+}
+
+/**
+ * Builds PostgREST headers for querying `public.profiles`.
+ * - When `SUPABASE_SERVICE_ROLE_KEY` is configured: always sets `apikey: serviceRoleKey`,
+ *   and ONLY attaches `Authorization: Bearer ${serviceRoleKey}` if the key is a legacy JWT (`eyJ...`).
+ *   For modern `sb_secret_...` keys, `Authorization` is omitted so Supabase API Gateway does not reject with HTTP 400.
+ * - When `SUPABASE_SERVICE_ROLE_KEY` is not configured: falls back to `apikey: anonKey`
+ *   with the verified caller's session JWT (`Authorization: Bearer ${userAccessToken}`).
+ */
+export function buildSupabaseProfileRestHeaders(
+  serviceRoleKey: string,
+  anonKey: string,
+  userAccessToken: string
+): Record<string, string> {
+  const cleanServiceKey = serviceRoleKey.trim();
+  if (cleanServiceKey) {
+    const headers: Record<string, string> = {
+      apikey: cleanServiceKey,
+      Accept: 'application/json',
+    };
+    if (isJwtLikeSupabaseKey(cleanServiceKey)) {
+      headers.Authorization = `Bearer ${cleanServiceKey}`;
+    }
+    return headers;
+  }
+
+  return {
+    apikey: anonKey,
+    Authorization: `Bearer ${userAccessToken}`,
+    Accept: 'application/json',
+  };
 }
 
 function extractBearerToken(headers: HeaderLookupInput): string {
@@ -143,18 +195,17 @@ export async function verifyAdminRequest(
 
   // Step 2: Check `profiles.role === 'admin'` using service_role key (if configured) or caller's Bearer JWT
   const serviceRoleKey = cleanEnvString(env.SUPABASE_SERVICE_ROLE_KEY);
-  const profileApiKey = serviceRoleKey || supaConfig.anonKey;
-  const profileAuthToken = serviceRoleKey || accessToken;
+  const profileHeaders = buildSupabaseProfileRestHeaders(
+    serviceRoleKey,
+    supaConfig.anonKey,
+    accessToken
+  );
 
   try {
     const profileUrl = `${baseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=role`;
     const profileRes = await fetchJsonWithTimeout(profileUrl, {
       method: 'GET',
-      headers: {
-        apikey: profileApiKey,
-        Authorization: `Bearer ${profileAuthToken}`,
-        Accept: 'application/json',
-      },
+      headers: profileHeaders,
     });
     if (!profileRes.ok) {
       return {
@@ -385,8 +436,11 @@ export async function verifyActiveUserRequest(
 
   // Step 2: Fetch `role, status, expires_at` from `profiles`
   const serviceRoleKey = cleanEnvString(env.SUPABASE_SERVICE_ROLE_KEY);
-  const profileApiKey = serviceRoleKey || supaConfig.anonKey;
-  const profileAuthToken = serviceRoleKey || accessToken;
+  const profileHeaders = buildSupabaseProfileRestHeaders(
+    serviceRoleKey,
+    supaConfig.anonKey,
+    accessToken
+  );
 
   let role: 'admin' | 'user' = 'user';
   let status = '';
@@ -396,11 +450,7 @@ export async function verifyActiveUserRequest(
     const profileUrl = `${baseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=role,status,expires_at`;
     const profileRes = await fetchJsonWithTimeout(profileUrl, {
       method: 'GET',
-      headers: {
-        apikey: profileApiKey,
-        Authorization: `Bearer ${profileAuthToken}`,
-        Accept: 'application/json',
-      },
+      headers: profileHeaders,
     });
     if (!profileRes.ok) {
       return {

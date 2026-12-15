@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildSupabaseProfileRestHeaders,
+  isJwtLikeSupabaseKey,
   resetVocalRemovalRateLimitForTesting,
   verifyActiveUserRequest,
+  verifyAdminRequest,
   VOCAL_REMOVAL_RATE_LIMIT_MAX,
   VOCAL_REMOVAL_RATE_LIMIT_WINDOW_MS,
 } from './adminAuthGuard.ts';
@@ -189,6 +192,144 @@ test('verifyActiveUserRequest in Supabase Mode enforces 401 token, 403 locked/ex
         assert.equal(adminOk.role, 'admin');
       }
     }
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetVocalRemovalRateLimitForTesting();
+  }
+});
+
+test('isJwtLikeSupabaseKey and buildSupabaseProfileRestHeaders handle modern sb_secret_ vs legacy eyJ keys accurately', () => {
+  const legacyJwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.sig123';
+  const modernSecret = 'sb_secret_abcDEF1234567890_xyz';
+  const anonKey = 'sb_publishable_demo123';
+  const userJwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1MSJ9.usersig';
+
+  assert.equal(isJwtLikeSupabaseKey(legacyJwt), true);
+  assert.equal(isJwtLikeSupabaseKey(modernSecret), false);
+  assert.equal(isJwtLikeSupabaseKey(''), false);
+
+  // Modern sb_secret_ key: MUST set apikey and MUST NOT set Authorization
+  const modernHeaders = buildSupabaseProfileRestHeaders(modernSecret, anonKey, userJwt);
+  assert.equal(modernHeaders.apikey, modernSecret);
+  assert.equal('Authorization' in modernHeaders, false);
+
+  // Legacy eyJ JWT service role key: sets both apikey and Authorization: Bearer
+  const legacyHeaders = buildSupabaseProfileRestHeaders(legacyJwt, anonKey, userJwt);
+  assert.equal(legacyHeaders.apikey, legacyJwt);
+  assert.equal(legacyHeaders.Authorization, `Bearer ${legacyJwt}`);
+
+  // No service role key: falls back to anonKey + caller's session JWT
+  const fallbackHeaders = buildSupabaseProfileRestHeaders('', anonKey, userJwt);
+  assert.equal(fallbackHeaders.apikey, anonKey);
+  assert.equal(fallbackHeaders.Authorization, `Bearer ${userJwt}`);
+});
+
+test('verifyAdminRequest and verifyActiveUserRequest omit Authorization header on /rest/v1/profiles when SUPABASE_SERVICE_ROLE_KEY is sb_secret_...', async () => {
+  resetVocalRemovalRateLimitForTesting();
+  const prevFetch = globalThis.fetch;
+
+  const modernSecret = 'sb_secret_live_example_key_999';
+  const legacyJwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.legacySig';
+  const capturedProfileHeaders: Array<Record<string, string>> = [];
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const headers = (init?.headers || {}) as Record<string, string>;
+
+    if (url.endsWith('/auth/v1/user')) {
+      const token = (headers.Authorization || '').replace(/^Bearer\s+/i, '');
+      if (token === 'admin-jwt') {
+        return new Response(JSON.stringify({ id: 'admin-uid', email: 'admin@studio.vn' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (token === 'user-jwt') {
+        return new Response(JSON.stringify({ id: 'user-uid', email: 'user@studio.vn' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ msg: 'Invalid JWT' }), { status: 401 });
+    }
+
+    if (url.includes('/rest/v1/profiles')) {
+      capturedProfileHeaders.push({ ...headers });
+      // Simulate real Supabase Gateway behavior: reject `Authorization: Bearer sb_secret_...` with HTTP 400!
+      if (headers.Authorization && headers.Authorization.includes('sb_secret_')) {
+        return new Response(JSON.stringify({ message: 'Invalid JWT' }), { status: 400 });
+      }
+      const isAdmin = url.includes('id=eq.admin-uid');
+      return new Response(
+        JSON.stringify([
+          {
+            role: isAdmin ? 'admin' : 'user',
+            status: 'active',
+            expires_at: '2027-01-01T00:00:00.000Z',
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const modernEnv = {
+      VITE_SUPABASE_URL: 'https://demo-project.supabase.co',
+      VITE_SUPABASE_ANON_KEY: 'sb_publishable_demo_key',
+      SUPABASE_SERVICE_ROLE_KEY: modernSecret,
+    };
+
+    // 1. Admin with modern sb_secret_ key and Fetch Headers succeeds (200 ok)
+    const adminModern = await verifyAdminRequest(
+      new Headers({ Authorization: 'Bearer admin-jwt' }),
+      modernEnv
+    );
+    assert.equal(adminModern.ok, true);
+    if (adminModern.ok) {
+      assert.equal(adminModern.userId, 'admin-uid');
+      assert.equal(adminModern.email, 'admin@studio.vn');
+    }
+    assert.equal(capturedProfileHeaders[0]?.apikey, modernSecret);
+    assert.equal('Authorization' in (capturedProfileHeaders[0] || {}), false);
+
+    // 2. Non-admin with modern sb_secret_ key is strictly rejected with 403
+    const nonAdminModern = await verifyAdminRequest(
+      { authorization: 'Bearer user-jwt' },
+      modernEnv
+    );
+    assert.equal(nonAdminModern.ok, false);
+    if (!nonAdminModern.ok) {
+      assert.equal(nonAdminModern.status, 403);
+    }
+
+    // 3. Active user check with modern sb_secret_ key omits Authorization on /rest/v1/profiles
+    const activeModern = await verifyActiveUserRequest(
+      { authorization: 'Bearer user-jwt' },
+      modernEnv,
+      { nowMs: T_BASE }
+    );
+    assert.equal(activeModern.ok, true);
+    const activeProfileReq = capturedProfileHeaders[2] || {};
+    assert.equal(activeProfileReq.apikey, modernSecret);
+    assert.equal('Authorization' in activeProfileReq, false);
+
+    // 4. Legacy eyJ JWT service_role key attaches both apikey and Authorization: Bearer
+    const legacyEnv = {
+      VITE_SUPABASE_URL: 'https://demo-project.supabase.co',
+      VITE_SUPABASE_ANON_KEY: SUPA_ENV.VITE_SUPABASE_ANON_KEY,
+      SUPABASE_SERVICE_ROLE_KEY: legacyJwt,
+    };
+    const adminLegacy = await verifyAdminRequest(
+      { authorization: 'Bearer admin-jwt' },
+      legacyEnv
+    );
+    assert.equal(adminLegacy.ok, true);
+    const legacyProfileReq = capturedProfileHeaders[3] || {};
+    assert.equal(legacyProfileReq.apikey, legacyJwt);
+    assert.equal(legacyProfileReq.Authorization, `Bearer ${legacyJwt}`);
   } finally {
     globalThis.fetch = prevFetch;
     resetVocalRemovalRateLimitForTesting();
