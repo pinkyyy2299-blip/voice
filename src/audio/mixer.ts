@@ -16,6 +16,10 @@ import {
   type VideoSyncedSegmentInput,
 } from './timelineMath';
 import { trimAudioBufferSilence } from './silenceTrimmer';
+import {
+  expandSpeechMasksWithVad,
+  type InstrumentalMode,
+} from './vocalRemover';
 
 const MIX_SAMPLE_RATE = 44100;
 
@@ -150,10 +154,10 @@ export function seedDecodedAudioCache(
 }
 
 /**
- * Decodes a user-uploaded MP3/WAV/Video file into an AudioBuffer with in-session RAM caching
- * so subsequent previews, re-mixes, and exports reuse the decoded buffer in 0ms.
+ * Returns a decoded AudioBuffer for the uploaded media file, reusing the 0ms RAM cache
+ * populated by Step 1 (`seedDecodedAudioCache`) or decoding via Web Audio on demand.
  */
-export async function decodeUploadedAudioFile(file: File): Promise<AudioBuffer> {
+export async function getOrDecodeCachedAudioBuffer(file: File): Promise<AudioBuffer> {
   const cacheKey = buildAudioFileCacheKey(file);
   const cached = decodedAudioFileCache.get(cacheKey);
   if (cached) {
@@ -181,12 +185,30 @@ export async function decodeUploadedAudioFile(file: File): Promise<AudioBuffer> 
   }
 }
 
+/**
+ * Decodes a user-uploaded MP3/WAV/Video file into an AudioBuffer with in-session RAM caching
+ * so subsequent previews, re-mixes, and exports reuse the decoded buffer in 0ms.
+ */
+export async function decodeUploadedAudioFile(file: File): Promise<AudioBuffer> {
+  return getOrDecodeCachedAudioBuffer(file);
+}
+
 export interface MixVoiceSegment {
   id: string;
   buffer: AudioBuffer;
   targetStartSec?: number | null;
   targetEndSec?: number | null;
   alreadyTrimmed?: boolean;
+}
+
+export interface SpeechMaskInterval {
+  start: number;
+  end: number;
+}
+
+export interface EnvelopePoint {
+  timeSec: number;
+  value: number;
 }
 
 export interface RenderMixOutput {
@@ -198,22 +220,341 @@ export interface RenderMixOutput {
   voiceEvents: ScheduledVoiceEvent[];
   trimmedDurationById: Record<string, number>;
   rawDurationById: Record<string, number>;
+  hasOriginalVideoAudioMixed: boolean;
+  instrumentalMode?: InstrumentalMode;
+  bgmUsed: boolean;
 }
 
-async function resolveBgmBuffer(
+function clamp(val: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, Number.isFinite(val) ? val : min));
+}
+
+function round4(n: number): number {
+  return Math.round(n * 10000) / 10000;
+}
+
+/**
+ * Computes Union Speech Masks covering both the original speech timestamp window
+ * (`[targetStartSec, targetEndSec]`) and the placed Khmer voice window (`[ev.startSec, ev.endSec]`),
+ * expanding by `-0.06s` / `+0.08s` and merging adjacent masks separated by `< 0.35s` so the
+ * original video audio never pumps or leaks original vocal tails between consecutive lines.
+ */
+export function computeUnionSpeechMasks(params: {
+  voiceEvents: ScheduledVoiceEvent[];
+  segmentTargetsById?:
+    | Map<string, { targetStartSec?: number | null; targetEndSec?: number | null }>
+    | Record<string, { targetStartSec?: number | null; targetEndSec?: number | null }>;
+  totalDurationSec?: number;
+  padBeforeSec?: number;
+  padAfterSec?: number;
+  mergeGapSec?: number;
+}): SpeechMaskInterval[] {
+  const {
+    voiceEvents,
+    segmentTargetsById,
+    totalDurationSec,
+    padBeforeSec = 0.06,
+    padAfterSec = 0.08,
+    mergeGapSec = 0.35,
+  } = params;
+
+  if (!voiceEvents.length) return [];
+
+  const getTarget = (id: string) => {
+    if (!segmentTargetsById) return undefined;
+    return segmentTargetsById instanceof Map
+      ? segmentTargetsById.get(id)
+      : segmentTargetsById[id];
+  };
+
+  const maxDur =
+    typeof totalDurationSec === 'number' && Number.isFinite(totalDurationSec) && totalDurationSec > 0
+      ? totalDurationSec
+      : null;
+
+  const rawIntervals: SpeechMaskInterval[] = [];
+  for (const ev of voiceEvents) {
+    const target = getTarget(ev.id);
+    const targetStart =
+      typeof target?.targetStartSec === 'number' &&
+      Number.isFinite(target.targetStartSec) &&
+      target.targetStartSec >= 0
+        ? target.targetStartSec
+        : null;
+    const targetEnd =
+      typeof target?.targetEndSec === 'number' &&
+      Number.isFinite(target.targetEndSec) &&
+      target.targetEndSec >= 0
+        ? target.targetEndSec
+        : null;
+
+    let rawStart = Math.max(0, Math.min(targetStart ?? ev.startSec, ev.startSec) - padBeforeSec);
+    let rawEnd = Math.max(targetEnd ?? ev.endSec, ev.endSec) + padAfterSec;
+
+    if (maxDur !== null) {
+      rawStart = Math.min(rawStart, maxDur);
+      rawEnd = Math.min(rawEnd, maxDur);
+    }
+    if (rawEnd > rawStart) {
+      rawIntervals.push({ start: round4(rawStart), end: round4(rawEnd) });
+    }
+  }
+
+  rawIntervals.sort((a, b) => a.start - b.start);
+
+  const merged: SpeechMaskInterval[] = [];
+  for (const interval of rawIntervals) {
+    if (merged.length === 0) {
+      merged.push({ ...interval });
+      continue;
+    }
+    const prev = merged[merged.length - 1];
+    if (interval.start - prev.end < mergeGapSec) {
+      prev.end = round4(Math.max(prev.end, interval.end));
+    } else {
+      merged.push({ ...interval });
+    }
+  }
+
+  return merged;
+}
+
+/**
+ * Builds a piecewise-linear automation envelope over `[0, totalDurationSec]` that holds
+ * `outsideValue` during non-speech regions and smoothly transitions to `insideValue` across
+ * every Union Speech Mask (fade-out `0.07s` before `mask.start`, fade-in `0.10s` after `mask.end`).
+ */
+export function buildMaskTransitionEnvelope(params: {
+  masks: SpeechMaskInterval[];
+  totalDurationSec: number;
+  outsideValue: number;
+  insideValue: number;
+  fadeOutSec?: number;
+  fadeInSec?: number;
+}): EnvelopePoint[] {
+  const {
+    masks,
+    totalDurationSec,
+    outsideValue,
+    insideValue,
+    fadeOutSec = 0.07,
+    fadeInSec = 0.1,
+  } = params;
+
+  const dur = Math.max(0, totalDurationSec);
+  const outVal = round4(outsideValue);
+  const inVal = round4(insideValue);
+
+  if (dur <= 0 || masks.length === 0) {
+    return [
+      { timeSec: 0, value: outVal },
+      { timeSec: round4(dur), value: outVal },
+    ];
+  }
+
+  const points: EnvelopePoint[] = [];
+  const pushPoint = (timeSec: number, value: number) => {
+    const t = round4(clamp(timeSec, 0, dur));
+    const v = round4(value);
+    const last = points[points.length - 1];
+    if (last && Math.abs(last.timeSec - t) < 0.0005) {
+      last.value = v;
+      return;
+    }
+    if (last && t < last.timeSec) {
+      return;
+    }
+    points.push({ timeSec: t, value: v });
+  };
+
+  const firstMask = masks[0];
+  if (firstMask.start <= 0.0005) {
+    pushPoint(0, inVal);
+  } else {
+    pushPoint(0, outVal);
+  }
+
+  for (let i = 0; i < masks.length; i++) {
+    const mask = masks[i];
+    const start = clamp(mask.start, 0, dur);
+    const end = clamp(mask.end, start, dur);
+
+    if (start > 0.0005) {
+      const prevEnd = i > 0 ? clamp(masks[i - 1].end, 0, dur) : 0;
+      const earliestFadeStart = i > 0 ? Math.min(start, prevEnd + fadeInSec) : 0;
+      const fadeStart = Math.max(earliestFadeStart, start - fadeOutSec);
+      pushPoint(fadeStart, outVal);
+      pushPoint(start, inVal);
+    } else {
+      pushPoint(0, inVal);
+    }
+
+    pushPoint(end, inVal);
+
+    if (end < dur - 0.0005) {
+      const nextMask = i < masks.length - 1 ? masks[i + 1] : null;
+      const nextFadeStart = nextMask ? Math.max(end, nextMask.start - fadeOutSec) : dur;
+      const fadeEnd = Math.min(dur, nextFadeStart, end + fadeInSec);
+      if (fadeEnd > end + 0.0005) {
+        pushPoint(fadeEnd, outVal);
+      }
+    }
+  }
+
+  const lastMask = masks[masks.length - 1];
+  const finalValue = lastMask.end >= dur - 0.0005 ? inVal : outVal;
+  pushPoint(dur, finalValue);
+
+  return points;
+}
+
+/**
+ * Computes the original/instrumental gain envelope for the 2-tier vocal separation pipeline:
+ * - `'demucs'`: Keeps full `originalAudioVolume` across the video and smoothly Auto-Ducks
+ *   down `-5 dB` (`~55%`, multiplier `0.56`) during Khmer speech without hard-muting.
+ * - `'stereo_cancel'`: Caps gain inside VAD-expanded speech masks to `min(0.15, duckLevel/100)`
+ *   with crisp `0.06s` fade-out / `0.09s` fade-in transitions.
+ * - `'vad_mute'`: Forces exact `0.0` gain inside VAD-expanded speech masks with `0.06s` / `0.09s`
+ *   edges so zero original dialogue can bleed through.
+ */
+export function computeInstrumentalGainEnvelope(params: {
+  mode: InstrumentalMode;
+  masks: SpeechMaskInterval[];
+  totalDurationSec: number;
+  originalAudioVolume: number; // 0..100
+  originalSpeechDuckLevel: number; // 0..30
+}): EnvelopePoint[] {
+  const baseGain = clamp(params.originalAudioVolume / 100, 0, 1);
+
+  if (params.mode === 'demucs') {
+    const demucsDuckGain = baseGain * 0.56; // ~ -5 dB smooth ducking over vocal-free stem
+    return buildMaskTransitionEnvelope({
+      masks: params.masks,
+      totalDurationSec: params.totalDurationSec,
+      outsideValue: baseGain,
+      insideValue: demucsDuckGain,
+      fadeOutSec: 0.08,
+      fadeInSec: 0.14,
+    });
+  }
+
+  if (params.mode === 'stereo_cancel') {
+    const cappedDuckRatio = Math.min(0.15, clamp(params.originalSpeechDuckLevel / 100, 0, 0.3));
+    return buildMaskTransitionEnvelope({
+      masks: params.masks,
+      totalDurationSec: params.totalDurationSec,
+      outsideValue: baseGain,
+      insideValue: baseGain * cappedDuckRatio,
+      fadeOutSec: 0.06,
+      fadeInSec: 0.09,
+    });
+  }
+
+  // 'vad_mute': force absolute 0.0 inside VAD-expanded speech masks
+  return buildMaskTransitionEnvelope({
+    masks: params.masks,
+    totalDurationSec: params.totalDurationSec,
+    outsideValue: baseGain,
+    insideValue: 0,
+    fadeOutSec: 0.06,
+    fadeInSec: 0.09,
+  });
+}
+
+/**
+ * Legacy helper retained for backward-compatible callers/tests inspecting raw gain curves.
+ */
+export function computeOriginalAudioGainEnvelope(params: {
+  masks: SpeechMaskInterval[];
+  totalDurationSec: number;
+  originalAudioVolume: number; // 0..100
+  originalSpeechDuckLevel: number; // 0..30
+  fadeOutSec?: number;
+  fadeInSec?: number;
+}): EnvelopePoint[] {
+  const baseGain = clamp(params.originalAudioVolume / 100, 0, 1);
+  const speechGain = baseGain * clamp(params.originalSpeechDuckLevel / 100, 0, 0.3);
+  return buildMaskTransitionEnvelope({
+    masks: params.masks,
+    totalDurationSec: params.totalDurationSec,
+    outsideValue: baseGain,
+    insideValue: speechGain,
+    fadeOutSec: params.fadeOutSec ?? 0.06,
+    fadeInSec: params.fadeInSec ?? 0.09,
+  });
+}
+
+/**
+ * Legacy envelope helper kept exported for compatibility.
+ */
+export function computeVocalCutFilterEnvelope(params: {
+  masks: SpeechMaskInterval[];
+  totalDurationSec: number;
+  cutDb?: number;
+  fadeOutSec?: number;
+  fadeInSec?: number;
+}): EnvelopePoint[] {
+  return buildMaskTransitionEnvelope({
+    masks: params.masks,
+    totalDurationSec: params.totalDurationSec,
+    outsideValue: 0,
+    insideValue: params.cutDb ?? -16,
+    fadeOutSec: params.fadeOutSec ?? 0.06,
+    fadeInSec: params.fadeInSec ?? 0.09,
+  });
+}
+
+/**
+ * Evaluates a piecewise-linear envelope at any timestamp `t` (seconds).
+ */
+export function sampleEnvelopeAtTime(points: EnvelopePoint[], t: number): number {
+  if (points.length === 0) return 0;
+  if (t <= points[0].timeSec) return points[0].value;
+  if (t >= points[points.length - 1].timeSec) return points[points.length - 1].value;
+  for (let i = 0; i < points.length - 1; i++) {
+    const a = points[i];
+    const b = points[i + 1];
+    if (t >= a.timeSec && t <= b.timeSec) {
+      const span = b.timeSec - a.timeSec;
+      if (span <= 0.0001) return b.value;
+      const ratio = (t - a.timeSec) / span;
+      return a.value + (b.value - a.value) * ratio;
+    }
+  }
+  return points[points.length - 1].value;
+}
+
+function applyAudioParamEnvelope(param: AudioParam, points: EnvelopePoint[]): void {
+  if (points.length === 0) return;
+  let lastTime = Math.max(0, points[0].timeSec);
+  param.setValueAtTime(points[0].value, lastTime);
+  for (let i = 1; i < points.length; i++) {
+    const nextTime = Math.max(lastTime, points[i].timeSec);
+    if (nextTime <= lastTime + 0.0001) {
+      param.setValueAtTime(points[i].value, nextTime);
+    } else {
+      param.linearRampToValueAtTime(points[i].value, nextTime);
+    }
+    lastTime = nextTime;
+  }
+}
+
+export async function resolveBgmBuffer(
   id: string,
   customBgmList: CustomAudioAsset[]
 ): Promise<AudioBuffer | null> {
-  if (!id || id === 'none') return null;
-  const custom = customBgmList.find((item) => item.id === id);
+  const trimmed = typeof id === 'string' ? id.trim() : '';
+  if (!trimmed || trimmed === 'none') return null;
+  const custom = customBgmList.find((item) => item.id === trimmed);
   if (custom) return custom.buffer;
-  const normalized = normalizeLegacyBgmId(id);
-  if (normalized === 'none') return null;
+  const normalized = normalizeLegacyBgmId(trimmed);
+  if (normalized === 'none' || normalized.startsWith('custom_bgm_')) return null;
   return getBuiltinBgmBuffer(normalized as BuiltinBgmId);
 }
 
 /**
- * Mixes Voices + BGM (with Auto-Ducking & Fade-in/out)
+ * Mixes Voices + optional Original Video Audio (ducked/replaced cleanly on speech masks)
+ * + optional user-selected BGM (with Auto-Ducking & Fade-in/out)
  * via OfflineAudioContext, producing both the Master Mix WAV and clean Voice-Only WAV.
  * Supports both classic sequential flow AND millisecond-accurate Video Time-Sync placement.
  */
@@ -222,10 +563,29 @@ export async function renderStudioMix(params: {
   settings: MixerSettings;
   customBgmList: CustomAudioAsset[];
   videoDurationSec?: number;
+  originalVideoAudioBuffer?: AudioBuffer | null;
+  instrumentalMode?: InstrumentalMode;
+  rawOriginalAudioBufferForVad?: AudioBuffer | null;
 }): Promise<RenderMixOutput> {
-  const { voiceSegments, settings, customBgmList, videoDurationSec } = params;
+  const {
+    voiceSegments,
+    settings,
+    customBgmList,
+    videoDurationSec,
+    originalVideoAudioBuffer = null,
+    instrumentalMode = 'vad_mute',
+    rawOriginalAudioBufferForVad = null,
+  } = params;
 
-  const bgmBuffer = await resolveBgmBuffer(settings.bgmSelection, customBgmList);
+  const normalizedBgmId = normalizeLegacyBgmId(settings.bgmSelection);
+  const bgmBuffer =
+    normalizedBgmId === 'none'
+      ? null
+      : await resolveBgmBuffer(settings.bgmSelection, customBgmList);
+
+  const shouldMixOriginalAudio = Boolean(
+    originalVideoAudioBuffer && settings.keepOriginalVideoAudio === true
+  );
 
   // In Video Time-Sync mode, strip leading/trailing TTS silence (~0.01 threshold) so speech hits exact timestamps
   const rawDurationById: Record<string, number> = {};
@@ -244,6 +604,10 @@ export async function renderStudioMix(params: {
   });
 
   const bgmBaseGain = bgmBuffer ? (settings.bgmVolume / 100) * 0.72 : 0;
+  const effectiveTargetVideoDuration = Math.max(
+    videoDurationSec ?? 0,
+    shouldMixOriginalAudio && originalVideoAudioBuffer ? originalVideoAudioBuffer.duration : 0
+  );
 
   const timeline = settings.videoTimeSync
     ? computeVideoSyncedTimeline(
@@ -261,7 +625,7 @@ export async function renderStudioMix(params: {
           maxAutoFitRate: 1.3,
           minGapSec: 0.08,
           slotSafetyMarginSec: 0.1,
-          videoDurationSec: videoDurationSec ?? 0,
+          videoDurationSec: effectiveTargetVideoDuration,
           bgmBaseGain,
           autoDucking: settings.autoDucking,
           fadeInOut: settings.fadeInOut,
@@ -285,12 +649,28 @@ export async function renderStudioMix(params: {
         }
       );
 
-  const totalSamples = Math.max(1, Math.ceil(timeline.totalDurationSec * MIX_SAMPLE_RATE));
+  const lastVoiceEndSec =
+    timeline.voiceEvents.length > 0
+      ? timeline.voiceEvents[timeline.voiceEvents.length - 1].endSec
+      : 0;
 
-  // Render Pass 1: Master Mix (Voices + Auto-Ducked BGM)
+  const totalDurationSec = shouldMixOriginalAudio && originalVideoAudioBuffer
+    ? round4(
+        Math.max(
+          timeline.totalDurationSec,
+          videoDurationSec ?? 0,
+          originalVideoAudioBuffer.duration,
+          lastVoiceEndSec
+        )
+      )
+    : timeline.totalDurationSec;
+
+  const totalSamples = Math.max(1, Math.ceil(totalDurationSec * MIX_SAMPLE_RATE));
+
+  // Render Pass 1: Master Mix (Voices + Optional Original Video Audio + Optional User-Selected BGM)
   const masterCtx = new OfflineAudioContext(2, totalSamples, MIX_SAMPLE_RATE);
 
-  // Soft studio limiter/compressor on master bus to keep vocals crisp & prevent clipping
+  // Soft studio limiter/compressor on master bus to keep vocals crisp & prevent clipping when layers combine
   const masterCompressor = masterCtx.createDynamicsCompressor();
   masterCompressor.threshold.value = -4;
   masterCompressor.knee.value = 8;
@@ -299,7 +679,60 @@ export async function renderStudioMix(params: {
   masterCompressor.release.value = 0.12;
   masterCompressor.connect(masterCtx.destination);
 
-  // Schedule BGM track with looping + Auto-Ducking + Fade-in/out envelope
+  // Track A (Optional): Original/Instrumental Video Audio using 2-Tier Vocal Separation
+  // - 'demucs': Keeps 100% vocal-free instrumental with smooth -5dB (~55%) ducking during Khmer speech.
+  // - 'stereo_cancel': Expands masks via Speech-Band VAD and caps speech-window gain to <= 15%.
+  // - 'vad_mute': Expands masks via Speech-Band VAD and forces exact 0.0 inside speech masks.
+  const originalBaseGain = clamp((settings.originalAudioVolume ?? 100) / 100, 0, 1);
+  const originalSpeechDuckPct = clamp(settings.originalSpeechDuckLevel ?? 0, 0, 30);
+  let hasOriginalVideoAudioMixed = false;
+  let appliedInstrumentalMode: InstrumentalMode | undefined;
+
+  if (shouldMixOriginalAudio && originalVideoAudioBuffer) {
+    hasOriginalVideoAudioMixed = true;
+    appliedInstrumentalMode = instrumentalMode;
+    if (originalBaseGain > 0.0001) {
+      const segmentTargetsById = new Map(
+        preparedSegments.map((seg) => [
+          seg.id,
+          { targetStartSec: seg.targetStartSec ?? null, targetEndSec: seg.targetEndSec ?? null },
+        ])
+      );
+      const baseSpeechMasks = computeUnionSpeechMasks({
+        voiceEvents: timeline.voiceEvents,
+        segmentTargetsById,
+        totalDurationSec,
+      });
+
+      const effectiveSpeechMasks =
+        instrumentalMode === 'demucs'
+          ? baseSpeechMasks
+          : expandSpeechMasksWithVad(
+              rawOriginalAudioBufferForVad ?? originalVideoAudioBuffer,
+              baseSpeechMasks
+            );
+
+      const originalGainEnvelope = computeInstrumentalGainEnvelope({
+        mode: instrumentalMode,
+        masks: effectiveSpeechMasks,
+        totalDurationSec,
+        originalAudioVolume: settings.originalAudioVolume ?? 100,
+        originalSpeechDuckLevel: originalSpeechDuckPct,
+      });
+
+      const originalSource = masterCtx.createBufferSource();
+      originalSource.buffer = originalVideoAudioBuffer;
+
+      const originalGain = masterCtx.createGain();
+      applyAudioParamEnvelope(originalGain.gain, originalGainEnvelope);
+
+      originalSource.connect(originalGain).connect(masterCompressor);
+      originalSource.start(0);
+    }
+  }
+
+  // Track B (Optional): User-selected BGM track with looping + Auto-Ducking + Fade-in/out envelope
+  const bgmUsed = Boolean(bgmBuffer && bgmBaseGain > 0.001);
   if (bgmBuffer && bgmBaseGain > 0.001) {
     const bgmSource = masterCtx.createBufferSource();
     bgmSource.buffer = bgmBuffer;
@@ -319,10 +752,10 @@ export async function renderStudioMix(params: {
 
     bgmSource.connect(bgmGainNode).connect(masterCompressor);
     bgmSource.start(0);
-    bgmSource.stop(timeline.totalDurationSec);
+    bgmSource.stop(totalDurationSec);
   }
 
-  // Schedule Voice lines in Master Mix
+  // Track C: Schedule Khmer Voice lines in Master Mix
   const voiceById = new Map(preparedSegments.map((s) => [s.id, s]));
   for (const vEv of timeline.voiceEvents) {
     const seg = voiceById.get(vEv.id);
@@ -338,9 +771,9 @@ export async function renderStudioMix(params: {
     src.start(vEv.startSec);
   }
 
-  // Render Pass 2: Clean Voice-Only track at 24kHz Mono (native Gemini TTS rate, saves ~60% RAM & speeds up render)
+  // Render Pass 2: Clean Voice-Only track at 24kHz Mono (100% pure Khmer voice, no original audio / no BGM)
   const VOICE_ONLY_SAMPLE_RATE = 24000;
-  const voiceTotalSamples = Math.max(1, Math.ceil(timeline.totalDurationSec * VOICE_ONLY_SAMPLE_RATE));
+  const voiceTotalSamples = Math.max(1, Math.ceil(totalDurationSec * VOICE_ONLY_SAMPLE_RATE));
   const voiceCtx = new OfflineAudioContext(1, voiceTotalSamples, VOICE_ONLY_SAMPLE_RATE);
   for (const vEv of timeline.voiceEvents) {
     const seg = voiceById.get(vEv.id);
@@ -363,9 +796,12 @@ export async function renderStudioMix(params: {
     voiceOnlyBlob: audioBufferToWavBlob(voiceOnlyBuffer),
     mixedPeaks: computeWaveformPeaks(mixedBuffer.getChannelData(0), 100),
     voicePeaks: computeWaveformPeaks(voiceOnlyBuffer.getChannelData(0), 100),
-    durationSec: timeline.totalDurationSec,
+    durationSec: totalDurationSec,
     voiceEvents: timeline.voiceEvents,
     trimmedDurationById,
     rawDurationById,
+    hasOriginalVideoAudioMixed,
+    instrumentalMode: appliedInstrumentalMode,
+    bgmUsed,
   };
 }

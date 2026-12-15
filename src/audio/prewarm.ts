@@ -1,10 +1,8 @@
 import { addDiagnosticLog } from '../utils/diagnosticsLog';
-import { getBuiltinBgmBuffer } from './synthLibrary';
 import { prewarmFfmpegWasm } from './videoMuxer';
 
 let audioContextWarmed = false;
 let ffmpegPrewarmStarted = false;
-let bgmPrewarmStarted = false;
 
 /**
  * Quietly pre-warms Web AudioContext decoding pipeline so Step 1 extraction & Step 3 mixing start instantly.
@@ -103,11 +101,6 @@ export function prewarmStudioBackgroundResources(options?: {
 
   schedule(() => {
     prewarmWebAudioContext();
-
-    if (!bgmPrewarmStarted) {
-      bgmPrewarmStarted = true;
-      void getBuiltinBgmBuffer('tiktok_unboxing_pop').catch(() => {});
-    }
 
     if (options?.onWarmModels) {
       void Promise.resolve(options.onWarmModels()).catch(() => {});

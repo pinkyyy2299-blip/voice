@@ -27,6 +27,7 @@ interface VideoExportSectionProps {
   hasVideoSource: boolean;
   hasActiveAudio: boolean;
   hasVoiceOnlyAudio: boolean;
+  hasOriginalVideoAudioMixed?: boolean;
   videoFileName?: string;
   // Auto-save folder state
   autoSaveEnabled: boolean;
@@ -66,6 +67,7 @@ export const VideoExportSection: React.FC<VideoExportSectionProps> = ({
   hasVideoSource,
   hasActiveAudio,
   hasVoiceOnlyAudio,
+  hasOriginalVideoAudioMixed = false,
   videoFileName,
   autoSaveEnabled,
   onToggleAutoSave,
@@ -317,55 +319,71 @@ export const VideoExportSection: React.FC<VideoExportSectionProps> = ({
 
       {/* Audio Source & Original Volume Mini Controls (visible when ready) */}
       {hasVideoSource && hasActiveAudio ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 px-0.5 text-[11px]">
-          {hasVoiceOnlyAudio ? (
-            <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-800/90 p-0.5 border border-slate-200 dark:border-white/10">
-              <button
-                type="button"
-                onClick={() => onChangeExportTrackMode('mix')}
-                className={`px-2 py-0.5 rounded-md font-semibold transition-colors ${
-                  exportTrackMode === 'mix'
-                    ? 'bg-cyan-600 dark:bg-amber-500 text-white dark:text-slate-950'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                Bản Mix
-              </button>
-              <button
-                type="button"
-                onClick={() => onChangeExportTrackMode('voice')}
-                className={`px-2 py-0.5 rounded-md font-semibold transition-colors ${
-                  exportTrackMode === 'voice'
-                    ? 'bg-cyan-600 dark:bg-amber-500 text-white dark:text-slate-950'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                Chỉ giọng đọc
-              </button>
-            </div>
-          ) : (
-            <span className="text-slate-500 dark:text-slate-400">
-              Âm thanh: Bản Mix Khmer
-            </span>
-          )}
+        <div className="space-y-1.5 px-0.5 text-[11px]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {hasVoiceOnlyAudio ? (
+              <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-800/90 p-0.5 border border-slate-200 dark:border-white/10">
+                <button
+                  type="button"
+                  onClick={() => onChangeExportTrackMode('mix')}
+                  className={`px-2 py-0.5 rounded-md font-semibold transition-colors ${
+                    exportTrackMode === 'mix'
+                      ? 'bg-cyan-600 dark:bg-amber-500 text-white dark:text-slate-950'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  Bản Mix
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeExportTrackMode('voice')}
+                  className={`px-2 py-0.5 rounded-md font-semibold transition-colors ${
+                    exportTrackMode === 'voice'
+                      ? 'bg-cyan-600 dark:bg-amber-500 text-white dark:text-slate-950'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  Chỉ giọng đọc
+                </button>
+              </div>
+            ) : (
+              <span className="text-slate-500 dark:text-slate-400">
+                Âm thanh: Bản Mix Khmer
+              </span>
+            )}
 
-          <label className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
-            <span>Âm gốc:</span>
-            <input
-              type="range"
-              data-testid="export-orig-volume-slider"
-              min={0}
-              max={30}
-              step={1}
-              value={Math.min(30, Math.max(0, originalAudioPercent))}
-              onChange={(e) => onChangeOriginalAudioPercent(Number(e.target.value))}
-              aria-label="Âm lượng tiếng video gốc khi ghép (0% đến 30%)"
-              className="w-16 studio-slider"
-            />
-            <span className="font-mono tabular-nums w-7 text-right">
-              {Math.min(30, Math.max(0, originalAudioPercent))}%
-            </span>
-          </label>
+            {!(exportTrackMode === 'mix' && hasOriginalVideoAudioMixed) ? (
+              <label className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
+                <span>Âm gốc:</span>
+                <input
+                  type="range"
+                  data-testid="export-orig-volume-slider"
+                  min={0}
+                  max={30}
+                  step={1}
+                  value={Math.min(30, Math.max(0, originalAudioPercent))}
+                  onChange={(e) => onChangeOriginalAudioPercent(Number(e.target.value))}
+                  aria-label="Âm lượng tiếng video gốc khi ghép (0% đến 30%)"
+                  className="w-16 studio-slider"
+                />
+                <span className="font-mono tabular-nums w-7 text-right">
+                  {Math.min(30, Math.max(0, originalAudioPercent))}%
+                </span>
+              </label>
+            ) : null}
+          </div>
+
+          {exportTrackMode === 'mix' && hasOriginalVideoAudioMixed ? (
+            <p
+              data-testid="original-audio-already-mixed-notice"
+              className="flex items-start gap-1.5 rounded-lg bg-emerald-50/90 dark:bg-emerald-500/10 border border-emerald-300/60 dark:border-emerald-500/30 px-2.5 py-1.5 text-[10.5px] text-emerald-800 dark:text-emerald-200 leading-snug"
+            >
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+              <span>
+                Âm thanh gốc của video đã được giữ &amp; tự động thay thoại khớp mốc từ bảng Mixer
+              </span>
+            </p>
+          ) : null}
         </div>
       ) : null}
 

@@ -43,7 +43,6 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
-  const [originalVideoVolume, setOriginalVideoVolume] = useState(0); // 0..30%
   const [dubVolume, setDubVolume] = useState(100); // 0..100%
   const [trackMode, setTrackMode] = useState<'mixed' | 'voice'>('mixed');
 
@@ -97,14 +96,14 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
     };
   }, [open, take?.id, take?.durationSec, take?.voiceOnlyWavUrl]);
 
-  // Apply original video volume (0%–30%) & mute flag smoothly
+  // Always force-mute original <video> track whenever playing synced with activeTake so
+  // original dialogue can NEVER bleed over the Khmer dubbing during Sync Preview.
   useEffect(() => {
     const vid = videoRef.current;
     if (!vid) return;
-    const vol = Math.max(0, Math.min(0.3, originalVideoVolume / 100));
-    vid.volume = vol;
-    vid.muted = vol <= 0.001;
-  }, [originalVideoVolume, open]);
+    vid.muted = true;
+    vid.volume = 0;
+  }, [open, take?.id, trackMode, isPlaying]);
 
   // Apply dubbed audio volume
   useEffect(() => {
@@ -219,6 +218,9 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
     }
 
     try {
+      // Enforce zero original audio bleed right before starting synchronized playback
+      vid.muted = true;
+      vid.volume = 0;
       const shouldPlayAudio =
         !Number.isFinite(aud.duration) || vid.currentTime < aud.duration - 0.05;
       if (shouldPlayAudio) {
@@ -294,10 +296,13 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
             <video
               ref={videoRef}
               src={videoUrl}
+              muted={true}
               playsInline
               preload="auto"
               onClick={() => void handleTogglePlay()}
-              onLoadedMetadata={() => {
+              onLoadedMetadata={(e) => {
+                e.currentTarget.muted = true;
+                e.currentTarget.volume = 0;
                 syncUnifiedDuration();
               }}
               onEnded={() => {
@@ -438,36 +443,18 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
               </div>
             </div>
 
-            {/* Volume Balance: Original Video Ambient (0%–30%) vs Khmer Dubbing (0%–100%) */}
+            {/* Audio Guard & Khmer Dubbing Volume */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-200 dark:border-white/10">
-              <div>
-                <div className="flex items-center justify-between text-xs mb-1">
-                  <label
-                    htmlFor="orig-video-volume"
-                    className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300 font-medium"
-                  >
-                    {originalVideoVolume === 0 ? (
-                      <VolumeX className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
-                    ) : (
-                      <Volume2 className="w-3.5 h-3.5 text-cyan-600 dark:text-amber-400" aria-hidden="true" />
-                    )}
-                    Tiếng Video gốc (giữ tiếng động nền)
-                  </label>
-                  <span className="font-mono tabular-nums font-semibold text-cyan-700 dark:text-amber-300">
-                    {originalVideoVolume}%
-                  </span>
-                </div>
-                <input
-                  id="orig-video-volume"
-                  data-testid="orig-video-volume-slider"
-                  type="range"
-                  min={0}
-                  max={30}
-                  step={1}
-                  value={originalVideoVolume}
-                  onChange={(e) => setOriginalVideoVolume(Number(e.target.value))}
-                  className="w-full studio-slider"
-                />
+              <div
+                data-testid="sync-preview-muted-guard"
+                className="flex items-center gap-2 rounded-lg bg-emerald-50/90 dark:bg-emerald-500/10 border border-emerald-300/60 dark:border-emerald-500/30 px-2.5 py-2 text-[11px] text-emerald-800 dark:text-emerald-200 leading-snug"
+              >
+                <VolumeX className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                <span>
+                  {take.hasOriginalVideoAudioMixed && trackMode === 'mixed'
+                    ? 'Video gốc đã tự tắt tiếng (0%) — nhạc nền/không gian đã được tách thoại & trộn sạch trong Bản Mix.'
+                    : 'Video gốc luôn tắt tiếng (0%) khi xem trước để tuyệt đối không lọt giọng nói gốc đè lên bản lồng tiếng Khmer.'}
+                </span>
               </div>
 
               <div>

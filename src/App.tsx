@@ -231,9 +231,15 @@ import {
   decodeArrayBufferGeminiAudio,
   decodeBase64GeminiAudio,
   decodeUploadedAudioFile,
+  getOrDecodeCachedAudioBuffer,
   renderStudioMix,
   type MixVoiceSegment,
 } from './audio/mixer';
+import {
+  clearInstrumentalTrackCache,
+  extractInstrumentalTrack,
+  type InstrumentalMode,
+} from './audio/vocalRemover';
 import {
   hasPronounceableContent,
   sanitizeTtsText,
@@ -274,6 +280,22 @@ import { LicenseActivationModal } from './components/LicenseActivationModal';
 import { AdminDashboardModal } from './components/AdminDashboardModal';
 
 const THEME_STORAGE_KEY = 'khmer_studio_theme_v1';
+
+const DEFAULT_MIXER_SETTINGS: MixerSettings = {
+  bgmSelection: 'none',
+  bgmVolume: 35,
+  fadeInOut: true,
+  autoDucking: true,
+  playbackSpeed: 1.0,
+  linePauseSec: 0.5,
+  synthesisMode: 'seamless',
+  ttsModel: 'auto',
+  videoTimeSync: false,
+  autoFitToSlot: true,
+  keepOriginalVideoAudio: true,
+  originalAudioVolume: 100,
+  originalSpeechDuckLevel: 0,
+};
 
 /**
  * Fast client-side duration probe for dropped <=10MB videos/audio so the Free 60s
@@ -405,6 +427,7 @@ export default function App() {
   const [hasSystemEnvKey, setHasSystemEnvKey] = useState(false);
   const hasSystemEnvKeyRef = useRef(false);
   hasSystemEnvKeyRef.current = hasSystemEnvKey;
+  const [hasVocalRemovalApi, setHasVocalRemovalApi] = useState(false);
 
   const openApiKeyModal = useCallback((tab: ApiKeyModalTab = 'single') => {
     setApiKeyModalInitialTab(tab);
@@ -488,19 +511,10 @@ export default function App() {
   const [cachedLineKeys, setCachedLineKeys] = useState<Set<string>>(() => new Set());
   const [castingRationale, setCastingRationale] = useState<string>('');
 
-  // Right Column: Studio Mixer (Defaults to 1-Request Combined Mode; auto-switches to Video Time-Sync for Media Tab)
-  const [mixerSettings, setMixerSettings] = useState<MixerSettings>({
-    bgmSelection: 'tiktok_unboxing_pop',
-    bgmVolume: 35,
-    fadeInOut: true,
-    autoDucking: true,
-    playbackSpeed: 1.0,
-    linePauseSec: 0.5,
-    synthesisMode: 'seamless',
-    ttsModel: 'auto',
-    videoTimeSync: false,
-    autoFitToSlot: true,
-  });
+  // Right Column: Studio Mixer (Defaults to No BGM + Keep Original Video Audio + 1-Request Combined Mode)
+  const [mixerSettings, setMixerSettings] = useState<MixerSettings>(() => ({
+    ...DEFAULT_MIXER_SETTINGS,
+  }));
   const [customBgmList, setCustomBgmList] = useState<CustomAudioAsset[]>([]);
   const [uploadError, setUploadError] = useState<string | null>(null);
 
@@ -868,21 +882,23 @@ export default function App() {
     }
   }, [mergeAdjacentTtsEnabled]);
 
-  // Detect whether server has GEMINI_API_KEY configured via /api/health
+  // Detect whether server has GEMINI_API_KEY & REPLICATE_API_TOKEN configured via /api/health
   useEffect(() => {
     let cancelled = false;
     fetch('/api/health')
       .then((res) => (res.ok ? res.json() : null))
-      .then((data: { hasApiKey?: boolean } | null) => {
+      .then((data: { hasApiKey?: boolean; hasVocalRemovalApi?: boolean } | null) => {
         if (cancelled) return;
         const available = Boolean(data?.hasApiKey);
         setHasSystemEnvKey(available);
         setServerHasSystemApiKey(available);
+        setHasVocalRemovalApi(Boolean(data?.hasVocalRemovalApi));
       })
       .catch(() => {
         if (cancelled) return;
         setHasSystemEnvKey(false);
         setServerHasSystemApiKey(false);
+        setHasVocalRemovalApi(false);
       });
     return () => {
       cancelled = true;
@@ -1461,6 +1477,13 @@ export default function App() {
       setExportProgressPercent(3);
       setExportProgressLabel('Đang chuẩn bị video gốc & âm thanh lồng tiếng...');
 
+      // Double-Audio Guard: if Mix track already blended & speech-masked original video audio,
+      // force FFmpeg originalVolume = 0 so original sound is never mixed twice.
+      const effectiveOriginalVolume =
+        exportTrackMode === 'mix' && targetRecord.hasOriginalVideoAudioMixed === true
+          ? 0
+          : Math.min(30, Math.max(0, originalAudioPercent)) / 100;
+
       try {
         const result = await muxVideoWithDubbedAudio({
           videoUrl: targetPreviewUrl,
@@ -1468,7 +1491,7 @@ export default function App() {
           videoFileName: targetFile?.name,
           videoDurationSec: targetDurationSec ?? undefined,
           audioBlob: chosenAudioBlob,
-          originalVolume: Math.min(30, Math.max(0, originalAudioPercent)) / 100,
+          originalVolume: effectiveOriginalVolume,
           dubbedVolume: 1,
           signal: controller.signal,
           onProgress: (percent, label) => {
@@ -2026,6 +2049,7 @@ export default function App() {
     }
     synthesizedLineCacheRef.current.clear();
     voicePreviewCache.clear();
+    clearInstrumentalTrackCache();
     preparedMediaCacheRef.current = null;
     lastFailedActionRef.current = null;
     lastMediaActionRef.current = null;
@@ -2065,6 +2089,7 @@ export default function App() {
     setCachedLineKeys(new Set());
     setCachedPreviewKeys(new Set());
     setCastingRationale('');
+    setMixerSettings({ ...DEFAULT_MIXER_SETTINGS });
     setExportedVideo(null);
     setExportError(null);
     setProgress({
@@ -2567,6 +2592,7 @@ export default function App() {
     setIsDetectingSpeakers(false);
     setAiSpeakerBadge(null);
     manualModeOverrideForMediaRef.current = false;
+    clearInstrumentalTrackCache(mediaFile);
     preparedMediaCacheRef.current = null;
 
     if (mediaPreviewUrlRef.current) {
@@ -2601,6 +2627,7 @@ export default function App() {
     setIsDetectingSpeakers(false);
     setAiSpeakerBadge(null);
     manualModeOverrideForMediaRef.current = false;
+    clearInstrumentalTrackCache(mediaFile);
     preparedMediaCacheRef.current = null;
     if (mediaPreviewUrlRef.current) {
       URL.revokeObjectURL(mediaPreviewUrlRef.current);
@@ -4910,11 +4937,55 @@ export default function App() {
             }
           : effectiveMixerSettings;
 
+      let originalVideoAudioBuffer: AudioBuffer | null = null;
+      let rawOriginalAudioBufferForVad: AudioBuffer | null = null;
+      let instrumentalMode: InstrumentalMode | undefined;
+      if (effectiveMediaFile && effectiveMixerSettings.keepOriginalVideoAudio === true) {
+        try {
+          const decodedOriginal = await getOrDecodeCachedAudioBuffer(effectiveMediaFile);
+          if (renderSignal.aborted) return { ok: false };
+          rawOriginalAudioBufferForVad = decodedOriginal;
+          setProgress({
+            stage: 'mixing',
+            message: 'Đang tách bỏ lời thoại gốc khỏi âm thanh video...',
+          });
+          const extracted = await extractInstrumentalTrack(effectiveMediaFile, decodedOriginal, {
+            preferAiDemucs: true,
+            hasVocalRemovalApi,
+            signal: renderSignal,
+          });
+          if (renderSignal.aborted) return { ok: false };
+          originalVideoAudioBuffer = extracted.buffer;
+          instrumentalMode = extracted.mode;
+        } catch (decodeErr) {
+          if (renderSignal.aborted) return { ok: false };
+          addDiagnosticLog({
+            level: 'warn',
+            category: 'media',
+            message: `Không thể tách lời thoại gốc của "${effectiveMediaFile.name}" — tiếp tục mix giọng Khmer sạch.`,
+            detail: decodeErr instanceof Error ? decodeErr.message : String(decodeErr),
+          });
+          originalVideoAudioBuffer = null;
+          rawOriginalAudioBufferForVad = null;
+          instrumentalMode = undefined;
+        }
+      }
+
+      setProgress({
+        stage: 'mixing',
+        message: effectiveMixerSettings.videoTimeSync
+          ? 'Đang cắt im lặng thừa, căn khớp từng mốc giờ Video & xuất WAV 16-bit...'
+          : 'Đang trộn giọng lồng tiếng và âm thanh nền (WAV 16-bit)...',
+      });
+
       const mixResult = await renderStudioMix({
         voiceSegments,
         settings: effectiveSettings,
         customBgmList,
         videoDurationSec: effectiveMediaDurationSec ?? undefined,
+        originalVideoAudioBuffer,
+        instrumentalMode,
+        rawOriginalAudioBufferForVad,
       });
       if (renderSignal.aborted) return { ok: false };
       const mixMs = Math.max(0, performance.now() - mixStartedAt);
@@ -4942,9 +5013,11 @@ export default function App() {
 
       const normalizedBgmId = normalizeLegacyBgmId(effectiveMixerSettings.bgmSelection);
       const bgmMeta =
-        BUILTIN_BGM_LIST.find((b) => b.id === normalizedBgmId)?.name ||
-        customBgmList.find((c) => c.id === effectiveMixerSettings.bgmSelection)?.name ||
-        'Không nhạc nền';
+        normalizedBgmId === 'none'
+          ? 'Không nhạc nền'
+          : BUILTIN_BGM_LIST.find((b) => b.id === normalizedBgmId)?.name ||
+            customBgmList.find((c) => c.id === effectiveMixerSettings.bgmSelection)?.name ||
+            'Không nhạc nền';
 
       const nowMs = Date.now();
       const autoTitle = generateRecordingAutoTitle({
@@ -4981,6 +5054,9 @@ export default function App() {
         voiceOnlyBlob: mixResult.voiceOnlyBlob,
         mixedPeaks: mixResult.mixedPeaks,
         voicePeaks: mixResult.voicePeaks,
+        hasOriginalVideoAudioMixed: Boolean(
+          originalVideoAudioBuffer && effectiveMixerSettings.keepOriginalVideoAudio
+        ),
         scriptSnapshot,
       };
 
@@ -5847,6 +5923,8 @@ export default function App() {
               onAuditionBgm={handleAuditionBgm}
               playingAudioKey={playingAudioKey}
               uploadError={uploadError}
+              hasSourceMedia={Boolean(mediaFile)}
+              hasVocalRemovalApi={hasVocalRemovalApi}
             />
 
             <RenderAndHistoryPanel

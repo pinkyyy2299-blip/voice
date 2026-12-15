@@ -2,6 +2,7 @@ import React, { useRef } from 'react';
 import {
   Check,
   Cpu,
+  Film,
   Gauge,
   Music,
   Play,
@@ -25,6 +26,8 @@ interface AudioMixerPanelProps {
   onAuditionBgm: (bgmId: string) => void;
   playingAudioKey: string | null;
   uploadError: string | null;
+  hasSourceMedia?: boolean;
+  hasVocalRemovalApi?: boolean;
 }
 
 const CATEGORY_BADGE_STYLES: Record<string, string> = {
@@ -44,6 +47,8 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
   onAuditionBgm,
   playingAudioKey,
   uploadError,
+  hasSourceMedia = false,
+  hasVocalRemovalApi = false,
 }) => {
   const bgmInputRef = useRef<HTMLInputElement | null>(null);
   const lastPickerOpenRef = useRef<number>(0);
@@ -120,14 +125,151 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
         </p>
       ) : null}
 
+      {/* Card 0 (Source Media Present): Keep Original Video Audio + Replace Speech Only */}
+      {hasSourceMedia ? (
+        <div
+          data-testid="original-video-audio-card"
+          className={`rounded-xl border p-3.5 space-y-3 transition-colors ${
+            settings.keepOriginalVideoAudio
+              ? 'bg-emerald-50/70 dark:bg-emerald-500/10 border-emerald-400/50 dark:border-emerald-500/35'
+              : 'bg-slate-50/80 dark:bg-slate-800/60 border-slate-200 dark:border-white/10'
+          }`}
+        >
+          <div className="flex items-start justify-between gap-2.5">
+            <div className="min-w-0 flex-1">
+              <label
+                htmlFor="keep-original-video-audio-toggle"
+                className="flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-slate-100 cursor-pointer"
+              >
+                <Film
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    settings.keepOriginalVideoAudio
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-slate-400 dark:text-slate-500'
+                  }`}
+                  aria-hidden="true"
+                />
+                <span>Âm thanh gốc của Video (Giữ nền, thay lời thoại)</span>
+              </label>
+              <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                <span
+                  data-testid="vocal-removal-mode-badge"
+                  className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[10px] font-semibold leading-tight ${
+                    hasVocalRemovalApi
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35'
+                      : 'bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 border-cyan-500/30'
+                  }`}
+                >
+                  {hasVocalRemovalApi
+                    ? 'Tách giọng AI Demucs (Sạch 99%)'
+                    : 'Lọc thoại trình duyệt (VAD + Stereo)'}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-1 leading-snug">
+                {hasVocalRemovalApi
+                  ? 'AI Demucs tách sạch lời thoại gốc xuyên suốt video, giữ nguyên nhạc nền & tiếng động và tự hạ -5 dB khi có giọng Khmer.'
+                  : 'Giữ nguyên nhạc nền & tiếng động video gốc; tự quét giọng nói thực tế (VAD 300–3200Hz) & triệt kênh giữa Stereo để thay sạch bằng giọng Khmer.'}
+              </p>
+            </div>
+            <button
+              id="keep-original-video-audio-toggle"
+              type="button"
+              role="switch"
+              aria-checked={settings.keepOriginalVideoAudio}
+              data-testid="keep-original-audio-toggle"
+              onClick={() =>
+                onUpdateSettings({
+                  keepOriginalVideoAudio: !settings.keepOriginalVideoAudio,
+                })
+              }
+              className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors mt-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 ${
+                settings.keepOriginalVideoAudio
+                  ? 'bg-emerald-600 dark:bg-emerald-500 border-emerald-600 dark:border-emerald-400'
+                  : 'bg-slate-300 dark:bg-slate-700 border-slate-300 dark:border-slate-600'
+              }`}
+            >
+              <span
+                aria-hidden="true"
+                className={`pointer-events-none inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
+                  settings.keepOriginalVideoAudio ? 'translate-x-4' : 'translate-x-0.5'
+                }`}
+              />
+            </button>
+          </div>
+
+          {settings.keepOriginalVideoAudio ? (
+            <div className="pt-2 border-t border-emerald-500/20 dark:border-emerald-400/20 space-y-2.5">
+              <div>
+                <div className="flex items-center justify-between text-xs mb-1">
+                  <label
+                    htmlFor="original-audio-volume-slider"
+                    className="text-slate-700 dark:text-slate-200 font-medium"
+                  >
+                    Âm lượng gốc đoạn không thoại
+                  </label>
+                  <span className="font-mono tabular-nums font-semibold text-emerald-700 dark:text-emerald-300">
+                    {Math.round(settings.originalAudioVolume)}%
+                  </span>
+                </div>
+                <input
+                  id="original-audio-volume-slider"
+                  data-testid="original-audio-volume-slider"
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={settings.originalAudioVolume}
+                  onChange={(e) =>
+                    onUpdateSettings({ originalAudioVolume: Number(e.target.value) })
+                  }
+                  className="w-full studio-slider"
+                />
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between text-xs mb-1">
+                  <label
+                    htmlFor="original-speech-duck-slider"
+                    className="text-slate-700 dark:text-slate-200 font-medium"
+                  >
+                    Giữ nền gốc khi đang nói
+                  </label>
+                  <span className="font-mono tabular-nums font-semibold text-emerald-700 dark:text-emerald-300">
+                    {Math.round(settings.originalSpeechDuckLevel)}%
+                  </span>
+                </div>
+                <input
+                  id="original-speech-duck-slider"
+                  data-testid="original-speech-duck-slider"
+                  type="range"
+                  min={0}
+                  max={30}
+                  step={1}
+                  value={settings.originalSpeechDuckLevel}
+                  onChange={(e) =>
+                    onUpdateSettings({
+                      originalSpeechDuckLevel: Number(e.target.value),
+                    })
+                  }
+                  className="w-full studio-slider"
+                />
+                <p className="text-[10px] text-slate-500 dark:text-slate-400 mt-1 leading-snug">
+                  0% = tắt sạch tiếng gốc lúc thoại; video Stereo hỗ trợ giữ nhẹ tối đa 15% nền đã triệt giọng giữa (Demucs tự giữ nền &amp; duck -5 dB).
+                </p>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
       {/* Card 1: Categorized BGM Library + Quick Audition + Auto-Ducking + Volume */}
       <div className="rounded-xl bg-slate-50/80 dark:bg-slate-800/60 border border-slate-200 dark:border-white/10 p-3.5 space-y-3">
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100">
-            <Music className="w-3.5 h-3.5 text-cyan-600 dark:text-amber-400" aria-hidden="true" />
-            <span>Kho Nhạc nền (BGM)</span>
-            <span className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
-              · 10 bài chuẩn bán hàng
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100 min-w-0">
+            <Music className="w-3.5 h-3.5 text-cyan-600 dark:text-amber-400 shrink-0" aria-hidden="true" />
+            <span className="truncate">Kho Nhạc nền (BGM)</span>
+            <span className="text-[10px] font-medium text-slate-500 dark:text-slate-400 shrink-0">
+              · {normalizedBgmSelection === 'none' ? 'Đang tắt' : '10 bài bán hàng'}
             </span>
           </div>
           <input
@@ -155,11 +297,12 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
           aria-label="Chọn nhạc nền"
           className="max-h-72 overflow-y-auto space-y-2.5 pr-1"
         >
-          {/* Option: No BGM */}
+          {/* Option: No BGM (Strict Default) */}
           <button
             type="button"
             role="radio"
             aria-checked={normalizedBgmSelection === 'none'}
+            data-testid="bgm-option-none"
             onClick={() => onUpdateSettings({ bgmSelection: 'none' })}
             className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border text-left transition-colors ${
               normalizedBgmSelection === 'none'
@@ -173,11 +316,11 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
                 aria-hidden="true"
               />
               <div className="min-w-0">
-                <div className="text-xs font-medium text-slate-800 dark:text-slate-100 truncate">
-                  Không dùng nhạc nền
+                <div className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">
+                  Không nhạc nền (Chỉ thêm khi chọn)
                 </div>
                 <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
-                  Giữ nguyên giọng thu sạch
+                  Mặc định không chèn nhạc nền tự động
                 </div>
               </div>
             </div>

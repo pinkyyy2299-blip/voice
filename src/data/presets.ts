@@ -241,8 +241,8 @@ export interface BuiltinBgmMeta {
 export const BUILTIN_BGM_LIST: BuiltinBgmMeta[] = [
   {
     id: 'none',
-    name: 'Không dùng nhạc nền',
-    mood: 'Giữ nguyên giọng thu sạch',
+    name: 'Không nhạc nền (Chỉ thêm khi chọn)',
+    mood: 'Mặc định tắt nhạc nền — chỉ trộn khi bạn chủ động chọn bài hoặc tải lên',
     durationLabel: '—',
   },
   // Nhóm 1: Bán hàng & Chốt đơn (Trending)
@@ -342,13 +342,15 @@ const VALID_BUILTIN_BGM_IDS = new Set<string>(BUILTIN_BGM_LIST.map((b) => b.id))
 /**
  * Seamlessly maps legacy BGM IDs saved in old localStorage / IndexedDB takes to their new upgraded counterparts.
  * Custom uploaded BGM IDs (`custom_bgm_*`) are preserved untouched.
+ * Empty, undefined, 'none', or unrecognized IDs strictly return 'none' (never auto-adding background music).
  */
 export function normalizeLegacyBgmId(rawId: string | undefined): string {
-  if (!rawId) return 'tiktok_unboxing_pop';
-  if (rawId in LEGACY_BGM_MAP) return LEGACY_BGM_MAP[rawId];
-  if (rawId.startsWith('custom_bgm_')) return rawId;
-  if (VALID_BUILTIN_BGM_IDS.has(rawId)) return rawId;
-  return 'warm_rhodes_story';
+  const trimmed = typeof rawId === 'string' ? rawId.trim() : '';
+  if (!trimmed || trimmed === 'none') return 'none';
+  if (trimmed in LEGACY_BGM_MAP) return LEGACY_BGM_MAP[trimmed];
+  if (trimmed.startsWith('custom_bgm_')) return trimmed;
+  if (VALID_BUILTIN_BGM_IDS.has(trimmed)) return trimmed;
+  return 'none';
 }
 
 export interface SampleIdeaPreset {

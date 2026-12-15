@@ -23,6 +23,11 @@ import {
 } from './server/geminiEngine.ts';
 import type { SpeakerDetectionMode } from './src/types.ts';
 import type { ModelTaskPurpose } from './src/utils/geminiModelSelector.ts';
+import {
+  hasConfiguredVocalRemovalApi,
+  parseVocalRemovalInput,
+  runDemucsVocalRemoval,
+} from './server/vocalRemovalEngine.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -82,13 +87,59 @@ function sendEngineError(
 const app = express();
 app.use(express.json({ limit: '25mb' }));
 
-// Health check (never exposes GEMINI_API_KEY)
+// Health check (never exposes GEMINI_API_KEY or REPLICATE_API_TOKEN)
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
     ok: true,
     hasApiKey: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    hasVocalRemovalApi: hasConfiguredVocalRemovalApi(),
   });
 });
+
+// 0C. AI Vocal Separation Endpoint via Demucs (supports JSON { audioBase64, mimeType } or raw binary audio <= 20MB)
+app.post(
+  '/api/remove-vocals',
+  express.raw({ type: ['audio/*', 'application/octet-stream'], limit: '20mb' }),
+  async (req: Request, res: Response) => {
+    if (!hasConfiguredVocalRemovalApi()) {
+      res.status(501).json({
+        ok: false,
+        code: 'VOCAL_API_NOT_CONFIGURED',
+      });
+      return;
+    }
+
+    const parsed = parseVocalRemovalInput({
+      rawBuffer: Buffer.isBuffer(req.body) ? req.body : null,
+      jsonBody:
+        !Buffer.isBuffer(req.body) && req.body && typeof req.body === 'object'
+          ? (req.body as { audioBase64?: unknown; mimeType?: unknown })
+          : null,
+      contentTypeHeader: req.header('content-type'),
+    });
+
+    if (parsed.ok === false) {
+      res.status(parsed.failure.status).json({
+        ok: false,
+        code: parsed.failure.code,
+        error: parsed.failure.error,
+      });
+      return;
+    }
+
+    const result = await runDemucsVocalRemoval(parsed.data);
+    if (result.ok === false) {
+      res.status(result.status).json({
+        ok: false,
+        code: result.code,
+        error: result.error,
+      });
+      return;
+    }
+
+    res.json(result);
+  }
+);
 
 // Public runtime config for browser Supabase initialization (only public URL + Anon/Publishable Key; never private secrets)
 app.get('/api/public-config', (_req: Request, res: Response) => {

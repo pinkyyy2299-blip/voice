@@ -249,6 +249,9 @@ export interface MixerSettings {
   ttsModel: TtsModelId;
   videoTimeSync: boolean;
   autoFitToSlot: boolean;
+  keepOriginalVideoAudio: boolean; // default true — keep original video audio outside speech slots
+  originalAudioVolume: number; // 0 to 100, default 100
+  originalSpeechDuckLevel: number; // 0 to 30, default 0
 }
 
 export interface LineTimingMetrics {
@@ -339,6 +342,7 @@ export interface StoredRecordingRecord {
   voiceOnlyBlob?: Blob;
   mixedPeaks: number[];
   voicePeaks: number[];
+  hasOriginalVideoAudioMixed?: boolean;
   scriptSnapshot: RecordingScriptSnapshot;
 }
 

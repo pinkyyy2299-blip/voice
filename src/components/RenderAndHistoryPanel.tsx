@@ -425,6 +425,7 @@ export const RenderAndHistoryPanel: React.FC<RenderAndHistoryPanelProps> = ({
         hasVideoSource={hasVideoSource}
         hasActiveAudio={Boolean(activeTake)}
         hasVoiceOnlyAudio={Boolean(activeTake?.voiceOnlyBlob)}
+        hasOriginalVideoAudioMixed={Boolean(activeTake?.hasOriginalVideoAudioMixed)}
         canExportMp4={canExportMp4}
         canUseAutoSaveFolder={canUseAutoSaveFolder}
         isPlanExpired={isPlanExpired}
