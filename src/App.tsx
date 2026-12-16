@@ -244,6 +244,7 @@ import {
 import {
   LONG_MEDIA_CHUNK_THRESHOLD_SEC,
   mergeChunkedMediaResponses,
+  snapSegmentsToSpeechOnset,
   splitMonoSamplesIntoWavChunksAsync,
   type AudioChunkSlice,
 } from './audio/silenceChunker';
@@ -707,6 +708,7 @@ export default function App() {
     useState<boolean>(false);
   const [exportTrackMode, setExportTrackMode] = useState<'mix' | 'voice'>('mix');
   const [originalAudioPercent, setOriginalAudioPercent] = useState<number>(0);
+  const [forceCfrSync, setForceCfrSync] = useState<boolean>(false);
   const [isExportingVideo, setIsExportingVideo] = useState<boolean>(false);
   const [exportProgressPercent, setExportProgressPercent] = useState<number>(0);
   const [exportProgressLabel, setExportProgressLabel] = useState<string>('');
@@ -732,9 +734,9 @@ export default function App() {
   const [mergeAdjacentTtsEnabled, setMergeAdjacentTtsEnabled] = useState<boolean>(() => {
     try {
       const saved = window.localStorage.getItem('khmer_studio_merge_adjacent_tts_v1');
-      return saved === null ? true : saved === 'true';
+      return saved === 'true';
     } catch {
-      return true;
+      return false;
     }
   });
   const lastAnalysisApiStatsRef = useRef<{ apiCallsUsed: number; analysisCacheHit: boolean }>({
@@ -1787,6 +1789,7 @@ export default function App() {
           audioBlob: chosenAudioBlob,
           originalVolume: effectiveOriginalVolume,
           dubbedVolume: 1,
+          forceCfrSync,
           signal: controller.signal,
           onProgress: (percent, label) => {
             setExportProgressPercent(percent);
@@ -1935,6 +1938,7 @@ export default function App() {
     [
       activeRecord,
       exportTrackMode,
+      forceCfrSync,
       mediaDurationSec,
       mediaFile,
       mediaPreviewUrl,
@@ -4028,6 +4032,8 @@ export default function App() {
             preferStableFallbackModel: true,
             forceFilesApiUpload: true,
             visualKeyframes,
+            mediaDurationSec:
+              resolvedDurationForStrategy > 0 ? resolvedDurationForStrategy : undefined,
           });
           const builtRescue2 = buildCastAndLinesFromMediaAnalysis(resRescue2);
           if (builtRescue2.lines.length > 0) {
@@ -4154,6 +4160,30 @@ export default function App() {
         currentStep: 3,
         totalSteps: 3,
       });
+
+      // Post-process AI timestamps against real mono PCM waveform (VAD onset snap within ±1.2s)
+      const vadMonoSamples = prepared.monoSamples ?? rescueWavPayload?.monoSamples;
+      const vadSampleRate = prepared.sampleRate ?? rescueWavPayload?.sampleRate;
+      if (!analysisCacheHit && vadMonoSamples && vadSampleRate && vadSampleRate > 0) {
+        const snappedSegments =
+          Array.isArray(result.segments) && result.segments.length > 0
+            ? snapSegmentsToSpeechOnset(result.segments, vadMonoSamples, vadSampleRate)
+            : result.segments;
+        const snappedLines =
+          Array.isArray(result.lines) && result.lines.length > 0
+            ? snapSegmentsToSpeechOnset(result.lines, vadMonoSamples, vadSampleRate)
+            : result.lines;
+        const snappedResult: MediaAnalysisApiResponse = {
+          ...result,
+          ...(snappedSegments ? { segments: snappedSegments } : {}),
+          ...(snappedLines ? { lines: snappedLines } : {}),
+        };
+        const rebuiltSnapped = buildCastAndLinesFromMediaAnalysis(snappedResult);
+        if (rebuiltSnapped.lines.length > 0) {
+          result = snappedResult;
+          built = rebuiltSnapped;
+        }
+      }
 
       // Persist fresh analysis result to IndexedDB for 0ms repeat hits (0 API calls)
       if (!analysisCacheHit && analysisCacheKey && result) {
@@ -5481,6 +5511,7 @@ export default function App() {
               buffer: cachedSegment.buffer,
               targetStartSec,
               targetEndSec,
+              alreadyTrimmed: true,
             };
             continue;
           }
@@ -5501,6 +5532,7 @@ export default function App() {
                 buffer: decodedBuf,
                 targetStartSec,
                 targetEndSec,
+                alreadyTrimmed: true,
               };
               continue;
             } catch {
@@ -7641,6 +7673,8 @@ export default function App() {
                   onChangeExportTrackMode: setExportTrackMode,
                   originalAudioPercent,
                   onChangeOriginalAudioPercent: setOriginalAudioPercent,
+                  forceCfrSync,
+                  onToggleForceCfrSync: setForceCfrSync,
                   isExportingVideo,
                   exportProgressPercent,
                   exportProgressLabel,

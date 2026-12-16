@@ -3191,6 +3191,7 @@ export function analyzeMediaFileUpload(params: {
             purpose: params.purpose ?? 'analyze_short_combined',
             speakerContextHint: params.speakerContextHint,
             visualKeyframes: params.visualKeyframes,
+            mediaDurationSec: params.mediaDurationSec,
             glossary: params.glossary,
             strictModel: true,
             clientManagedOverload: true,

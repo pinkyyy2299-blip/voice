@@ -12,6 +12,7 @@ import {
   isTrueStereo,
   MAX_VERCEL_BINARY_UPLOAD_BYTES,
   resetVocalApiSessionState,
+  trimDemucsMp3PrimingDelay,
 } from './vocalRemover';
 import { encodeWav16BitPcm } from './wavEncoder';
 
@@ -606,6 +607,37 @@ test('extractInstrumentalTrack supports 3-mode selector (auto smart skip, forced
     clearInstrumentalTrackCache();
     resetVocalApiSessionState();
   }
+});
+
+test('trimDemucsMp3PrimingDelay trims leading MP3 priming silence without ever clipping sample-0 transients', () => {
+  const sr = 16000;
+
+  // 1. Demucs MP3 decoded output is 2.038s vs original 2.000s (+38ms priming silence at start)
+  const primingSec = 0.038;
+  const demucsWithPriming = makeAudioBuffer(
+    sr,
+    2.0 + primingSec,
+    (_ch, _i, t) => (t < primingSec ? 0.001 : 0.35 * Math.sin(2 * Math.PI * 440 * (t - primingSec))),
+    2
+  );
+  const aligned = trimDemucsMp3PrimingDelay(demucsWithPriming, 2.0);
+  assert.ok(
+    Math.abs(aligned.duration - 2.0) <= 0.005,
+    `Expected trimmed duration ~2.000s, got ${aligned.duration.toFixed(4)}s`
+  );
+  assert.ok(
+    Math.abs(aligned.getChannelData(0)[10]) > 0.05,
+    'Expected active waveform right after priming trim'
+  );
+
+  // 2. Audible audio right at sample 0 MUST NOT be clipped even if buffer is slightly longer
+  const loudAtZero = makeAudioBuffer(sr, 2.04, () => 0.4, 2);
+  const untouchedLoud = trimDemucsMp3PrimingDelay(loudAtZero, 2.0);
+  assert.equal(untouchedLoud, loudAtZero);
+
+  // 3. Matching duration (<= +15ms) passes through untouched
+  const matching = makeAudioBuffer(sr, 2.008, (_ch, _i, t) => (t < 0.008 ? 0 : 0.3), 2);
+  assert.equal(trimDemucsMp3PrimingDelay(matching, 2.0), matching);
 });
 
 

@@ -15,7 +15,8 @@ import { hasPronounceableContent, sanitizeTtsText } from '../utils/ttsHelpers';
 
 export const MAX_BATCH_LINES = 4;
 export const MAX_BATCH_CHARS = 340;
-export const MAX_SPLIT_VALLEY_ENERGY = 0.28;
+export const MAX_SPLIT_VALLEY_ENERGY = 0.10;
+export const MIN_SPLIT_VALLEY_DURATION_SEC = 0.12;
 
 export const MIN_SPLIT_SEGMENT_SEC = 0.22;
 export const MIN_VALID_SLICE_DURATION_SEC = 0.15;
@@ -513,14 +514,43 @@ export function splitBatchAudioBufferIntoLineBuffers(
     }
   }
 
-  // Enforce real silence valley check: NEVER slice inside active speech when Gemini TTS runs sentences together
+  // Enforce strict real silence valley check: NEVER slice inside active speech or micro-pauses (< 120ms)
+  const minValleyFrames = Math.max(1, Math.ceil(MIN_SPLIT_VALLEY_DURATION_SEC / RMS_FRAME_SEC));
   for (let m = 0; m < boundaryCount; m++) {
-    if (energyScore[chosenFrames[m]] > MAX_SPLIT_VALLEY_ENERGY) {
+    const splitFrame = chosenFrames[m];
+    if (energyScore[splitFrame] > MAX_SPLIT_VALLEY_ENERGY) {
       return {
         buffers: [],
         splitValid: false,
         splitPointsSec: [],
         reason: 'split_inside_active_speech',
+      };
+    }
+
+    // Measure contiguous silence valley width around the chosen split frame (must span >= 120ms)
+    if (frameRms[splitFrame] / refRms > MAX_SPLIT_VALLEY_ENERGY) {
+      return {
+        buffers: [],
+        splitValid: false,
+        splitPointsSec: [],
+        reason: 'insufficient_silence_valley',
+      };
+    }
+    let left = splitFrame - 1;
+    while (left >= 0 && frameRms[left] / refRms <= MAX_SPLIT_VALLEY_ENERGY) {
+      left -= 1;
+    }
+    let right = splitFrame + 1;
+    while (right < numRmsFrames && frameRms[right] / refRms <= MAX_SPLIT_VALLEY_ENERGY) {
+      right += 1;
+    }
+    const valleyFrames = right - left - 1;
+    if (valleyFrames < minValleyFrames) {
+      return {
+        buffers: [],
+        splitValid: false,
+        splitPointsSec: [],
+        reason: 'insufficient_silence_valley',
       };
     }
   }

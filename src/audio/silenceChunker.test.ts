@@ -8,6 +8,7 @@ import {
   findSilenceSplitPoints,
   LONG_MEDIA_CHUNK_THRESHOLD_SEC,
   mergeChunkedMediaResponses,
+  snapSegmentsToSpeechOnset,
   splitMonoSamplesIntoWavChunks,
 } from './silenceChunker';
 
@@ -209,5 +210,49 @@ test('mergeChunkedMediaResponses proportionally rescales drifted local timestamp
   assert.ok(Math.abs(seg1Start - 35.0) <= 0.15, `Expected seg1Start ~35.0s, got ${seg1Start}`);
   assert.ok(Math.abs(seg1End - 40.0) <= 0.15, `Expected seg1End ~40.0s, got ${seg1End}`);
   assert.ok(seg1End - seg1Start >= 4.5);
+});
+
+test('snapSegmentsToSpeechOnset snaps silent startTime to nearest real VAD speech onset without overlapping neighbors', () => {
+  const sr = 16000;
+  const totalSec = 10.0;
+  const mono = new Float32Array(sr * totalSec);
+
+  // Real speech bursts at [1.60s, 3.00s] and [4.50s, 6.20s]
+  for (let i = 0; i < mono.length; i++) {
+    const t = i / sr;
+    const inBurst1 = t >= 1.6 && t <= 3.0;
+    const inBurst2 = t >= 4.5 && t <= 6.2;
+    if (inBurst1 || inBurst2) {
+      mono[i] = 0.28 * Math.sin(2 * Math.PI * 520 * t);
+    }
+  }
+
+  const parseSec = (mmss: string): number => {
+    const [m, s] = mmss.split(':').map(Number);
+    return m * 60 + s;
+  };
+
+  // Segment 1 reported 0.8s too early (00:00.8 in pure silence) -> should snap near 00:01.6
+  // Segment 2 already starts on active speech (00:04.6) -> should stay untouched at 00:04.6
+  const snapped = snapSegmentsToSpeechOnset(
+    [
+      { startTime: '00:00.8', endTime: '00:02.2', khmerText: 'សួស្តីបង។' },
+      { startTime: '00:04.6', endTime: '00:06.1', khmerText: 'អរគុណច្រើន។' },
+    ],
+    mono,
+    sr
+  );
+
+  assert.equal(snapped.length, 2);
+  const s0Start = parseSec(snapped[0].startTime!);
+  const s0End = parseSec(snapped[0].endTime!);
+  const s1Start = parseSec(snapped[1].startTime!);
+
+  assert.ok(
+    Math.abs(s0Start - 1.6) <= 0.1,
+    `Expected seg0 start snapped near 1.60s, got ${s0Start}`
+  );
+  assert.ok(s0End <= s1Start - 0.05, `Expected non-overlap: s0End=${s0End}, s1Start=${s1Start}`);
+  assert.equal(snapped[1].startTime, '00:04.6');
 });
 

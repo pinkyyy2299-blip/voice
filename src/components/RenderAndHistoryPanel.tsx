@@ -57,6 +57,8 @@ export interface RenderPanelVideoExportProps {
   onChangeExportTrackMode: (mode: 'mix' | 'voice') => void;
   originalAudioPercent: number;
   onChangeOriginalAudioPercent: (val: number) => void;
+  forceCfrSync?: boolean;
+  onToggleForceCfrSync?: (enabled: boolean) => void;
   isExportingVideo: boolean;
   exportProgressPercent: number;
   exportProgressLabel: string;

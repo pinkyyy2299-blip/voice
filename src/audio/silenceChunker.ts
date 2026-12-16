@@ -659,3 +659,203 @@ export function mergeChunkedMediaResponses(
     autoFallbackUsed: ordered.some((o) => Boolean(o.response.autoFallbackUsed)),
   };
 }
+
+export interface SnapSpeechOnsetOptions {
+  /** RMS threshold below which the reported startTime is considered pure silence. Default: 0.008 */
+  silenceRmsThreshold?: number;
+  /** RMS threshold above which audio is considered real speech. Default: 0.015 */
+  speechRmsThreshold?: number;
+  /** Maximum +/- search radius in seconds around reported startTime. Default: 1.2 */
+  maxSearchSec?: number;
+  /** Window duration (sec) inspected at reported startTime to check if it falls in silence. Default: 0.08 */
+  onsetCheckWindowSec?: number;
+  /** Minimum sustained speech duration (sec) required to confirm a genuine speech onset. Default: 0.04 */
+  sustainedSpeechSec?: number;
+}
+
+/**
+ * Post-processes AI-reported dialogue segments against the real mono PCM waveform:
+ * whenever a segment's `startTime` lands inside pure silence (RMS < 0.008), scans within
+ * `±1.2s` (strictly clamped so it never overlaps the previous segment's end or next segment's start)
+ * for the nearest sustained real speech onset (RMS >= 0.015) and smoothly snaps `startTime`
+ * (and shifts `endTime` proportionally while preserving non-overlap and minimum 0.25s span).
+ */
+export function snapSegmentsToSpeechOnset<
+  T extends { startTime?: string; endTime?: string }
+>(
+  segments: T[],
+  monoSamples: Float32Array,
+  sampleRate: number,
+  options: SnapSpeechOnsetOptions = {}
+): T[] {
+  if (
+    !Array.isArray(segments) ||
+    segments.length === 0 ||
+    !monoSamples ||
+    monoSamples.length === 0 ||
+    !Number.isFinite(sampleRate) ||
+    sampleRate <= 0
+  ) {
+    return segments;
+  }
+
+  const silenceRmsThreshold =
+    typeof options.silenceRmsThreshold === 'number' && options.silenceRmsThreshold > 0
+      ? options.silenceRmsThreshold
+      : 0.008;
+  const speechRmsThreshold =
+    typeof options.speechRmsThreshold === 'number' && options.speechRmsThreshold > 0
+      ? options.speechRmsThreshold
+      : 0.015;
+  const maxSearchSec =
+    typeof options.maxSearchSec === 'number' && options.maxSearchSec > 0
+      ? options.maxSearchSec
+      : 1.2;
+  const onsetCheckWindowSec =
+    typeof options.onsetCheckWindowSec === 'number' && options.onsetCheckWindowSec > 0
+      ? options.onsetCheckWindowSec
+      : 0.08;
+  const sustainedSpeechSec =
+    typeof options.sustainedSpeechSec === 'number' && options.sustainedSpeechSec > 0
+      ? options.sustainedSpeechSec
+      : 0.04;
+
+  const frameSec = 0.01; // 10ms RMS resolution
+  const frameSamples = Math.max(1, Math.round(sampleRate * frameSec));
+  const numFrames = Math.floor(monoSamples.length / frameSamples);
+  if (numFrames <= 0) return segments;
+
+  const totalAudioSec = monoSamples.length / sampleRate;
+  const frameRms = new Float32Array(numFrames);
+  for (let f = 0; f < numFrames; f++) {
+    const startIdx = f * frameSamples;
+    const endIdx = Math.min(monoSamples.length, startIdx + frameSamples);
+    let sumSq = 0;
+    for (let i = startIdx; i < endIdx; i++) {
+      const v = monoSamples[i];
+      sumSq += v * v;
+    }
+    frameRms[f] = Math.sqrt(sumSq / Math.max(1, endIdx - startIdx));
+  }
+
+  const measureWindowRms = (startSec: number, durationSec: number): number => {
+    const s0 = Math.max(0, Math.floor(startSec * sampleRate));
+    const s1 = Math.min(monoSamples.length, Math.max(s0 + 1, Math.ceil((startSec + durationSec) * sampleRate)));
+    if (s1 <= s0) return 0;
+    let sumSq = 0;
+    for (let i = s0; i < s1; i++) {
+      const v = monoSamples[i];
+      sumSq += v * v;
+    }
+    return Math.sqrt(sumSq / (s1 - s0));
+  };
+
+  const sustainedFrames = Math.max(1, Math.ceil(sustainedSpeechSec / frameSec));
+  const parsed = segments.map((seg) => ({
+    startSec: parseFlexibleTimecodeToSeconds(seg.startTime),
+    endSec: parseFlexibleTimecodeToSeconds(seg.endTime),
+  }));
+
+  const result: T[] = [];
+  let prevResolvedEndSec: number | null = null;
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const origStart = parsed[i].startSec;
+    const origEnd = parsed[i].endSec;
+
+    if (origStart === null) {
+      result.push(seg);
+      if (origEnd !== null) prevResolvedEndSec = origEnd;
+      continue;
+    }
+
+    const startRms = measureWindowRms(origStart, onsetCheckWindowSec);
+    if (startRms >= silenceRmsThreshold) {
+      result.push(seg);
+      prevResolvedEndSec = origEnd !== null ? Math.max(origStart + 0.25, origEnd) : origStart + 0.25;
+      continue;
+    }
+
+    const nextStart = i + 1 < parsed.length ? parsed[i + 1].startSec : null;
+    const minGuardFromPrev = prevResolvedEndSec !== null ? prevResolvedEndSec + 0.05 : 0;
+    const lowerBoundSec = Math.max(0, origStart - maxSearchSec, minGuardFromPrev);
+    const upperBoundSec = Math.min(
+      Math.max(0, totalAudioSec - 0.1),
+      origStart + maxSearchSec,
+      nextStart !== null ? nextStart - 0.25 : totalAudioSec
+    );
+
+    if (upperBoundSec <= lowerBoundSec) {
+      result.push(seg);
+      prevResolvedEndSec = origEnd !== null ? Math.max(origStart + 0.25, origEnd) : origStart + 0.25;
+      continue;
+    }
+
+    const loFrame = Math.max(0, Math.floor(lowerBoundSec / frameSec));
+    const hiFrame = Math.min(numFrames - sustainedFrames, Math.ceil(upperBoundSec / frameSec));
+
+    let bestOnsetSec: number | null = null;
+    let bestDist = Number.POSITIVE_INFINITY;
+
+    for (let f = loFrame; f <= hiFrame; f++) {
+      // Must be a true speech onset transition (or the first active frame right at loFrame)
+      if (f > loFrame && frameRms[f - 1] >= speechRmsThreshold) {
+        continue;
+      }
+      let isSustained = true;
+      for (let k = 0; k < sustainedFrames; k++) {
+        if (frameRms[f + k] < speechRmsThreshold) {
+          isSustained = false;
+          break;
+        }
+      }
+      if (!isSustained) continue;
+
+      const candidateSec = f * frameSec;
+      const dist = Math.abs(candidateSec - origStart);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestOnsetSec = candidateSec;
+      }
+    }
+
+    if (bestOnsetSec === null) {
+      result.push(seg);
+      prevResolvedEndSec = origEnd !== null ? Math.max(origStart + 0.25, origEnd) : origStart + 0.25;
+      continue;
+    }
+
+    // Add tiny 20ms pre-consonant cushion while never crossing lowerBoundSec
+    const snappedStartSec = Math.max(lowerBoundSec, Math.min(upperBoundSec, bestOnsetSec - 0.02));
+    const deltaSec = snappedStartSec - origStart;
+
+    let snappedEndSec: number | null = null;
+    if (origEnd !== null) {
+      const shiftedEnd = origEnd + deltaSec;
+      const maxAllowedEnd =
+        nextStart !== null
+          ? Math.min(totalAudioSec, nextStart - 0.05)
+          : totalAudioSec;
+      snappedEndSec = Math.min(
+        Math.max(snappedStartSec + 0.25, maxAllowedEnd),
+        Math.max(snappedStartSec + 0.25, shiftedEnd)
+      );
+      if (nextStart !== null && snappedEndSec > nextStart - 0.05) {
+        snappedEndSec = Math.max(snappedStartSec + 0.25, nextStart - 0.05);
+      }
+    }
+
+    prevResolvedEndSec = snappedEndSec ?? snappedStartSec + 0.25;
+
+    result.push({
+      ...seg,
+      startTime: formatSecondsToTimecode(snappedStartSec),
+      ...(origEnd !== null && snappedEndSec !== null
+        ? { endTime: formatSecondsToTimecode(snappedEndSec) }
+        : {}),
+    });
+  }
+
+  return result;
+}

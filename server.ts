@@ -742,6 +742,11 @@ app.post(
       }
 
       const glossaryFromHeader = parseGlossaryHeaderValue(req.header('x-glossary-json'));
+      const headerMediaDurationSec = Number(req.header('x-media-duration-sec') || '0');
+      const safeHeaderDurationSec =
+        Number.isFinite(headerMediaDurationSec) && headerMediaDurationSec > 0
+          ? headerMediaDurationSec
+          : undefined;
 
       const result = await serverAnalyzeMediaFileUpload(customApiKey, {
         buffer: bodyBuffer,
@@ -761,6 +766,7 @@ app.post(
         clientManagedOverload: isClientManagedOverloadRequest(req),
         purpose: rawPurpose as ModelTaskPurpose | undefined,
         speakerContextHint: decodedSpeakerHint,
+        mediaDurationSec: safeHeaderDurationSec,
         glossary: glossaryFromHeader.length > 0 ? glossaryFromHeader : undefined,
       });
       res.json(result);

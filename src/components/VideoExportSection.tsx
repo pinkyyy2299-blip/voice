@@ -45,6 +45,8 @@ interface VideoExportSectionProps {
   onChangeExportTrackMode: (mode: 'mix' | 'voice') => void;
   originalAudioPercent: number;
   onChangeOriginalAudioPercent: (val: number) => void;
+  forceCfrSync?: boolean;
+  onToggleForceCfrSync?: (enabled: boolean) => void;
   isExportingVideo: boolean;
   exportProgressPercent: number;
   exportProgressLabel: string;
@@ -84,6 +86,8 @@ export const VideoExportSection: React.FC<VideoExportSectionProps> = ({
   onChangeExportTrackMode,
   originalAudioPercent,
   onChangeOriginalAudioPercent,
+  forceCfrSync = false,
+  onToggleForceCfrSync,
   isExportingVideo,
   exportProgressPercent,
   exportProgressLabel,
@@ -387,6 +391,23 @@ export const VideoExportSection: React.FC<VideoExportSectionProps> = ({
             </p>
           ) : null}
         </div>
+      ) : null}
+
+      {/* Compact Absolute CFR Frame-Sync Lock Option */}
+      {onToggleForceCfrSync ? (
+        <label className="flex items-start gap-2 rounded-lg bg-slate-50/90 dark:bg-slate-950/60 border border-slate-200 dark:border-white/10 px-2.5 py-2 cursor-pointer select-none">
+          <input
+            type="checkbox"
+            data-testid="force-cfr-sync-checkbox"
+            checked={forceCfrSync}
+            onChange={(e) => onToggleForceCfrSync(e.target.checked)}
+            disabled={isExportingVideo}
+            className="h-3.5 w-3.5 mt-0.5 accent-cyan-600 dark:accent-cyan-400 rounded shrink-0"
+          />
+          <span className="text-[11px] font-medium text-slate-700 dark:text-slate-200 leading-snug">
+            Khóa đồng bộ khung hình tuyệt đối (chống lệch tiếng trên video TikTok/iPhone VFR)
+          </span>
+        </label>
       ) : null}
 
       {/* 2. Primary CTA Button: Ghép & Xuất Video (.MP4) */}

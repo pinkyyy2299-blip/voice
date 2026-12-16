@@ -2671,6 +2671,7 @@ export async function clientAnalyzeMediaFileUpload(
     purpose?: ModelTaskPurpose;
     speakerContextHint?: string;
     visualKeyframes?: VisualKeyframe[];
+    mediaDurationSec?: number;
     glossary?: GlossaryEntry[];
     signal?: AbortSignal;
   }
@@ -2751,6 +2752,7 @@ export async function clientAnalyzeMediaFileUpload(
       purpose: params.purpose,
       speakerContextHint: params.speakerContextHint,
       visualKeyframes: params.visualKeyframes,
+      mediaDurationSec: params.mediaDurationSec,
       glossary: params.glossary,
       signal: params.signal,
     });

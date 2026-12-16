@@ -223,7 +223,26 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
     onActiveLineChange?.(isPlaying || currentTime > 0 ? activeLineId : null);
   }, [activeLineId, isPlaying, currentTime, onActiveLineChange]);
 
-  // Smooth RAF sync loop while playing
+  const AV_SYNC_DRIFT_THRESHOLD_SEC = 0.08;
+
+  const syncDubAudioToVideo = (forceResume = false) => {
+    const vid = videoRef.current;
+    const aud = dubAudioRef.current;
+    if (!hasVideoSource || !vid) return;
+    const t = vid.currentTime;
+    setCurrentTime(t);
+    if (effectiveAudioSource === 'dub' && aud && activeTake) {
+      const audDur = Number.isFinite(aud.duration) && aud.duration > 0 ? aud.duration : Infinity;
+      if (t < audDur && Math.abs(aud.currentTime - t) > AV_SYNC_DRIFT_THRESHOLD_SEC) {
+        aud.currentTime = t;
+      }
+      if (forceResume && !vid.paused && aud.paused && t < audDur - 0.05) {
+        void aud.play().catch(() => {});
+      }
+    }
+  };
+
+  // Smooth RAF sync loop while playing (locked to 0.08s drift tolerance)
   useEffect(() => {
     if (!isPlaying) return;
     let rafId = 0;
@@ -235,8 +254,12 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
         const t = vid.currentTime;
         setCurrentTime(t);
         if (effectiveAudioSource === 'dub' && aud && activeTake) {
-          if (Math.abs(aud.currentTime - t) > 0.14 && t < (aud.duration || Infinity)) {
+          const audDur = Number.isFinite(aud.duration) && aud.duration > 0 ? aud.duration : Infinity;
+          if (Math.abs(aud.currentTime - t) > AV_SYNC_DRIFT_THRESHOLD_SEC && t < audDur) {
             aud.currentTime = t;
+          }
+          if (!vid.paused && vid.readyState >= 3 && aud.paused && t < audDur - 0.05) {
+            void aud.play().catch(() => {});
           }
         }
       } else if (aud) {
@@ -371,6 +394,12 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
               const dur = e.currentTarget.duration;
               if (Number.isFinite(dur) && dur > 0) setDuration(dur);
               applyExclusiveAudioRouting(effectiveAudioSource, volume);
+            }}
+            onTimeUpdate={() => syncDubAudioToVideo(false)}
+            onPlaying={() => syncDubAudioToVideo(true)}
+            onSeeked={() => syncDubAudioToVideo(false)}
+            onWaiting={() => {
+              dubAudioRef.current?.pause();
             }}
             onEnded={() => {
               setIsPlaying(false);

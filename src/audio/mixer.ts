@@ -658,16 +658,18 @@ export async function renderStudioMix(params: {
       ? timeline.voiceEvents[timeline.voiceEvents.length - 1].endSec
       : 0;
 
-  const totalDurationSec = shouldMixOriginalAudio && originalVideoAudioBuffer
-    ? round4(
-        Math.max(
-          timeline.totalDurationSec,
-          videoDurationSec ?? 0,
-          originalVideoAudioBuffer.duration,
-          lastVoiceEndSec
-        )
-      )
-    : timeline.totalDurationSec;
+  const totalDurationSec = round4(
+    Math.max(
+      timeline.totalDurationSec,
+      typeof videoDurationSec === 'number' && Number.isFinite(videoDurationSec) && videoDurationSec > 0
+        ? videoDurationSec
+        : 0,
+      shouldMixOriginalAudio && originalVideoAudioBuffer
+        ? originalVideoAudioBuffer.duration
+        : 0,
+      lastVoiceEndSec
+    )
+  );
 
   const originalAudioVolumePct = clamp(settings.originalAudioVolume ?? 90, 0, 100);
   const originalBaseGain = originalAudioVolumePct / 100;
@@ -709,7 +711,7 @@ export async function renderStudioMix(params: {
     return stretchedVoiceById.get(vEv.id) ?? rawBuf;
   };
 
-  const VOICE_ONLY_SAMPLE_RATE = 24000;
+  const VOICE_ONLY_SAMPLE_RATE = MIX_SAMPLE_RATE; // Standardized 44.1kHz for universal MP4/AAC sync
   const voiceTotalSamples = Math.max(1, Math.ceil(totalDurationSec * VOICE_ONLY_SAMPLE_RATE));
 
   const createVoiceOnlyContext = (): OfflineAudioContext => {

@@ -6,6 +6,7 @@ import {
   MAX_BATCH_CHARS,
   MAX_BATCH_LINES,
   MAX_SPLIT_VALLEY_ENERGY,
+  MIN_SPLIT_VALLEY_DURATION_SEC,
   splitBatchAudioBufferIntoLineBuffers,
   type BatchableTtsTask,
 } from './ttsBatchSplitter';
@@ -123,7 +124,8 @@ function buildSineBatchAudio(params: {
 test('buildSpeakerBatchPlans groups 14 alternating 2-speaker lines cleanly under 4-line / 340-char caps while preserving speaker order', () => {
   assert.equal(MAX_BATCH_LINES, 4);
   assert.equal(MAX_BATCH_CHARS, 340);
-  assert.equal(MAX_SPLIT_VALLEY_ENERGY, 0.28);
+  assert.equal(MAX_SPLIT_VALLEY_ENERGY, 0.10);
+  assert.equal(MIN_SPLIT_VALLEY_DURATION_SEC, 0.12);
 
   // 14 alternating lines: 9 from Speaker A (splits into 4 + 4 + 1) and 5 from Speaker B (splits into 4 + 1)
   const tasks: BatchableTtsTask[] = [];
@@ -389,6 +391,24 @@ test('splitBatchAudioBufferIntoLineBuffers returns splitValid=false when batch a
     ]);
     assert.equal(ratioMismatchRes.splitValid, false);
     assert.equal(ratioMismatchRes.buffers.length, 0);
+
+    // Short <120ms pause between sentences (e.g., 70ms breath gap) MUST return splitValid=false so caller falls back to per-line TTS
+    const tinyGapBatch = buildSineBatchAudio({
+      sampleRate,
+      leadingSilenceSec: 0.15,
+      trailingSilenceSec: 0.15,
+      interSegmentSilenceSec: 0.07,
+      segments: [
+        { durationSec: 1.5, freqHz: 260, amplitude: 0.42 },
+        { durationSec: 1.5, freqHz: 320, amplitude: 0.42 },
+      ],
+    });
+    const tinyGapRes = splitBatchAudioBufferIntoLineBuffers(tinyGapBatch, [
+      'ក'.repeat(24) + '។',
+      'ខ'.repeat(24) + '។',
+    ]);
+    assert.equal(tinyGapRes.splitValid, false);
+    assert.equal(tinyGapRes.buffers.length, 0);
   });
 });
 

@@ -200,7 +200,26 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
     }
   }, [open, activeLineId]);
 
-  // Continuous RAF sync while playing
+  const AV_SYNC_DRIFT_THRESHOLD_SEC = 0.08;
+
+  const syncDubAudioToVideo = (forceResume = false) => {
+    const vid = videoRef.current;
+    const aud = audioRef.current;
+    if (!vid) return;
+    const t = vid.currentTime;
+    setCurrentTime(t);
+    if (aud && audioSourceMode === 'dub') {
+      const audDur = Number.isFinite(aud.duration) && aud.duration > 0 ? aud.duration : Infinity;
+      if (t < audDur && Math.abs(aud.currentTime - t) > AV_SYNC_DRIFT_THRESHOLD_SEC) {
+        aud.currentTime = t;
+      }
+      if (forceResume && !vid.paused && aud.paused && t < audDur - 0.05) {
+        void aud.play().catch(() => {});
+      }
+    }
+  };
+
+  // Continuous RAF sync while playing (locked to 0.08s drift tolerance)
   useEffect(() => {
     if (!open || !isPlaying) return;
     let rafId = 0;
@@ -212,11 +231,12 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
         const t = vid.currentTime;
         setCurrentTime(t);
         if (aud && audioSourceMode === 'dub') {
+          const audDur = Number.isFinite(aud.duration) && aud.duration > 0 ? aud.duration : Infinity;
           const drift = Math.abs(aud.currentTime - t);
-          if (drift > 0.12 && t < (aud.duration || Infinity)) {
+          if (drift > AV_SYNC_DRIFT_THRESHOLD_SEC && t < audDur) {
             aud.currentTime = t;
           }
-          if (!vid.paused && aud.paused && t < (aud.duration || Infinity) - 0.05) {
+          if (!vid.paused && vid.readyState >= 3 && aud.paused && t < audDur - 0.05) {
             void aud.play().catch(() => {});
           }
         }
@@ -497,6 +517,12 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
                       setVideoDuration(e.currentTarget.duration);
                     }
                     applyExclusiveAudio(audioSourceMode, volume);
+                  }}
+                  onTimeUpdate={() => syncDubAudioToVideo(false)}
+                  onPlaying={() => syncDubAudioToVideo(true)}
+                  onSeeked={() => syncDubAudioToVideo(false)}
+                  onWaiting={() => {
+                    audioRef.current?.pause();
                   }}
                   onEnded={() => {
                     audioRef.current?.pause();

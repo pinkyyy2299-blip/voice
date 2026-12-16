@@ -775,6 +775,88 @@ async function decodeReturnedInstrumentalBytes(
   throw new Error(`Không thể giải mã tệp instrumental (${mimeType || 'unknown'}).`);
 }
 
+export const DEMUCS_MP3_PRIMING_EXCESS_THRESHOLD_SEC = 0.015;
+export const DEMUCS_MP3_MAX_PRIMING_TRIM_SEC = 0.045;
+const DEMUCS_PRIMING_SILENCE_AMP = 0.01;
+
+/**
+ * Compensates for MP3 encoder priming delay (~25–45ms of leading silence) added when
+ * Replicate Demucs encodes its `no_vocals` stem as MP3.
+ * Only trims leading samples strictly below `0.01` amplitude and never exceeds
+ * `min(0.045s, demucsBuffer.duration - targetDurationSec)` so real audio transients
+ * at t=0 are never clipped.
+ */
+export function trimDemucsMp3PrimingDelay(
+  demucsBuffer: AudioBuffer,
+  targetDurationSec: number
+): AudioBuffer {
+  if (
+    !demucsBuffer ||
+    demucsBuffer.length <= 1 ||
+    !Number.isFinite(demucsBuffer.sampleRate) ||
+    demucsBuffer.sampleRate <= 0 ||
+    !Number.isFinite(targetDurationSec) ||
+    targetDurationSec <= 0
+  ) {
+    return demucsBuffer;
+  }
+
+  const excessSec = demucsBuffer.duration - targetDurationSec;
+  if (excessSec <= DEMUCS_MP3_PRIMING_EXCESS_THRESHOLD_SEC) {
+    return demucsBuffer;
+  }
+
+  const maxTrimSec = Math.min(DEMUCS_MP3_MAX_PRIMING_TRIM_SEC, excessSec);
+  const maxTrimSamples = Math.min(
+    demucsBuffer.length - 1,
+    Math.round(maxTrimSec * demucsBuffer.sampleRate)
+  );
+  if (maxTrimSamples <= 0) {
+    return demucsBuffer;
+  }
+
+  const numChannels = Math.max(1, demucsBuffer.numberOfChannels);
+  const channels: Float32Array[] = [];
+  for (let ch = 0; ch < numChannels; ch++) {
+    channels.push(demucsBuffer.getChannelData(ch));
+  }
+
+  // Stop trimming immediately if any channel reaches audible signal (> 0.01)
+  let trimSamples = maxTrimSamples;
+  for (let i = 0; i < maxTrimSamples; i++) {
+    let loud = false;
+    for (let ch = 0; ch < numChannels; ch++) {
+      if (Math.abs(channels[ch][i]) > DEMUCS_PRIMING_SILENCE_AMP) {
+        loud = true;
+        break;
+      }
+    }
+    if (loud) {
+      trimSamples = i;
+      break;
+    }
+  }
+
+  if (trimSamples <= 0) {
+    return demucsBuffer;
+  }
+
+  const outLength = demucsBuffer.length - trimSamples;
+  if (outLength <= 0) {
+    return demucsBuffer;
+  }
+
+  const aligned = allocateCompatibleAudioBuffer(
+    numChannels,
+    outLength,
+    demucsBuffer.sampleRate
+  );
+  for (let ch = 0; ch < numChannels; ch++) {
+    aligned.getChannelData(ch).set(channels[ch].subarray(trimSamples));
+  }
+  return aligned;
+}
+
 async function readServerErrorDetail(res: Response): Promise<string> {
   try {
     const text = await res.text();
@@ -917,9 +999,13 @@ export async function extractInstrumentalTrack(
           if (resContentType.startsWith('audio/')) {
             const binaryArrayBuf = await res.arrayBuffer();
             if (binaryArrayBuf.byteLength > 0) {
-              const noVocalsBuffer = await decodeReturnedInstrumentalBytes(
+              const rawNoVocalsBuffer = await decodeReturnedInstrumentalBytes(
                 new Uint8Array(binaryArrayBuf),
                 resContentType.split(';')[0].trim() || 'audio/mpeg'
+              );
+              const noVocalsBuffer = trimDemucsMp3PrimingDelay(
+                rawNoVocalsBuffer,
+                originalBuffer.duration
               );
               const result: InstrumentalExtractionResult = {
                 buffer: noVocalsBuffer,
@@ -953,9 +1039,13 @@ export async function extractInstrumentalTrack(
                       payload.mimeType ||
                       (directRes.headers.get('content-type') || '').split(';')[0].trim() ||
                       'audio/mpeg';
-                    const noVocalsBuffer = await decodeReturnedInstrumentalBytes(
+                    const rawNoVocalsBuffer = await decodeReturnedInstrumentalBytes(
                       new Uint8Array(directBuf),
                       directMime
+                    );
+                    const noVocalsBuffer = trimDemucsMp3PrimingDelay(
+                      rawNoVocalsBuffer,
+                      originalBuffer.duration
                     );
                     const result: InstrumentalExtractionResult = {
                       buffer: noVocalsBuffer,
@@ -971,9 +1061,13 @@ export async function extractInstrumentalTrack(
               }
             } else if (payload?.ok && typeof payload.audioBase64 === 'string' && payload.audioBase64) {
               const bytes = base64ToUint8Array(payload.audioBase64);
-              const noVocalsBuffer = await decodeReturnedInstrumentalBytes(
+              const rawNoVocalsBuffer = await decodeReturnedInstrumentalBytes(
                 bytes,
                 payload.mimeType || 'audio/mpeg'
+              );
+              const noVocalsBuffer = trimDemucsMp3PrimingDelay(
+                rawNoVocalsBuffer,
+                originalBuffer.duration
               );
               const result: InstrumentalExtractionResult = {
                 buffer: noVocalsBuffer,

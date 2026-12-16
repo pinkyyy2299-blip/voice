@@ -742,3 +742,39 @@ test('getOrDecodeCachedAudioBuffer returns seeded buffer in 0ms without re-decod
   assert.equal(retrieved, seeded);
   clearDecodedAudioCache();
 });
+
+test('renderStudioMix single-pass voice-only path outputs 44.1kHz WAV and preserves full videoDurationSec', async () => {
+  const mock = installMockOfflineAudioContext();
+  try {
+    const voiceBuf = makeFakeAudioBuffer(24000, 1.2, (_i, t) => 0.35 * Math.sin(2 * Math.PI * 330 * t), 1);
+
+    const result = await renderStudioMix({
+      voiceSegments: [
+        {
+          id: 'line_short',
+          buffer: voiceBuf,
+          targetStartSec: 0.5,
+          targetEndSec: 1.7,
+          alreadyTrimmed: true,
+        },
+      ],
+      settings: {
+        ...BASE_MIXER_SETTINGS,
+        bgmSelection: 'none',
+        keepOriginalVideoAudio: false,
+      },
+      customBgmList: [],
+      videoDurationSec: 7.5,
+    });
+
+    assert.equal(mock.createdContexts.length, 1);
+    assert.equal(mock.createdContexts[0].sampleRate, 44100);
+    assert.ok(result.durationSec >= 7.5, `Expected duration >= 7.5s, got ${result.durationSec}`);
+
+    const wavBytes = new Uint8Array(await result.mixedBlob.arrayBuffer());
+    const view = new DataView(wavBytes.buffer);
+    assert.equal(view.getUint32(24, true), 44100);
+  } finally {
+    mock.restore();
+  }
+});

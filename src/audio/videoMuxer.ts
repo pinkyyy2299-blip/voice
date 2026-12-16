@@ -6,6 +6,7 @@ import {
   clampOriginalVolumeRatio,
   inferVideoInputExtension,
   isMissingAudioStreamFfmpegLog,
+  shouldForceCfrTranscodeFromFfmpegLog,
 } from './ffmpegCommandBuilder';
 
 export type VideoMuxEngine = 'ffmpeg' | 'browser_fallback';
@@ -19,6 +20,7 @@ export interface MuxVideoOptions {
   audioBlob: Blob;
   originalVolume?: number; // 0..0.3 (default 0: replace original audio cleanly with Khmer dub)
   dubbedVolume?: number; // 0..1 (default 1)
+  forceCfrSync?: boolean; // Lock output video frames to CFR starting at PTS 0.000s (anti-desync for TikTok/iPhone VFR)
   signal?: AbortSignal;
   onProgress?: (percent: number, label: string) => void;
 }
@@ -330,6 +332,7 @@ async function muxVideoViaFfmpegWasm(options: MuxVideoOptions): Promise<MuxVideo
     audioBlob,
     originalVolume = 0,
     dubbedVolume = 1,
+    forceCfrSync = false,
     signal,
     onProgress,
   } = options;
@@ -348,17 +351,20 @@ async function muxVideoViaFfmpegWasm(options: MuxVideoOptions): Promise<MuxVideo
   const outputPath = `out_dub_${runId}.mp4`;
 
   let logBuffer = '';
+  let activeProgressLabel = forceCfrSync
+    ? 'FFmpeg đang khóa đồng bộ khung hình CFR...'
+    : 'FFmpeg đang ghép hình gốc (-c:v copy)...';
   const handleLog = ({ message }: { message: string }) => {
     logBuffer += `${message}\n`;
-    if (logBuffer.length > 16_000) {
-      logBuffer = logBuffer.slice(-8_000);
+    if (logBuffer.length > 24_000) {
+      logBuffer = logBuffer.slice(-12_000);
     }
   };
   const handleProgress = ({ progress }: { progress: number }) => {
     if (!Number.isFinite(progress)) return;
     const clamped = Math.max(0, Math.min(1, progress));
     const pct = Math.min(96, Math.max(18, Math.round(18 + clamped * 78)));
-    onProgress?.(pct, `FFmpeg đang ghép hình gốc (-c:v copy)... ${pct}%`);
+    onProgress?.(pct, `${activeProgressLabel} ${pct}%`);
   };
   const handleAbort = () => {
     // Immediately stop active WASM worker & clear cached singleton so next export reloads cleanly
@@ -390,60 +396,75 @@ async function muxVideoViaFfmpegWasm(options: MuxVideoOptions): Promise<MuxVideo
     await ffmpeg.writeFile(audioInputPath, audioBytes);
     wroteAudio = true;
 
-    onProgress?.(20, 'FFmpeg đang ghép âm thanh Khmer (giữ nguyên hình gốc)...');
-
-    let usedMuxMode: VideoMuxMode = 'stream_copy';
+    let usedMuxMode: VideoMuxMode = forceCfrSync ? 'ultrafast_transcode' : 'stream_copy';
     let effectiveHasOrigAudio = origVolClamped > 0.001;
+    let exitCode = -1;
+    let needsCfrTranscode = forceCfrSync;
 
-    // Attempt 1: Ultra-fast lossless stream copy (-c:v copy -c:a aac -b:a 192k -map 0:v:0 -map 1:a:0 -shortest)
-    let args = buildFfmpegRemuxArgs({
-      videoInputPath,
-      audioInputPath,
-      outputPath,
-      originalVolume: origVolClamped,
-      dubbedVolume,
-      hasOriginalAudioTrack: effectiveHasOrigAudio,
-    });
+    if (!forceCfrSync) {
+      activeProgressLabel = 'FFmpeg đang ghép hình gốc (-c:v copy)...';
+      onProgress?.(20, 'FFmpeg đang ghép âm thanh Khmer (giữ nguyên hình gốc)...');
 
-    logBuffer = '';
-    let exitCode = await ffmpeg.exec(args);
+      // Attempt 1: Ultra-fast lossless stream copy (-c:v copy -c:a aac -b:a 192k -ar 44100 -ac 2)
+      let args = buildFfmpegRemuxArgs({
+        videoInputPath,
+        audioInputPath,
+        outputPath,
+        originalVolume: origVolClamped,
+        dubbedVolume,
+        hasOriginalAudioTrack: effectiveHasOrigAudio,
+      });
 
-    if (signal?.aborted) {
-      throw new DOMException('Đã hủy quá trình ghép video.', 'AbortError');
-    }
+      logBuffer = '';
+      exitCode = await ffmpeg.exec(args);
 
-    // Attempt 2 (Silent-video safety guard): if user requested 1%–30% original audio on a video WITHOUT an audio track,
-    // retry cleanly with direct stream-copy audio replacement.
-    if (exitCode !== 0 && origVolClamped > 0.001) {
-      const noOrigAudio = isMissingAudioStreamFfmpegLog(logBuffer);
-      if (noOrigAudio) {
-        effectiveHasOrigAudio = false;
-        onProgress?.(35, 'Video gốc không có track âm thanh — đang ghép thẳng giọng Khmer (-c:v copy)...');
-        args = buildFfmpegRemuxArgs({
-          videoInputPath,
-          audioInputPath,
-          outputPath,
-          originalVolume: 0,
-          dubbedVolume,
-          hasOriginalAudioTrack: false,
-        });
-        logBuffer = '';
-        exitCode = await ffmpeg.exec(args);
+      if (signal?.aborted) {
+        throw new DOMException('Đã hủy quá trình ghép video.', 'AbortError');
+      }
+
+      // Attempt 2 (Silent-video safety guard): if user requested 1%–30% original audio on a video WITHOUT an audio track,
+      // retry cleanly with direct stream-copy audio replacement.
+      if (exitCode !== 0 && origVolClamped > 0.001) {
+        const noOrigAudio = isMissingAudioStreamFfmpegLog(logBuffer);
+        if (noOrigAudio) {
+          effectiveHasOrigAudio = false;
+          onProgress?.(35, 'Video gốc không có track âm thanh — đang ghép thẳng giọng Khmer (-c:v copy)...');
+          args = buildFfmpegRemuxArgs({
+            videoInputPath,
+            audioInputPath,
+            outputPath,
+            originalVolume: 0,
+            dubbedVolume,
+            hasOriginalAudioTrack: false,
+          });
+          logBuffer = '';
+          exitCode = await ffmpeg.exec(args);
+        }
+      }
+
+      if (signal?.aborted) {
+        throw new DOMException('Đã hủy quá trình ghép video.', 'AbortError');
+      }
+
+      // Auto-detect TikTok/CapCut/iPhone VFR, edit-list (`elst`), non-zero start PTS, or non-monotonous DTS
+      if (exitCode === 0 && shouldForceCfrTranscodeFromFfmpegLog(logBuffer)) {
+        needsCfrTranscode = true;
+      } else if (exitCode !== 0) {
+        needsCfrTranscode = true;
       }
     }
 
-    if (signal?.aborted) {
-      throw new DOMException('Đã hủy quá trình ghép video.', 'AbortError');
-    }
-
-    // Attempt 3: Only re-encode via `libx264 -preset ultrafast` if input codec cannot stream-copy into MP4 (e.g., WebM VP8/VP9)
-    if (exitCode !== 0) {
-      onProgress?.(
-        40,
-        'Định dạng hình gốc cần tương thích MP4 — tự chuyển mã siêu tốc (libx264 ultrafast)...'
-      );
+    // Attempt 3 / CFR Lock: re-encode via `libx264 -preset ultrafast -vsync cfr -vf setpts=PTS-STARTPTS`
+    if (needsCfrTranscode) {
+      const reasonMsg = forceCfrSync
+        ? 'Đang khóa đồng bộ khung hình tuyệt đối CFR (libx264 ultrafast)...'
+        : exitCode === 0
+          ? 'Phát hiện video VFR / lệch PTS gốc — tự động khóa đồng bộ khung hình CFR (libx264 ultrafast)...'
+          : 'Định dạng hình gốc cần tương thích MP4 — tự chuyển mã siêu tốc CFR (libx264 ultrafast)...';
+      activeProgressLabel = 'FFmpeg đang khóa khung hình CFR (libx264 ultrafast)...';
+      onProgress?.(forceCfrSync ? 22 : 40, reasonMsg);
       usedMuxMode = 'ultrafast_transcode';
-      args = buildFfmpegUltrafastTranscodeArgs({
+      let args = buildFfmpegUltrafastTranscodeArgs({
         videoInputPath,
         audioInputPath,
         outputPath,
@@ -454,7 +475,7 @@ async function muxVideoViaFfmpegWasm(options: MuxVideoOptions): Promise<MuxVideo
       logBuffer = '';
       exitCode = await ffmpeg.exec(args);
 
-      // If ultrafast transcode failed because a WebM/MKV source also has no audio stream, retry transcode without original audio
+      // If ultrafast transcode failed because a WebM/MKV/MP4 source has no audio stream, retry without original audio
       if (exitCode !== 0 && effectiveHasOrigAudio && isMissingAudioStreamFfmpegLog(logBuffer)) {
         effectiveHasOrigAudio = false;
         args = buildFfmpegUltrafastTranscodeArgs({

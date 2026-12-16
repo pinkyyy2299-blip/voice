@@ -2737,6 +2737,7 @@ export async function serverAnalyzeMediaInline(
         purpose: params.purpose,
         speakerContextHint: params.speakerContextHint,
         visualKeyframes: params.visualKeyframes,
+        mediaDurationSec: params.mediaDurationSec,
         glossary: params.glossary,
       });
     }
@@ -2826,6 +2827,7 @@ export async function serverAnalyzeMediaFileUpload(
     purpose?: ModelTaskPurpose;
     speakerContextHint?: string;
     visualKeyframes?: VisualKeyframe[];
+    mediaDurationSec?: number;
     glossary?: GlossaryEntry[];
   }
 ): Promise<MediaAnalysisApiResponse> {
@@ -2904,6 +2906,7 @@ export async function serverAnalyzeMediaFileUpload(
       purpose: params.purpose,
       speakerContextHint: params.speakerContextHint,
       visualKeyframes: params.visualKeyframes,
+      mediaDurationSec: params.mediaDurationSec,
       glossary: params.glossary,
     });
   } catch (err) {
