@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import {
   AlertTriangle,
   AudioLines,
+  BookMarked,
   Crown,
   Eraser,
   KeyRound,
@@ -22,6 +23,7 @@ import type {
   CustomAudioAsset,
   DialogueLine,
   GeminiVoiceId,
+  GlossaryEntry,
   KeyPoolStatus,
   LineTimingMetrics,
   MediaAnalysisApiResponse,
@@ -78,6 +80,19 @@ import {
   resolveCharacterVoiceProfile,
 } from './utils/voiceProfileEngine';
 import { mapVoiceModeToDetectedMode } from './utils/speakerDetection';
+import { sanitizeGlossaryEntries } from './utils/glossary';
+import {
+  buildProjectDownloadFilename,
+  buildProjectFileJson,
+  parseProjectFileJson,
+} from './utils/projectFile';
+import {
+  canUseBatchQueueAccess,
+  enqueueBatchFiles,
+  executeBatchQueue,
+  MAX_BATCH_QUEUE_FILES,
+  type BatchQueueItem,
+} from './utils/batchQueue';
 import {
   cloneScriptSnapshot,
   enforceHistoryLimit,
@@ -174,14 +189,18 @@ import {
   detectMediaSpeakersFileUpload,
   detectMediaSpeakersInline,
   fetchAvailableAnalysisModels,
+  fetchZeroConfigStatus,
   isAbortError,
+  isZeroConfigTerminalError,
   registerApiKeyExecutionContext,
+  setActiveZeroConfigJobId,
   setServerHasSystemApiKey,
   StudioApiError,
   synthesizeMultiSpeakerTts,
   synthesizeSingleLineTts,
   TIMEOUT_MEDIA_CHUNK_MS,
   translateVietnameseToKhmer,
+  type ZeroConfigTrialStatus,
 } from './services/studioApi';
 import {
   buildInitialModelQueue,
@@ -322,6 +341,11 @@ const ClearCacheModal = lazy(() =>
     default: m.ClearCacheModal,
   }))
 );
+const GlossaryModal = lazy(() =>
+  import('./components/GlossaryModal').then((m) => ({
+    default: m.GlossaryModal,
+  }))
+);
 
 const THEME_STORAGE_KEY = 'khmer_studio_theme_v1';
 
@@ -339,6 +363,7 @@ const DEFAULT_MIXER_SETTINGS: MixerSettings = {
   keepOriginalVideoAudio: true,
   originalAudioVolume: 90,
   originalSpeechDuckLevel: 25,
+  vocalRemovalMode: 'auto',
 };
 
 /**
@@ -472,11 +497,31 @@ export default function App() {
   const hasSystemEnvKeyRef = useRef(false);
   hasSystemEnvKeyRef.current = hasSystemEnvKey;
   const [hasVocalRemovalApi, setHasVocalRemovalApi] = useState<boolean | undefined>(undefined);
+  const [zeroConfigStatus, setZeroConfigStatus] = useState<ZeroConfigTrialStatus | null>(null);
 
   const openApiKeyModal = useCallback((tab: ApiKeyModalTab = 'single') => {
     setApiKeyModalInitialTab(tab);
     setIsApiKeyModalOpen(true);
   }, []);
+
+  const refreshZeroConfigStatus = useCallback(async () => {
+    try {
+      const status = await fetchZeroConfigStatus();
+      setZeroConfigStatus(status);
+    } catch {
+      // Ignore transient status fetch issues
+    }
+  }, []);
+
+  // Custom Glossary (Synced per account via user_api_vault.settings.glossary)
+  const [glossary, setGlossary] = useState<GlossaryEntry[]>([]);
+  const glossaryRef = useRef<GlossaryEntry[]>(glossary);
+  glossaryRef.current = glossary;
+  const [isGlossaryModalOpen, setIsGlossaryModalOpen] = useState(false);
+  const activeGlossaryCount = useMemo(
+    () => glossary.filter((item) => item.enabled).length,
+    [glossary]
+  );
 
   // Toast Notifications
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -516,12 +561,30 @@ export default function App() {
   autoPilotEnabledRef.current = autoPilotEnabled;
   const [isRunningAutoPilot, setIsRunningAutoPilot] = useState<boolean>(false);
   const isRunningAutoPilotRef = useRef<boolean>(false);
+  // Batch Queue (5-10 videos sequential processing for Pro / Agency / Admin)
+  const [batchItems, setBatchItems] = useState<BatchQueueItem[]>([]);
+  const batchItemsRef = useRef<BatchQueueItem[]>(batchItems);
+  batchItemsRef.current = batchItems;
+  const [isBatchRunning, setIsBatchRunning] = useState<boolean>(false);
+  const isBatchRunningRef = useRef<boolean>(false);
+  const [isBatchPaused, setIsBatchPaused] = useState<boolean>(false);
+  const isBatchPausedRef = useRef<boolean>(false);
+  const batchCancelRef = useRef<boolean>(false);
+  const batchPauseResolversRef = useRef<Array<() => void>>([]);
+  const resolveBatchPauseWaiters = useCallback(() => {
+    const waiters = batchPauseResolversRef.current.splice(0);
+    for (const resolve of waiters) {
+      resolve();
+    }
+  }, []);
   const lastStageTimingRef = useRef<Partial<PipelineTimingSummary>>({});
   const [mediaFile, setMediaFile] = useState<File | null>(null);
   const [mediaPreviewUrl, setMediaPreviewUrl] = useState<string | null>(null);
   const [mediaDurationSec, setMediaDurationSec] = useState<number | null>(null);
   const [isSyncPreviewOpen, setIsSyncPreviewOpen] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
+  const mediaErrorRef = useRef<string | null>(null);
+  mediaErrorRef.current = mediaError;
   const [mediaRawError, setMediaRawError] = useState<string | null>(null);
   const [mediaStepIndex, setMediaStepIndex] = useState<1 | 2 | 3 | null>(null);
   const [mediaStepLabel, setMediaStepLabel] = useState<string>('');
@@ -796,6 +859,9 @@ export default function App() {
           typeof vault.settings.autoSaveVideoEnabled === 'boolean'
             ? vault.settings.autoSaveVideoEnabled
             : autoSaveVideoEnabled;
+        const resolvedGlossary = Array.isArray(vault.settings.glossary)
+          ? sanitizeGlossaryEntries(vault.settings.glossary)
+          : [];
 
         if (typeof vault.settings.autoAnalyzeOnDrop === 'boolean') {
           setAutoAnalyzeOnDrop(resolvedAutoAnalyze);
@@ -803,6 +869,8 @@ export default function App() {
         if (typeof vault.settings.autoSaveVideoEnabled === 'boolean') {
           setAutoSaveVideoEnabled(resolvedAutoSave);
         }
+        glossaryRef.current = resolvedGlossary;
+        setGlossary(resolvedGlossary);
 
         // Snapshot hydrated fingerprint so newly registered accounts with 0 edits do NOT trigger a redundant upsert
         lastSyncedFingerprintRef.current = JSON.stringify({
@@ -813,6 +881,7 @@ export default function App() {
           autoAnalyzeOnDrop: resolvedAutoAnalyze,
           autoSaveVideoEnabled: resolvedAutoSave,
           theme,
+          glossary: resolvedGlossary,
         });
         hydratedUserIdRef.current = targetUserId;
         setAccountSyncState('synced');
@@ -869,6 +938,7 @@ export default function App() {
       autoAnalyzeOnDrop,
       autoSaveVideoEnabled,
       theme,
+      glossary,
     });
 
     if (lastSyncedFingerprintRef.current === currentFingerprint) {
@@ -888,6 +958,7 @@ export default function App() {
         autoAnalyzeOnDrop,
         autoSaveVideoEnabled,
         theme,
+        glossary: glossaryRef.current,
       }).then((res) => {
         if (hydratedUserIdRef.current !== userId) return;
         if (res.ok) {
@@ -912,6 +983,7 @@ export default function App() {
     autoAnalyzeOnDrop,
     autoSaveVideoEnabled,
     theme,
+    glossary,
   ]);
 
   useEffect(() => {
@@ -986,6 +1058,15 @@ export default function App() {
       cancelled = true;
     };
   }, []);
+
+  // Keep backend 0-Config trial status synced when user logs in or changes personal key pool
+  useEffect(() => {
+    if (!currentUser?.id) {
+      setZeroConfigStatus(null);
+      return;
+    }
+    void refreshZeroConfigStatus();
+  }, [currentUser?.id, hasSystemEnvKey, apiKeyState.keys.length, refreshZeroConfigStatus]);
 
   // Toast helper
   const pushToast = useCallback(
@@ -1968,6 +2049,35 @@ export default function App() {
       const isAdminUser = currentUserRef.current?.role === 'admin';
 
       if (err instanceof StudioApiError) {
+        if (isZeroConfigTerminalError(err)) {
+          void refreshZeroConfigStatus();
+          setProgress({
+            stage: 'error',
+            message: err.message,
+            detail:
+              err.code === 'ZERO_CONFIG_DURATION_EXCEEDED'
+                ? `Chế độ dùng thử 0-Config chỉ áp dụng cho video ngắn tối đa ${err.maxDurationSec ?? 60} giây. Thêm API Key miễn phí để xử lý video dài hơn.`
+                : 'Nhấn nút bên dưới để xem hướng dẫn 60 giây lấy Gemini API Key miễn phí từ Google AI Studio.',
+          });
+          pushToast(
+            'warning',
+            err.code === 'ZERO_CONFIG_DURATION_EXCEEDED'
+              ? 'Video vượt quá giới hạn 60s của gói dùng thử 0-Config'
+              : 'Đã dùng hết 3 lượt trải nghiệm 0-Config',
+            err.message,
+            {
+              label: 'Thêm Key miễn phí (60s)',
+              onClick: () => openApiKeyModal('single'),
+            }
+          );
+          if (
+            err.code === 'ZERO_CONFIG_TRIAL_EXHAUSTED' ||
+            err.code === 'ZERO_CONFIG_KEY_REQUIRED'
+          ) {
+            openApiKeyModal('single');
+          }
+          return;
+        }
         if (err.isTimeout) {
           setProgress({
             stage: 'error',
@@ -2273,6 +2383,7 @@ export default function App() {
       autoAnalyzeOnDrop,
       autoSaveVideoEnabled,
       theme,
+      glossary: glossaryRef.current,
     });
     if (res.ok) {
       setAccountSyncState('synced');
@@ -2309,6 +2420,14 @@ export default function App() {
     isAnalyzingMediaRef.current = false;
     isRunningAutoPilotRef.current = false;
     setIsRunningAutoPilot(false);
+    batchCancelRef.current = true;
+    isBatchPausedRef.current = false;
+    isBatchRunningRef.current = false;
+    resolveBatchPauseWaiters();
+    batchItemsRef.current = [];
+    setBatchItems([]);
+    setIsBatchRunning(false);
+    setIsBatchPaused(false);
     previewPlayer.stop();
     setPlayingAudioKey(null);
     setPlayingPreviewCharacterId(null);
@@ -2352,6 +2471,9 @@ export default function App() {
     apiKeyStateRef.current = cleanKeyState;
     setApiKeyState(cleanKeyState);
     setDiscoveredModels([]);
+    glossaryRef.current = [];
+    setGlossary([]);
+    setIsGlossaryModalOpen(false);
     setIsApiKeyModalOpen(false);
     setIsLicenseModalOpen(false);
     setIsAdminModalOpen(false);
@@ -2396,7 +2518,7 @@ export default function App() {
     purgeLegacyUnscopedStorage();
     await signOutAccount();
     setCurrentUser(null);
-  }, []);
+  }, [resolveBatchPauseWaiters]);
 
   const handleForceSignOut = useCallback(
     async (noticeMessage?: string) => {
@@ -2627,6 +2749,9 @@ export default function App() {
     setIsDetectingSpeakers(false);
 
     const translateStartedAt = performance.now();
+    setActiveZeroConfigJobId(
+      `zc_txt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+    );
     clearFailedAction();
     setProgress({
       stage: 'translating',
@@ -2641,7 +2766,9 @@ export default function App() {
         vietnameseInput,
         selectedContext,
         voiceMode,
-        'auto'
+        'auto',
+        undefined,
+        glossaryRef.current
       );
       recordUsedAnalysisModel(
         result.modelUsed,
@@ -2699,6 +2826,10 @@ export default function App() {
       reportApiError('Dịch kịch bản thất bại', err, () => {
         void handleTranslate();
       });
+    } finally {
+      if (apiKeyStateRef.current.keys.length === 0) {
+        void refreshZeroConfigStatus();
+      }
     }
   };
 
@@ -2728,7 +2859,7 @@ export default function App() {
     const prepared = await prepareMediaPayloadForAnalysis(targetFile);
     preparedMediaCacheRef.current = { file: targetFile, payload: prepared };
     if (prepared.durationSec && prepared.durationSec > 0) {
-      setMediaDurationSec((prev) => prev ?? prepared.durationSec ?? null);
+      setMediaDurationSec(prepared.durationSec);
     }
     return prepared;
   };
@@ -2739,7 +2870,7 @@ export default function App() {
   ): Promise<PreparedMediaPayload> => {
     const extracted = await extractMono16kWavFromFile(targetFile);
     if (extracted.durationSec && extracted.durationSec > 0) {
-      setMediaDurationSec((prev) => prev ?? extracted.durationSec);
+      setMediaDurationSec(extracted.durationSec);
     }
     const fallbackPayload: PreparedMediaPayload =
       extracted.sizeBytes <= MAX_DIRECT_INLINE_BYTES
@@ -3004,6 +3135,9 @@ export default function App() {
     mediaJobSeqRef.current += 1;
     setIsDetectingSpeakers(false);
     isAnalyzingMediaRef.current = true;
+    setActiveZeroConfigJobId(
+      `zc_med_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+    );
     const abortController = new AbortController();
     analysisAbortRef.current = abortController;
     const signal = abortController.signal;
@@ -3080,6 +3214,8 @@ export default function App() {
           excludeModels: opts?.excludeModels,
           preferStableFallbackModel: opts?.preferStableFallbackModel,
           visualKeyframes: safeFrames,
+          mediaDurationSec: effectiveDurationSec,
+          glossary: glossaryRef.current,
           signal,
         });
       }
@@ -3098,6 +3234,7 @@ export default function App() {
         purpose: 'analyze_short_combined',
         visualKeyframes: safeFrames,
         mediaDurationSec: effectiveDurationSec,
+        glossary: glossaryRef.current,
         signal,
       });
     };
@@ -3429,6 +3566,7 @@ export default function App() {
                   purpose: 'analyze_short_combined',
                   visualKeyframes: visualKeyframes.length > 0 ? visualKeyframes : undefined,
                   mediaDurationSec: chunk0.durationSeconds,
+                  glossary: glossaryRef.current,
                   loadBalance: 'round_robin',
                   signal,
                   timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
@@ -3473,6 +3611,7 @@ export default function App() {
                     purpose: 'analyze_short_combined',
                     visualKeyframes: undefined,
                     mediaDurationSec: chunk0.durationSeconds,
+                    glossary: glossaryRef.current,
                     loadBalance: 'round_robin',
                     signal,
                     timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
@@ -3530,6 +3669,7 @@ export default function App() {
                     purpose: 'analyze_short_combined',
                     speakerContextHint: firstChunkContextHint || undefined,
                     mediaDurationSec: slice.durationSeconds,
+                    glossary: glossaryRef.current,
                     loadBalance: 'round_robin',
                     signal: workerSignal,
                     timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
@@ -4207,6 +4347,9 @@ export default function App() {
         setMediaStepIndex(null);
         setMediaStepLabel('');
         setAnalysisStartedAtMs(null);
+      }
+      if (apiKeyStateRef.current.keys.length === 0) {
+        void refreshZeroConfigStatus();
       }
     }
   };
@@ -5785,8 +5928,25 @@ export default function App() {
             stage: 'mixing',
             message: 'Đang tách bỏ lời thoại gốc khỏi âm thanh video...',
           });
+          const effectiveVocalRemovalMode = effectiveMixerSettings.vocalRemovalMode ?? 'auto';
+          const speechMasks = voiceSegments
+            .filter(
+              (seg) =>
+                typeof seg.targetStartSec === 'number' &&
+                typeof seg.targetEndSec === 'number' &&
+                Number.isFinite(seg.targetStartSec) &&
+                Number.isFinite(seg.targetEndSec) &&
+                seg.targetEndSec > seg.targetStartSec
+            )
+            .map((seg) => ({
+              start: seg.targetStartSec as number,
+              end: seg.targetEndSec as number,
+            }));
+
           const extracted = await extractInstrumentalTrack(effectiveMediaFile, decodedOriginal, {
-            preferAiDemucs: true,
+            preferAiDemucs: effectiveVocalRemovalMode !== 'browser',
+            vocalRemovalMode: effectiveVocalRemovalMode,
+            speechMasks,
             hasVocalRemovalApi,
             signal: renderSignal,
           });
@@ -5794,14 +5954,21 @@ export default function App() {
           originalVideoAudioBuffer = extracted.buffer;
           instrumentalMode = extracted.mode;
 
+          const isIntentionalLocalMode =
+            extracted.mode === 'demucs' ||
+            Boolean(extracted.speechOnlySkipped) ||
+            effectiveVocalRemovalMode === 'browser';
+
           addDiagnosticLog({
-            level: extracted.mode === 'demucs' ? 'info' : 'warn',
+            level: isIntentionalLocalMode ? 'info' : 'warn',
             category: 'media',
-            message: `Tách lời thoại gốc video "${effectiveMediaFile.name}" hoàn tất (chế độ: ${extracted.mode}).`,
+            message: extracted.speechOnlySkipped
+              ? `Phát hiện "${effectiveMediaFile.name}" là video thuần lời thoại (không nhạc nền) — tự động bỏ qua AI Demucs (0đ GPU).`
+              : `Tách lời thoại gốc video "${effectiveMediaFile.name}" hoàn tất (chế độ: ${extracted.mode}).`,
             detail: extracted.fallbackReason || undefined,
           });
 
-          if (isAdminMixUser && extracted.mode !== 'demucs') {
+          if (isAdminMixUser && !isIntentionalLocalMode) {
             pushToast(
               'warning',
               'Tách giọng AI Demucs chưa chạy — đang dùng lọc thoại trình duyệt',
@@ -6179,6 +6346,320 @@ export default function App() {
     }
   };
 
+  // Batch Queue (5-10 videos) helpers for Pro / Agency / Admin
+  const updateBatchItem = useCallback((id: string, patch: Partial<BatchQueueItem>) => {
+    setBatchItems((prev) => {
+      const next = prev.map((it) => (it.id === id ? { ...it, ...patch } : it));
+      batchItemsRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const handleAddBatchFiles = useCallback(
+    (incomingFiles: File[]) => {
+      const activeUser = currentUserRef.current;
+      if (activeUser) {
+        const access = canUseBatchQueueAccess(evaluateCommercialAccess(activeUser));
+        if (!access.allowed) {
+          pushToast(
+            'warning',
+            'Tính năng Batch dành cho gói Pro / Agency',
+            access.reason || 'Vui lòng nâng cấp để xử lý hàng loạt 5–10 video.'
+          );
+          setIsLicenseModalOpen(true);
+          return;
+        }
+      }
+
+      const result = enqueueBatchFiles(batchItemsRef.current, incomingFiles, {
+        maxFiles: MAX_BATCH_QUEUE_FILES,
+        validateFile: validateMediaFile,
+        isVideoFile: (f) => isVideoMedia(f.name, f.type),
+      });
+
+      batchItemsRef.current = result.items;
+      setBatchItems(result.items);
+
+      if (result.addedCount > 0) {
+        const extraNotes: string[] = [];
+        if (result.skippedOverflow > 0) {
+          extraNotes.push(
+            `bỏ qua ${result.skippedOverflow} file vượt quá giới hạn ${MAX_BATCH_QUEUE_FILES} file/lượt`
+          );
+        }
+        if (result.skippedDuplicates > 0) {
+          extraNotes.push(`bỏ qua ${result.skippedDuplicates} file trùng`);
+        }
+        if (result.skippedInvalid.length > 0) {
+          extraNotes.push(`${result.skippedInvalid.length} file không hỗ trợ`);
+        }
+        pushToast(
+          'info',
+          `Đã thêm ${result.addedCount} file vào hàng đợi Batch`,
+          extraNotes.length > 0
+            ? extraNotes.join(' · ')
+            : 'Bấm "Bắt đầu chạy hàng loạt" để tự động lồng tiếng và xuất file từng video.'
+        );
+      } else if (result.skippedInvalid.length > 0) {
+        pushToast(
+          'error',
+          'Không thể thêm file vào hàng đợi',
+          result.skippedInvalid[0]?.reason || 'Định dạng file không được hỗ trợ.'
+        );
+      } else if (result.skippedOverflow > 0) {
+        pushToast(
+          'warning',
+          `Hàng đợi đã đạt tối đa ${MAX_BATCH_QUEUE_FILES} file`,
+          'Vui lòng xóa bớt hoặc hoàn tất lượt hiện tại trước khi thêm video mới.'
+        );
+      }
+    },
+    [pushToast]
+  );
+
+  const handleRemoveBatchItem = useCallback((id: string) => {
+    setBatchItems((prev) => {
+      const target = prev.find((it) => it.id === id);
+      if (
+        target &&
+        (target.status === 'analyzing' ||
+          target.status === 'dubbing' ||
+          target.status === 'exporting')
+      ) {
+        return prev;
+      }
+      const next = prev.filter((it) => it.id !== id);
+      batchItemsRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const handleClearBatchQueue = useCallback(() => {
+    if (isBatchRunningRef.current) return;
+    batchItemsRef.current = [];
+    setBatchItems([]);
+  }, []);
+
+  const handleTogglePauseBatchQueue = useCallback(() => {
+    if (!isBatchRunningRef.current) return;
+    if (isBatchPausedRef.current) {
+      isBatchPausedRef.current = false;
+      setIsBatchPaused(false);
+      resolveBatchPauseWaiters();
+      pushToast('info', 'Đã tiếp tục chạy hàng đợi Batch.');
+    } else {
+      isBatchPausedRef.current = true;
+      setIsBatchPaused(true);
+      pushToast(
+        'info',
+        'Đã tạm dừng hàng đợi Batch',
+        'Video hiện tại sẽ hoàn tất hoặc dừng lại, các video còn lại sẽ chờ đến khi bạn bấm Tiếp tục.'
+      );
+    }
+  }, [pushToast, resolveBatchPauseWaiters]);
+
+  const handleCancelBatchQueue = useCallback(() => {
+    if (!isBatchRunningRef.current) return;
+    batchCancelRef.current = true;
+    isBatchPausedRef.current = false;
+    setIsBatchPaused(false);
+    resolveBatchPauseWaiters();
+    analysisAbortRef.current?.abort();
+    ttsRenderAbortRef.current?.abort();
+    videoExportAbortRef.current?.abort();
+    pushToast('info', 'Đang dừng và hủy hàng đợi Batch...');
+  }, [pushToast, resolveBatchPauseWaiters]);
+
+  const handleStartBatchQueue = async () => {
+    if (
+      isBatchRunningRef.current ||
+      isRunningAutoPilotRef.current ||
+      isAnalyzingMediaRef.current ||
+      isExportingVideo
+    ) {
+      return;
+    }
+
+    const activeUser = currentUserRef.current;
+    if (activeUser) {
+      const access = canUseBatchQueueAccess(evaluateCommercialAccess(activeUser));
+      if (!access.allowed) {
+        pushToast(
+          'warning',
+          'Tính năng Batch đã bị khóa',
+          access.reason || 'Vui lòng nâng cấp lên Pro / Agency để sử dụng.'
+        );
+        setIsLicenseModalOpen(true);
+        return;
+      }
+    }
+
+    const queuedCount = batchItemsRef.current.filter((it) => it.status === 'queued').length;
+    if (queuedCount === 0) {
+      pushToast('info', 'Không có video nào đang chờ trong hàng đợi.');
+      return;
+    }
+
+    batchCancelRef.current = false;
+    isBatchPausedRef.current = false;
+    setIsBatchPaused(false);
+    isBatchRunningRef.current = true;
+    setIsBatchRunning(true);
+
+    try {
+      const summary = await executeBatchQueue<BatchQueueItem>({
+        getItems: () => batchItemsRef.current,
+        updateItem: updateBatchItem,
+        isPaused: () => isBatchPausedRef.current,
+        isCanceled: () => batchCancelRef.current,
+        waitWhilePaused: () =>
+          new Promise<void>((resolve) => {
+            if (!isBatchPausedRef.current || batchCancelRef.current) {
+              resolve();
+              return;
+            }
+            batchPauseResolversRef.current.push(resolve);
+          }),
+        processItem: async (item, setStage) => {
+          const tempPreviewUrl = URL.createObjectURL(item.file);
+          try {
+            // Stage 1: Analyze & Translate
+            setStage('analyzing');
+            mediaErrorRef.current = null;
+            const analysisOutcome = await handleAnalyzeMedia(item.file, {
+              autoTriggered: true,
+              suppressScroll: true,
+            });
+            if (!analysisOutcome.ok) {
+              return {
+                ok: false,
+                errorMessage:
+                  mediaErrorRef.current || 'Không thể phân tích hoặc dịch file này.',
+              };
+            }
+            if (batchCancelRef.current) {
+              return { ok: false, errorMessage: 'Đã hủy hàng đợi.' };
+            }
+
+            // Stage 2: Parallel TTS & Mix
+            setStage('dubbing');
+            const renderOutcome = await handleRenderMix({
+              voiceMode: analysisOutcome.built.voiceMode,
+              characters: analysisOutcome.built.characters,
+              lines: analysisOutcome.built.lines,
+              scriptTitle: analysisOutcome.built.title,
+              contextSummary: analysisOutcome.built.contextSummary,
+              relationshipSummary: analysisOutcome.built.relationshipSummary || '',
+              videoTimeSync: true,
+              mediaFile: item.file,
+              mediaDurationSec: analysisOutcome.durationSec,
+              isAutoPilot: true,
+              translateMs: analysisOutcome.translateMs,
+              analysisApiCalls: analysisOutcome.apiCallsUsed,
+              analysisCacheHit: analysisOutcome.analysisCacheHit,
+            });
+            if (!renderOutcome.ok) {
+              return {
+                ok: false,
+                errorMessage: 'Tạo giọng đọc lồng tiếng & mix âm thanh thất bại.',
+              };
+            }
+            if (batchCancelRef.current) {
+              return { ok: false, errorMessage: 'Đã hủy hàng đợi.' };
+            }
+
+            // Stage 3: Export MP4 (or Auto-Save WAV for audio-only)
+            setStage('exporting');
+            const liveAccess = currentUserRef.current
+              ? evaluateCommercialAccess(currentUserRef.current)
+              : null;
+
+            if (item.isVideo && liveAccess?.canExportMp4) {
+              const exportOutcome = await handleExportDubbedVideo({
+                mediaFile: item.file,
+                mediaPreviewUrl: tempPreviewUrl,
+                mediaDurationSec: analysisOutcome.durationSec,
+                record: renderOutcome.record,
+                scriptTitle: analysisOutcome.built.title,
+                isAutoPilot: true,
+                translateMs: analysisOutcome.translateMs,
+                ttsMs: renderOutcome.ttsMs,
+                mixMs: renderOutcome.mixMs,
+                cacheHits: renderOutcome.cacheHits,
+                totalLines: renderOutcome.totalLines,
+                concurrencyUsed: renderOutcome.concurrencyUsed,
+                apiCallsUsed: renderOutcome.apiCallsUsed,
+                apiCallsSaved: renderOutcome.apiCallsSaved,
+                savedByCache: renderOutcome.savedByCache,
+                savedByMerge: renderOutcome.savedByMerge,
+                savedBySkipEmpty: renderOutcome.savedBySkipEmpty,
+                analysisCacheHit: renderOutcome.analysisCacheHit,
+                mergedTtsGroups: renderOutcome.mergedTtsGroups,
+              });
+              if (!exportOutcome.ok) {
+                return {
+                  ok: false,
+                  errorMessage: 'Ghép & xuất video MP4 thất bại.',
+                };
+              }
+              return {
+                ok: true,
+                outputFileName: exportOutcome.asset.fileName,
+                savedToFolder: exportOutcome.asset.savedMode === 'folder',
+                durationSec: analysisOutcome.durationSec,
+              };
+            }
+
+            const wavName = sanitizeWavDownloadFilename(
+              renderOutcome.record.title || item.fileName.replace(/\.[^.]+$/, ''),
+              'mix'
+            );
+            const saveOutcome = await saveVideoBlobWithFallback(
+              renderOutcome.record.audioBlob,
+              wavName,
+              { allowPromptOnClick: false, isManualCopy: false }
+            );
+            return {
+              ok: true,
+              outputFileName: wavName,
+              savedToFolder: saveOutcome.savedMode === 'folder',
+              durationSec: analysisOutcome.durationSec,
+            };
+          } finally {
+            URL.revokeObjectURL(tempPreviewUrl);
+          }
+        },
+      });
+
+      if (summary.canceled) {
+        pushToast(
+          'info',
+          `Đã dừng hàng đợi Batch (${summary.succeeded} hoàn tất, ${summary.failed} lỗi).`
+        );
+      } else if (summary.failed === 0 && summary.succeeded > 0) {
+        pushToast(
+          'success',
+          `Hoàn tất hàng đợi Batch: ${summary.succeeded}/${summary.processed} file thành công!`,
+          autoSaveFolderHandleRef.current
+            ? `Các file đã được tự động lưu vào thư mục "${autoSaveFolderName || 'Auto-Save'}".`
+            : 'Các file đã được tự động tải về thư mục Downloads.'
+        );
+      } else if (summary.processed > 0) {
+        pushToast(
+          'warning',
+          `Hàng đợi Batch kết thúc: ${summary.succeeded} thành công · ${summary.failed} lỗi`,
+          'Các file thành công đã được tự động lưu; bạn có thể kiểm tra lý do lỗi trên từng mục.'
+        );
+      }
+    } finally {
+      isBatchRunningRef.current = false;
+      setIsBatchRunning(false);
+      isBatchPausedRef.current = false;
+      setIsBatchPaused(false);
+      resolveBatchPauseWaiters();
+    }
+  };
+
   // Keep fresh references for Global Keyboard Shortcuts (Ctrl+Enter, Ctrl+Shift+G, Ctrl+Shift+E)
   const shortcutHandlersRef = useRef({
     onPrimaryStep1: () => {},
@@ -6377,6 +6858,97 @@ export default function App() {
     }, 80);
   };
 
+  const handleExportProject = () => {
+    if (lines.length === 0) {
+      pushToast(
+        'warning',
+        'Chưa có câu thoại để lưu dự án',
+        'Hãy dịch kịch bản hoặc thêm ít nhất 1 câu thoại trước khi lưu tệp dự án.'
+      );
+      return;
+    }
+
+    const projectJson = buildProjectFileJson({
+      scriptTitle,
+      contextSummary,
+      relationshipSummary,
+      voiceMode,
+      characters: visibleCharacters,
+      lines,
+      mixerSettings,
+    });
+    const filename = buildProjectDownloadFilename(scriptTitle);
+    const blob = new Blob([projectJson], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+    pushToast(
+      'success',
+      `Đã lưu dự án "${filename}"`,
+      `Gồm ${lines.length} câu thoại, ${visibleCharacters.length} nhân vật và cấu hình trộn (không chứa API Key).`
+    );
+  };
+
+  const handleImportProjectFile = (file: File) => {
+    void (async () => {
+      try {
+        const text = await file.text();
+        const parsed = parseProjectFileJson(text, DEFAULT_MIXER_SETTINGS);
+        if (!parsed.ok) {
+          pushToast('error', 'Không thể mở tệp dự án', parsed.error);
+          return;
+        }
+
+        const { project } = parsed;
+        mediaJobSeqRef.current += 1;
+        setIsDetectingSpeakers(false);
+        previewPlayer.stop();
+        pauseWaveformPlayer();
+        setPlayingAudioKey(null);
+        setPlayingPreviewCharacterId(null);
+        setPlayingLineId(null);
+        setPreviewingLineId(null);
+
+        setVoiceMode(project.voiceMode);
+        setCharacters(project.characters);
+        setRelationshipSummary(
+          project.relationshipSummary || project.characters[0]?.relationship || ''
+        );
+        setLines(project.lines);
+        setScriptTitle(project.scriptTitle);
+        setContextSummary(project.contextSummary);
+        setMixerSettings(project.mixerSettings);
+        setAiSpeakerBadge(null);
+        setLineTimingMetrics({});
+        setCastingRationale('');
+        setProgress({
+          stage: 'idle',
+          message: `Đã mở lại dự án "${project.scriptTitle}" (${project.lines.length} câu thoại · ${
+            project.voiceMode === 'single' ? '1 người nói' : '2 người nói'
+          }).`,
+        });
+        setActiveStep(3);
+        pushToast(
+          'success',
+          `Đã mở lại dự án "${project.scriptTitle}"`,
+          `Khôi phục ${project.lines.length} câu thoại Khmer, ${project.characters.length} nhân vật và cấu hình mixer.`
+        );
+      } catch {
+        pushToast(
+          'error',
+          'Đọc tệp dự án thất bại',
+          'Vui lòng chọn tệp .khmerproj.json hợp lệ.'
+        );
+      }
+    })();
+  };
+
   const handleRenameTake = (id: string, nextTitle: string) => {
     const trimmed = nextTitle.trim();
     if (!trimmed) return;
@@ -6492,6 +7064,7 @@ export default function App() {
   }
 
   const isCreationLocked = !commercialAccess.canCreateNewContent;
+  const batchAccess = canUseBatchQueueAccess(commercialAccess);
   const step1Done = validLines.length > 0 || Boolean(mediaFile);
   const step2Done =
     visibleCharacters.length > 0 && visibleCharacters.every((c) => Boolean(c.voiceId));
@@ -6535,7 +7108,7 @@ export default function App() {
               </div>
               <span
                 title={headerPlanSubBadge}
-                className="inline-flex items-center px-1.5 py-0.5 mt-0.5 rounded bg-amber-500/12 border border-amber-500/30 text-[9px] font-bold tracking-wide text-amber-800 dark:text-amber-300 truncate max-w-full"
+                className="block px-1.5 py-0.5 mt-0.5 rounded bg-amber-500/12 border border-amber-500/30 text-[9px] font-bold tracking-wide text-amber-800 dark:text-amber-300 truncate max-w-full"
               >
                 {headerPlanSubBadge}
               </span>
@@ -6626,6 +7199,27 @@ export default function App() {
                 }`}
                 aria-hidden="true"
               />
+            </button>
+
+            {/* Custom Glossary Button */}
+            <button
+              type="button"
+              data-testid="open-glossary-modal-button"
+              onClick={() => setIsGlossaryModalOpen(true)}
+              aria-label={`Từ điển thuật ngữ & Thương hiệu riêng (đang bật ${activeGlossaryCount} mục)`}
+              title="Từ điển thuật ngữ & Thương hiệu riêng (Custom Glossary)"
+              className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-[#16213A] dark:hover:bg-[#1e2d4f] border border-slate-200 dark:border-white/10 text-[11px] font-semibold text-slate-700 dark:text-slate-200 transition-colors shrink-0"
+            >
+              <BookMarked className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" aria-hidden="true" />
+              <span className="hidden sm:inline whitespace-nowrap">Từ điển</span>
+              {activeGlossaryCount > 0 ? (
+                <span
+                  data-testid="header-glossary-badge"
+                  className="text-[10px] font-mono tabular-nums px-1 py-0.5 rounded bg-amber-500/20 text-amber-800 dark:text-amber-300 shrink-0"
+                >
+                  {activeGlossaryCount}
+                </span>
+              ) : null}
             </button>
 
             {/* Quick Clear Cache Utility Button (Preserves data-testid="open-clear-cache-button") */}
@@ -6865,6 +7459,21 @@ export default function App() {
             maxVideoDurationSec={commercialAccess.maxVideoDurationSec}
             onOpenUpgradeModal={() => setIsLicenseModalOpen(true)}
             isAdmin={commercialAccess.isAdmin}
+            zeroConfigStatus={zeroConfigStatus}
+            hasPersonalApiKey={apiKeyState.keys.length > 0}
+            onOpenApiKeyModal={() => openApiKeyModal('single')}
+            batchAccessAllowed={batchAccess.allowed}
+            batchAccessReason={batchAccess.reason}
+            batchItems={batchItems}
+            isBatchRunning={isBatchRunning}
+            isBatchPaused={isBatchPaused}
+            autoSaveFolderName={autoSaveFolderName}
+            onAddBatchFiles={handleAddBatchFiles}
+            onRemoveBatchItem={handleRemoveBatchItem}
+            onClearBatchQueue={handleClearBatchQueue}
+            onStartBatchQueue={() => void handleStartBatchQueue()}
+            onTogglePauseBatchQueue={handleTogglePauseBatchQueue}
+            onCancelBatchQueue={handleCancelBatchQueue}
             lineCount={lines.length}
             onGoToStep2={() => handleSelectStudioStep(2)}
             onGoToStep3={() => handleSelectStudioStep(3)}
@@ -7067,6 +7676,11 @@ export default function App() {
                 activeVideoLineId={activeVideoLineId}
                 isCreationLocked={isCreationLocked}
                 isAdmin={commercialAccess.isAdmin}
+                scriptTitle={scriptTitle}
+                defaultPauseSec={mixerSettings.linePauseSec}
+                onExportProject={handleExportProject}
+                onImportProjectFile={handleImportProjectFile}
+                onNotify={(tone, title, desc) => pushToast(tone, title, desc)}
               />
             </div>
           </div>
@@ -7114,6 +7728,7 @@ export default function App() {
       <Suspense
         fallback={
           isApiKeyModalOpen ||
+          isGlossaryModalOpen ||
           isLicenseModalOpen ||
           (commercialAccess.isAdmin && isAdminModalOpen) ||
           isSyncPreviewOpen ||
@@ -7149,6 +7764,23 @@ export default function App() {
             onToggleAutoRotate={handleToggleAutoRotate}
             onUpdateKeyStatus={handleUpdateKeyStatus}
             onResetAllStatuses={handleResetAllStatuses}
+            syncState={accountSyncState}
+            authMode={currentUser.authMode}
+            onNotify={(tone, title, desc) => pushToast(tone, title, desc)}
+          />
+        ) : null}
+
+        {/* Custom Glossary Brand & Terminology Modal */}
+        {isGlossaryModalOpen ? (
+          <GlossaryModal
+            open={isGlossaryModalOpen}
+            onClose={() => setIsGlossaryModalOpen(false)}
+            entries={glossary}
+            onChangeEntries={(nextEntries) => {
+              const cleaned = sanitizeGlossaryEntries(nextEntries);
+              glossaryRef.current = cleaned;
+              setGlossary(cleaned);
+            }}
             syncState={accountSyncState}
             authMode={currentUser.authMode}
             onNotify={(tone, title, desc) => pushToast(tone, title, desc)}

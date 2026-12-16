@@ -702,3 +702,96 @@ test('verifyActiveUserRequest enforces Single Active Session (x-session-token) a
     resetVocalRemovalRateLimitForTesting();
   }
 });
+
+test('verifyActiveUserRequest allows lifetime pro/agency accounts with expires_at=null while rejecting free accounts with expires_at=null', async () => {
+  resetVocalRemovalRateLimitForTesting();
+  const prevFetch = globalThis.fetch;
+
+  const mockProfiles: Record<
+    string,
+    { role: string; status: string; plan: string; expires_at: string | null }
+  > = {
+    'pro-lifetime': {
+      role: 'user',
+      status: 'active',
+      plan: 'pro',
+      expires_at: null,
+    },
+    'agency-lifetime': {
+      role: 'user',
+      status: 'active',
+      plan: 'agency',
+      expires_at: null,
+    },
+    'free-null-expiry': {
+      role: 'user',
+      status: 'active',
+      plan: 'free',
+      expires_at: null,
+    },
+  };
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const headers = (init?.headers || {}) as Record<string, string>;
+
+    if (url.endsWith('/auth/v1/user')) {
+      const uid = (headers.Authorization || '').replace(/^Bearer\s+/i, '');
+      if (uid in mockProfiles) {
+        return new Response(JSON.stringify({ id: uid, email: `${uid}@studio.vn` }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ msg: 'Invalid' }), { status: 401 });
+    }
+
+    if (url.includes('/rest/v1/profiles')) {
+      const m = url.match(/id=eq\.([^&]+)/);
+      const uid = m ? decodeURIComponent(m[1]) : '';
+      return new Response(JSON.stringify(mockProfiles[uid] ? [mockProfiles[uid]] : []), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const proRes = await verifyActiveUserRequest(
+      { authorization: 'Bearer pro-lifetime' },
+      SUPA_ENV,
+      { nowMs: T_BASE, enforceRateLimit: false }
+    );
+    assert.equal(proRes.ok, true);
+    if (proRes.ok) {
+      assert.equal(proRes.plan, 'pro');
+    }
+
+    const agencyRes = await verifyActiveUserRequest(
+      { authorization: 'Bearer agency-lifetime' },
+      SUPA_ENV,
+      { nowMs: T_BASE, enforceRateLimit: false }
+    );
+    assert.equal(agencyRes.ok, true);
+    if (agencyRes.ok) {
+      assert.equal(agencyRes.plan, 'agency');
+    }
+
+    const freeRes = await verifyActiveUserRequest(
+      { authorization: 'Bearer free-null-expiry' },
+      SUPA_ENV,
+      { nowMs: T_BASE, enforceRateLimit: false }
+    );
+    assert.equal(freeRes.ok, false);
+    if (!freeRes.ok) {
+      assert.equal(freeRes.status, 403);
+      assert.equal(freeRes.code, 'PLAN_EXPIRED');
+    }
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetVocalRemovalRateLimitForTesting();
+  }
+});
+

@@ -19,6 +19,9 @@ create table if not exists public.profiles (
 );
 
 alter table public.profiles add column if not exists last_active_at timestamptz;
+alter table public.profiles add column if not exists zero_config_trial_used integer not null default 0;
+alter table public.profiles add column if not exists zero_config_active_job_id text;
+alter table public.profiles add column if not exists zero_config_active_job_expires_at timestamptz;
 
 -- Auto-create profile row with 3-day Free Trial on new auth signup
 create or replace function public.handle_new_auth_user()
@@ -186,15 +189,29 @@ create unique index if not exists idx_payment_orders_gateway_tx_id_unique
   on public.payment_orders (gateway_tx_id)
   where gateway_tx_id is not null;
 
--- 9. Distributed AI Vocal Removal Usage Table (Anti-abuse Rate Limit across Serverless instances)
+-- 9. Distributed AI Vocal Removal Usage Table (Anti-abuse Rate Limit & Top Consumer Analytics)
 create table if not exists public.vocal_removal_usage (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null references public.profiles(id) on delete cascade,
+  audio_duration_sec double precision,
   created_at timestamptz not null default now()
 );
 
+alter table public.vocal_removal_usage
+  add column if not exists audio_duration_sec double precision;
+
 create index if not exists idx_vocal_removal_usage_user_created
   on public.vocal_removal_usage (user_id, created_at desc);
+create index if not exists idx_vocal_removal_usage_created_at
+  on public.vocal_removal_usage (created_at desc);
+
+-- 10. Admin Settings Table (Cross-device synced Admin config such as Replicate budget; Admin RLS ONLY)
+create table if not exists public.admin_settings (
+  id text primary key,
+  value jsonb not null default '{}'::jsonb,
+  updated_by text,
+  updated_at timestamptz not null default now()
+);
 
 -- Enable Supabase Realtime on payment_orders for instant auto-unlock upon webhook/admin approval
 do $$
@@ -233,6 +250,7 @@ alter table public.payment_settings enable row level security;
 alter table public.pricing_plans enable row level security;
 alter table public.payment_orders enable row level security;
 alter table public.vocal_removal_usage enable row level security;
+alter table public.admin_settings enable row level security;
 
 -- profiles: users read own row; admins read & update all rows
 drop policy if exists "Users read own profile" on public.profiles;
@@ -324,6 +342,13 @@ create policy "Users read own payment orders"
 drop policy if exists "Admins manage vocal removal usage" on public.vocal_removal_usage;
 create policy "Admins manage vocal removal usage"
   on public.vocal_removal_usage for all
+  using (public.is_admin_user())
+  with check (public.is_admin_user());
+
+-- admin_settings: strictly active Admins ONLY (read & write)
+drop policy if exists "Admins manage admin settings" on public.admin_settings;
+create policy "Admins manage admin settings"
+  on public.admin_settings for all
   using (public.is_admin_user())
   with check (public.is_admin_user());
 
@@ -786,10 +811,13 @@ $$;
 -- - free (3-day trial): max 3 req / 10 minutes AND max 5 req / 24 hours
 -- - pro / agency: max 8 req / 10 minutes AND max 30 req / 24 hours
 -- ============================================================================
+drop function if exists public.check_and_record_vocal_removal(uuid, text, text);
+
 create or replace function public.check_and_record_vocal_removal(
   p_user_id uuid,
   p_role text default 'user',
-  p_plan text default 'free'
+  p_plan text default 'free',
+  p_audio_duration_sec double precision default null
 )
 returns jsonb
 language plpgsql
@@ -799,6 +827,11 @@ as $$
 declare
   v_role text := lower(trim(coalesce(p_role, 'user')));
   v_plan text := lower(trim(coalesce(p_plan, 'free')));
+  v_safe_duration double precision := case
+    when p_audio_duration_sec is not null and p_audio_duration_sec > 0 and p_audio_duration_sec <= 7200
+      then p_audio_duration_sec
+    else null
+  end;
   v_limit_10m integer;
   v_limit_24h integer;
   v_count_10m integer := 0;
@@ -816,9 +849,12 @@ begin
     );
   end if;
 
-  -- Active Admin accounts are exempt from rate limits
+  -- Active Admin accounts are exempt from rate limits (still record usage for analytics)
   if v_role = 'admin' then
-    return jsonb_build_object('allowed', true);
+    insert into public.vocal_removal_usage (user_id, audio_duration_sec)
+    values (p_user_id, v_safe_duration)
+    returning id into v_usage_id;
+    return jsonb_build_object('allowed', true, 'usage_id', v_usage_id);
   end if;
 
   -- Serialize concurrent checks per user to prevent burst bypass across serverless instances
@@ -880,11 +916,136 @@ begin
     );
   end if;
 
-  insert into public.vocal_removal_usage (user_id)
-  values (p_user_id)
+  insert into public.vocal_removal_usage (user_id, audio_duration_sec)
+  values (p_user_id, v_safe_duration)
   returning id into v_usage_id;
 
   return jsonb_build_object('allowed', true, 'usage_id', v_usage_id);
+end;
+$$;
+
+-- ============================================================================
+-- RPC 7: Backend 0-Config 3-Video Trial Limiter (service_role ONLY)
+-- Enforces max 3 short videos (<= 60s) on server GEMINI_API_KEY without personal key.
+-- Never stored in client localStorage; serialized per user via advisory lock.
+-- ============================================================================
+create or replace function public.consume_zero_config_trial(
+  p_user_id uuid,
+  p_job_id text default null,
+  p_max_runs integer default 3,
+  p_consume_slot boolean default true,
+  p_grace_minutes integer default 30
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_profile public.profiles%rowtype;
+  v_clean_job text := nullif(left(trim(coalesce(p_job_id, '')), 120), '');
+  v_max integer := greatest(1, least(20, coalesce(p_max_runs, 3)));
+  v_grace integer := greatest(5, least(120, coalesce(p_grace_minutes, 30)));
+  v_used integer := 0;
+  v_has_active_job boolean := false;
+begin
+  if p_user_id is null then
+    return jsonb_build_object(
+      'allowed', false,
+      'code', 'UNAUTHORIZED',
+      'trial_used', 0,
+      'trial_limit', v_max,
+      'error', 'Thiếu định danh tài khoản hợp lệ.'
+    );
+  end if;
+
+  perform pg_advisory_xact_lock(hashtext('zero_cfg:' || p_user_id::text));
+
+  select * into v_profile
+  from public.profiles
+  where id = p_user_id
+  for update;
+
+  if not found then
+    return jsonb_build_object(
+      'allowed', false,
+      'code', 'FORBIDDEN',
+      'trial_used', 0,
+      'trial_limit', v_max,
+      'error', 'Không tìm thấy hồ sơ tài khoản.'
+    );
+  end if;
+
+  v_used := greatest(0, coalesce(v_profile.zero_config_trial_used, 0));
+  v_has_active_job := (
+    v_profile.zero_config_active_job_expires_at is not null
+    and v_profile.zero_config_active_job_expires_at > now()
+  );
+
+  -- Same job ID within active window -> idempotent reuse (do not double-charge retries or multi-stage runs)
+  if v_clean_job is not null
+     and v_has_active_job
+     and v_profile.zero_config_active_job_id = v_clean_job then
+    return jsonb_build_object(
+      'allowed', true,
+      'trial_used', v_used,
+      'trial_limit', v_max,
+      'trial_remaining', greatest(0, v_max - v_used),
+      'reused_job', true
+    );
+  end if;
+
+  -- Follow-up steps (TTS / auto-cast / speaker detection) do not consume a new video slot:
+  -- allow if user still has remaining videos OR an active in-progress trial video job.
+  if not coalesce(p_consume_slot, true) then
+    if v_used < v_max or v_has_active_job then
+      return jsonb_build_object(
+        'allowed', true,
+        'trial_used', v_used,
+        'trial_limit', v_max,
+        'trial_remaining', greatest(0, v_max - v_used),
+        'reused_job', v_has_active_job
+      );
+    end if;
+
+    return jsonb_build_object(
+      'allowed', false,
+      'code', 'ZERO_CONFIG_TRIAL_EXHAUSTED',
+      'trial_used', v_used,
+      'trial_limit', v_max,
+      'trial_remaining', 0,
+      'error', 'Bạn đã dùng hết 3 lượt video trải nghiệm 0-Config miễn phí. Hãy thêm Gemini API Key miễn phí (chỉ mất 60 giây) để tiếp tục!'
+    );
+  end if;
+
+  -- New video/script creation slot check
+  if v_used >= v_max then
+    return jsonb_build_object(
+      'allowed', false,
+      'code', 'ZERO_CONFIG_TRIAL_EXHAUSTED',
+      'trial_used', v_used,
+      'trial_limit', v_max,
+      'trial_remaining', 0,
+      'error', 'Bạn đã dùng hết 3 lượt video trải nghiệm 0-Config miễn phí. Hãy thêm Gemini API Key miễn phí (chỉ mất 60 giây) để tiếp tục!'
+    );
+  end if;
+
+  v_used := v_used + 1;
+
+  update public.profiles
+  set zero_config_trial_used = v_used,
+      zero_config_active_job_id = coalesce(v_clean_job, 'job_' || extract(epoch from now())::bigint::text),
+      zero_config_active_job_expires_at = now() + make_interval(mins => v_grace),
+      updated_at = now()
+  where id = p_user_id;
+
+  return jsonb_build_object(
+    'allowed', true,
+    'trial_used', v_used,
+    'trial_limit', v_max,
+    'trial_remaining', greatest(0, v_max - v_used),
+    'reused_job', false
+  );
 end;
 $$;
 
@@ -904,10 +1065,16 @@ from public, anon, authenticated;
 grant execute on function public.system_confirm_payment_order(text, integer, text, text)
 to service_role;
 
-revoke all on function public.check_and_record_vocal_removal(uuid, text, text)
+revoke all on function public.check_and_record_vocal_removal(uuid, text, text, double precision)
 from public, anon, authenticated;
 
-grant execute on function public.check_and_record_vocal_removal(uuid, text, text)
+grant execute on function public.check_and_record_vocal_removal(uuid, text, text, double precision)
+to service_role;
+
+revoke all on function public.consume_zero_config_trial(uuid, text, integer, boolean, integer)
+from public, anon, authenticated;
+
+grant execute on function public.consume_zero_config_trial(uuid, text, integer, boolean, integer)
 to service_role;
 
 -- Reload PostgREST schema cache so new columns & RPC signatures take effect immediately

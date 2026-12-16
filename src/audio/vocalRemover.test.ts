@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   applyStereoMidSideVocalCancel,
   clearInstrumentalTrackCache,
+  detectSpeechOnlyTrack,
   encodeBufferForVocalApi,
   expandSpeechMasksWithVad,
   extractInstrumentalTrack,
@@ -478,5 +479,134 @@ test('extractInstrumentalTrack downloads directly from trusted Replicate audioUr
     resetVocalApiSessionState();
   }
 });
+
+test('detectSpeechOnlyTrack identifies pure speech tracks vs tracks with background music (including out-of-phase stereo)', () => {
+  const sr = 16000;
+
+  // 1. Pure speech inside [1.0s, 3.0s] with quiet room floor outside -> true
+  const pureSpeech = makeAudioBuffer(
+    sr,
+    5.0,
+    (_ch, _i, t) => {
+      if (t >= 1.0 && t <= 3.0) {
+        return 0.4 * Math.sin(2 * Math.PI * 800 * t);
+      }
+      return 0.002 * Math.sin(2 * Math.PI * 60 * t);
+    },
+    2
+  );
+  assert.equal(detectSpeechOnlyTrack(pureSpeech, [{ start: 1.0, end: 3.0 }]), true);
+
+  // 2. Speech inside [1.0s, 3.0s] + continuous BGM across entire track -> false
+  const speechWithBgm = makeAudioBuffer(
+    sr,
+    5.0,
+    (_ch, _i, t) => {
+      const bgm = 0.08 * Math.sin(2 * Math.PI * 220 * t);
+      const speech = t >= 1.0 && t <= 3.0 ? 0.35 * Math.sin(2 * Math.PI * 800 * t) : 0;
+      return bgm + speech;
+    },
+    2
+  );
+  assert.equal(detectSpeechOnlyTrack(speechWithBgm, [{ start: 1.0, end: 3.0 }]), false);
+
+  // 3. Out-of-phase stereo BGM (L = -R) outside speech masks MUST NOT be falsely skipped -> false
+  const outOfPhaseBgm = makeAudioBuffer(
+    sr,
+    5.0,
+    (ch, _i, t) => {
+      const sideBgm = (ch === 0 ? 0.07 : -0.07) * Math.sin(2 * Math.PI * 330 * t);
+      const speech = t >= 1.0 && t <= 3.0 ? 0.35 * Math.sin(2 * Math.PI * 900 * t) : 0;
+      return sideBgm + speech;
+    },
+    2
+  );
+  assert.equal(detectSpeechOnlyTrack(outOfPhaseBgm, [{ start: 1.0, end: 3.0 }]), false);
+
+  // 4. Without explicit speechMasks: intermittent pure speech with natural pauses -> true, continuous music -> false
+  assert.equal(detectSpeechOnlyTrack(pureSpeech, []), true);
+  assert.equal(detectSpeechOnlyTrack(speechWithBgm, []), false);
+});
+
+test('extractInstrumentalTrack supports 3-mode selector (auto smart skip, forced demucs, browser) and sends X-Audio-Duration-Sec', async () => {
+  clearInstrumentalTrackCache();
+  resetVocalApiSessionState();
+  const prevFetch = globalThis.fetch;
+
+  const returnedSamples = new Float32Array(8000).fill(0.2);
+  const wavBuf = encodeWav16BitPcm([returnedSamples, returnedSamples], 16000);
+  const capturedDurations: string[] = [];
+
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const hdrs = (init?.headers || {}) as Record<string, string>;
+    capturedDurations.push(hdrs['X-Audio-Duration-Sec'] || '');
+    return new Response(wavBuf, {
+      status: 200,
+      headers: {
+        'Content-Type': 'audio/wav',
+        'X-Vocal-Removal-Engine': 'demucs',
+      },
+    });
+  }) as typeof fetch;
+
+  try {
+    const speechOnlyBuf = makeAudioBuffer(
+      16000,
+      4.0,
+      (_ch, _i, t) => (t >= 1.0 && t <= 2.5 ? 0.4 * Math.sin(2 * Math.PI * 800 * t) : 0.001),
+      2
+    );
+    const speechFile = { name: 'talking_head.mp4', size: 1024 } as unknown as File;
+
+    // 1. Auto mode on pure speech skips /api/remove-vocals (0đ GPU) and switches to vad_mute
+    const autoRes = await extractInstrumentalTrack(speechFile, speechOnlyBuf, {
+      vocalRemovalMode: 'auto',
+      speechMasks: [{ start: 1.0, end: 2.5 }],
+      hasVocalRemovalApi: true,
+    });
+    assert.equal(autoRes.mode, 'vad_mute');
+    assert.equal(autoRes.speechOnlySkipped, true);
+    assert.equal(capturedDurations.length, 0);
+
+    // 2. Forced 'demucs' mode on the SAME file bypasses smart skip and calls /api/remove-vocals with X-Audio-Duration-Sec
+    const demucsRes = await extractInstrumentalTrack(speechFile, speechOnlyBuf, {
+      vocalRemovalMode: 'demucs',
+      speechMasks: [{ start: 1.0, end: 2.5 }],
+      hasVocalRemovalApi: true,
+    });
+    assert.equal(demucsRes.mode, 'demucs');
+    assert.equal(capturedDurations.length, 1);
+    assert.equal(capturedDurations[0], '4');
+
+    // 3. 'browser' mode never calls /api/remove-vocals even when strong BGM exists
+    const bgmFile = { name: 'music_clip.mp4', size: 2048 } as unknown as File;
+    const bgmBuf = makeAudioBuffer(
+      16000,
+      3.5,
+      (ch, _i, t) => (ch === 0 ? 0.3 : -0.3) * Math.sin(2 * Math.PI * 440 * t),
+      2
+    );
+    const browserRes = await extractInstrumentalTrack(bgmFile, bgmBuf, {
+      vocalRemovalMode: 'browser',
+      hasVocalRemovalApi: true,
+    });
+    assert.equal(browserRes.mode, 'stereo_cancel');
+    assert.equal(capturedDurations.length, 1);
+
+    // 4. Auto mode on BGM track DOES call /api/remove-vocals with X-Audio-Duration-Sec: 3.5
+    const autoBgmRes = await extractInstrumentalTrack(bgmFile, bgmBuf, {
+      vocalRemovalMode: 'auto',
+      hasVocalRemovalApi: true,
+    });
+    assert.equal(autoBgmRes.mode, 'demucs');
+    assert.equal(capturedDurations.length, 2);
+    assert.equal(capturedDurations[1], '3.5');
+  } finally {
+    globalThis.fetch = prevFetch;
+    clearInstrumentalTrackCache();
+    resetVocalApiSessionState();
+  }
+});
+
 
 

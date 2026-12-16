@@ -236,6 +236,8 @@ export interface CustomAudioAsset {
 
 export type SynthesisMode = 'segmented' | 'seamless';
 
+export type VocalRemovalMode = 'auto' | 'demucs' | 'browser';
+
 export interface MixerSettings {
   bgmSelection: string; // BuiltinBgmId | custom bgm id
   bgmVolume: number; // 0 to 100
@@ -252,6 +254,7 @@ export interface MixerSettings {
   keepOriginalVideoAudio: boolean; // default true — keep original video audio outside speech slots
   originalAudioVolume: number; // 0 to 100, default 90
   originalSpeechDuckLevel: number; // 0 to 50, default 25
+  vocalRemovalMode?: VocalRemovalMode; // default 'auto' — Smart Speech-Only Skip + AI Demucs / browser
 }
 
 export interface VisualKeyframe {
@@ -402,11 +405,37 @@ export interface UserProfile {
 
 export type AccountSyncState = 'idle' | 'syncing' | 'synced' | 'error';
 
+export interface GlossaryEntry {
+  id: string;
+  source: string;
+  target: string;
+  enabled: boolean;
+  note?: string;
+}
+
+export type SubtitleFormat = 'srt' | 'vtt';
+
+export type SubtitleLanguageMode = 'khmer' | 'vietnamese' | 'bilingual';
+
+export interface KhmerStudioProjectFile {
+  schemaVersion: 1;
+  app: string;
+  exportedAt: string;
+  scriptTitle: string;
+  contextSummary: string;
+  relationshipSummary?: string;
+  voiceMode: VoiceMode;
+  characters: CharacterProfile[];
+  lines: DialogueLine[];
+  mixerSettings: MixerSettings;
+}
+
 export interface AccountSettingsSnapshot {
   analysisModel?: string;
   autoAnalyzeOnDrop?: boolean;
   autoSaveVideoEnabled?: boolean;
   theme?: ThemeMode;
+  glossary?: GlossaryEntry[];
 }
 
 export type AnnouncementTone = 'info' | 'warning' | 'success';

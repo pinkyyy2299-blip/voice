@@ -125,3 +125,41 @@ test('accountSyncService claims legacy unscoped keys once for first user and nev
   const secondUser = await loadAccountVault('second_user', adapter);
   assert.equal(secondUser.apiKeyState.keys.length, 0);
 });
+
+test('accountSyncService preserves and isolates settings.glossary per account', async () => {
+  const local = createMemoryStorage();
+  const adapter = { local, forceMode: 'local' as const };
+
+  await syncAccountVault(
+    'user_glossary_1',
+    DEFAULT_API_KEY_STATE,
+    {
+      glossary: [
+        {
+          id: 'g1',
+          source: 'Shop Hoa Mai',
+          target: 'ហាង ហួ ម៉ៃ',
+          enabled: true,
+          note: 'Tên shop',
+        },
+        {
+          id: 'g2',
+          source: '199k',
+          target: '១៩៩ ពាន់',
+          enabled: false,
+        },
+      ],
+    },
+    adapter
+  );
+
+  const loaded1 = await loadAccountVault('user_glossary_1', adapter);
+  assert.equal(loaded1.settings.glossary?.length, 2);
+  assert.equal(loaded1.settings.glossary?.[0].source, 'Shop Hoa Mai');
+  assert.equal(loaded1.settings.glossary?.[0].target, 'ហាង ហួ ម៉ៃ');
+  assert.equal(loaded1.settings.glossary?.[1].enabled, false);
+
+  const loaded2 = await loadAccountVault('user_glossary_2', adapter);
+  assert.equal(loaded2.settings.glossary, undefined);
+});
+

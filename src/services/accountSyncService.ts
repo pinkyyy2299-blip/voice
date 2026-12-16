@@ -14,6 +14,7 @@ import {
   SYSTEM_KEY_ID,
 } from '../utils/apiKeyManager';
 import { decryptVaultPayload, encryptVaultPayload } from '../utils/authCrypto';
+import { sanitizeGlossaryEntries } from '../utils/glossary';
 import { getAuthBackendMode, getSupabaseClient } from './supabaseClient';
 import { getStoredSessionToken } from './commercialService';
 import type { StorageLike } from './authService';
@@ -181,6 +182,9 @@ function sanitizeSettingsSnapshot(raw: unknown): AccountSettingsSnapshot {
   }
   if (obj.theme === 'dark' || obj.theme === 'light') {
     settings.theme = obj.theme;
+  }
+  if (Array.isArray(obj.glossary)) {
+    settings.glossary = sanitizeGlossaryEntries(obj.glossary);
   }
   return settings;
 }

@@ -3,12 +3,15 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
+  Cloud,
   Cpu,
   DollarSign,
   ExternalLink,
+  HardDrive,
   Info,
   Loader2,
   RefreshCw,
+  Users,
   Wallet,
   XCircle,
 } from 'lucide-react';
@@ -17,15 +20,20 @@ import { formatDateTimeVN } from '../utils/commercialPlan';
 import {
   computeEstimatedRemainingBalance,
   fetchAdminReplicateUsage,
+  fetchSyncedReplicateBudgetConfig,
+  fetchTopDemucsConsumers,
   loadReplicateBudgetConfig,
   saveReplicateBudgetConfig,
+  saveSyncedReplicateBudgetConfig,
   type ReplicateBudgetConfig,
   type ReplicateTimeWindow,
   type ReplicateUsageSummaryPayload,
+  type TopDemucsConsumerRow,
 } from '../services/replicateAdminService';
 
 interface AdminReplicateUsageTabProps {
   authMode: AuthBackendMode;
+  adminEmail?: string;
   onNotify: (
     tone: 'success' | 'error' | 'info' | 'warning',
     title: string,
@@ -58,6 +66,15 @@ function formatDurationSec(sec: number): string {
   return `${safe.toFixed(1)}s (${mins}p ${rem.toFixed(0)}s)`;
 }
 
+function formatCompactAudioDuration(sec: number): string {
+  const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
+  if (safe <= 0) return '—';
+  if (safe < 60) return `${Math.round(safe)}s`;
+  const mins = Math.floor(safe / 60);
+  const rem = Math.round(safe - mins * 60);
+  return `${mins}p ${rem.toString().padStart(2, '0')}s`;
+}
+
 function getStatusBadge(status: string): { label: string; className: string } {
   const s = status.toLowerCase();
   if (s === 'succeeded') {
@@ -87,9 +104,11 @@ function getStatusBadge(status: string): { label: string; className: string } {
 
 export const AdminReplicateUsageTab: React.FC<AdminReplicateUsageTabProps> = ({
   authMode,
+  adminEmail,
   onNotify,
 }) => {
   const [timeWindow, setTimeWindow] = useState<ReplicateTimeWindow>('last30Days');
+  const [consumerWindow, setConsumerWindow] = useState<'7d' | '30d'>('30d');
   const [isLoading, setIsLoading] = useState(false);
   const [summary, setSummary] = useState<ReplicateUsageSummaryPayload | null>(null);
   const [errorState, setErrorState] = useState<{
@@ -97,12 +116,48 @@ export const AdminReplicateUsageTab: React.FC<AdminReplicateUsageTabProps> = ({
     code?: string;
     message: string;
   } | null>(null);
+
   const [budget, setBudget] = useState<ReplicateBudgetConfig>(() =>
     loadReplicateBudgetConfig()
   );
+  const [budgetSyncState, setBudgetSyncState] = useState<'idle' | 'syncing' | 'cloud' | 'local'>(
+    authMode === 'supabase' ? 'syncing' : 'local'
+  );
+  const budgetSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const [topConsumers, setTopConsumers] = useState<TopDemucsConsumerRow[]>([]);
+  const [isLoadingConsumers, setIsLoadingConsumers] = useState(false);
+  const [consumersError, setConsumersError] = useState<string | null>(null);
 
   const onNotifyRef = useRef(onNotify);
   onNotifyRef.current = onNotify;
+
+  const scheduleCloudBudgetSave = useCallback(
+    (nextConfig: ReplicateBudgetConfig) => {
+      if (authMode !== 'supabase') {
+        setBudgetSyncState('local');
+        return;
+      }
+      if (budgetSaveTimerRef.current) {
+        clearTimeout(budgetSaveTimerRef.current);
+      }
+      setBudgetSyncState('syncing');
+      budgetSaveTimerRef.current = setTimeout(() => {
+        void saveSyncedReplicateBudgetConfig(authMode, nextConfig, adminEmail).then((res) => {
+          setBudgetSyncState(res.source === 'cloud' ? 'cloud' : 'local');
+        });
+      }, 600);
+    },
+    [authMode, adminEmail]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (budgetSaveTimerRef.current) {
+        clearTimeout(budgetSaveTimerRef.current);
+      }
+    };
+  }, []);
 
   const updateBudget = (patch: Partial<ReplicateBudgetConfig>) => {
     setBudget((prev) => {
@@ -121,9 +176,37 @@ export const AdminReplicateUsageTab: React.FC<AdminReplicateUsageTabProps> = ({
             : prev.vndPerUsd,
       };
       saveReplicateBudgetConfig(next);
+      scheduleCloudBudgetSave(next);
       return next;
     });
   };
+
+  const loadBudgetFromCloud = useCallback(async () => {
+    if (authMode !== 'supabase') {
+      setBudgetSyncState('local');
+      return;
+    }
+    setBudgetSyncState('syncing');
+    const res = await fetchSyncedReplicateBudgetConfig(authMode);
+    setBudget(res.config);
+    setBudgetSyncState(res.source === 'cloud' ? 'cloud' : 'local');
+  }, [authMode]);
+
+  const loadTopConsumers = useCallback(async () => {
+    setIsLoadingConsumers(true);
+    setConsumersError(null);
+    try {
+      const res = await fetchTopDemucsConsumers(authMode);
+      if (!res.ok) {
+        setTopConsumers([]);
+        setConsumersError(res.error || 'Không thể tải danh sách người dùng tiêu thụ Demucs.');
+        return;
+      }
+      setTopConsumers(res.rows);
+    } finally {
+      setIsLoadingConsumers(false);
+    }
+  }, [authMode]);
 
   const loadUsage = useCallback(
     async (isManualRefresh = false) => {
@@ -156,8 +239,10 @@ export const AdminReplicateUsageTab: React.FC<AdminReplicateUsageTabProps> = ({
 
   // Lazy-fetch only when Admin opens this tab
   useEffect(() => {
+    void loadBudgetFromCloud();
     void loadUsage(false);
-  }, [loadUsage]);
+    void loadTopConsumers();
+  }, [loadBudgetFromCloud, loadUsage, loadTopConsumers]);
 
   const activeBucket = useMemo(() => {
     if (!summary) {
@@ -182,6 +267,20 @@ export const AdminReplicateUsageTab: React.FC<AdminReplicateUsageTabProps> = ({
       ),
     [budget, summary]
   );
+
+  const displayedConsumers = useMemo(() => {
+    const filtered = topConsumers.filter((row) =>
+      consumerWindow === '7d' ? row.runs7d > 0 : row.runs30d > 0
+    );
+    return [...filtered].sort((a, b) => {
+      const runsA = consumerWindow === '7d' ? a.runs7d : a.runs30d;
+      const runsB = consumerWindow === '7d' ? b.runs7d : b.runs30d;
+      if (runsB !== runsA) return runsB - runsA;
+      const durA = consumerWindow === '7d' ? a.totalDurationSec7d : a.totalDurationSec30d;
+      const durB = consumerWindow === '7d' ? b.totalDurationSec7d : b.totalDurationSec30d;
+      return durB - durA;
+    });
+  }, [topConsumers, consumerWindow]);
 
   const isNotConfigured = errorState?.code === 'VOCAL_API_NOT_CONFIGURED' || errorState?.status === 501;
 
@@ -226,6 +325,33 @@ export const AdminReplicateUsageTab: React.FC<AdminReplicateUsageTabProps> = ({
             </span>
           )}
 
+          {/* Budget Sync Status Indicator */}
+          <span
+            data-testid="replicate-budget-sync-badge"
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-medium ${
+              budgetSyncState === 'cloud'
+                ? 'bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 border-cyan-500/25'
+                : budgetSyncState === 'syncing'
+                  ? 'bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-white/10'
+                  : 'bg-slate-100 dark:bg-slate-800/70 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-white/10'
+            }`}
+          >
+            {budgetSyncState === 'syncing' ? (
+              <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+            ) : budgetSyncState === 'cloud' ? (
+              <Cloud className="w-3 h-3" aria-hidden="true" />
+            ) : (
+              <HardDrive className="w-3 h-3" aria-hidden="true" />
+            )}
+            <span>
+              {budgetSyncState === 'cloud'
+                ? 'Ngân sách: Đồng bộ Cloud'
+                : budgetSyncState === 'syncing'
+                  ? 'Đang đồng bộ ngân sách...'
+                  : 'Ngân sách: Lưu cục bộ'}
+            </span>
+          </span>
+
           {summary?.fetchedAtIso ? (
             <span className="text-[11px] text-slate-500 dark:text-slate-400">
               Cập nhật: {formatDateTimeVN(summary.fetchedAtIso)}
@@ -238,7 +364,11 @@ export const AdminReplicateUsageTab: React.FC<AdminReplicateUsageTabProps> = ({
           <button
             type="button"
             data-testid="replicate-refresh-button"
-            onClick={() => void loadUsage(true)}
+            onClick={() => {
+              void loadBudgetFromCloud();
+              void loadUsage(true);
+              void loadTopConsumers();
+            }}
             disabled={isLoading}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-white/10 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors disabled:opacity-60"
           >
@@ -512,7 +642,128 @@ export const AdminReplicateUsageTab: React.FC<AdminReplicateUsageTabProps> = ({
         </p>
       </div>
 
-      {/* 5. Recent 30 Predictions Table */}
+      {/* 5. Top Demucs Consumers (7d / 30d) */}
+      <div
+        data-testid="replicate-top-consumers-card"
+        className="rounded-xl border border-slate-200 dark:border-white/10 overflow-hidden bg-white dark:bg-slate-950/60"
+      >
+        <div className="px-4 py-2.5 border-b border-slate-200 dark:border-white/10 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70 dark:bg-slate-900/60">
+          <div className="flex items-center gap-2">
+            <Users className="w-3.5 h-3.5 text-cyan-600 dark:text-amber-400" aria-hidden="true" />
+            <h3 className="text-xs font-bold text-slate-800 dark:text-slate-100">
+              Top người dùng tiêu thụ Demucs
+            </h3>
+          </div>
+          <div className="inline-flex items-center rounded-lg bg-slate-200/70 dark:bg-slate-800 p-0.5 text-[11px]">
+            <button
+              type="button"
+              data-testid="top-consumers-7d"
+              onClick={() => setConsumerWindow('7d')}
+              className={`px-2.5 py-0.5 rounded-md font-semibold transition-colors ${
+                consumerWindow === '7d'
+                  ? 'bg-white dark:bg-slate-900 text-cyan-700 dark:text-amber-300 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              7 ngày
+            </button>
+            <button
+              type="button"
+              data-testid="top-consumers-30d"
+              onClick={() => setConsumerWindow('30d')}
+              className={`px-2.5 py-0.5 rounded-md font-semibold transition-colors ${
+                consumerWindow === '30d'
+                  ? 'bg-white dark:bg-slate-900 text-cyan-700 dark:text-amber-300 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              30 ngày
+            </button>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-slate-200 dark:border-white/10 bg-slate-50/60 dark:bg-slate-900/40 text-[11px] text-slate-500 dark:text-slate-400">
+                <th className="py-2 px-3.5 font-semibold w-10">#</th>
+                <th className="py-2 px-3.5 font-semibold whitespace-nowrap">Tài khoản (Email)</th>
+                <th className="py-2 px-3.5 font-semibold text-right whitespace-nowrap">Số lượt</th>
+                <th className="py-2 px-3.5 font-semibold text-right whitespace-nowrap">Tổng thời lượng audio</th>
+                <th className="py-2 px-3.5 font-semibold text-right whitespace-nowrap">Lần gần nhất</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-white/5">
+              {isLoadingConsumers ? (
+                <tr>
+                  <td colSpan={5} className="py-6 text-center text-slate-500 dark:text-slate-400">
+                    <span className="inline-flex items-center gap-2">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                      Đang tổng hợp thống kê người dùng Demucs...
+                    </span>
+                  </td>
+                </tr>
+              ) : consumersError ? (
+                <tr>
+                  <td colSpan={5} className="py-5 px-4 text-center text-rose-600 dark:text-rose-400">
+                    {consumersError}
+                  </td>
+                </tr>
+              ) : authMode !== 'supabase' ? (
+                <tr>
+                  <td colSpan={5} className="py-5 px-4 text-center text-slate-500 dark:text-slate-400">
+                    Thống kê Top người dùng tiêu thụ Demucs hoạt động tự động khi bật Supabase Cloud Mode.
+                  </td>
+                </tr>
+              ) : displayedConsumers.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="py-5 px-4 text-center text-slate-500 dark:text-slate-400">
+                    Chưa có lượt tách giọng Demucs nào trong {consumerWindow === '7d' ? '7' : '30'} ngày gần đây.
+                  </td>
+                </tr>
+              ) : (
+                displayedConsumers.map((consumer, idx) => {
+                  const runs = consumerWindow === '7d' ? consumer.runs7d : consumer.runs30d;
+                  const durationSec =
+                    consumerWindow === '7d'
+                      ? consumer.totalDurationSec7d
+                      : consumer.totalDurationSec30d;
+                  return (
+                    <tr
+                      key={consumer.userId}
+                      data-testid="top-consumer-row"
+                      className="hover:bg-slate-50/70 dark:hover:bg-white/[0.02]"
+                    >
+                      <td className="py-2 px-3.5 font-mono text-slate-400">{idx + 1}</td>
+                      <td className="py-2 px-3.5">
+                        <div className="font-semibold text-slate-900 dark:text-slate-100">
+                          {consumer.email}
+                        </div>
+                        {consumer.fullName ? (
+                          <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                            {consumer.fullName}
+                          </div>
+                        ) : null}
+                      </td>
+                      <td className="py-2 px-3.5 text-right font-mono tabular-nums font-bold text-cyan-700 dark:text-amber-300 whitespace-nowrap">
+                        {runs} lượt
+                      </td>
+                      <td className="py-2 px-3.5 text-right font-mono tabular-nums text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                        {formatCompactAudioDuration(durationSec)}
+                      </td>
+                      <td className="py-2 px-3.5 text-right font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                        {formatDateTimeVN(consumer.lastUsedAt)}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* 6. Recent 30 Predictions Table */}
       <div className="rounded-xl border border-slate-200 dark:border-white/10 overflow-hidden bg-white dark:bg-slate-950/60">
         <div className="px-4 py-2.5 border-b border-slate-200 dark:border-white/10 flex items-center justify-between gap-2 bg-slate-50/70 dark:bg-slate-900/60">
           <h3 className="text-xs font-bold text-slate-800 dark:text-slate-100">

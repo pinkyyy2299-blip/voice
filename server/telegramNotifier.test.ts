@@ -1,0 +1,262 @@
+import { describe, it, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildReplicateOutOfCreditMessage,
+  buildVietqrOrderConfirmedMessage,
+  isTelegramConfigured,
+  notifyReplicateOutOfCredit,
+  notifyVietqrOrderConfirmed,
+  resetTelegramAlertCooldownsForTesting,
+  sendTelegramAlert,
+} from './telegramNotifier.ts';
+import { processVietqrWebhookRequest } from './vietqrWebhookEngine.ts';
+
+describe('telegramNotifier', () => {
+  beforeEach(() => {
+    resetTelegramAlertCooldownsForTesting();
+  });
+
+  it('skips cleanly without calling fetch when env variables are missing', async () => {
+    let fetchCalled = false;
+    const mockFetch: typeof fetch = async () => {
+      fetchCalled = true;
+      return new Response('ok', { status: 200 });
+    };
+
+    assert.equal(isTelegramConfigured({}), false);
+    assert.equal(isTelegramConfigured({ TELEGRAM_BOT_TOKEN: 'bot123' }), false);
+
+    const res = await sendTelegramAlert('hello', {}, mockFetch);
+    assert.equal(res.sent, false);
+    assert.equal(res.skipped, true);
+    assert.equal(fetchCalled, false);
+  });
+
+  it('sends POST to Telegram sendMessage API with chat_id and text', async () => {
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+      calls.push({ url, body });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    const res = await sendTelegramAlert(
+      'Test alert message',
+      { TELEGRAM_BOT_TOKEN: '12345:ABC_TOKEN', TELEGRAM_CHAT_ID: '-100999' },
+      mockFetch
+    );
+
+    assert.equal(res.sent, true);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, 'https://api.telegram.org/bot12345%3AABC_TOKEN/sendMessage');
+    assert.equal(calls[0].body.chat_id, '-100999');
+    assert.equal(calls[0].body.text, 'Test alert message');
+  });
+
+  it('never throws when Telegram fetch rejects or times out', async () => {
+    const failingFetch: typeof fetch = async () => {
+      throw new Error('ECONNREFUSED');
+    };
+    const res1 = await sendTelegramAlert(
+      'Network down',
+      { TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'chat' },
+      failingFetch
+    );
+    assert.equal(res1.sent, false);
+    assert.match(res1.error || '', /ECONNREFUSED/);
+
+    const hangingFetch: typeof fetch = async (_input, init) => {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          const abortErr = new Error('aborted');
+          abortErr.name = 'AbortError';
+          reject(abortErr);
+        });
+      });
+    };
+    const res2 = await sendTelegramAlert(
+      'Slow telegram',
+      { TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'chat' },
+      hangingFetch,
+      30
+    );
+    assert.equal(res2.sent, false);
+    assert.equal(res2.error, 'Telegram alert timeout');
+  });
+
+  it('redacts Replicate tokens from alert messages and deduplicates 402 alerts within cooldown', async () => {
+    const msg = buildReplicateOutOfCreditMessage({
+      source: 'demucs',
+      detail: 'Payment required for key r8_secretToken12345678',
+    });
+    assert.equal(msg.includes('r8_secretToken12345678'), false);
+    assert.equal(msg.includes('[REDACTED]'), true);
+
+    let callCount = 0;
+    const mockFetch: typeof fetch = async () => {
+      callCount += 1;
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    const env = { TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHAT_ID: 'chat' };
+    const t0 = 1_700_000_000_000;
+
+    await notifyReplicateOutOfCredit({ source: 'demucs', detail: 'HTTP 402' }, env, mockFetch, t0);
+    await notifyReplicateOutOfCredit(
+      { source: 'demucs', detail: 'HTTP 402 again' },
+      env,
+      mockFetch,
+      t0 + 5_000
+    );
+    assert.equal(callCount, 1);
+
+    // After 10+ minutes cooldown, alerts fire again
+    await notifyReplicateOutOfCredit(
+      { source: 'demucs', detail: 'HTTP 402 later' },
+      env,
+      mockFetch,
+      t0 + 11 * 60 * 1000
+    );
+    assert.equal(callCount, 2);
+  });
+
+  it('does not break VietQR webhook main flow even when Telegram endpoint fails', async () => {
+    const telegramPayloads: string[] = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('api.telegram.org')) {
+        telegramPayloads.push(String(init?.body || ''));
+        throw new Error('Telegram API unreachable');
+      }
+      return new Response(JSON.stringify({ ok: true, already_paid: false }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    const env = {
+      VIETQR_WEBHOOK_SECRET: 'super-secret-webhook',
+      SUPABASE_URL: 'https://demo.supabase.co',
+      SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_test_key',
+      TELEGRAM_BOT_TOKEN: '123:bot_token',
+      TELEGRAM_CHAT_ID: '999888',
+    };
+
+    const response = await processVietqrWebhookRequest(
+      { authorization: 'Apikey super-secret-webhook' },
+      {
+        transferType: 'in',
+        transferAmount: 199000,
+        content: 'Thanh toan KVSAB12345 cam on',
+        referenceCode: 'FT2026001',
+      },
+      env,
+      mockFetch
+    );
+
+    assert.equal(response.status, 200);
+    assert.equal(response.payload.ok, true);
+    assert.equal(response.payload.confirmedCount, 1);
+    assert.equal(telegramPayloads.length, 1);
+    assert.match(telegramPayloads[0], /KVSAB12345/);
+    assert.match(telegramPayloads[0], /199\.000đ/);
+
+    const formatted = buildVietqrOrderConfirmedMessage({
+      orderCode: 'KVSAB12345',
+      amountVnd: 199000,
+      provider: 'sepay',
+    });
+    assert.match(formatted, /SEPAY/);
+  });
+
+  it('still returns HTTP 200 from VietQR webhook when Telegram times out after 2500ms', async () => {
+    let aborted = false;
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('api.telegram.org')) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            aborted = true;
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      }
+      return new Response(JSON.stringify({ ok: true, already_paid: false }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    const env = {
+      VIETQR_WEBHOOK_SECRET: 'super-secret-webhook',
+      SUPABASE_URL: 'https://demo.supabase.co',
+      SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_test_key',
+      TELEGRAM_BOT_TOKEN: '123:bot_token',
+      TELEGRAM_CHAT_ID: '999888',
+    };
+
+    const startedAt = Date.now();
+    const response = await processVietqrWebhookRequest(
+      { authorization: 'Apikey super-secret-webhook' },
+      {
+        transferType: 'in',
+        transferAmount: 299000,
+        content: 'Thanh toan KVSZZ98765',
+      },
+      env,
+      mockFetch
+    );
+    const elapsed = Date.now() - startedAt;
+
+    assert.equal(response.status, 200);
+    assert.equal(response.payload.ok, true);
+    assert.equal(response.payload.confirmedCount, 1);
+    assert.equal(aborted, true);
+    assert.ok(elapsed >= 2000 && elapsed < 5000, `Expected ~2.5s timeout, got ${elapsed}ms`);
+  });
+
+  it('skips VietQR Telegram alert when order was already paid', async () => {
+    let telegramCalled = false;
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('api.telegram.org')) {
+        telegramCalled = true;
+      }
+      return new Response(JSON.stringify({ ok: true, already_paid: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    const env = {
+      VIETQR_WEBHOOK_SECRET: 'super-secret-webhook',
+      SUPABASE_URL: 'https://demo.supabase.co',
+      SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_test_key',
+      TELEGRAM_BOT_TOKEN: '123:bot_token',
+      TELEGRAM_CHAT_ID: '999888',
+    };
+
+    const response = await processVietqrWebhookRequest(
+      { authorization: 'Apikey super-secret-webhook' },
+      {
+        transferType: 'in',
+        transferAmount: 199000,
+        content: 'Thanh toan KVSAB12345',
+      },
+      env,
+      mockFetch
+    );
+
+    assert.equal(response.status, 200);
+    assert.equal(response.payload.alreadyPaidCount, 1);
+    assert.equal(telegramCalled, false);
+
+    // Also verify direct helper no-op without config
+    await notifyVietqrOrderConfirmed(
+      { orderCode: 'KVS0000001', amountVnd: 50000, provider: 'casso' },
+      {}
+    );
+  });
+});

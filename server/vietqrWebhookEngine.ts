@@ -22,6 +22,7 @@ import {
   isJwtLikeSupabaseKey,
   redactSupabaseSecrets,
 } from './supabaseServerAuth.ts';
+import { notifyVietqrOrderConfirmed } from './telegramNotifier.ts';
 
 export { buildSupabaseServiceHeaders, isJwtLikeSupabaseKey };
 
@@ -469,6 +470,16 @@ export async function processVietqrWebhookRequest(
         alreadyPaidCount++;
       } else {
         confirmedCount++;
+        await notifyVietqrOrderConfirmed(
+          {
+            orderCode,
+            amountVnd: Math.round(tx.amount),
+            provider: tx.provider,
+            referenceId: tx.referenceId,
+          },
+          env,
+          fetchImpl
+        );
       }
       details.push({
         orderCode,

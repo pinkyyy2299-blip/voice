@@ -453,7 +453,8 @@ export type VocalRemovalQuotaResult =
 export async function consumeUserVocalRemovalQuota(
   auth: ActiveUserAuthSuccess,
   env: Record<string, string | undefined> = process.env,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  options?: { audioDurationSec?: number }
 ): Promise<VocalRemovalQuotaResult> {
   if (auth.role === 'admin') {
     return { ok: true };
@@ -488,9 +489,25 @@ export async function consumeUserVocalRemovalQuota(
 
   const baseUrl = supaConfig.url.replace(/\/+$/, '');
   const serviceRoleKey = cleanEnvString(env.SUPABASE_SERVICE_ROLE_KEY);
+  const safeAudioDurationSec =
+    typeof options?.audioDurationSec === 'number' &&
+    Number.isFinite(options.audioDurationSec) &&
+    options.audioDurationSec > 0 &&
+    options.audioDurationSec <= 86400
+      ? Math.round(options.audioDurationSec * 10) / 10
+      : undefined;
 
   if (serviceRoleKey) {
     try {
+      const rpcBody: Record<string, unknown> = {
+        p_user_id: auth.userId,
+        p_role: auth.role,
+        p_plan: auth.plan ?? 'free',
+      };
+      if (safeAudioDurationSec !== undefined) {
+        rpcBody.p_audio_duration_sec = safeAudioDurationSec;
+      }
+
       const rpcRes = await fetchJsonWithTimeout(
         `${baseUrl}/rest/v1/rpc/check_and_record_vocal_removal`,
         {
@@ -498,11 +515,7 @@ export async function consumeUserVocalRemovalQuota(
           headers: buildSupabaseServiceHeaders(serviceRoleKey, {
             'Content-Type': 'application/json',
           }),
-          body: JSON.stringify({
-            p_user_id: auth.userId,
-            p_role: auth.role,
-            p_plan: auth.plan ?? 'free',
-          }),
+          body: JSON.stringify(rpcBody),
         }
       );
 
@@ -856,16 +869,19 @@ export async function verifyActiveUserRequest(
     }
   }
 
-  // Step 4: Enforce subscription/trial expiration for non-admin accounts (active admins are exempt)
+  // Step 4: Enforce subscription/trial expiration for non-admin accounts (active admins and lifetime Pro/Agency with null expires_at are exempt)
   if (role !== 'admin') {
-    const expiresMs = expiresAtRaw ? Date.parse(expiresAtRaw) : NaN;
-    if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) {
-      return {
-        ok: false,
-        status: 403,
-        code: 'PLAN_EXPIRED',
-        error: 'Tài khoản đã hết hạn sử dụng. Vui lòng gia hạn gói để tiếp tục sử dụng dịch vụ.',
-      };
+    const isLifetimePaidPlan = (plan === 'pro' || plan === 'agency') && !expiresAtRaw;
+    if (!isLifetimePaidPlan) {
+      const expiresMs = expiresAtRaw ? Date.parse(expiresAtRaw) : NaN;
+      if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) {
+        return {
+          ok: false,
+          status: 403,
+          code: 'PLAN_EXPIRED',
+          error: 'Tài khoản đã hết hạn sử dụng. Vui lòng gia hạn gói để tiếp tục sử dụng dịch vụ.',
+        };
+      }
     }
   }
 

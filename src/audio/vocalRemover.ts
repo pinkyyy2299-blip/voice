@@ -24,12 +24,16 @@ import { addDiagnosticLog } from '../utils/diagnosticsLog';
 import { getSupabaseClient } from '../services/supabaseClient';
 import { getStoredSessionToken } from '../services/commercialService';
 
+import type { VocalRemovalMode } from '../types';
+
 export type InstrumentalMode = 'demucs' | 'stereo_cancel' | 'vad_mute';
 
 export interface InstrumentalExtractionResult {
   buffer: AudioBuffer;
   mode: InstrumentalMode;
   fallbackReason?: string;
+  /** True when Smart Speech-Only Skip detected pure speech (no BGM) and skipped Demucs (0 GPU cost). */
+  speechOnlySkipped?: boolean;
 }
 
 export interface SpeechMaskRange {
@@ -44,14 +48,26 @@ export interface VadExpandOptions {
   silenceThreshold?: number;
 }
 
+export interface SpeechOnlyDetectOptions {
+  /** RMS threshold below which non-speech background is considered silent/speech-only. Default: 0.015 (~-36.5 dBFS). */
+  bgRmsThreshold?: number;
+  /** Safety margin around each speech mask (seconds) to avoid counting trailing speech decay as BGM. Default: 0.12s. */
+  marginSec?: number;
+  /** Minimum total duration outside speech masks (seconds) required to use outside-mask RMS directly. Default: 0.3s. */
+  minOutsideSec?: number;
+}
+
 export interface ExtractInstrumentalOptions {
   preferAiDemucs?: boolean;
+  vocalRemovalMode?: VocalRemovalMode;
+  speechMasks?: SpeechMaskRange[];
   hasVocalRemovalApi?: boolean;
   signal?: AbortSignal;
   apiEndpoint?: string;
 }
 
 export const MAX_VERCEL_BINARY_UPLOAD_BYTES = 4 * 1024 * 1024; // Strict <= 4.0 MB ceiling for Vercel 4.5 MB limit
+export const SPEECH_ONLY_BG_RMS_THRESHOLD = 0.015;
 const STEREO_DIFF_RMS_THRESHOLD = 0.008;
 const CROSSOVER_FREQ_HZ = 160;
 const VAD_LOW_FREQ_HZ = 300;
@@ -60,7 +76,10 @@ const VAD_SILENCE_STOP_MS = 240; // 12 frames @ 20ms
 const VAD_BASS_DOMINANT_RATIO = 1.45; // <160Hz bass outweighs 300–3200Hz speech band (pure music / speaker bass test)
 const VAD_BASS_DOMINANT_MIN_RMS = 0.03;
 
-let instrumentalTrackCache = new WeakMap<File, InstrumentalExtractionResult>();
+let instrumentalTrackCache = new WeakMap<
+  File,
+  Partial<Record<VocalRemovalMode, InstrumentalExtractionResult>>
+>();
 let vocalApiDisabledBy501InSession = false;
 
 export function resetVocalApiSessionState(): void {
@@ -72,15 +91,38 @@ export function clearInstrumentalTrackCache(file?: File | null): void {
     instrumentalTrackCache.delete(file);
     return;
   }
-  instrumentalTrackCache = new WeakMap<File, InstrumentalExtractionResult>();
+  instrumentalTrackCache = new WeakMap<
+    File,
+    Partial<Record<VocalRemovalMode, InstrumentalExtractionResult>>
+  >();
   vocalApiDisabledBy501InSession = false;
 }
 
 export function getCachedInstrumentalTrack(
-  file: File | null | undefined
+  file: File | null | undefined,
+  mode: VocalRemovalMode = 'auto'
 ): InstrumentalExtractionResult | null {
   if (!file) return null;
-  return instrumentalTrackCache.get(file) ?? null;
+  const entry = instrumentalTrackCache.get(file);
+  if (!entry) return null;
+  if (entry[mode]) return entry[mode] ?? null;
+  if (mode === 'auto' && entry.demucs) return entry.demucs;
+  return null;
+}
+
+function setCachedInstrumentalTrack(
+  file: File | null | undefined,
+  mode: VocalRemovalMode,
+  result: InstrumentalExtractionResult
+): void {
+  if (!file) return;
+  const existing = instrumentalTrackCache.get(file) ?? {};
+  existing[mode] = result;
+  if (result.mode === 'demucs') {
+    existing.demucs = result;
+    existing.auto = result;
+  }
+  instrumentalTrackCache.set(file, existing);
 }
 
 function allocateCompatibleAudioBuffer(
@@ -189,6 +231,113 @@ export function isTrueStereo(
   if (count === 0) return false;
   const rms = Math.sqrt(sumSq / count);
   return rms > threshold;
+}
+
+/**
+ * Pure Smart Speech-Only detector:
+ * Measures stereo-energy RMS (`0.5 * (L^2 + R^2)`) outside the given `speechMasks`
+ * (expanded by a small safety margin so trailing syllables don't trigger false BGM).
+ * When background energy outside speech regions is extremely low (`< 0.015`, ~-36.5 dBFS),
+ * returns `true` so Auto mode can skip Demucs GPU (0đ cost) and use clean `vad_mute` directly.
+ */
+export function detectSpeechOnlyTrack(
+  buffer: AudioBuffer,
+  speechMasks: SpeechMaskRange[] = [],
+  options: SpeechOnlyDetectOptions = {}
+): boolean {
+  if (!buffer || buffer.length === 0 || !Number.isFinite(buffer.sampleRate) || buffer.sampleRate <= 0) {
+    return false;
+  }
+
+  const bgRmsThreshold =
+    typeof options.bgRmsThreshold === 'number' && Number.isFinite(options.bgRmsThreshold) && options.bgRmsThreshold > 0
+      ? options.bgRmsThreshold
+      : SPEECH_ONLY_BG_RMS_THRESHOLD;
+  const marginSec =
+    typeof options.marginSec === 'number' && Number.isFinite(options.marginSec) && options.marginSec >= 0
+      ? options.marginSec
+      : 0.12;
+  const minOutsideSec =
+    typeof options.minOutsideSec === 'number' && Number.isFinite(options.minOutsideSec) && options.minOutsideSec > 0
+      ? options.minOutsideSec
+      : 0.3;
+
+  const sampleRate = buffer.sampleRate;
+  const length = buffer.length;
+  const totalDurationSec = length / sampleRate;
+  const frameDurationSec = 0.02; // 20ms analysis frames
+  const frameSize = Math.max(1, Math.round(sampleRate * frameDurationSec));
+  const numFrames = Math.max(1, Math.ceil(length / frameSize));
+
+  const ch0 = buffer.getChannelData(0);
+  const ch1 = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : null;
+
+  // Build sorted, merged speech intervals with safety margin
+  const paddedMasks: SpeechMaskRange[] = [];
+  for (const m of speechMasks) {
+    if (!m || !Number.isFinite(m.start) || !Number.isFinite(m.end) || m.end <= m.start) continue;
+    paddedMasks.push({
+      start: Math.max(0, m.start - marginSec),
+      end: Math.min(totalDurationSec, m.end + marginSec),
+    });
+  }
+  const mergedMasks = mergeSpeechMasks(paddedMasks, 0.04);
+
+  const frameRms = new Float32Array(numFrames);
+  let outsideSumSq = 0;
+  let outsideSampleCount = 0;
+  let maskCursor = 0;
+
+  for (let f = 0; f < numFrames; f++) {
+    const startIdx = f * frameSize;
+    const endIdx = Math.min(length, startIdx + frameSize);
+    const count = endIdx - startIdx;
+    if (count <= 0) continue;
+
+    let frameEnergySum = 0;
+    if (ch1) {
+      for (let i = startIdx; i < endIdx; i++) {
+        const l = ch0[i];
+        const r = ch1[i];
+        // Average stereo channel power so out-of-phase stereo music is accurately measured
+        frameEnergySum += (l * l + r * r) * 0.5;
+      }
+    } else {
+      for (let i = startIdx; i < endIdx; i++) {
+        const s = ch0[i];
+        frameEnergySum += s * s;
+      }
+    }
+
+    frameRms[f] = Math.sqrt(frameEnergySum / count);
+
+    if (mergedMasks.length > 0) {
+      const frameCenterSec = (startIdx + count * 0.5) / sampleRate;
+      while (maskCursor < mergedMasks.length && mergedMasks[maskCursor].end < frameCenterSec) {
+        maskCursor++;
+      }
+      const inSpeech =
+        maskCursor < mergedMasks.length &&
+        frameCenterSec >= mergedMasks[maskCursor].start &&
+        frameCenterSec <= mergedMasks[maskCursor].end;
+
+      if (!inSpeech) {
+        outsideSumSq += frameEnergySum;
+        outsideSampleCount += count;
+      }
+    }
+  }
+
+  const minOutsideSamples = Math.round(minOutsideSec * sampleRate);
+  if (mergedMasks.length > 0 && outsideSampleCount >= minOutsideSamples) {
+    const outsideRms = Math.sqrt(outsideSumSq / outsideSampleCount);
+    return outsideRms < bgRmsThreshold;
+  }
+
+  // Fallback when no masks were supplied or speech fills almost the entire clip:
+  // inspect the 20th-percentile quiet floor across 20ms frames.
+  const quietFloorRms = computePercentile(frameRms, 0.2);
+  return quietFloorRms < bgRmsThreshold * 0.7;
 }
 
 /**
@@ -671,21 +820,42 @@ export async function extractInstrumentalTrack(
   originalBuffer: AudioBuffer,
   options: ExtractInstrumentalOptions = {}
 ): Promise<InstrumentalExtractionResult> {
+  const effectiveMode: VocalRemovalMode =
+    options.vocalRemovalMode ?? (options.preferAiDemucs === false ? 'browser' : 'auto');
+
   if (file) {
-    const cached = instrumentalTrackCache.get(file);
+    const cached = getCachedInstrumentalTrack(file, effectiveMode);
     if (cached) {
       return cached;
     }
   }
 
-  const preferAiDemucs = options.preferAiDemucs !== false;
+  const preferAiDemucs = effectiveMode !== 'browser' && options.preferAiDemucs !== false;
   const apiExplicitlyDisabled = options.hasVocalRemovalApi === false;
   const endpoint = options.apiEndpoint ?? '/api/remove-vocals';
+
+  // Smart Speech-Only Skip (only in 'auto' mode):
+  // If audio outside speech masks has ultra-low background energy (pure speech, no music),
+  // bypass Replicate Demucs completely (0 GPU cost) and use clean VAD mute directly.
+  if (effectiveMode === 'auto' && detectSpeechOnlyTrack(originalBuffer, options.speechMasks)) {
+    const speechOnlyResult: InstrumentalExtractionResult = {
+      buffer: originalBuffer,
+      mode: 'vad_mute',
+      speechOnlySkipped: true,
+      fallbackReason:
+        'Phát hiện video thuần giọng nói (không có nhạc nền) — tự động bỏ qua AI Demucs (tiết kiệm 100% GPU) và dùng lọc VAD sạch.',
+    };
+    setCachedInstrumentalTrack(file, effectiveMode, speechOnlyResult);
+    return speechOnlyResult;
+  }
 
   let fallbackReason: string | undefined;
 
   if (!preferAiDemucs) {
-    fallbackReason = 'Tách giọng AI Demucs đang tắt theo tùy chọn.';
+    fallbackReason =
+      effectiveMode === 'browser'
+        ? 'Đang chọn chế độ Nhanh trình duyệt (bỏ qua GPU AI Demucs).'
+        : 'Tách giọng AI Demucs đang tắt theo tùy chọn.';
   } else if (apiExplicitlyDisabled) {
     fallbackReason = 'Máy chủ báo chưa cấu hình REPLICATE_API_TOKEN (/api/health).';
   } else if (vocalApiDisabledBy501InSession) {
@@ -703,6 +873,15 @@ export async function extractInstrumentalTrack(
           'Content-Type': 'audio/wav',
           Accept: 'audio/mpeg, application/json',
         };
+        if (
+          typeof originalBuffer.duration === 'number' &&
+          Number.isFinite(originalBuffer.duration) &&
+          originalBuffer.duration > 0
+        ) {
+          requestHeaders['X-Audio-Duration-Sec'] = String(
+            Math.round(originalBuffer.duration * 10) / 10
+          );
+        }
         const supabase = getSupabaseClient();
         if (supabase) {
           try {
@@ -746,9 +925,7 @@ export async function extractInstrumentalTrack(
                 buffer: noVocalsBuffer,
                 mode: 'demucs',
               };
-              if (file) {
-                instrumentalTrackCache.set(file, result);
-              }
+              setCachedInstrumentalTrack(file, effectiveMode, result);
               return result;
             }
             fallbackReason = 'Phản hồi âm thanh nhị phân Demucs rỗng.';
@@ -784,9 +961,7 @@ export async function extractInstrumentalTrack(
                       buffer: noVocalsBuffer,
                       mode: 'demucs',
                     };
-                    if (file) {
-                      instrumentalTrackCache.set(file, result);
-                    }
+                    setCachedInstrumentalTrack(file, effectiveMode, result);
                     return result;
                   }
                   fallbackReason = 'Tệp nhạc nền tải từ Replicate Delivery rỗng.';
@@ -804,9 +979,7 @@ export async function extractInstrumentalTrack(
                 buffer: noVocalsBuffer,
                 mode: 'demucs',
               };
-              if (file) {
-                instrumentalTrackCache.set(file, result);
-              }
+              setCachedInstrumentalTrack(file, effectiveMode, result);
               return result;
             } else {
               fallbackReason =
@@ -874,8 +1047,6 @@ export async function extractInstrumentalTrack(
     };
   }
 
-  if (file) {
-    instrumentalTrackCache.set(file, fallbackResult);
-  }
+  setCachedInstrumentalTrack(file, effectiveMode, fallbackResult);
   return fallbackResult;
 }

@@ -1,5 +1,6 @@
 import { GoogleGenAI } from '@google/genai';
 import type {
+  GlossaryEntry,
   MediaAnalysisApiResponse,
   ScriptContextId,
   SpeakerDetectionApiResponse,
@@ -7,6 +8,7 @@ import type {
   TtsModelId,
   VisualKeyframe,
 } from '../types';
+import { buildGlossaryPromptBlock } from '../utils/glossary';
 import {
   buildInitialModelQueue,
   buildInitialTtsModelQueue,
@@ -1267,7 +1269,8 @@ function buildMediaAnalysisPromptAndConfig(
   context: string | undefined,
   forcedSpeakerMode?: 'single' | 'duo',
   hasVisualKeyframes = false,
-  mediaDurationSec?: number
+  mediaDurationSec?: number,
+  glossary?: GlossaryEntry[]
 ) {
   const contextDesc =
     CONTEXT_DESCRIPTIONS[context || 'daily_family'] || CONTEXT_DESCRIPTIONS.daily_family;
@@ -1288,6 +1291,9 @@ function buildMediaAnalysisPromptAndConfig(
       ? `\nNEO MỐC THỜI GIAN TUYỆT ĐỐI: Đoạn âm thanh này dài CHÍNH XÁC ${mediaDurationSec.toFixed(1)} giây (từ 00:00.0 đến ${formatPromptDurationAnchor(mediaDurationSec)}). Mọi mốc s và e BẮT BUỘC nằm chính xác trong khoảng này, bám sát thời điểm giọng nói thật bắt đầu và kết thúc; tuyệt đối không bỏ sót câu nói nào và không tự tạo khoảng trống 1–3s khi nhân vật đang nói liên tục.`
       : '';
 
+  const glossaryBlock = buildGlossaryPromptBlock(glossary);
+  const glossarySection = glossaryBlock ? `\n\n${glossaryBlock}` : '';
+
   const systemInstruction = `Chuyên gia nghe bóc băng đa ngôn ngữ, đọc phụ đề video và chuyển thể khẩu ngữ Khmer bản xứ Campuchia (Phnom Penh).
 
 ${SPEAKER_DETECTION_STRICT_RULES}${forcedModeNote}${keyframeNote}${durationAnchorNote}
@@ -1298,7 +1304,7 @@ QUY TẮC TÁCH THOẠI & DỊCH KHMER:
 - Nghe kỹ toàn bộ lời nói + đọc phụ đề (kể cả khi BGM lớn/nói nhanh); không trả về seg rỗng hoặc {} nếu có tiếng nói/phụ đề.
 - Đồng bộ xưng hô & kính ngữ Khmer theo vai vế: người lớn gọi ក្មួយ/អូន; người nhỏ xưng ខ្ញុំ/ក្មួយ gọi លោកពូ/អ្នកមីង/លោកតា/លោកយាយ/បង; đuôi lịch sự chuẩn giới: បាទ (Nam), ចាស/ចាស៎ (Nữ).
 - Chống gán nhầm speakerId ("spk_1"|"spk_2") khi duo. Tự nhiên có từ đệm (ណា, ហ្នឹង, ទៅ, ម៉េចដែរ, ហ្មង, អញ្ចឹង) theo bối cảnh (${contextDesc}).
-- DỊCH CÔ ĐỌNG KHỚP THỜI LƯỢNG (BẮT BUỘC): Mỗi giây thoại (e - s) chỉ dùng khoảng 3.5–4.5 từ tiếng Khmer (ngắn gọn, súc tích, đúng khẩu ngữ tự nhiên, lược bỏ từ lặp thừa) để đọc tốc độ 1.0x vừa khít khẩu hình gốc, không bị dài quá thời lượng nói gốc.`;
+- DỊCH CÔ ĐỌNG KHỚP THỜI LƯỢNG (BẮT BUỘC): Mỗi giây thoại (e - s) chỉ dùng khoảng 3.5–4.5 từ tiếng Khmer (ngắn gọn, súc tích, đúng khẩu ngữ tự nhiên, lược bỏ từ lặp thừa) để đọc tốc độ 1.0x vừa khít khẩu hình gốc, không bị dài quá thời lượng nói gốc.${glossarySection}`;
 
   const promptText = `Nghe kỹ lời nói + đối chiếu khung hình/phụ đề (nếu có) theo bối cảnh "${contextDesc}".${
     durationAnchorNote ? ` ${durationAnchorNote.trim()}` : ''
@@ -1329,7 +1335,8 @@ async function runPlainTextMediaRescueFallback(
   excludeModels: string[] = [],
   strictModel = false,
   signal?: AbortSignal,
-  keyframeParts: Array<Record<string, unknown>> = []
+  keyframeParts: Array<Record<string, unknown>> = [],
+  glossary?: GlossaryEntry[]
 ): Promise<ModelFallbackResult> {
   const contextDesc =
     CONTEXT_DESCRIPTIONS[context || 'daily_family'] || CONTEXT_DESCRIPTIONS.daily_family;
@@ -1339,10 +1346,12 @@ async function runPlainTextMediaRescueFallback(
       : forcedSpeakerMode === 'duo'
         ? 'Dòng đầu tiên ghi đúng: MODE: duo và phân biệt rõ "Nhân vật 1" / "Nhân vật 2".'
         : 'Dòng đầu tiên ghi đúng: MODE: single (nếu 1 người nói) hoặc MODE: duo (nếu 2 người đối đáp).';
+  const glossaryBlock = buildGlossaryPromptBlock(glossary);
+  const glossarySection = glossaryBlock ? `\n\n${glossaryBlock}` : '';
 
   const rescuePrompt = `Hãy nghe thật kỹ toàn bộ lời nói trong file VÀ đọc cả chữ phụ đề trên màn hình (nếu có), phân tích đồng thời âm sắc giọng nói + ngữ cảnh xưng hô (ครับ/ค่ะ, anh/chú/cô/cháu...) để xác định đúng Giới tính ("male"/"female"), Khoảng độ tuổi ("child"/"young"/"middle"/"elder" + khoảng tuổi), Vai vế / Mối quan hệ và Tông giọng của từng người nói, sau đó dịch tất cả câu thoại sang tiếng Khmer khẩu ngữ bản xứ Campuchia ĐỒNG BỘ ĐÚNG XƯNG HÔ & ĐUÔI LỊCH SỰ (បាទ cho Nam, ចាស/ចាស៎ cho Nữ, លោកពូ/អ្នកមីង/ក្មួយ/អូន/បង...) theo bối cảnh "${contextDesc}".
 ${modeHint}
-Với 2 người nói, đối chiếu kỹ từng câu theo đúng giọng đang nói để không bị gán nhầm nhân vật.
+Với 2 người nói, đối chiếu kỹ từng câu theo đúng giọng đang nói để không bị gán nhầm nhân vật.${glossarySection}
 
 TUYỆT ĐỐI KHÔNG TRẢ VỀ JSON, KHÔNG DÙNG MARKDOWN CODE BLOCK.
 CHỈ TRẢ VỀ VĂN BẢN THUẦN THEO ĐÚNG ĐỊNH DẠNG SAU:
@@ -1529,6 +1538,7 @@ async function executeClientMediaAnalysisPipeline(params: {
   speakerContextHint?: string;
   visualKeyframes?: VisualKeyframe[];
   mediaDurationSec?: number;
+  glossary?: GlossaryEntry[];
   signal?: AbortSignal;
 }): Promise<MediaAnalysisApiResponse> {
   throwIfAborted(params.signal);
@@ -1564,7 +1574,8 @@ async function executeClientMediaAnalysisPipeline(params: {
       excludedModels,
       Boolean(params.strictModel),
       params.signal,
-      keyframeParts
+      keyframeParts,
+      params.glossary
     );
     const meta = extractResponseMeta(plainRun.response);
     const parsedFromPlain = parsePlainTextDialogueFallback(meta.rawModelText);
@@ -1658,7 +1669,8 @@ async function executeClientMediaAnalysisPipeline(params: {
     params.context,
     params.forcedSpeakerMode,
     keyframeParts.length > 0,
-    params.mediaDurationSec
+    params.mediaDurationSec,
+    params.glossary
   );
   const promptText = params.speakerContextHint
     ? `${basePromptText}\n\nLƯU Ý NHẤT QUÁN NHÂN VẬT TỪ ĐOẠN TRƯỚC: ${params.speakerContextHint}`
@@ -1959,6 +1971,7 @@ export async function clientTranslateVietnameseToKhmer(
     analysisModel?: string;
     strictModel?: boolean;
     clientManagedOverload?: boolean;
+    glossary?: GlossaryEntry[];
     signal?: AbortSignal;
   }
 ) {
@@ -1982,6 +1995,8 @@ export async function clientTranslateVietnameseToKhmer(
     const contextDesc =
       CONTEXT_DESCRIPTIONS[params.context || 'daily_family'] || CONTEXT_DESCRIPTIONS.daily_family;
     const clientManagedOverload = params.clientManagedOverload ?? true;
+    const glossaryBlock = buildGlossaryPromptBlock(params.glossary);
+    const glossarySection = glossaryBlock ? `\n\n${glossaryBlock}` : '';
 
     const modeRule =
       mode === 'single'
@@ -2005,7 +2020,7 @@ NGUYÊN TẮC BẮT BUỘC:
      • Nữ ("female"): Leda (5–25t mềm ngọt dễ thương), Zephyr (18–32t tươi sáng bán hàng/review), Kore (28–48t rõ nét đĩnh đạc), Aoede (45+t ấm áp dịu dàng mẹ/cô/bà).
    - ĐỒNG BỘ VAI VẾ VÀO BẢN DỊCH KHMER: dùng chính ageRange, socialRole và relationship để chọn chuẩn xác đại từ xưng hô & kính ngữ tiếng Khmer (người lớn gọi ក្មួយ/អូន, người nhỏ/nhân viên xưng ខ្ញុំ/ក្មួយ gọi លោកពូ/អ្នកមីង/លោកតា/លោកយាយ, dùng đúng đuôi lịch sự បាទ cho Nam và ចាស/ចាស៎ cho Nữ).
 ${modeRule}
-5. Cảm xúc (emotion) phải chọn đúng một trong các giá trị: "Tự nhiên", "Vui vẻ", "Thân thiện", "Ngạc nhiên", "Trầm lắng", "Cười nhẹ", "Hào hứng", "Ấm áp", "Hài hước".`;
+5. Cảm xúc (emotion) phải chọn đúng một trong các giá trị: "Tự nhiên", "Vui vẻ", "Thân thiện", "Ngạc nhiên", "Trầm lắng", "Cười nhẹ", "Hào hứng", "Ấm áp", "Hài hước".${glossarySection}`;
 
     const translatePrompt = `Chế độ giọng đọc: ${
       mode === 'single' ? '1 người nói (Độc thoại / Kể chuyện / Review)' : '2 người nói (Hội thoại đối đáp)'
@@ -2501,6 +2516,7 @@ export async function clientAnalyzeMediaInline(
     speakerContextHint?: string;
     visualKeyframes?: VisualKeyframe[];
     mediaDurationSec?: number;
+    glossary?: GlossaryEntry[];
     signal?: AbortSignal;
   }
 ): Promise<MediaAnalysisApiResponse> {
@@ -2562,6 +2578,7 @@ export async function clientAnalyzeMediaInline(
         purpose: params.purpose,
         speakerContextHint: params.speakerContextHint,
         visualKeyframes: params.visualKeyframes,
+        glossary: params.glossary,
         signal: params.signal,
       });
     }
@@ -2604,6 +2621,7 @@ export async function clientAnalyzeMediaInline(
       speakerContextHint: params.speakerContextHint,
       visualKeyframes: params.visualKeyframes,
       mediaDurationSec: params.mediaDurationSec,
+      glossary: params.glossary,
       signal: params.signal,
     });
   } catch (err) {
@@ -2653,6 +2671,7 @@ export async function clientAnalyzeMediaFileUpload(
     purpose?: ModelTaskPurpose;
     speakerContextHint?: string;
     visualKeyframes?: VisualKeyframe[];
+    glossary?: GlossaryEntry[];
     signal?: AbortSignal;
   }
 ): Promise<MediaAnalysisApiResponse> {
@@ -2732,6 +2751,7 @@ export async function clientAnalyzeMediaFileUpload(
       purpose: params.purpose,
       speakerContextHint: params.speakerContextHint,
       visualKeyframes: params.visualKeyframes,
+      glossary: params.glossary,
       signal: params.signal,
     });
   } catch (err) {
@@ -3449,6 +3469,7 @@ export async function clientTranslateTranscriptToKhmer(
     speakerContextHint?: string;
     strictModel?: boolean;
     clientManagedOverload?: boolean;
+    glossary?: GlossaryEntry[];
     signal?: AbortSignal;
   }
 ): Promise<MediaAnalysisApiResponse> {
@@ -3488,11 +3509,13 @@ export async function clientTranslateTranscriptToKhmer(
     const hintBlock = params.speakerContextHint
       ? `\nGiữ nhất quán xưng hô từ đoạn trước: ${params.speakerContextHint}`
       : '';
+    const glossaryBlock = buildGlossaryPromptBlock(params.glossary);
+    const glossarySection = glossaryBlock ? `\n\n${glossaryBlock}` : '';
 
     const prompt = `Bạn là chuyên gia biên tập lời thoại lồng tiếng Khmer bản xứ Campuchia.
 Chuyển thể toàn bộ danh sách câu thoại dưới đây sang tiếng Khmer khẩu ngữ tự nhiên 100% (KHÔNG văn sách vở, dùng đúng xưng hô vai vế và từ đệm khẩu ngữ ចាស៎/បាទ/ណា/ហ្មង/អូយ, độ dài mỗi câu khớp thời lượng từ s đến e).
 Bối cảnh: ${contextDesc}
-Vai vế: ${params.transcript.relationship || 'Tự nhiên theo ngữ cảnh'}${hintBlock}
+Vai vế: ${params.transcript.relationship || 'Tự nhiên theo ngữ cảnh'}${hintBlock}${glossarySection}
 
 GIỮ NGUYÊN CHÍNH XÁC số lượng câu, thứ tự, s, e, p. Trả về DUY NHẤT 1 JSON Object \`{...}\` gọn ở cấp ngoài cùng, TUYỆT ĐỐI KHÔNG bọc trong mảng \`[ {...} ]\`:
 {

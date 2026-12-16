@@ -7,6 +7,7 @@ import {
   DEFAULT_API_KEY_STATE,
   DEFAULT_COOLDOWN_SEC,
   DEFAULT_SYSTEM_KEY_META,
+  estimateKeyPoolDailyCapacity,
   findNextAvailableKey,
   formatCountdownMs,
   getActiveKeyCandidate,
@@ -18,6 +19,7 @@ import {
   parseBulkApiKeys,
   parseRetryAfterSeconds,
   resolvePoolStatus,
+  runConcurrentKeyTests,
   summarizePoolHealth,
   SYSTEM_KEY_ID,
   updatePoolKeyStatus,
@@ -206,4 +208,45 @@ test('loadApiKeyState falls back safely on null, array, or corrupted localStorag
       (globalThis as unknown as { window: unknown }).window = prevWindow;
     }
   }
+});
+
+test('estimateKeyPoolDailyCapacity calculates short-video throughput accurately', () => {
+  const empty = estimateKeyPoolDailyCapacity(0);
+  assert.equal(empty.readyKeys, 0);
+  assert.equal(empty.estimatedShortVideosPerDay, 0);
+
+  const three = estimateKeyPoolDailyCapacity(3);
+  assert.equal(three.readyKeys, 3);
+  assert.equal(three.estimatedShortVideosPerDay, 45);
+  assert.ok(three.summaryText.includes('3 Key sẵn sàng'));
+  assert.ok(three.summaryText.includes('~45 video ngắn/ngày'));
+});
+
+test('runConcurrentKeyTests enforces max 3 concurrent workers and reports progress', async () => {
+  const items = [1, 2, 3, 4, 5, 6, 7];
+  let inFlight = 0;
+  let peakInFlight = 0;
+  const progressEvents: number[] = [];
+
+  const results = await runConcurrentKeyTests(
+    items,
+    async (item) => {
+      inFlight += 1;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 8));
+      inFlight -= 1;
+      return item * 10;
+    },
+    {
+      concurrency: 10, // should be capped to 3
+      onItemComplete: (completed) => {
+        progressEvents.push(completed);
+      },
+    }
+  );
+
+  assert.deepEqual(results, [10, 20, 30, 40, 50, 60, 70]);
+  assert.ok(peakInFlight <= 3, `Expected peak <= 3, got ${peakInFlight}`);
+  assert.equal(progressEvents.length, 7);
+  assert.equal(progressEvents[progressEvents.length - 1], 7);
 });

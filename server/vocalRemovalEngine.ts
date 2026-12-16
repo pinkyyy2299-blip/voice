@@ -8,6 +8,8 @@
  * Vercel Serverless's 4.5 MB payload limit while preserving full music/SFX in `no_vocals`.
  */
 
+import { notifyReplicateOutOfCredit } from './telegramNotifier.ts';
+
 export const MAX_VOCAL_REMOVAL_BYTES = 20 * 1024 * 1024; // 20 MB binary ceiling
 export const MAX_DIRECT_BINARY_RESPONSE_BYTES = 4_100_000; // Safe ceiling under Vercel 4.5 MB response limit
 const MAX_DATA_URI_FALLBACK_BYTES = 1.5 * 1024 * 1024; // Only fallback to data URI below 1.5 MB
@@ -658,6 +660,9 @@ export async function runDemucsVocalRemoval(
       );
       if (!pollRes.ok) {
         const detail = await readTrimmedErrorText(pollRes);
+        if (pollRes.status === 402) {
+          await notifyReplicateOutOfCredit({ source: 'demucs', detail }, env);
+        }
         return {
           ok: false,
           status: pollRes.status,
@@ -757,6 +762,9 @@ export async function runDemucsVocalRemoval(
     };
   } catch (err) {
     if (err instanceof ReplicateApiError) {
+      if (err.status === 402) {
+        await notifyReplicateOutOfCredit({ source: 'demucs', detail: err.message }, env);
+      }
       return {
         ok: false,
         status: err.status,
@@ -1171,6 +1179,9 @@ export async function fetchReplicateUsageSummary(
     };
   } catch (err) {
     if (err instanceof ReplicateApiError) {
+      if (err.status === 402) {
+        await notifyReplicateOutOfCredit({ source: 'usage', detail: err.message }, env);
+      }
       return {
         ok: false,
         status: err.status,

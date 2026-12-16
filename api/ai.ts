@@ -1,0 +1,738 @@
+/**
+ * Unified Vercel Serverless AI Router (`/api/ai?op=...`)
+ * Handles all Gemini analysis, translation, casting, speaker detection, and TTS routes
+ * on Vercel Production so 0-Config trial mode and server-proxied AI requests never 404.
+ *
+ * Security invariants:
+ * - Strictly requires `POST` and an allowlisted `?op=` parameter.
+ * - Verifies active user authentication via `verifyActiveUserRequest` before every operation.
+ * - Enforces backend 0-Config trial limits (`<= 3` short videos `<= 60s`) via `enforceZeroConfigTrialAccess`.
+ * - Never logs or echoes `GEMINI_API_KEY` or user `x-gemini-api-key`.
+ */
+
+import type { IncomingMessage, ServerResponse } from 'http';
+import {
+  verifyActiveUserRequest,
+  type ActiveUserAuthSuccess,
+} from '../server/adminAuthGuard.ts';
+import {
+  formatServerGeminiError,
+  serverAnalyzeMediaInline,
+  serverAutoCastCharacters,
+  serverDetectMediaSpeakersInline,
+  serverListAvailableAnalysisModels,
+  serverSynthesizeMultiSpeakerTts,
+  serverSynthesizeSingleLineTts,
+  serverTestGeminiApiKey,
+  serverTranscribeMediaAudioInline,
+  serverTranslateTranscriptToKhmer,
+  serverTranslateVietnameseToKhmer,
+  type TranscribedMediaStageResult,
+} from '../server/geminiEngine.ts';
+import { enforceZeroConfigTrialAccess } from '../server/zeroConfigTrialGuard.ts';
+import type { GlossaryEntry, SpeakerDetectionMode, VisualKeyframe } from '../src/types.ts';
+import type { ModelTaskPurpose } from '../src/utils/geminiModelSelector.ts';
+import { sanitizeGlossaryEntries } from '../src/utils/glossary.ts';
+
+export const config = {
+  maxDuration: 60,
+};
+
+const MAX_JSON_BODY_BYTES = 10 * 1024 * 1024; // 10 MB safety ceiling (Vercel body limit is 4.5 MB)
+
+export type AiRouterOperation =
+  | 'test-key'
+  | 'models-list'
+  | 'translate'
+  | 'analyze-media'
+  | 'transcribe-media'
+  | 'translate-transcript'
+  | 'detect-speakers'
+  | 'auto-cast'
+  | 'tts-line'
+  | 'tts-multispeaker';
+
+const ALLOWED_OPERATIONS = new Set<AiRouterOperation>([
+  'test-key',
+  'models-list',
+  'translate',
+  'analyze-media',
+  'transcribe-media',
+  'translate-transcript',
+  'detect-speakers',
+  'auto-cast',
+  'tts-line',
+  'tts-multispeaker',
+]);
+
+export interface VercelLikeRequest extends IncomingMessage {
+  body?: unknown;
+  query?: Record<string, string | string[] | undefined>;
+}
+
+export interface VercelLikeResponse extends ServerResponse {
+  status?: (code: number) => VercelLikeResponse;
+  json?: (payload: unknown) => void;
+}
+
+function sendJson(res: VercelLikeResponse, statusCode: number, payload: unknown): void {
+  res.setHeader('Cache-Control', 'no-store');
+  if (typeof res.status === 'function') {
+    const statusRes = res.status(statusCode);
+    if (typeof statusRes?.json === 'function') {
+      statusRes.json(payload);
+      return;
+    }
+  }
+  res.statusCode = statusCode;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.end(JSON.stringify(payload));
+}
+
+function readHeader(req: IncomingMessage, name: string): string {
+  const lower = name.toLowerCase();
+  const raw = req.headers[lower];
+  if (Array.isArray(raw)) return (raw[0] || '').trim();
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+function extractRequestApiKey(req: IncomingMessage): string | null {
+  const headerVal = readHeader(req, 'x-gemini-api-key');
+  if (headerVal.length > 0 && headerVal.length <= 256 && !/[\r\n]/.test(headerVal)) {
+    return headerVal;
+  }
+  return null;
+}
+
+function resolveOperation(req: VercelLikeRequest): AiRouterOperation | null {
+  let rawOp = '';
+  const queryOp = req.query?.op;
+  if (Array.isArray(queryOp)) {
+    rawOp = (queryOp[0] || '').trim().toLowerCase();
+  } else if (typeof queryOp === 'string') {
+    rawOp = queryOp.trim().toLowerCase();
+  }
+
+  if (!rawOp && typeof req.url === 'string') {
+    try {
+      const parsed = new URL(req.url, 'http://localhost');
+      rawOp = (parsed.searchParams.get('op') || '').trim().toLowerCase();
+    } catch {
+      rawOp = '';
+    }
+  }
+
+  if (ALLOWED_OPERATIONS.has(rawOp as AiRouterOperation)) {
+    return rawOp as AiRouterOperation;
+  }
+  return null;
+}
+
+async function readJsonBody(
+  req: VercelLikeRequest
+): Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; status: 400 | 413; error: string }> {
+  if (req.body !== undefined && req.body !== null) {
+    if (typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
+      return { ok: true, data: req.body as Record<string, unknown> };
+    }
+    const rawStr = Buffer.isBuffer(req.body)
+      ? req.body.toString('utf8')
+      : typeof req.body === 'string'
+        ? req.body
+        : '';
+    if (!rawStr.trim()) return { ok: true, data: {} };
+    try {
+      const parsed = JSON.parse(rawStr);
+      return {
+        ok: true,
+        data: parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {},
+      };
+    } catch {
+      return { ok: false, status: 400, error: 'Dữ liệu JSON gửi lên không hợp lệ.' };
+    }
+  }
+
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+
+  try {
+    for await (const chunk of req) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > MAX_JSON_BODY_BYTES) {
+        return {
+          ok: false,
+          status: 413,
+          error: 'Dung lượng dữ liệu gửi lên vượt giới hạn cho phép của máy chủ.',
+        };
+      }
+      chunks.push(buf);
+    }
+  } catch {
+    return { ok: false, status: 400, error: 'Không thể đọc dữ liệu yêu cầu.' };
+  }
+
+  if (chunks.length === 0) {
+    return { ok: true, data: {} };
+  }
+
+  const text = Buffer.concat(chunks).toString('utf8').trim();
+  if (!text) return { ok: true, data: {} };
+
+  try {
+    const parsed = JSON.parse(text);
+    return {
+      ok: true,
+      data: parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {},
+    };
+  } catch {
+    return { ok: false, status: 400, error: 'Dữ liệu JSON gửi lên không hợp lệ.' };
+  }
+}
+
+function sendEngineError(
+  res: VercelLikeResponse,
+  err: unknown,
+  options: {
+    operation: string;
+    contextKind: 'analysis' | 'tts';
+    usedCustomKey: boolean;
+  }
+): void {
+  const formatted = formatServerGeminiError(err, options);
+  sendJson(res, formatted.status, {
+    error: formatted.message,
+    detail: formatted.detail,
+    rawError: formatted.rawError,
+    rawErrorMessage: formatted.rawErrorMessage,
+    isRateLimit: formatted.isRateLimit,
+    isInvalidKey: formatted.isInvalidKey,
+    isTransientOverload: formatted.isTransientOverload,
+    isTtsEmptyAudio: Boolean(formatted.isTtsEmptyAudio),
+    isEmptyModelResponse: Boolean(formatted.isEmptyModelResponse),
+    modelAttempted: formatted.modelAttempted,
+    retryAfterSec: formatted.retryAfterSec,
+    apiFinishReason: formatted.apiFinishReason ?? undefined,
+    blockReason: formatted.blockReason ?? undefined,
+    candidatesCount: formatted.candidatesCount ?? undefined,
+    rawModelTextSnippet: formatted.rawModelTextSnippet ?? undefined,
+    attempts: formatted.attempts,
+  });
+}
+
+async function enforceZeroConfigForVercel(
+  req: VercelLikeRequest,
+  res: VercelLikeResponse,
+  auth: ActiveUserAuthSuccess,
+  options: {
+    customApiKey: string | null;
+    consumeSlot: boolean;
+    videoDurationSec?: number;
+  }
+): Promise<boolean> {
+  const headerDuration = Number(readHeader(req, 'x-media-duration-sec') || '0');
+  const resolvedDuration =
+    typeof options.videoDurationSec === 'number' &&
+    Number.isFinite(options.videoDurationSec) &&
+    options.videoDurationSec > 0
+      ? options.videoDurationSec
+      : Number.isFinite(headerDuration) && headerDuration > 0
+        ? headerDuration
+        : undefined;
+
+  const access = await enforceZeroConfigTrialAccess({
+    auth,
+    customApiKey: options.customApiKey,
+    consumeSlot: options.consumeSlot,
+    jobId: readHeader(req, 'x-zero-config-job-id') || undefined,
+    videoDurationSec: resolvedDuration,
+    env: process.env,
+  });
+
+  if (access.allowed === false) {
+    sendJson(res, access.status, {
+      ok: false,
+      code: access.code,
+      error: access.error,
+      trialUsed: access.trialUsed,
+      trialLimit: access.trialLimit,
+      maxDurationSec: access.maxDurationSec,
+    });
+    return false;
+  }
+
+  if (!access.bypassed) {
+    res.setHeader('X-Zero-Config-Used', String(access.used));
+    res.setHeader('X-Zero-Config-Remaining', String(access.remaining));
+  }
+  return true;
+}
+
+export default async function handler(
+  req: VercelLikeRequest,
+  res: VercelLikeResponse
+): Promise<void> {
+  if (req.method !== 'POST') {
+    res.setHeader('Allow', 'POST');
+    sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
+    return;
+  }
+
+  const op = resolveOperation(req);
+  if (!op) {
+    sendJson(res, 400, {
+      ok: false,
+      code: 'INVALID_OPERATION',
+      error: 'Tham số ?op= không hợp lệ cho /api/ai.',
+    });
+    return;
+  }
+
+  const auth = await verifyActiveUserRequest(req.headers, process.env, {
+    enforceRateLimit: false,
+  });
+  if (auth.ok === false) {
+    sendJson(res, auth.status, {
+      ok: false,
+      code: auth.code,
+      error: auth.error,
+      ...(auth.upstreamStatus ? { upstreamStatus: auth.upstreamStatus } : {}),
+    });
+    return;
+  }
+
+  const parsedBody = await readJsonBody(req);
+  if (parsedBody.ok === false) {
+    sendJson(res, parsedBody.status, {
+      ok: false,
+      error: parsedBody.error,
+    });
+    return;
+  }
+
+  const body = parsedBody.data;
+  const customApiKey = extractRequestApiKey(req);
+  const strictModelHeader = readHeader(req, 'x-strict-model') === '1';
+  const clientManagedOverload = readHeader(req, 'x-client-managed-overload') === '1';
+
+  switch (op) {
+    case 'test-key': {
+      const result = await serverTestGeminiApiKey(customApiKey);
+      if (result.ok) {
+        sendJson(res, 200, {
+          ok: true,
+          message: result.message,
+        });
+        return;
+      }
+      sendJson(res, result.status || 400, {
+        ok: false,
+        error: result.error,
+        detail: result.detail,
+        rawError: result.rawError,
+        isRateLimit: result.isRateLimit,
+        isInvalidKey: result.isInvalidKey,
+        isTransientOverload: result.isTransientOverload,
+        modelAttempted: result.modelAttempted,
+        retryAfterSec: result.retryAfterSec,
+      });
+      return;
+    }
+
+    case 'models-list': {
+      try {
+        const result = await serverListAvailableAnalysisModels(customApiKey);
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendEngineError(res, err, {
+          operation: 'listAvailableModels',
+          contextKind: 'analysis',
+          usedCustomKey: Boolean(customApiKey),
+        });
+      }
+      return;
+    }
+
+    case 'translate': {
+      if (!(await enforceZeroConfigForVercel(req, res, auth, { customApiKey, consumeSlot: true }))) {
+        return;
+      }
+      try {
+        const { inputText, context, voiceMode, analysisModel, strictModel, glossary } = body as {
+          inputText?: string;
+          context?: string;
+          voiceMode?: 'single' | 'dual';
+          analysisModel?: string;
+          strictModel?: boolean;
+          glossary?: GlossaryEntry[];
+        };
+        const result = await serverTranslateVietnameseToKhmer(customApiKey, {
+          inputText: typeof inputText === 'string' ? inputText : '',
+          context,
+          voiceMode,
+          analysisModel,
+          strictModel: Boolean(strictModel || strictModelHeader),
+          clientManagedOverload,
+          glossary: Array.isArray(glossary) ? sanitizeGlossaryEntries(glossary) : undefined,
+        });
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendEngineError(res, err, {
+          operation: 'translateVietnameseToKhmer',
+          contextKind: 'analysis',
+          usedCustomKey: Boolean(customApiKey),
+        });
+      }
+      return;
+    }
+
+    case 'analyze-media': {
+      try {
+        const {
+          mediaBase64,
+          mimeType,
+          context,
+          analysisModel,
+          forcedSpeakerMode,
+          usedAudioExtraction,
+          originalFileSizeBytes,
+          responseFormat,
+          clientManagedRescue,
+          excludeModels,
+          preferStableFallbackModel,
+          strictModel,
+          purpose,
+          speakerContextHint,
+          visualKeyframes,
+          mediaDurationSec,
+          glossary,
+        } = body as {
+          mediaBase64?: string;
+          mimeType?: string;
+          context?: string;
+          analysisModel?: string;
+          forcedSpeakerMode?: SpeakerDetectionMode;
+          usedAudioExtraction?: boolean;
+          originalFileSizeBytes?: number;
+          responseFormat?: 'json_markdown' | 'plain_text';
+          clientManagedRescue?: boolean;
+          excludeModels?: string[];
+          preferStableFallbackModel?: boolean;
+          strictModel?: boolean;
+          purpose?: ModelTaskPurpose;
+          speakerContextHint?: string;
+          visualKeyframes?: VisualKeyframe[];
+          mediaDurationSec?: number;
+          glossary?: GlossaryEntry[];
+        };
+
+        const safeExcludeModels = Array.isArray(excludeModels)
+          ? excludeModels.filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+          : [];
+        const safeMediaDurationSec =
+          typeof mediaDurationSec === 'number' &&
+          Number.isFinite(mediaDurationSec) &&
+          mediaDurationSec > 0
+            ? mediaDurationSec
+            : undefined;
+
+        if (
+          !(await enforceZeroConfigForVercel(req, res, auth, {
+            customApiKey,
+            consumeSlot: true,
+            videoDurationSec: safeMediaDurationSec,
+          }))
+        ) {
+          return;
+        }
+
+        const result = await serverAnalyzeMediaInline(customApiKey, {
+          mediaBase64: typeof mediaBase64 === 'string' ? mediaBase64 : '',
+          mimeType,
+          context,
+          analysisModel,
+          forcedSpeakerMode,
+          usedAudioExtraction,
+          originalFileSizeBytes,
+          responseFormat,
+          clientManagedRescue,
+          excludeModels: safeExcludeModels,
+          preferStableFallbackModel,
+          strictModel: Boolean(strictModel || strictModelHeader),
+          clientManagedOverload,
+          purpose,
+          speakerContextHint:
+            typeof speakerContextHint === 'string' ? speakerContextHint : undefined,
+          visualKeyframes: Array.isArray(visualKeyframes) ? visualKeyframes : undefined,
+          mediaDurationSec: safeMediaDurationSec,
+          glossary: Array.isArray(glossary) ? sanitizeGlossaryEntries(glossary) : undefined,
+        });
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendEngineError(res, err, {
+          operation: 'analyzeMediaInline',
+          contextKind: 'analysis',
+          usedCustomKey: Boolean(customApiKey),
+        });
+      }
+      return;
+    }
+
+    case 'transcribe-media': {
+      try {
+        const {
+          mediaBase64,
+          mimeType,
+          analysisModel,
+          forcedSpeakerMode,
+          speakerContextHint,
+          strictModel,
+          mediaDurationSec,
+        } = body as {
+          mediaBase64?: string;
+          mimeType?: string;
+          analysisModel?: string;
+          forcedSpeakerMode?: SpeakerDetectionMode;
+          speakerContextHint?: string;
+          strictModel?: boolean;
+          mediaDurationSec?: number;
+        };
+
+        if (
+          !(await enforceZeroConfigForVercel(req, res, auth, {
+            customApiKey,
+            consumeSlot: true,
+            videoDurationSec:
+              typeof mediaDurationSec === 'number' && Number.isFinite(mediaDurationSec)
+                ? mediaDurationSec
+                : undefined,
+          }))
+        ) {
+          return;
+        }
+
+        const result = await serverTranscribeMediaAudioInline(customApiKey, {
+          mediaBase64: typeof mediaBase64 === 'string' ? mediaBase64 : '',
+          mimeType,
+          analysisModel,
+          forcedSpeakerMode,
+          speakerContextHint:
+            typeof speakerContextHint === 'string' ? speakerContextHint : undefined,
+          strictModel: Boolean(strictModel || strictModelHeader),
+          clientManagedOverload,
+        });
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendEngineError(res, err, {
+          operation: 'transcribeMediaAudioInline',
+          contextKind: 'analysis',
+          usedCustomKey: Boolean(customApiKey),
+        });
+      }
+      return;
+    }
+
+    case 'translate-transcript': {
+      if (
+        !(await enforceZeroConfigForVercel(req, res, auth, {
+          customApiKey,
+          consumeSlot: false,
+        }))
+      ) {
+        return;
+      }
+      try {
+        const { transcript, context, analysisModel, speakerContextHint, strictModel, glossary } =
+          body as {
+            transcript?: TranscribedMediaStageResult;
+            context?: string;
+            analysisModel?: string;
+            speakerContextHint?: string;
+            strictModel?: boolean;
+            glossary?: GlossaryEntry[];
+          };
+
+        const result = await serverTranslateTranscriptToKhmer(customApiKey, {
+          transcript: transcript as TranscribedMediaStageResult,
+          context,
+          analysisModel,
+          speakerContextHint:
+            typeof speakerContextHint === 'string' ? speakerContextHint : undefined,
+          strictModel: Boolean(strictModel || strictModelHeader),
+          clientManagedOverload,
+          glossary: Array.isArray(glossary) ? sanitizeGlossaryEntries(glossary) : undefined,
+        });
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendEngineError(res, err, {
+          operation: 'translateTranscriptToKhmer',
+          contextKind: 'analysis',
+          usedCustomKey: Boolean(customApiKey),
+        });
+      }
+      return;
+    }
+
+    case 'detect-speakers': {
+      if (
+        !(await enforceZeroConfigForVercel(req, res, auth, {
+          customApiKey,
+          consumeSlot: false,
+        }))
+      ) {
+        return;
+      }
+      try {
+        const { mediaBase64, mimeType, analysisModel, strictModel, visualKeyframes } = body as {
+          mediaBase64?: string;
+          mimeType?: string;
+          analysisModel?: string;
+          strictModel?: boolean;
+          visualKeyframes?: VisualKeyframe[];
+        };
+
+        const result = await serverDetectMediaSpeakersInline(customApiKey, {
+          mediaBase64: typeof mediaBase64 === 'string' ? mediaBase64 : '',
+          mimeType,
+          analysisModel,
+          strictModel: Boolean(strictModel || strictModelHeader),
+          clientManagedOverload,
+          visualKeyframes: Array.isArray(visualKeyframes) ? visualKeyframes : undefined,
+        });
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendEngineError(res, err, {
+          operation: 'detectMediaSpeakersInline',
+          contextKind: 'analysis',
+          usedCustomKey: Boolean(customApiKey),
+        });
+      }
+      return;
+    }
+
+    case 'auto-cast': {
+      if (
+        !(await enforceZeroConfigForVercel(req, res, auth, {
+          customApiKey,
+          consumeSlot: false,
+        }))
+      ) {
+        return;
+      }
+      try {
+        const { lines, context, voiceMode, characterNames, analysisModel, strictModel } = body as {
+          lines?: Array<{
+            characterName: string;
+            khmerText: string;
+            vietnameseMeaning: string;
+            emotion?: string;
+          }>;
+          context?: string;
+          voiceMode?: 'single' | 'dual';
+          characterNames?: string[];
+          analysisModel?: string;
+          strictModel?: boolean;
+        };
+
+        const result = await serverAutoCastCharacters(customApiKey, {
+          lines: Array.isArray(lines) ? lines : [],
+          context,
+          voiceMode,
+          characterNames,
+          analysisModel,
+          strictModel: Boolean(strictModel || strictModelHeader),
+          clientManagedOverload,
+        });
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendEngineError(res, err, {
+          operation: 'autoCastCharacters',
+          contextKind: 'analysis',
+          usedCustomKey: Boolean(customApiKey),
+        });
+      }
+      return;
+    }
+
+    case 'tts-line': {
+      if (
+        !(await enforceZeroConfigForVercel(req, res, auth, {
+          customApiKey,
+          consumeSlot: false,
+        }))
+      ) {
+        return;
+      }
+      try {
+        const { text, voiceName, gender, style, expressive, ttsModel, pureTextOnly, strictModel } =
+          body as {
+            text?: string;
+            voiceName?: string;
+            gender?: string;
+            style?: string;
+            expressive?: boolean;
+            ttsModel?: string;
+            pureTextOnly?: boolean;
+            strictModel?: boolean;
+          };
+
+        const result = await serverSynthesizeSingleLineTts(customApiKey, {
+          text: typeof text === 'string' ? text : '',
+          voiceName,
+          gender,
+          style,
+          expressive,
+          ttsModel,
+          pureTextOnly,
+          strictModel: Boolean(strictModel || strictModelHeader),
+          clientManagedOverload,
+        });
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendEngineError(res, err, {
+          operation: 'synthesizeSingleLineTts',
+          contextKind: 'tts',
+          usedCustomKey: Boolean(customApiKey),
+        });
+      }
+      return;
+    }
+
+    case 'tts-multispeaker': {
+      if (
+        !(await enforceZeroConfigForVercel(req, res, auth, {
+          customApiKey,
+          consumeSlot: false,
+        }))
+      ) {
+        return;
+      }
+      try {
+        const { lines, speakers, ttsModel, pureTextOnly, strictModel } = body as {
+          lines?: Array<{ speaker: string; text: string; style?: string }>;
+          speakers?: Array<{ speaker: string; voiceName: string; gender?: string }>;
+          ttsModel?: string;
+          pureTextOnly?: boolean;
+          strictModel?: boolean;
+        };
+
+        const result = await serverSynthesizeMultiSpeakerTts(customApiKey, {
+          lines: Array.isArray(lines) ? lines : [],
+          speakers: Array.isArray(speakers) ? speakers : [],
+          ttsModel,
+          pureTextOnly,
+          strictModel: Boolean(strictModel || strictModelHeader),
+          clientManagedOverload,
+        });
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendEngineError(res, err, {
+          operation: 'synthesizeMultiSpeakerTts',
+          contextKind: 'tts',
+          usedCustomKey: Boolean(customApiKey),
+        });
+      }
+      return;
+    }
+  }
+}

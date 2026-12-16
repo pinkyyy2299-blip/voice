@@ -7,17 +7,26 @@ import {
   FileAudio,
   FileText,
   Film,
+  FolderCheck,
   Info,
+  KeyRound,
   Languages,
+  Layers,
   Loader2,
+  Lock,
+  Pause,
+  Play,
+  Plus,
   RefreshCw,
   RotateCcw,
   ScanSearch,
   Sparkles,
+  Square,
   Trash2,
   Upload,
   User,
   Users,
+  X,
   Zap,
 } from 'lucide-react';
 import type {
@@ -35,6 +44,13 @@ import {
 } from '../audio/mediaExtractor';
 import { formatTimecode } from '../utils/scriptHelpers';
 import { formatAiDetectionBadgeLabel } from '../utils/speakerDetection';
+import {
+  BATCH_STATUS_META,
+  MAX_BATCH_QUEUE_FILES,
+  summarizeBatchQueue,
+  type BatchQueueItem,
+} from '../utils/batchQueue';
+import type { ZeroConfigTrialStatus } from '../services/studioApi';
 
 interface ScriptTranslatorSectionProps {
   voiceMode: VoiceMode;
@@ -85,6 +101,23 @@ interface ScriptTranslatorSectionProps {
   maxVideoDurationSec?: number | null;
   onOpenUpgradeModal?: () => void;
   isAdmin?: boolean;
+  // 0-Config 3-Video Free Trial (server GEMINI_API_KEY only)
+  zeroConfigStatus?: ZeroConfigTrialStatus | null;
+  hasPersonalApiKey?: boolean;
+  onOpenApiKeyModal?: () => void;
+  // Batch Queue (5-10 videos for Pro / Agency / Admin)
+  batchAccessAllowed?: boolean;
+  batchAccessReason?: string;
+  batchItems?: BatchQueueItem[];
+  isBatchRunning?: boolean;
+  isBatchPaused?: boolean;
+  autoSaveFolderName?: string | null;
+  onAddBatchFiles?: (files: File[]) => void;
+  onRemoveBatchItem?: (id: string) => void;
+  onClearBatchQueue?: () => void;
+  onStartBatchQueue?: () => void;
+  onTogglePauseBatchQueue?: () => void;
+  onCancelBatchQueue?: () => void;
   // Workspace Stepper Shortcuts
   lineCount?: number;
   onGoToStep2?: () => void;
@@ -168,6 +201,21 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
   maxVideoDurationSec = null,
   onOpenUpgradeModal,
   isAdmin = false,
+  zeroConfigStatus = null,
+  hasPersonalApiKey = false,
+  onOpenApiKeyModal,
+  batchAccessAllowed = false,
+  batchAccessReason,
+  batchItems = [],
+  isBatchRunning = false,
+  isBatchPaused = false,
+  autoSaveFolderName = null,
+  onAddBatchFiles,
+  onRemoveBatchItem,
+  onClearBatchQueue,
+  onStartBatchQueue,
+  onTogglePauseBatchQueue,
+  onCancelBatchQueue,
   lineCount = 0,
   onGoToStep2,
   onGoToStep3,
@@ -175,6 +223,7 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
   const [isDragging, setIsDragging] = useState(false);
   const [showMediaRawError, setShowMediaRawError] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const batchFileInputRef = useRef<HTMLInputElement | null>(null);
   const lastFilePickerOpenRef = useRef<number>(0);
 
   const openMediaFilePicker = (e?: React.SyntheticEvent) => {
@@ -182,11 +231,23 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
       e.preventDefault();
       e.stopPropagation();
     }
-    if (isAnalyzingMedia) return;
+    if (isAnalyzingMedia || isBatchRunning) return;
     const now = Date.now();
     if (now - lastFilePickerOpenRef.current < 450) return;
     lastFilePickerOpenRef.current = now;
     fileInputRef.current?.click();
+  };
+
+  const openBatchFilePicker = (e?: React.SyntheticEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    if (!batchAccessAllowed) {
+      onOpenUpgradeModal?.();
+      return;
+    }
+    batchFileInputRef.current?.click();
   };
 
   useEffect(() => {
@@ -196,8 +257,9 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
   const activeContext =
     SCRIPT_CONTEXTS.find((c) => c.id === selectedContext) ?? SCRIPT_CONTEXTS[0];
   const modeSamples = SAMPLE_IDEAS.filter((preset) => preset.voiceMode === voiceMode);
-  const isBusy = isTranslating || isAnalyzingMedia;
+  const isBusy = isTranslating || isAnalyzingMedia || isBatchRunning;
   const effectiveModelLabel = lastUsedAnalysisModel;
+  const batchSummary = summarizeBatchQueue(batchItems);
 
   const isSelectedVideo = mediaFile
     ? isVideoMedia(mediaFile.name, mediaFile.type)
@@ -223,12 +285,23 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
     e.preventDefault();
     e.stopPropagation();
     setIsDragging(false);
-    if (isAnalyzingMedia) return;
-    const dropped = e.dataTransfer.files?.[0];
-    if (dropped) {
-      onSelectMediaFile(dropped);
+    if (isAnalyzingMedia || isBatchRunning) return;
+    const droppedFiles = Array.from(e.dataTransfer.files ?? []);
+    if (droppedFiles.length === 0) return;
+    if ((droppedFiles.length > 1 || batchItems.length > 0) && onAddBatchFiles) {
+      onAddBatchFiles(droppedFiles);
+      return;
     }
+    onSelectMediaFile(droppedFiles[0]);
   };
+
+  const showZeroConfigBanner = Boolean(
+    !hasPersonalApiKey &&
+      !isAdmin &&
+      zeroConfigStatus &&
+      zeroConfigStatus.enabled &&
+      !zeroConfigStatus.exempt
+  );
 
   return (
     <section
@@ -624,6 +697,7 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
             <input
               ref={fileInputRef}
               type="file"
+              multiple={Boolean(onAddBatchFiles)}
               accept={MEDIA_ACCEPT_ATTRIBUTE}
               aria-label="Chọn file Video hoặc Âm thanh từ máy"
               data-testid="media-file-input"
@@ -631,14 +705,14 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
               onClick={(e) => e.stopPropagation()}
               onChange={(e) => {
                 const inputEl = e.currentTarget;
-                const chosen = inputEl.files?.[0] ?? null;
+                const chosenFiles = Array.from(inputEl.files ?? []);
                 inputEl.blur();
                 inputEl.value = '';
                 lastFilePickerOpenRef.current = Date.now();
                 if (typeof window !== 'undefined') {
                   window.focus();
                 }
-                if (!chosen) return;
+                if (chosenFiles.length === 0) return;
                 const scheduleFrame =
                   typeof window !== 'undefined' &&
                   typeof window.requestAnimationFrame === 'function'
@@ -646,11 +720,95 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                     : (cb: FrameRequestCallback) => window.setTimeout(cb, 0);
                 scheduleFrame(() => {
                   window.setTimeout(() => {
-                    onSelectMediaFile(chosen);
+                    if ((chosenFiles.length > 1 || batchItems.length > 0) && onAddBatchFiles) {
+                      onAddBatchFiles(chosenFiles);
+                    } else {
+                      onSelectMediaFile(chosenFiles[0]);
+                    }
                   }, 60);
                 });
               }}
             />
+
+            {/* Dedicated multi-file Batch Queue picker */}
+            <input
+              ref={batchFileInputRef}
+              type="file"
+              multiple
+              accept={MEDIA_ACCEPT_ATTRIBUTE}
+              aria-label="Chọn nhiều file Video hoặc Âm thanh cho hàng đợi Batch"
+              data-testid="batch-media-file-input"
+              className="hidden"
+              onClick={(e) => e.stopPropagation()}
+              onChange={(e) => {
+                const inputEl = e.currentTarget;
+                const chosenFiles = Array.from(inputEl.files ?? []);
+                inputEl.value = '';
+                if (chosenFiles.length > 0 && onAddBatchFiles) {
+                  onAddBatchFiles(chosenFiles);
+                }
+              }}
+            />
+
+            {/* 0-Config 3-Video Free Trial Banner (only when 0 personal keys and server has GEMINI_API_KEY) */}
+            {showZeroConfigBanner && zeroConfigStatus ? (
+              <div
+                data-testid="zero-config-trial-banner"
+                className={`flex flex-wrap items-center justify-between gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs ${
+                  zeroConfigStatus.exhausted
+                    ? 'bg-amber-50/95 dark:bg-amber-500/12 border-amber-300 dark:border-amber-500/40 text-amber-900 dark:text-amber-100'
+                    : 'bg-emerald-50/90 dark:bg-emerald-500/10 border-emerald-300/80 dark:border-emerald-500/35 text-emerald-900 dark:text-emerald-100'
+                }`}
+              >
+                <div className="flex items-start gap-2 min-w-0 flex-1">
+                  <Sparkles className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                  <div className="min-w-0">
+                    {zeroConfigStatus.exhausted ? (
+                      <>
+                        <p className="font-bold">
+                          Đã dùng hết {zeroConfigStatus.used}/{zeroConfigStatus.limit} lượt dùng thử không cần API Key
+                        </p>
+                        <p className="text-[11px] opacity-90 mt-0.5">
+                          Thêm Gemini API Key cá nhân miễn phí chỉ trong 60 giây để mở khóa không giới hạn số video &amp; thời lượng.
+                        </p>
+                      </>
+                    ) : (
+                      <>
+                        <p className="font-bold">
+                          Chế độ dùng thử ngay (0-Config): Còn{' '}
+                          <span className="font-mono tabular-nums">
+                            {zeroConfigStatus.remaining}/{zeroConfigStatus.limit}
+                          </span>{' '}
+                          video ngắn (≤ {zeroConfigStatus.maxDurationSec} giây) không cần nhập Key
+                        </p>
+                        <p className="text-[11px] opacity-90 mt-0.5">
+                          Trải nghiệm ngay lập tức — sau đó bạn có thể gắn Gemini API Key miễn phí để dùng không giới hạn.
+                        </p>
+                      </>
+                    )}
+                  </div>
+                </div>
+                {onOpenApiKeyModal ? (
+                  <button
+                    type="button"
+                    data-testid="zero-config-add-key-button"
+                    onClick={onOpenApiKeyModal}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-bold transition-colors whitespace-nowrap shrink-0 ${
+                      zeroConfigStatus.exhausted
+                        ? 'bg-amber-600 hover:bg-amber-500 text-white'
+                        : 'bg-white dark:bg-[#0B1120] border border-emerald-500/40 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100/70 dark:hover:bg-emerald-500/20'
+                    }`}
+                  >
+                    <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>
+                      {zeroConfigStatus.exhausted
+                        ? 'Hướng dẫn lấy Key 60 giây'
+                        : 'Thêm Key riêng (60s)'}
+                    </span>
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
 
             {/* 2 Compact Toggles Side-by-Side: Auto-Pilot & Auto-Analyze */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -1045,6 +1203,274 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                   })}
                 </div>
               </div>
+            ) : null}
+
+            {/* Batch Queue Panel (Up to 10 Videos for Pro / Agency / Admin) */}
+            {onAddBatchFiles ? (
+              !batchAccessAllowed ? (
+                <div
+                  data-testid="batch-queue-locked-banner"
+                  className="rounded-xl border border-amber-300/80 dark:border-amber-500/35 bg-amber-50/75 dark:bg-amber-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+                >
+                  <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                    <span className="w-8 h-8 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0">
+                      <Lock className="w-4 h-4" aria-hidden="true" />
+                    </span>
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-slate-900 dark:text-white">
+                        Hàng đợi xử lý hàng loạt (Batch 5–10 video) · Dành cho Pro / Agency
+                      </p>
+                      <p className="text-[11px] text-amber-900/90 dark:text-amber-200/90 mt-0.5 leading-snug">
+                        {batchAccessReason ||
+                          'Nâng cấp lên gói Pro hoặc Agency để kéo thả và xử lý tự động tới 10 video liên tiếp.'}
+                      </p>
+                    </div>
+                  </div>
+                  {onOpenUpgradeModal ? (
+                    <button
+                      type="button"
+                      data-testid="batch-upgrade-button"
+                      onClick={onOpenUpgradeModal}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Nâng cấp mở khóa Batch</span>
+                    </button>
+                  ) : null}
+                </div>
+              ) : batchItems.length === 0 ? (
+                <div
+                  data-testid="batch-queue-empty-bar"
+                  className="rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50/80 dark:bg-[#0B1120]/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Layers className="w-4 h-4 text-cyan-600 dark:text-cyan-400 shrink-0" aria-hidden="true" />
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                        Xử lý hàng loạt (Batch tối đa {MAX_BATCH_QUEUE_FILES} video)
+                      </p>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                        Kéo thả nhiều file cùng lúc hoặc chọn nhiều video · Tự động lưu vào{' '}
+                        {autoSaveFolderName ? `thư mục "${autoSaveFolderName}"` : 'Downloads'}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="batch-select-files-button"
+                    onClick={openBatchFilePicker}
+                    disabled={isBusy}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-800 dark:text-cyan-200 text-xs font-bold disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Chọn nhiều video (2–10)</span>
+                  </button>
+                </div>
+              ) : (
+                <div
+                  data-testid="batch-queue-panel"
+                  className="rounded-2xl border border-cyan-500/35 dark:border-cyan-400/30 bg-slate-50/90 dark:bg-[#0B1120]/90 overflow-hidden"
+                >
+                  {/* Batch Queue Header & Controls */}
+                  <div className="px-4 py-3 border-b border-slate-200/80 dark:border-white/10 bg-white/80 dark:bg-[#16213A]/70 flex flex-wrap items-center justify-between gap-2.5">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="w-8 h-8 rounded-lg bg-cyan-500/15 border border-cyan-500/35 text-cyan-700 dark:text-cyan-300 flex items-center justify-center shrink-0">
+                        <Layers className="w-4 h-4" aria-hidden="true" />
+                      </span>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
+                            Hàng đợi xử lý hàng loạt ({batchItems.length}/{MAX_BATCH_QUEUE_FILES})
+                          </h3>
+                          <span className="text-[11px] font-mono tabular-nums text-emerald-700 dark:text-emerald-300 font-semibold">
+                            {batchSummary.done} xong
+                          </span>
+                          {batchSummary.error > 0 ? (
+                            <span className="text-[11px] font-mono tabular-nums text-rose-600 dark:text-rose-400 font-semibold">
+                              · {batchSummary.error} lỗi
+                            </span>
+                          ) : null}
+                          {isBatchPaused ? (
+                            <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                              · Đang tạm dừng
+                            </span>
+                          ) : null}
+                        </div>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1 mt-0.5">
+                          <FolderCheck className="w-3 h-3 text-emerald-600 dark:text-emerald-400 shrink-0" aria-hidden="true" />
+                          <span className="truncate">
+                            Xuất xong tự lưu vào{' '}
+                            {autoSaveFolderName ? `Auto-Save (${autoSaveFolderName})` : 'thư mục Downloads'} · Lỗi 1 file không dừng hàng đợi
+                          </span>
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      {!isBatchRunning ? (
+                        <>
+                          {batchItems.length < MAX_BATCH_QUEUE_FILES ? (
+                            <button
+                              type="button"
+                              data-testid="batch-add-more-button"
+                              onClick={openBatchFilePicker}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-white/10 bg-white dark:bg-[#0B1120] hover:bg-slate-100 dark:hover:bg-[#1e2d4f] text-[11px] font-semibold text-slate-700 dark:text-slate-200 transition-colors"
+                            >
+                              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>Thêm file</span>
+                            </button>
+                          ) : null}
+                          {onClearBatchQueue ? (
+                            <button
+                              type="button"
+                              data-testid="batch-clear-button"
+                              onClick={onClearBatchQueue}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-white/10 bg-white dark:bg-[#0B1120] hover:text-rose-600 dark:hover:text-rose-400 text-[11px] font-semibold text-slate-600 dark:text-slate-300 transition-colors"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>Xóa hết</span>
+                            </button>
+                          ) : null}
+                          {onStartBatchQueue && batchSummary.queued > 0 ? (
+                            <button
+                              type="button"
+                              data-testid="batch-start-button"
+                              onClick={onStartBatchQueue}
+                              disabled={isAnalyzingMedia || isTranslating || isCreationLocked}
+                              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-cyan-500 to-emerald-500 hover:from-cyan-400 hover:to-emerald-400 disabled:opacity-55 text-slate-950 text-xs font-bold shadow-xs transition-all"
+                            >
+                              <Play className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>Bắt đầu chạy hàng loạt ({batchSummary.queued})</span>
+                            </button>
+                          ) : null}
+                        </>
+                      ) : (
+                        <>
+                          {onTogglePauseBatchQueue ? (
+                            <button
+                              type="button"
+                              data-testid="batch-pause-resume-button"
+                              onClick={onTogglePauseBatchQueue}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-400/50 bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-200 text-xs font-bold transition-colors"
+                            >
+                              {isBatchPaused ? (
+                                <>
+                                  <Play className="w-3.5 h-3.5" aria-hidden="true" />
+                                  <span>Tiếp tục</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Pause className="w-3.5 h-3.5" aria-hidden="true" />
+                                  <span>Tạm dừng</span>
+                                </>
+                              )}
+                            </button>
+                          ) : null}
+                          {onCancelBatchQueue ? (
+                            <button
+                              type="button"
+                              data-testid="batch-cancel-button"
+                              onClick={onCancelBatchQueue}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 text-rose-700 dark:text-rose-300 text-xs font-bold transition-colors"
+                            >
+                              <Square className="w-3 h-3" aria-hidden="true" />
+                              <span>Hủy</span>
+                            </button>
+                          ) : null}
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Queue Items List */}
+                  <div className="divide-y divide-slate-200/70 dark:divide-white/5 max-h-72 overflow-y-auto">
+                    {batchItems.map((item, idx) => {
+                      const meta = BATCH_STATUS_META[item.status];
+                      const badgeToneClass =
+                        meta.tone === 'emerald'
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35'
+                          : meta.tone === 'cyan'
+                            ? 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/35'
+                            : meta.tone === 'indigo'
+                              ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/35'
+                              : meta.tone === 'amber'
+                                ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/35'
+                                : meta.tone === 'rose'
+                                  ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/35'
+                                  : 'bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-white/10';
+                      const canRemoveItem = !meta.isActive && onRemoveBatchItem;
+
+                      return (
+                        <div
+                          key={item.id}
+                          data-testid="batch-queue-item"
+                          className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs hover:bg-white/60 dark:hover:bg-white/[0.02]"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                            <span className="text-[11px] font-mono tabular-nums text-slate-400 w-5 shrink-0">
+                              #{idx + 1}
+                            </span>
+                            <span className="w-7 h-7 rounded-lg bg-slate-200/70 dark:bg-[#16213A] text-slate-600 dark:text-cyan-300 flex items-center justify-center shrink-0">
+                              {item.isVideo ? (
+                                <Film className="w-3.5 h-3.5" aria-hidden="true" />
+                              ) : (
+                                <FileAudio className="w-3.5 h-3.5" aria-hidden="true" />
+                              )}
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2">
+                                <span className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                  {item.fileName}
+                                </span>
+                                <span className="text-[10px] font-mono tabular-nums text-slate-400 shrink-0">
+                                  {formatFileSize(item.fileSizeBytes)}
+                                </span>
+                              </div>
+                              {item.status === 'error' && item.errorMessage ? (
+                                <p className="text-[11px] text-rose-600 dark:text-rose-400 truncate mt-0.5" title={item.errorMessage}>
+                                  {item.errorMessage}
+                                </p>
+                              ) : item.status === 'done' && item.outputFileName ? (
+                                <p className="text-[11px] text-emerald-700 dark:text-emerald-300 truncate mt-0.5">
+                                  {item.savedToFolder ? 'Đã lưu Auto-Save: ' : 'Đã tải về: '}
+                                  {item.outputFileName}
+                                  {typeof item.elapsedMs === 'number'
+                                    ? ` (${(item.elapsedMs / 1000).toFixed(1)}s)`
+                                    : ''}
+                                </p>
+                              ) : null}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span
+                              data-testid="batch-item-status"
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-semibold whitespace-nowrap ${badgeToneClass}`}
+                            >
+                              {meta.isActive ? (
+                                <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                              ) : item.status === 'done' ? (
+                                <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
+                              ) : null}
+                              <span>{meta.label}</span>
+                            </span>
+                            {canRemoveItem ? (
+                              <button
+                                type="button"
+                                onClick={() => onRemoveBatchItem(item.id)}
+                                aria-label={`Xóa ${item.fileName} khỏi hàng đợi`}
+                                className="p-1 rounded-md text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-slate-200/60 dark:hover:bg-white/10 transition-colors"
+                              >
+                                <X className="w-3.5 h-3.5" aria-hidden="true" />
+                              </button>
+                            ) : null}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )
             ) : null}
 
             {/* Media Action Row */}

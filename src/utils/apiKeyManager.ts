@@ -730,3 +730,95 @@ export function parseApiKeysBackupJson(
     autoRotateOn429,
   };
 }
+
+// =============================================================================
+// Key Pool Daily Capacity Estimator & Concurrent Batch Key Tester (Max 3)
+// =============================================================================
+
+export const ESTIMATED_SHORT_VIDEOS_PER_READY_KEY_PER_DAY = 15;
+export const MAX_CONCURRENT_KEY_TESTS = 3;
+
+export interface KeyPoolCapacityEstimate {
+  readyKeys: number;
+  estimatedShortVideosPerDay: number;
+  summaryText: string;
+}
+
+/**
+ * Estimates daily short-video throughput for the currently ready Gemini API key pool.
+ */
+export function estimateKeyPoolDailyCapacity(
+  readyKeyCount: number
+): KeyPoolCapacityEstimate {
+  const safeReady = Number.isFinite(readyKeyCount)
+    ? Math.max(0, Math.floor(readyKeyCount))
+    : 0;
+  const estimatedShortVideosPerDay =
+    safeReady * ESTIMATED_SHORT_VIDEOS_PER_READY_KEY_PER_DAY;
+
+  if (safeReady === 0) {
+    return {
+      readyKeys: 0,
+      estimatedShortVideosPerDay: 0,
+      summaryText:
+        'Chưa có Key nào sẵn sàng — thêm ít nhất 1 Gemini API Key miễn phí để xử lý mượt.',
+    };
+  }
+
+  return {
+    readyKeys: safeReady,
+    estimatedShortVideosPerDay,
+    summaryText: `Kho hiện có ${safeReady} Key sẵn sàng — ước tính xử lý mượt ~${estimatedShortVideosPerDay} video ngắn/ngày`,
+  };
+}
+
+export interface ConcurrentKeyTestOptions<TItem, TResult> {
+  concurrency?: number;
+  signal?: AbortSignal;
+  onItemComplete?: (
+    completed: number,
+    total: number,
+    result: TResult,
+    item: TItem
+  ) => void;
+}
+
+/**
+ * Runs asynchronous key health checks with bounded concurrency (capped at 3 concurrent requests).
+ */
+export async function runConcurrentKeyTests<TItem, TResult>(
+  items: readonly TItem[],
+  tester: (item: TItem, index: number) => Promise<TResult>,
+  options?: ConcurrentKeyTestOptions<TItem, TResult>
+): Promise<TResult[]> {
+  const total = items.length;
+  if (total === 0) return [];
+
+  const requestedConcurrency = options?.concurrency ?? MAX_CONCURRENT_KEY_TESTS;
+  const concurrency = Math.max(
+    1,
+    Math.min(MAX_CONCURRENT_KEY_TESTS, Math.floor(requestedConcurrency), total)
+  );
+  const results = new Array<TResult>(total);
+  let nextIndex = 0;
+  let completed = 0;
+
+  const worker = async (): Promise<void> => {
+    while (true) {
+      if (options?.signal?.aborted) return;
+      const currentIdx = nextIndex;
+      if (currentIdx >= total) return;
+      nextIndex += 1;
+
+      const item = items[currentIdx];
+      const result = await tester(item, currentIdx);
+      results[currentIdx] = result;
+      completed += 1;
+      options?.onItemComplete?.(completed, total, result, item);
+    }
+  };
+
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  return results;
+}
+

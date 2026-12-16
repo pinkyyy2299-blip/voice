@@ -1,15 +1,19 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
   CheckCircle2,
   Clock,
+  Download,
+  FolderOpen,
   Layers,
   Loader2,
   Plus,
+  Save,
   Search,
   Sparkles,
+  Subtitles,
   Trash2,
   Volume2,
   X,
@@ -20,6 +24,8 @@ import type {
   GeminiVoiceId,
   LineEmotion,
   LineTimingMetrics,
+  SubtitleFormat,
+  SubtitleLanguageMode,
   VoiceMode,
 } from '../types';
 import { GEMINI_VOICES, LINE_EMOTIONS } from '../data/presets';
@@ -30,6 +36,10 @@ import {
   resolveLineEffectiveVoice,
 } from '../utils/scriptHelpers';
 import { estimateKhmerSpeechDurationSec } from '../utils/studioUiHelpers';
+import {
+  buildSubtitleFilename,
+  exportSubtitles,
+} from '../utils/subtitleExporter';
 
 interface DialogueTimelineSectionProps {
   voiceMode: VoiceMode;
@@ -51,6 +61,15 @@ interface DialogueTimelineSectionProps {
   activeVideoLineId?: string | null;
   isCreationLocked?: boolean;
   isAdmin?: boolean;
+  scriptTitle?: string;
+  defaultPauseSec?: number;
+  onExportProject?: () => void;
+  onImportProjectFile?: (file: File) => void;
+  onNotify?: (
+    tone: 'success' | 'error' | 'info' | 'warning',
+    title: string,
+    description?: string
+  ) => void;
 }
 
 export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = React.memo(({
@@ -72,11 +91,21 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = R
   activeVideoLineId = null,
   isCreationLocked = false,
   isAdmin = false,
+  scriptTitle = 'khmer_studio',
+  defaultPauseSec = 0.5,
+  onExportProject,
+  onImportProjectFile,
+  onNotify,
 }) => {
   const isSingle = voiceMode === 'single';
   const [searchQuery, setSearchQuery] = useState('');
   const [speakerFilter, setSpeakerFilter] = useState<string>('all');
   const [pacingOnly, setPacingOnly] = useState(false);
+  const [isSubtitlePanelOpen, setIsSubtitlePanelOpen] = useState(false);
+  const [subtitleFormat, setSubtitleFormat] = useState<SubtitleFormat>('srt');
+  const [subtitleLangMode, setSubtitleLangMode] =
+    useState<SubtitleLanguageMode>('bilingual');
+  const projectFileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (
@@ -141,6 +170,72 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = R
   const hasActiveFilter =
     searchQuery.trim().length > 0 || speakerFilter !== 'all' || pacingOnly;
 
+  const hasMixedTiming = useMemo(
+    () => Object.keys(lineTimingMetrics).length > 0,
+    [lineTimingMetrics]
+  );
+
+  const subtitlePreview = useMemo(() => {
+    if (!isSubtitlePanelOpen || lines.length === 0) return null;
+    return exportSubtitles({
+      lines,
+      format: subtitleFormat,
+      languageMode: subtitleLangMode,
+      lineTimingMetrics,
+      defaultPauseSec,
+    });
+  }, [
+    isSubtitlePanelOpen,
+    lines,
+    subtitleFormat,
+    subtitleLangMode,
+    lineTimingMetrics,
+    defaultPauseSec,
+  ]);
+
+  const handleDownloadSubtitles = () => {
+    const exported = exportSubtitles({
+      lines,
+      format: subtitleFormat,
+      languageMode: subtitleLangMode,
+      lineTimingMetrics,
+      defaultPauseSec,
+    });
+    if (exported.cueCount === 0) {
+      onNotify?.(
+        'warning',
+        'Không có nội dung phụ đề để xuất',
+        'Hãy kiểm tra xem các câu thoại đã có chữ tiếng Khmer/tiếng Việt tương ứng chưa.'
+      );
+      return;
+    }
+
+    const blob = new Blob([exported.content], { type: exported.mimeType });
+    const url = URL.createObjectURL(blob);
+    const filename = buildSubtitleFilename(scriptTitle, subtitleFormat, subtitleLangMode);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+    onNotify?.(
+      'success',
+      `Đã xuất phụ đề ${exported.extension.toUpperCase()} (${exported.cueCount} câu)`,
+      `Tệp "${filename}" đã được tải xuống (0đ API).`
+    );
+  };
+
+  const handleProjectFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const inputEl = e.currentTarget;
+    const file = inputEl.files?.[0] ?? null;
+    inputEl.value = '';
+    if (!file || !onImportProjectFile) return;
+    onImportProjectFile(file);
+  };
+
   return (
     <section
       id="step-3-timeline"
@@ -168,15 +263,170 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = R
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={onAddLine}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 dark:bg-cyan-500/20 dark:hover:bg-cyan-500/30 border border-transparent dark:border-cyan-400/40 text-xs font-bold text-white dark:text-cyan-200 transition-colors whitespace-nowrap shrink-0"
-        >
-          <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-          Thêm câu thoại
-        </button>
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            data-testid="open-subtitle-export-button"
+            aria-expanded={isSubtitlePanelOpen}
+            disabled={lines.length === 0}
+            onClick={() => setIsSubtitlePanelOpen((v) => !v)}
+            title="Xuất phụ đề song ngữ chuẩn .SRT hoặc .VTT (miễn phí 0đ API)"
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap disabled:opacity-50 ${
+              isSubtitlePanelOpen
+                ? 'bg-amber-500/15 border-amber-500/50 text-amber-800 dark:text-amber-200'
+                : 'bg-white dark:bg-[#0B1120] hover:bg-slate-100 dark:hover:bg-[#16213A] border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200'
+            }`}
+          >
+            <Subtitles className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+            <span>Xuất phụ đề</span>
+          </button>
+
+          {onExportProject ? (
+            <button
+              type="button"
+              data-testid="save-project-button"
+              disabled={lines.length === 0}
+              onClick={onExportProject}
+              title="Lưu toàn bộ kịch bản, nhân vật & cấu hình trộn ra file .khmerproj.json (không chứa API Key)"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#0B1120] hover:bg-slate-100 dark:hover:bg-[#16213A] border border-slate-200 dark:border-white/10 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap disabled:opacity-50"
+            >
+              <Save className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" aria-hidden="true" />
+              <span>Lưu dự án</span>
+            </button>
+          ) : null}
+
+          {onImportProjectFile ? (
+            <>
+              <button
+                type="button"
+                data-testid="open-project-button"
+                onClick={() => projectFileInputRef.current?.click()}
+                title="Mở lại tệp dự án .khmerproj.json đã lưu trước đó"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#0B1120] hover:bg-slate-100 dark:hover:bg-[#16213A] border border-slate-200 dark:border-white/10 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap"
+              >
+                <FolderOpen className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                <span>Mở dự án</span>
+              </button>
+              <input
+                ref={projectFileInputRef}
+                type="file"
+                accept=".khmerproj.json,.json,application/json"
+                onChange={handleProjectFileInputChange}
+                aria-label="Chọn tệp dự án .khmerproj.json để mở lại"
+                data-testid="open-project-file-input"
+                className="hidden"
+              />
+            </>
+          ) : null}
+
+          <button
+            type="button"
+            onClick={onAddLine}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 dark:bg-cyan-500/20 dark:hover:bg-cyan-500/30 border border-transparent dark:border-cyan-400/40 text-xs font-bold text-white dark:text-cyan-200 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+            Thêm câu thoại
+          </button>
+        </div>
       </div>
+
+      {/* Collapsible Bilingual Subtitle Export Panel (.SRT / .VTT) */}
+      {isSubtitlePanelOpen && lines.length > 0 ? (
+        <div
+          data-testid="subtitle-export-panel"
+          className="px-4 sm:px-5 py-3.5 border-b border-slate-200/80 dark:border-white/10 bg-amber-50/50 dark:bg-[#0E182D] space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Subtitles className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" aria-hidden="true" />
+              <span className="text-xs font-bold text-slate-900 dark:text-white">
+                Xuất phụ đề (.SRT / .VTT) — 0đ API
+              </span>
+              <span className="text-[10px] px-2 py-0.5 rounded-md bg-slate-200/80 dark:bg-white/10 text-slate-600 dark:text-slate-300 font-medium">
+                {hasMixedTiming
+                  ? 'Khớp mốc giờ bản thu đã mix'
+                  : 'Theo mốc giờ câu thoại / ước lượng tự động'}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setIsSubtitlePanelOpen(false)}
+              aria-label="Đóng bảng xuất phụ đề"
+              className="p-1 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+            >
+              <X className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            {/* Format selector */}
+            <div className="flex items-center gap-1 rounded-lg bg-white dark:bg-[#0B1120] border border-slate-200 dark:border-white/10 p-1">
+              {(['srt', 'vtt'] as const).map((fmt) => (
+                <button
+                  key={fmt}
+                  type="button"
+                  data-testid={`subtitle-format-${fmt}`}
+                  onClick={() => setSubtitleFormat(fmt)}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-bold uppercase transition-colors ${
+                    subtitleFormat === fmt
+                      ? 'bg-cyan-600 text-white'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/5'
+                  }`}
+                >
+                  .{fmt}
+                </button>
+              ))}
+            </div>
+
+            {/* Language mode selector */}
+            <div className="flex flex-wrap items-center gap-1 rounded-lg bg-white dark:bg-[#0B1120] border border-slate-200 dark:border-white/10 p-1">
+              {(
+                [
+                  { id: 'khmer', label: 'Chỉ tiếng Khmer' },
+                  { id: 'vietnamese', label: 'Chỉ tiếng Việt' },
+                  { id: 'bilingual', label: 'Song ngữ Khmer + Việt' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  data-testid={`subtitle-lang-${opt.id}`}
+                  onClick={() => setSubtitleLangMode(opt.id)}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                    subtitleLangMode === opt.id
+                      ? 'bg-amber-600 text-white'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/5'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              data-testid="download-subtitle-button"
+              onClick={handleDownloadSubtitles}
+              className="ml-auto inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-colors whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>
+                Tải .{subtitleFormat.toUpperCase()} ({subtitlePreview?.cueCount ?? 0} câu)
+              </span>
+            </button>
+          </div>
+
+          {subtitlePreview && subtitlePreview.content ? (
+            <pre
+              data-testid="subtitle-export-preview"
+              className="rounded-lg bg-slate-900 text-slate-100 px-3 py-2 text-[11px] font-mono overflow-x-auto max-h-36 leading-relaxed border border-slate-700/80"
+            >
+              {subtitlePreview.content.split('\n').slice(0, 9).join('\n')}
+            </pre>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className="p-4 sm:p-5 space-y-3.5">
         {/* Admin-only Merge Adjacent TTS Toggle */}

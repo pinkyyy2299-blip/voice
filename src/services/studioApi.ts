@@ -2,6 +2,7 @@ import type {
   AnalyzedMediaCharacter,
   ApiKeyState,
   DialogueLine,
+  GlossaryEntry,
   KeyPoolStatus,
   MediaAnalysisApiResponse,
   ScriptContextId,
@@ -10,6 +11,7 @@ import type {
   TtsModelId,
   VisualKeyframe,
 } from '../types';
+import { serializeGlossaryHeaderValue } from '../utils/glossary';
 import type { RawTranslatedLine } from '../utils/scriptHelpers';
 import {
   acquireKeyLease,
@@ -180,8 +182,22 @@ export interface TestKeyApiResponse {
   retryAfterSec?: number;
 }
 
+export interface ZeroConfigTrialStatus {
+  enabled: boolean;
+  limit: number;
+  maxDurationSec: number;
+  used: number;
+  remaining: number;
+  exhausted: boolean;
+  exempt: boolean;
+}
+
 export class StudioApiError extends Error {
   status: number;
+  code?: string;
+  trialUsed?: number;
+  trialLimit?: number;
+  maxDurationSec?: number;
   detail: string;
   rawError?: string;
   rawErrorMessage?: string;
@@ -208,6 +224,10 @@ export class StudioApiError extends Error {
   constructor(params: {
     message: string;
     status: number;
+    code?: string;
+    trialUsed?: number;
+    trialLimit?: number;
+    maxDurationSec?: number;
     detail?: string;
     rawError?: string;
     rawErrorMessage?: string;
@@ -234,6 +254,10 @@ export class StudioApiError extends Error {
     super(params.message);
     this.name = 'StudioApiError';
     this.status = params.status;
+    this.code = params.code;
+    this.trialUsed = params.trialUsed;
+    this.trialLimit = params.trialLimit;
+    this.maxDurationSec = params.maxDurationSec;
     this.detail = params.detail || '';
     this.rawError = params.rawError;
     this.rawErrorMessage = params.rawErrorMessage;
@@ -257,6 +281,27 @@ export class StudioApiError extends Error {
     this.rawModelTextSnippet = params.rawModelTextSnippet;
     this.attempts = params.attempts;
   }
+}
+
+export function isZeroConfigTerminalError(err: unknown): boolean {
+  if (!(err instanceof StudioApiError)) return false;
+  return (
+    err.code === 'ZERO_CONFIG_TRIAL_EXHAUSTED' ||
+    err.code === 'ZERO_CONFIG_DURATION_EXCEEDED' ||
+    err.code === 'ZERO_CONFIG_DISABLED' ||
+    err.code === 'ZERO_CONFIG_KEY_REQUIRED'
+  );
+}
+
+function isNonRetryablePolicyError(err: StudioApiError): boolean {
+  return (
+    isZeroConfigTerminalError(err) ||
+    err.code === 'UNAUTHORIZED' ||
+    err.code === 'SESSION_REPLACED' ||
+    err.code === 'ACCOUNT_LOCKED' ||
+    err.code === 'PLAN_EXPIRED' ||
+    err.code === 'AUTH_NOT_CONFIGURED'
+  );
 }
 
 export interface KeyRotationEvent {
@@ -722,11 +767,53 @@ function buildServerApiHeaders(
   return headers;
 }
 
+let activeZeroConfigJobId: string | null = null;
+
+export function setActiveZeroConfigJobId(jobId: string | null): void {
+  activeZeroConfigJobId = jobId && jobId.trim() ? jobId.trim().slice(0, 80) : null;
+}
+
+export function getActiveZeroConfigJobId(): string | null {
+  return activeZeroConfigJobId;
+}
+
+export async function fetchZeroConfigStatus(): Promise<ZeroConfigTrialStatus | null> {
+  try {
+    const headers = await buildAuthenticatedServerApiHeaders(null, {
+      Accept: 'application/json',
+    });
+    const res = await fetch('/api/zero-config-status', {
+      method: 'GET',
+      headers,
+      cache: 'no-store',
+    });
+    if (!res.ok) return null;
+    const data = (await res.json().catch(() => null)) as
+      | (ZeroConfigTrialStatus & { ok?: boolean })
+      | null;
+    if (!data || typeof data.enabled !== 'boolean') return null;
+    return {
+      enabled: data.enabled,
+      limit: typeof data.limit === 'number' ? data.limit : 3,
+      maxDurationSec: typeof data.maxDurationSec === 'number' ? data.maxDurationSec : 60,
+      used: typeof data.used === 'number' ? data.used : 0,
+      remaining: typeof data.remaining === 'number' ? data.remaining : 0,
+      exhausted: Boolean(data.exhausted),
+      exempt: Boolean(data.exempt),
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function buildAuthenticatedServerApiHeaders(
   customApiKey: string | null,
   extra?: Record<string, string>
 ): Promise<Record<string, string>> {
   const headers = buildServerApiHeaders(customApiKey, extra);
+  if (!customApiKey?.trim() && activeZeroConfigJobId && !headers['x-zero-config-job-id']) {
+    headers['x-zero-config-job-id'] = activeZeroConfigJobId;
+  }
   try {
     const supabase = getSupabaseClient();
     if (supabase) {
@@ -797,12 +884,18 @@ async function parseServerApiError(
     Boolean(body?.isRateLimit) ||
     status === 429 ||
     /429|RESOURCE_EXHAUSTED|quota/i.test(`${message} ${rawError}`);
+  const errorCode = typeof body?.code === 'string' && body.code.trim() ? body.code.trim() : undefined;
+  const isZeroConfigError =
+    errorCode === 'ZERO_CONFIG_TRIAL_EXHAUSTED' ||
+    errorCode === 'ZERO_CONFIG_DURATION_EXCEEDED' ||
+    errorCode === 'ZERO_CONFIG_DISABLED';
   const isServerSessionAuthError =
-    body?.code === 'UNAUTHORIZED' ||
-    body?.code === 'SESSION_REPLACED' ||
-    body?.code === 'ACCOUNT_LOCKED' ||
-    body?.code === 'PLAN_EXPIRED' ||
-    body?.code === 'AUTH_NOT_CONFIGURED';
+    isZeroConfigError ||
+    errorCode === 'UNAUTHORIZED' ||
+    errorCode === 'SESSION_REPLACED' ||
+    errorCode === 'ACCOUNT_LOCKED' ||
+    errorCode === 'PLAN_EXPIRED' ||
+    errorCode === 'AUTH_NOT_CONFIGURED';
   const isInvalidKey =
     !isUnsupportedEndpoint &&
     !isServerSessionAuthError &&
@@ -810,18 +903,23 @@ async function parseServerApiError(
       status === 401 ||
       (status === 400 && /API_KEY_INVALID|API key not valid/i.test(`${message} ${rawError}`)));
   const isTransientOverload =
-    Boolean(body?.isTransientOverload) ||
-    status === 503 ||
-    status === 500 ||
-    status === 504;
+    !isZeroConfigError &&
+    (Boolean(body?.isTransientOverload) ||
+      status === 503 ||
+      status === 500 ||
+      status === 504);
 
   return new StudioApiError({
     message,
     status,
+    code: errorCode,
+    trialUsed: typeof body?.trialUsed === 'number' ? body.trialUsed : undefined,
+    trialLimit: typeof body?.trialLimit === 'number' ? body.trialLimit : undefined,
+    maxDurationSec: typeof body?.maxDurationSec === 'number' ? body.maxDurationSec : undefined,
     detail,
     rawError,
     rawErrorMessage,
-    isRateLimit,
+    isRateLimit: isZeroConfigError ? false : isRateLimit,
     isInvalidKey,
     isTransientOverload,
     isTtsEmptyAudio:
@@ -1022,6 +1120,9 @@ export async function executeWithKeyFailover<T>(
       }
       const nowMs = getNow();
       const apiErr = toStudioApiError(err, 'geminiApiTask', activeModel);
+      if (isNonRetryablePolicyError(apiErr)) {
+        throw apiErr;
+      }
 
       // Tier 3 TTS Recovery: If Tier 1 & Tier 2 returned finishReason: "OTHER" / empty audio inlineData,
       // automatically switch to `gemini-2.5-pro-preview-tts` (pure Khmer text) and rotate to the next ready API key if available.
@@ -1687,6 +1788,9 @@ export async function executeWithProPriorityAcrossKeys<T>(
             const apiErr = toStudioApiError(err, config.kind, candidateModel);
             if (!apiErr.modelAttempted && candidateModel) {
               apiErr.modelAttempted = candidateModel;
+            }
+            if (isNonRetryablePolicyError(apiErr)) {
+              throw apiErr;
             }
             lastError = apiErr;
             const errNowMs = getNow();
@@ -2736,7 +2840,8 @@ export function translateVietnameseToKhmer(
   context: ScriptContextId,
   voiceMode: 'single' | 'dual',
   analysisModel?: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  glossary?: GlossaryEntry[]
 ): Promise<TranslateApiResponse> {
   return executeWithProPriorityAcrossKeys<TranslateApiResponse>(
     (candidate, selectedModel) => {
@@ -2751,6 +2856,7 @@ export function translateVietnameseToKhmer(
             analysisModel: selectedModel,
             strictModel: true,
             clientManagedOverload: true,
+            glossary,
             signal: sig,
           }) as Promise<TranslateApiResponse>,
         (apiKey, sig) =>
@@ -2762,6 +2868,7 @@ export function translateVietnameseToKhmer(
               voiceMode,
               analysisModel: selectedModel,
               strictModel: true,
+              glossary,
             },
             apiKey,
             selectedModel,
@@ -2966,6 +3073,7 @@ export function analyzeMediaInline(params: {
   speakerContextHint?: string;
   visualKeyframes?: VisualKeyframe[];
   mediaDurationSec?: number;
+  glossary?: GlossaryEntry[];
   loadBalance?: 'round_robin';
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -2992,6 +3100,7 @@ export function analyzeMediaInline(params: {
             speakerContextHint: params.speakerContextHint,
             visualKeyframes: params.visualKeyframes,
             mediaDurationSec: params.mediaDurationSec,
+            glossary: params.glossary,
             strictModel: true,
             clientManagedOverload: true,
             signal: sig,
@@ -3015,6 +3124,7 @@ export function analyzeMediaInline(params: {
               speakerContextHint: params.speakerContextHint,
               visualKeyframes: params.visualKeyframes,
               mediaDurationSec: params.mediaDurationSec,
+              glossary: params.glossary,
               strictModel: true,
             },
             apiKey,
@@ -3056,6 +3166,8 @@ export function analyzeMediaFileUpload(params: {
   purpose?: ModelTaskPurpose;
   speakerContextHint?: string;
   visualKeyframes?: VisualKeyframe[];
+  mediaDurationSec?: number;
+  glossary?: GlossaryEntry[];
   signal?: AbortSignal;
 }): Promise<MediaAnalysisApiResponse> {
   return executeWithProPriorityAcrossKeys<MediaAnalysisApiResponse>(
@@ -3079,6 +3191,7 @@ export function analyzeMediaFileUpload(params: {
             purpose: params.purpose ?? 'analyze_short_combined',
             speakerContextHint: params.speakerContextHint,
             visualKeyframes: params.visualKeyframes,
+            glossary: params.glossary,
             strictModel: true,
             clientManagedOverload: true,
             signal: sig,
@@ -3101,6 +3214,9 @@ export function analyzeMediaFileUpload(params: {
           if (typeof params.originalFileSizeBytes === 'number' && params.originalFileSizeBytes > 0) {
             headers['x-original-file-size'] = String(params.originalFileSizeBytes);
           }
+          if (typeof params.mediaDurationSec === 'number' && params.mediaDurationSec > 0) {
+            headers['x-media-duration-sec'] = String(Math.round(params.mediaDurationSec * 10) / 10);
+          }
           if (params.responseFormat === 'plain_text') {
             headers['x-response-format'] = 'plain_text';
           }
@@ -3115,6 +3231,10 @@ export function analyzeMediaFileUpload(params: {
           }
           if (params.speakerContextHint) {
             headers['x-speaker-context-hint'] = encodeURIComponent(params.speakerContextHint);
+          }
+          const glossaryHeader = serializeGlossaryHeaderValue(params.glossary);
+          if (glossaryHeader) {
+            headers['x-glossary-json'] = glossaryHeader;
           }
           return postServerBinary<MediaAnalysisApiResponse>(
             '/api/analyze-media/upload',
@@ -3151,6 +3271,7 @@ export function transcribeMediaAudioInline(params: {
   analysisModel?: string;
   forcedSpeakerMode?: SpeakerDetectionMode;
   speakerContextHint?: string;
+  mediaDurationSec?: number;
   loadBalance?: 'round_robin';
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -3180,6 +3301,7 @@ export function transcribeMediaAudioInline(params: {
               analysisModel: selectedModel,
               forcedSpeakerMode: params.forcedSpeakerMode,
               speakerContextHint: params.speakerContextHint,
+              mediaDurationSec: params.mediaDurationSec,
               strictModel: true,
             },
             apiKey,
@@ -3212,6 +3334,7 @@ export function translateTranscriptToKhmer(params: {
   context: ScriptContextId;
   analysisModel?: string;
   speakerContextHint?: string;
+  glossary?: GlossaryEntry[];
   loadBalance?: 'round_robin';
   signal?: AbortSignal;
 }): Promise<MediaAnalysisApiResponse> {
@@ -3226,6 +3349,7 @@ export function translateTranscriptToKhmer(params: {
             context: params.context,
             analysisModel: selectedModel,
             speakerContextHint: params.speakerContextHint,
+            glossary: params.glossary,
             strictModel: true,
             clientManagedOverload: true,
             signal: sig,
@@ -3238,6 +3362,7 @@ export function translateTranscriptToKhmer(params: {
               context: params.context,
               analysisModel: selectedModel,
               speakerContextHint: params.speakerContextHint,
+              glossary: params.glossary,
               strictModel: true,
             },
             apiKey,

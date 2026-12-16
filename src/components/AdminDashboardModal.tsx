@@ -1341,6 +1341,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
           {activeTab === 'replicate' ? (
             <AdminReplicateUsageTab
               authMode={adminUser.authMode}
+              adminEmail={adminUser.email}
               onNotify={onNotify}
             />
           ) : null}

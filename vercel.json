@@ -23,6 +23,16 @@
     }
   ],
   "rewrites": [
+    { "source": "/api/test-key", "destination": "/api/ai?op=test-key" },
+    { "source": "/api/models/list", "destination": "/api/ai?op=models-list" },
+    { "source": "/api/translate", "destination": "/api/ai?op=translate" },
+    { "source": "/api/analyze-media", "destination": "/api/ai?op=analyze-media" },
+    { "source": "/api/transcribe-media", "destination": "/api/ai?op=transcribe-media" },
+    { "source": "/api/translate-transcript", "destination": "/api/ai?op=translate-transcript" },
+    { "source": "/api/detect-speakers", "destination": "/api/ai?op=detect-speakers" },
+    { "source": "/api/auto-cast", "destination": "/api/ai?op=auto-cast" },
+    { "source": "/api/tts/line", "destination": "/api/ai?op=tts-line" },
+    { "source": "/api/tts/multispeaker", "destination": "/api/ai?op=tts-multispeaker" },
     {
       "source": "/((?!api(?:/|$)|ffmpeg-core(?:/|$)).*)",
       "destination": "/index.html"

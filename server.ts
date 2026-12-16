@@ -24,8 +24,9 @@ import {
   serverTranslateVietnameseToKhmer,
   type TranscribedMediaStageResult,
 } from './server/geminiEngine.ts';
-import type { SpeakerDetectionMode, VisualKeyframe } from './src/types.ts';
+import type { GlossaryEntry, SpeakerDetectionMode, VisualKeyframe } from './src/types.ts';
 import type { ModelTaskPurpose } from './src/utils/geminiModelSelector.ts';
+import { parseGlossaryHeaderValue, sanitizeGlossaryEntries } from './src/utils/glossary.ts';
 import {
   MAX_DIRECT_BINARY_RESPONSE_BYTES,
   fetchReplicateUsageSummary,
@@ -43,6 +44,10 @@ import {
 } from './server/adminAuthGuard.ts';
 import { processVietqrWebhookRequest } from './server/vietqrWebhookEngine.ts';
 import { handleVaultHttpRequest } from './server/vaultEngine.ts';
+import {
+  enforceZeroConfigTrialAccess,
+  getZeroConfigTrialStatus,
+} from './server/zeroConfigTrialGuard.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -146,7 +151,58 @@ async function requireActiveAiUser(
     });
     return;
   }
+  res.locals.activeAiUser = auth;
   next();
+}
+
+async function enforceZeroConfigRouteAccess(
+  req: Request,
+  res: Response,
+  options: {
+    customApiKey: string | null;
+    consumeSlot: boolean;
+    videoDurationSec?: number;
+  }
+): Promise<boolean> {
+  const auth = res.locals.activeAiUser as ActiveUserAuthSuccess | undefined;
+  if (!auth) return true;
+  const headerDuration = Number(req.header('x-media-duration-sec') || '0');
+  const resolvedDuration =
+    typeof options.videoDurationSec === 'number' &&
+    Number.isFinite(options.videoDurationSec) &&
+    options.videoDurationSec > 0
+      ? options.videoDurationSec
+      : Number.isFinite(headerDuration) && headerDuration > 0
+        ? headerDuration
+        : undefined;
+
+  const access = await enforceZeroConfigTrialAccess({
+    auth,
+    customApiKey: options.customApiKey,
+    consumeSlot: options.consumeSlot,
+    jobId: req.header('x-zero-config-job-id') || undefined,
+    videoDurationSec: resolvedDuration,
+    env: process.env,
+  });
+
+  if (access.allowed === false) {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(access.status).json({
+      ok: false,
+      code: access.code,
+      error: access.error,
+      trialUsed: access.trialUsed,
+      trialLimit: access.trialLimit,
+      maxDurationSec: access.maxDurationSec,
+    });
+    return false;
+  }
+
+  if (!access.bypassed) {
+    res.setHeader('X-Zero-Config-Used', String(access.used));
+    res.setHeader('X-Zero-Config-Remaining', String(access.remaining));
+  }
+  return true;
 }
 
 // Health check (never exposes GEMINI_API_KEY or REPLICATE_API_TOKEN)
@@ -156,6 +212,17 @@ app.get('/api/health', (_req: Request, res: Response) => {
     ok: true,
     hasApiKey: Boolean(process.env.GEMINI_API_KEY?.trim()),
     hasVocalRemovalApi: hasConfiguredVocalRemovalApi(),
+  });
+});
+
+// 0-Config Trial Status (backend-authoritative count of free <=60s videos remaining)
+app.get('/api/zero-config-status', requireActiveAiUser, async (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const auth = res.locals.activeAiUser as ActiveUserAuthSuccess;
+  const status = await getZeroConfigTrialStatus(auth, process.env);
+  res.json({
+    ok: true,
+    ...status,
   });
 });
 
@@ -213,7 +280,12 @@ app.post(
     }
 
     const auth = res.locals.vocalRemovalAuth as ActiveUserAuthSuccess;
-    const quota = await consumeUserVocalRemovalQuota(auth, process.env);
+    const rawDurationHeader = Number(req.header('x-audio-duration-sec') || '0');
+    const audioDurationSec =
+      Number.isFinite(rawDurationHeader) && rawDurationHeader > 0 ? rawDurationHeader : undefined;
+    const quota = await consumeUserVocalRemovalQuota(auth, process.env, Date.now(), {
+      audioDurationSec,
+    });
     if (quota.ok === false) {
       if (quota.retryAfterSec) {
         res.setHeader('Retry-After', String(quota.retryAfterSec));
@@ -394,13 +466,17 @@ app.post('/api/models/list', requireActiveAiUser, async (req: Request, res: Resp
 // 1. Natural Spoken Khmer Scriptwriter & Translator
 app.post('/api/translate', requireActiveAiUser, async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
+  if (!(await enforceZeroConfigRouteAccess(req, res, { customApiKey, consumeSlot: true }))) {
+    return;
+  }
   try {
-    const { inputText, context, voiceMode, analysisModel, strictModel } = (req.body ?? {}) as {
+    const { inputText, context, voiceMode, analysisModel, strictModel, glossary } = (req.body ?? {}) as {
       inputText?: string;
       context?: string;
       voiceMode?: 'single' | 'dual';
       analysisModel?: string;
       strictModel?: boolean;
+      glossary?: GlossaryEntry[];
     };
     const result = await serverTranslateVietnameseToKhmer(customApiKey, {
       inputText: typeof inputText === 'string' ? inputText : '',
@@ -409,6 +485,7 @@ app.post('/api/translate', requireActiveAiUser, async (req: Request, res: Respon
       analysisModel,
       strictModel: Boolean(strictModel || isStrictModelHeader(req)),
       clientManagedOverload: isClientManagedOverloadRequest(req),
+      glossary: Array.isArray(glossary) ? sanitizeGlossaryEntries(glossary) : undefined,
     });
     res.json(result);
   } catch (err) {
@@ -445,6 +522,7 @@ app.post(
       speakerContextHint,
       visualKeyframes,
       mediaDurationSec,
+      glossary,
     } = (req.body ?? {}) as {
       mediaBase64?: string;
       mimeType?: string;
@@ -462,6 +540,7 @@ app.post(
       speakerContextHint?: string;
       visualKeyframes?: VisualKeyframe[];
       mediaDurationSec?: number;
+      glossary?: GlossaryEntry[];
     };
 
     const safeExcludeModels = Array.isArray(excludeModels)
@@ -472,6 +551,16 @@ app.post(
       typeof mediaDurationSec === 'number' && Number.isFinite(mediaDurationSec) && mediaDurationSec > 0
         ? mediaDurationSec
         : undefined;
+
+    if (
+      !(await enforceZeroConfigRouteAccess(req, res, {
+        customApiKey,
+        consumeSlot: true,
+        videoDurationSec: safeMediaDurationSec,
+      }))
+    ) {
+      return;
+    }
 
     const result = await serverAnalyzeMediaInline(customApiKey, {
       mediaBase64: typeof mediaBase64 === 'string' ? mediaBase64 : '',
@@ -491,6 +580,7 @@ app.post(
       speakerContextHint: typeof speakerContextHint === 'string' ? speakerContextHint : undefined,
       visualKeyframes: Array.isArray(visualKeyframes) ? visualKeyframes : undefined,
       mediaDurationSec: safeMediaDurationSec,
+      glossary: Array.isArray(glossary) ? sanitizeGlossaryEntries(glossary) : undefined,
     });
     res.json(result);
   } catch (err) {
@@ -517,6 +607,7 @@ app.post(
       forcedSpeakerMode,
       speakerContextHint,
       strictModel,
+      mediaDurationSec,
     } = (req.body ?? {}) as {
       mediaBase64?: string;
       mimeType?: string;
@@ -524,7 +615,21 @@ app.post(
       forcedSpeakerMode?: SpeakerDetectionMode;
       speakerContextHint?: string;
       strictModel?: boolean;
+      mediaDurationSec?: number;
     };
+
+    if (
+      !(await enforceZeroConfigRouteAccess(req, res, {
+        customApiKey,
+        consumeSlot: true,
+        videoDurationSec:
+          typeof mediaDurationSec === 'number' && Number.isFinite(mediaDurationSec)
+            ? mediaDurationSec
+            : undefined,
+      }))
+    ) {
+      return;
+    }
 
     const result = await serverTranscribeMediaAudioInline(customApiKey, {
       mediaBase64: typeof mediaBase64 === 'string' ? mediaBase64 : '',
@@ -548,6 +653,9 @@ app.post(
 // 1B-3. Stage 1B (Smart Auto > 60s): Pro Colloquial Khmer Translation from Transcript
 app.post('/api/translate-transcript', requireActiveAiUser, async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
+  if (!(await enforceZeroConfigRouteAccess(req, res, { customApiKey, consumeSlot: false }))) {
+    return;
+  }
   try {
     const {
       transcript,
@@ -555,12 +663,14 @@ app.post('/api/translate-transcript', requireActiveAiUser, async (req: Request, 
       analysisModel,
       speakerContextHint,
       strictModel,
+      glossary,
     } = (req.body ?? {}) as {
       transcript?: TranscribedMediaStageResult;
       context?: string;
       analysisModel?: string;
       speakerContextHint?: string;
       strictModel?: boolean;
+      glossary?: GlossaryEntry[];
     };
 
     const result = await serverTranslateTranscriptToKhmer(customApiKey, {
@@ -570,6 +680,7 @@ app.post('/api/translate-transcript', requireActiveAiUser, async (req: Request, 
       speakerContextHint: typeof speakerContextHint === 'string' ? speakerContextHint : undefined,
       strictModel: Boolean(strictModel || isStrictModelHeader(req)),
       clientManagedOverload: isClientManagedOverloadRequest(req),
+      glossary: Array.isArray(glossary) ? sanitizeGlossaryEntries(glossary) : undefined,
     });
     res.json(result);
   } catch (err) {
@@ -588,6 +699,9 @@ app.post(
   express.raw({ type: '*/*', limit: '65mb' }),
   async (req: Request, res: Response) => {
     const customApiKey = extractRequestApiKey(req);
+    if (!(await enforceZeroConfigRouteAccess(req, res, { customApiKey, consumeSlot: true }))) {
+      return;
+    }
     try {
       const bodyBuffer = req.body;
       if (!Buffer.isBuffer(bodyBuffer) || bodyBuffer.length === 0) {
@@ -627,6 +741,8 @@ app.post(
         }
       }
 
+      const glossaryFromHeader = parseGlossaryHeaderValue(req.header('x-glossary-json'));
+
       const result = await serverAnalyzeMediaFileUpload(customApiKey, {
         buffer: bodyBuffer,
         mimeInfo,
@@ -645,6 +761,7 @@ app.post(
         clientManagedOverload: isClientManagedOverloadRequest(req),
         purpose: rawPurpose as ModelTaskPurpose | undefined,
         speakerContextHint: decodedSpeakerHint,
+        glossary: glossaryFromHeader.length > 0 ? glossaryFromHeader : undefined,
       });
       res.json(result);
     } catch (err) {
@@ -664,6 +781,9 @@ app.post(
   largeInlineMediaJsonParser,
   async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
+  if (!(await enforceZeroConfigRouteAccess(req, res, { customApiKey, consumeSlot: false }))) {
+    return;
+  }
   try {
     const { mediaBase64, mimeType, analysisModel, strictModel, visualKeyframes } = (req.body ?? {}) as {
       mediaBase64?: string;
@@ -698,6 +818,9 @@ app.post(
   express.raw({ type: '*/*', limit: '65mb' }),
   async (req: Request, res: Response) => {
     const customApiKey = extractRequestApiKey(req);
+    if (!(await enforceZeroConfigRouteAccess(req, res, { customApiKey, consumeSlot: false }))) {
+      return;
+    }
     try {
       const bodyBuffer = req.body;
       if (!Buffer.isBuffer(bodyBuffer) || bodyBuffer.length === 0) {
@@ -738,6 +861,9 @@ app.post(
 // 2. Smart Auto-Casting (Voice ID + Character Profile + Khmer Greeting)
 app.post('/api/auto-cast', requireActiveAiUser, async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
+  if (!(await enforceZeroConfigRouteAccess(req, res, { customApiKey, consumeSlot: false }))) {
+    return;
+  }
   try {
     const { lines, context, voiceMode, characterNames, analysisModel, strictModel } = (req.body ??
       {}) as {
@@ -776,6 +902,9 @@ app.post('/api/auto-cast', requireActiveAiUser, async (req: Request, res: Respon
 // 3. Single-Speaker / Single-Line TTS (1-speaker combined, preview, or segmented per-line)
 app.post('/api/tts/line', requireActiveAiUser, async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
+  if (!(await enforceZeroConfigRouteAccess(req, res, { customApiKey, consumeSlot: false }))) {
+    return;
+  }
   try {
     const { text, voiceName, gender, style, expressive, ttsModel, pureTextOnly, strictModel } =
       (req.body ?? {}) as {
@@ -813,6 +942,9 @@ app.post('/api/tts/line', requireActiveAiUser, async (req: Request, res: Respons
 // 4. Combined 1-Request Dual-Speaker TTS (multiSpeakerVoiceConfig)
 app.post('/api/tts/multispeaker', requireActiveAiUser, async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
+  if (!(await enforceZeroConfigRouteAccess(req, res, { customApiKey, consumeSlot: false }))) {
+    return;
+  }
   try {
     const { lines, speakers, ttsModel, pureTextOnly, strictModel } = (req.body ?? {}) as {
       lines?: Array<{ speaker: string; text: string; style?: string }>;

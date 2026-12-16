@@ -168,7 +168,15 @@ export default async function handler(
   }
 
   // Step 4: Charge rate-limit quota ONLY after auth, config, and audio payload are valid
-  const quota = await consumeUserVocalRemovalQuota(auth, process.env);
+  const rawDurationHeader = req.headers['x-audio-duration-sec'];
+  const parsedDurationSec = Number(
+    Array.isArray(rawDurationHeader) ? rawDurationHeader[0] : rawDurationHeader
+  );
+  const audioDurationSec =
+    Number.isFinite(parsedDurationSec) && parsedDurationSec > 0 ? parsedDurationSec : undefined;
+  const quota = await consumeUserVocalRemovalQuota(auth, process.env, Date.now(), {
+    audioDurationSec,
+  });
   if (quota.ok === false) {
     if (quota.retryAfterSec) {
       res.setHeader('Retry-After', String(quota.retryAfterSec));

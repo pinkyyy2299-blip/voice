@@ -10,7 +10,12 @@ import {
   Upload,
   VolumeX,
 } from 'lucide-react';
-import type { CustomAudioAsset, MixerSettings, TtsModelId } from '../types';
+import type {
+  CustomAudioAsset,
+  MixerSettings,
+  TtsModelId,
+  VocalRemovalMode,
+} from '../types';
 import {
   BUILTIN_BGM_CATEGORIES,
   BUILTIN_BGM_LIST,
@@ -223,6 +228,68 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = React.memo(({
 
           {settings.keepOriginalVideoAudio ? (
             <div className="pt-2 border-t border-emerald-500/20 dark:border-emerald-400/20 space-y-2.5">
+              {/* 3-Mode Vocal Removal Selector */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-slate-700 dark:text-slate-200 font-medium">
+                    Chế độ tách giọng gốc
+                  </span>
+                  <span className="text-[10px] text-emerald-700 dark:text-emerald-300 font-medium">
+                    {(settings.vocalRemovalMode ?? 'auto') === 'auto'
+                      ? 'Tiết kiệm GPU'
+                      : (settings.vocalRemovalMode ?? 'auto') === 'demucs'
+                        ? 'Chất lượng cao nhất'
+                        : '0đ · Tức thì'}
+                  </span>
+                </div>
+                <div
+                  role="radiogroup"
+                  aria-label="Chọn chế độ tách giọng gốc"
+                  data-testid="vocal-removal-mode-selector"
+                  className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-white/80 dark:bg-slate-900/70 border border-slate-200 dark:border-white/10"
+                >
+                  {(
+                    [
+                      {
+                        id: 'auto' as VocalRemovalMode,
+                        label: 'Tự động thông minh',
+                        hint: 'Tự bỏ qua AI Demucs khi video thuần giọng nói không nhạc nền (tiết kiệm 50–70% GPU).',
+                      },
+                      {
+                        id: 'demucs' as VocalRemovalMode,
+                        label: 'Luôn AI Demucs',
+                        hint: 'Luôn gửi qua máy chủ AI Demucs để tách nhạc nền tối ưu cho mọi video.',
+                      },
+                      {
+                        id: 'browser' as VocalRemovalMode,
+                        label: 'Nhanh trình duyệt',
+                        hint: 'Xử lý hoàn toàn trên trình duyệt (Stereo/VAD), không gọi máy chủ AI.',
+                      },
+                    ] as const
+                  ).map((opt) => {
+                    const active = (settings.vocalRemovalMode ?? 'auto') === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        data-testid={`vocal-mode-${opt.id}`}
+                        title={opt.hint}
+                        onClick={() => onUpdateSettings({ vocalRemovalMode: opt.id })}
+                        className={`px-2 py-1.5 rounded-md text-[11px] font-semibold leading-tight text-center transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-emerald-600 dark:bg-emerald-500 text-white dark:text-slate-950 shadow-xs'
+                            : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               <div>
                 <div className="flex items-center justify-between text-xs mb-1">
                   <label
