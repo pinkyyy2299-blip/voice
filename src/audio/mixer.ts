@@ -669,98 +669,17 @@ export async function renderStudioMix(params: {
       )
     : timeline.totalDurationSec;
 
-  const totalSamples = Math.max(1, Math.ceil(totalDurationSec * MIX_SAMPLE_RATE));
-
-  // Render Pass 1: Master Mix (Voices + Optional Original Video Audio + Optional User-Selected BGM)
-  const masterCtx = new OfflineAudioContext(2, totalSamples, MIX_SAMPLE_RATE);
-
-  // Soft studio limiter/compressor on master bus to keep vocals crisp & prevent clipping when layers combine
-  const masterCompressor = masterCtx.createDynamicsCompressor();
-  masterCompressor.threshold.value = -4;
-  masterCompressor.knee.value = 8;
-  masterCompressor.ratio.value = 3.5;
-  masterCompressor.attack.value = 0.005;
-  masterCompressor.release.value = 0.12;
-  masterCompressor.connect(masterCtx.destination);
-
-  // Track A (Optional): Original/Instrumental Video Audio using 2-Tier Vocal Separation
-  // Unified gain math: baseGain = originalAudioVolume / 100 (default 0.90),
-  // speechGain = baseGain * clamp(originalSpeechDuckLevel / 100, 0, 0.5) (default 0.90 * 0.25 = 0.225).
-  // - 'demucs': holds baseGain outside speech, ducks smoothly to speechGain during Khmer speech.
-  // - 'stereo_cancel': uses speechGain directly with VAD-expanded masks.
-  // - 'vad_mute': strictly forces exact 0.0 inside VAD-expanded masks (zero original voice bleed, no weak EQ filters).
   const originalAudioVolumePct = clamp(settings.originalAudioVolume ?? 90, 0, 100);
   const originalBaseGain = originalAudioVolumePct / 100;
   const originalSpeechDuckPct = clamp(settings.originalSpeechDuckLevel ?? 25, 0, 50);
-  let hasOriginalVideoAudioMixed = false;
-  let appliedInstrumentalMode: InstrumentalMode | undefined;
-
-  if (shouldMixOriginalAudio && originalVideoAudioBuffer) {
-    hasOriginalVideoAudioMixed = true;
-    appliedInstrumentalMode = instrumentalMode;
-    if (originalBaseGain > 0.0001) {
-      const segmentTargetsById = new Map(
-        preparedSegments.map((seg) => [
-          seg.id,
-          { targetStartSec: seg.targetStartSec ?? null, targetEndSec: seg.targetEndSec ?? null },
-        ])
-      );
-      const baseSpeechMasks = computeUnionSpeechMasks({
-        voiceEvents: timeline.voiceEvents,
-        segmentTargetsById,
-        totalDurationSec,
-      });
-
-      const effectiveSpeechMasks =
-        instrumentalMode === 'demucs'
-          ? baseSpeechMasks
-          : expandSpeechMasksWithVad(
-              rawOriginalAudioBufferForVad ?? originalVideoAudioBuffer,
-              baseSpeechMasks
-            );
-
-      const originalGainEnvelope = computeInstrumentalGainEnvelope({
-        mode: instrumentalMode,
-        masks: effectiveSpeechMasks,
-        totalDurationSec,
-        originalAudioVolume: originalAudioVolumePct,
-        originalSpeechDuckLevel: originalSpeechDuckPct,
-      });
-
-      const originalSource = masterCtx.createBufferSource();
-      originalSource.buffer = originalVideoAudioBuffer;
-
-      const originalGain = masterCtx.createGain();
-      applyAudioParamEnvelope(originalGain.gain, originalGainEnvelope);
-
-      originalSource.connect(originalGain).connect(masterCompressor);
-      originalSource.start(0);
-    }
-  }
-
-  // Track B (Optional): User-selected BGM track with looping + Auto-Ducking + Fade-in/out envelope
+  const hasOriginalVideoAudioMixed = Boolean(shouldMixOriginalAudio && originalVideoAudioBuffer);
+  const appliedInstrumentalMode: InstrumentalMode | undefined = hasOriginalVideoAudioMixed
+    ? instrumentalMode
+    : undefined;
+  const hasAudibleOriginalTrack = Boolean(
+    hasOriginalVideoAudioMixed && originalVideoAudioBuffer && originalBaseGain > 0.0001
+  );
   const bgmUsed = Boolean(bgmBuffer && bgmBaseGain > 0.001);
-  if (bgmBuffer && bgmBaseGain > 0.001) {
-    const bgmSource = masterCtx.createBufferSource();
-    bgmSource.buffer = bgmBuffer;
-    bgmSource.loop = true;
-
-    const bgmGainNode = masterCtx.createGain();
-    const env = timeline.bgmGainEnvelope;
-    if (env.length > 0) {
-      let lastTime = Math.max(0, env[0].timeSec);
-      bgmGainNode.gain.setValueAtTime(Math.max(0, env[0].gain), lastTime);
-      for (let i = 1; i < env.length; i++) {
-        const nextTime = Math.max(lastTime, env[i].timeSec);
-        bgmGainNode.gain.linearRampToValueAtTime(Math.max(0, env[i].gain), nextTime);
-        lastTime = nextTime;
-      }
-    }
-
-    bgmSource.connect(bgmGainNode).connect(masterCompressor);
-    bgmSource.start(0);
-    bgmSource.stop(totalDurationSec);
-  }
 
   // Track C: Pre-stretch Khmer Voice lines off-main-thread via WSOLA DSP Web Worker
   const voiceById = new Map(preparedSegments.map((s) => [s.id, s]));
@@ -790,6 +709,128 @@ export async function renderStudioMix(params: {
     return stretchedVoiceById.get(vEv.id) ?? rawBuf;
   };
 
+  const VOICE_ONLY_SAMPLE_RATE = 24000;
+  const voiceTotalSamples = Math.max(1, Math.ceil(totalDurationSec * VOICE_ONLY_SAMPLE_RATE));
+
+  const createVoiceOnlyContext = (): OfflineAudioContext => {
+    const ctx = new OfflineAudioContext(1, voiceTotalSamples, VOICE_ONLY_SAMPLE_RATE);
+    for (const vEv of timeline.voiceEvents) {
+      const seg = voiceById.get(vEv.id);
+      if (!seg) continue;
+      const src = ctx.createBufferSource();
+      src.buffer = getPitchPreservedVoiceBuffer(vEv, seg.buffer);
+      src.playbackRate.value = 1.0;
+      src.connect(ctx.destination);
+      src.start(vEv.startSec);
+    }
+    return ctx;
+  };
+
+  // Single-pass fast path: when neither original video audio nor BGM is active,
+  // avoid a redundant 44.1kHz stereo OfflineAudioContext render & duplicate WAV encoding (50% less CPU/RAM).
+  if (!hasAudibleOriginalTrack && !bgmUsed) {
+    const voiceCtx = createVoiceOnlyContext();
+    const voiceOnlyBuffer = await voiceCtx.startRendering();
+    const voiceOnlyBlob = await audioBufferToWavBlobAsync(voiceOnlyBuffer);
+    const voicePeaks = computeWaveformPeaks(voiceOnlyBuffer.getChannelData(0), 100);
+
+    return {
+      mixedBlob: voiceOnlyBlob,
+      voiceOnlyBlob,
+      mixedPeaks: voicePeaks,
+      voicePeaks,
+      durationSec: totalDurationSec,
+      voiceEvents: timeline.voiceEvents,
+      trimmedDurationById,
+      rawDurationById,
+      hasOriginalVideoAudioMixed,
+      instrumentalMode: appliedInstrumentalMode,
+      bgmUsed: false,
+    };
+  }
+
+  const totalSamples = Math.max(1, Math.ceil(totalDurationSec * MIX_SAMPLE_RATE));
+
+  // Render Pass 1: Master Mix (Voices + Optional Original Video Audio + Optional User-Selected BGM)
+  const masterCtx = new OfflineAudioContext(2, totalSamples, MIX_SAMPLE_RATE);
+
+  // Soft studio limiter/compressor on master bus to keep vocals crisp & prevent clipping when layers combine
+  const masterCompressor = masterCtx.createDynamicsCompressor();
+  masterCompressor.threshold.value = -4;
+  masterCompressor.knee.value = 8;
+  masterCompressor.ratio.value = 3.5;
+  masterCompressor.attack.value = 0.005;
+  masterCompressor.release.value = 0.12;
+  masterCompressor.connect(masterCtx.destination);
+
+  // Track A (Optional): Original/Instrumental Video Audio using 2-Tier Vocal Separation
+  // Unified gain math: baseGain = originalAudioVolume / 100 (default 0.90),
+  // speechGain = baseGain * clamp(originalSpeechDuckLevel / 100, 0, 0.5) (default 0.90 * 0.25 = 0.225).
+  // - 'demucs': holds baseGain outside speech, ducks smoothly to speechGain during Khmer speech.
+  // - 'stereo_cancel': uses speechGain directly with VAD-expanded masks.
+  // - 'vad_mute': strictly forces exact 0.0 inside VAD-expanded masks (zero original voice bleed, no weak EQ filters).
+  if (hasAudibleOriginalTrack && originalVideoAudioBuffer) {
+    const segmentTargetsById = new Map(
+      preparedSegments.map((seg) => [
+        seg.id,
+        { targetStartSec: seg.targetStartSec ?? null, targetEndSec: seg.targetEndSec ?? null },
+      ])
+    );
+    const baseSpeechMasks = computeUnionSpeechMasks({
+      voiceEvents: timeline.voiceEvents,
+      segmentTargetsById,
+      totalDurationSec,
+    });
+
+    const effectiveSpeechMasks =
+      instrumentalMode === 'demucs'
+        ? baseSpeechMasks
+        : expandSpeechMasksWithVad(
+            rawOriginalAudioBufferForVad ?? originalVideoAudioBuffer,
+            baseSpeechMasks
+          );
+
+    const originalGainEnvelope = computeInstrumentalGainEnvelope({
+      mode: instrumentalMode,
+      masks: effectiveSpeechMasks,
+      totalDurationSec,
+      originalAudioVolume: originalAudioVolumePct,
+      originalSpeechDuckLevel: originalSpeechDuckPct,
+    });
+
+    const originalSource = masterCtx.createBufferSource();
+    originalSource.buffer = originalVideoAudioBuffer;
+
+    const originalGain = masterCtx.createGain();
+    applyAudioParamEnvelope(originalGain.gain, originalGainEnvelope);
+
+    originalSource.connect(originalGain).connect(masterCompressor);
+    originalSource.start(0);
+  }
+
+  // Track B (Optional): User-selected BGM track with looping + Auto-Ducking + Fade-in/out envelope
+  if (bgmBuffer && bgmBaseGain > 0.001) {
+    const bgmSource = masterCtx.createBufferSource();
+    bgmSource.buffer = bgmBuffer;
+    bgmSource.loop = true;
+
+    const bgmGainNode = masterCtx.createGain();
+    const env = timeline.bgmGainEnvelope;
+    if (env.length > 0) {
+      let lastTime = Math.max(0, env[0].timeSec);
+      bgmGainNode.gain.setValueAtTime(Math.max(0, env[0].gain), lastTime);
+      for (let i = 1; i < env.length; i++) {
+        const nextTime = Math.max(lastTime, env[i].timeSec);
+        bgmGainNode.gain.linearRampToValueAtTime(Math.max(0, env[i].gain), nextTime);
+        lastTime = nextTime;
+      }
+    }
+
+    bgmSource.connect(bgmGainNode).connect(masterCompressor);
+    bgmSource.start(0);
+    bgmSource.stop(totalDurationSec);
+  }
+
   for (const vEv of timeline.voiceEvents) {
     const seg = voiceById.get(vEv.id);
     if (!seg) continue;
@@ -805,18 +846,7 @@ export async function renderStudioMix(params: {
   }
 
   // Render Pass 2: Clean Voice-Only track at 24kHz Mono (100% pure Khmer voice, no original audio / no BGM)
-  const VOICE_ONLY_SAMPLE_RATE = 24000;
-  const voiceTotalSamples = Math.max(1, Math.ceil(totalDurationSec * VOICE_ONLY_SAMPLE_RATE));
-  const voiceCtx = new OfflineAudioContext(1, voiceTotalSamples, VOICE_ONLY_SAMPLE_RATE);
-  for (const vEv of timeline.voiceEvents) {
-    const seg = voiceById.get(vEv.id);
-    if (!seg) continue;
-    const src = voiceCtx.createBufferSource();
-    src.buffer = getPitchPreservedVoiceBuffer(vEv, seg.buffer);
-    src.playbackRate.value = 1.0;
-    src.connect(voiceCtx.destination);
-    src.start(vEv.startSec);
-  }
+  const voiceCtx = createVoiceOnlyContext();
 
   // Execute both OfflineAudioContext renders concurrently for near-instant multi-track output
   const [mixedBuffer, voiceOnlyBuffer] = await Promise.all([

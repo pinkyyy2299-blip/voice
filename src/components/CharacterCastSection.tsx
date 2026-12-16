@@ -66,7 +66,7 @@ interface CharacterCastSectionProps {
   onProceedToStep3?: () => void;
 }
 
-export const CharacterCastSection: React.FC<CharacterCastSectionProps> = ({
+export const CharacterCastSection: React.FC<CharacterCastSectionProps> = React.memo(({
   voiceMode,
   characters,
   relationshipSummary,
@@ -925,4 +925,5 @@ export const CharacterCastSection: React.FC<CharacterCastSectionProps> = ({
       </div>
     </section>
   );
-};
+});
+CharacterCastSection.displayName = 'CharacterCastSection';

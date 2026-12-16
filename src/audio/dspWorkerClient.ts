@@ -14,15 +14,38 @@ import { applyStereoMidSideVocalCancelChannels } from './stereoVocalCancelKernel
 import { encodeWav16BitPcm } from './wavEncoder';
 import type { DspWorkerRequest, DspWorkerResponse } from './dspWorker';
 
+export const DSP_WORKER_JOB_TIMEOUT_MS = 30_000;
+
 interface PendingJob {
   resolve: (response: DspWorkerResponse) => void;
   reject: (err: Error) => void;
+  timeoutId: ReturnType<typeof setTimeout>;
 }
 
 let workerInstance: Worker | null = null;
 let workerDisabled = false;
 let nextRequestId = 1;
+let dspWorkerJobTimeoutMs = DSP_WORKER_JOB_TIMEOUT_MS;
 const pendingJobs = new Map<number, PendingJob>();
+
+export function setDspWorkerJobTimeoutMsForTesting(timeoutMs: number): void {
+  dspWorkerJobTimeoutMs =
+    Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.floor(timeoutMs) : DSP_WORKER_JOB_TIMEOUT_MS;
+}
+
+export function resetDspWorkerStateForTesting(): void {
+  if (workerInstance) {
+    try {
+      workerInstance.terminate();
+    } catch {
+      // Ignore terminate errors in test doubles
+    }
+    workerInstance = null;
+  }
+  workerDisabled = false;
+  dspWorkerJobTimeoutMs = DSP_WORKER_JOB_TIMEOUT_MS;
+  rejectAllPending(new Error('DSP Worker reset for testing.'));
+}
 
 function allocateAudioBuffer(
   numChannels: number,
@@ -77,10 +100,12 @@ function allocateAudioBuffer(
 }
 
 function rejectAllPending(reason: Error): void {
-  for (const job of pendingJobs.values()) {
+  const jobs = Array.from(pendingJobs.values());
+  pendingJobs.clear();
+  for (const job of jobs) {
+    clearTimeout(job.timeoutId);
     job.reject(reason);
   }
-  pendingJobs.clear();
 }
 
 function getOrCreateDspWorker(): Worker | null {
@@ -99,6 +124,7 @@ function getOrCreateDspWorker(): Worker | null {
       if (!data || typeof data.id !== 'number') return;
       const pending = pendingJobs.get(data.id);
       if (!pending) return;
+      clearTimeout(pending.timeoutId);
       pendingJobs.delete(data.id);
       if (data.ok === false) {
         pending.reject(new Error(data.error || 'DSP Worker job failed'));
@@ -136,10 +162,31 @@ function postDspWorkerJob(
     return Promise.reject(new Error('DSP_WORKER_UNAVAILABLE'));
   }
   return new Promise<DspWorkerResponse>((resolve, reject) => {
-    pendingJobs.set(request.id, { resolve, reject });
+    const timeoutId = setTimeout(() => {
+      const stuckJob = pendingJobs.get(request.id);
+      if (!stuckJob) return;
+      pendingJobs.delete(request.id);
+      if (workerInstance === worker) {
+        try {
+          workerInstance.terminate();
+        } catch {
+          // Ignore worker terminate errors
+        }
+        workerInstance = null;
+      }
+      const timeoutErr = new Error(
+        `DSP Worker job #${request.id} timed out after ${dspWorkerJobTimeoutMs}ms.`
+      );
+      stuckJob.reject(timeoutErr);
+      // Reject any other queued jobs on the terminated worker so they fall back cleanly to sync DSP
+      rejectAllPending(timeoutErr);
+    }, dspWorkerJobTimeoutMs);
+
+    pendingJobs.set(request.id, { resolve, reject, timeoutId });
     try {
       worker.postMessage(request, transferables);
     } catch (err) {
+      clearTimeout(timeoutId);
       pendingJobs.delete(request.id);
       workerDisabled = true;
       reject(err instanceof Error ? err : new Error(String(err)));

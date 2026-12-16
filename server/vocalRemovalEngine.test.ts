@@ -52,7 +52,11 @@ test('runDemucsVocalRemoval uploads via Replicate Files API, caches latest_versi
     }
 
     if (url === 'https://api.replicate.com/v1/predictions' && method === 'POST') {
-      assert.equal(hdrs['prefer'], 'wait=50');
+      const preferVal = hdrs['prefer'] || '';
+      const waitMatch = /^wait=(\d+)$/.exec(preferVal);
+      assert.ok(waitMatch, `Expected Prefer: wait=N, got ${preferVal}`);
+      const waitSec = Number(waitMatch[1]);
+      assert.ok(waitSec >= 40 && waitSec <= 44, `Expected 40 <= waitSec <= 44, got ${waitSec}`);
       const parsed = JSON.parse(String(init?.body)) as {
         version: string;
         input: { audio: string; stem: string; output_format: string; mp3_bitrate: number };
@@ -483,5 +487,124 @@ test('wantsBinaryAudioResponse detects explicit audio/mpeg Accept headers while 
   assert.equal(wantsBinaryAudioResponse('*/*'), false);
   assert.equal(wantsBinaryAudioResponse(undefined), false);
 });
+
+test('runDemucsVocalRemoval supports includeBase64: false, returns audioBuffer & noVocalsUrl, and skips buffering when Content-Length > maxDirectBinaryBytes', async () => {
+  clearDemucsVersionCache();
+  const prevFetch = globalThis.fetch;
+  let capturedPreferHeader = '';
+
+  const smallAudio = Buffer.from('ID3_SMALL_MP3_BYTES_1234');
+  const deliveryUrl = 'https://replicate.delivery/pbxt/long_track_no_vocals.mp3';
+
+  let mockContentLength = String(smallAudio.length);
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith('/v1/files')) {
+      return new Response(
+        JSON.stringify({ urls: { get: 'https://api.replicate.com/v1/files/f_demo' } }),
+        { status: 201, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/v1/models/cjwbw/demucs')) {
+      return new Response(
+        JSON.stringify({ latest_version: { id: 'ver_demucs_budget_test' } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.endsWith('/v1/predictions')) {
+      const hdrs = init?.headers as Record<string, string> | undefined;
+      capturedPreferHeader = hdrs?.Prefer || '';
+      return new Response(
+        JSON.stringify({
+          id: 'pred_budget_1',
+          status: 'succeeded',
+          output: { no_vocals: deliveryUrl },
+        }),
+        { status: 201, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url === deliveryUrl) {
+      return new Response(smallAudio, {
+        status: 200,
+        headers: {
+          'Content-Type': 'audio/mpeg',
+          'Content-Length': mockContentLength,
+        },
+      });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }) as typeof fetch;
+
+  try {
+    // 1. Small output with includeBase64: false -> returns audioBuffer + noVocalsUrl with empty audioBase64
+    const smallRes = await runDemucsVocalRemoval(
+      { audioBuffer: Buffer.from('RIFF_TEST_WAV'), mimeType: 'audio/wav' },
+      { REPLICATE_API_TOKEN: 'r8_test_budget_token' },
+      { maxPollMs: 52_000, includeBase64: false, maxDirectBinaryBytes: 4_100_000 }
+    );
+    assert.equal(smallRes.ok, true);
+    if (smallRes.ok) {
+      assert.equal(smallRes.audioBase64, '');
+      assert.ok(smallRes.audioBuffer);
+      assert.deepEqual(smallRes.audioBuffer, smallAudio);
+      assert.equal(smallRes.noVocalsUrl, deliveryUrl);
+    }
+    // With maxPollMs = 52_000 and ~0ms elapsed, Prefer wait reserves 8s -> <= 44s
+    const waitMatch = /^wait=(\d+)$/.exec(capturedPreferHeader);
+    assert.ok(waitMatch, `Expected Prefer: wait=N, got ${capturedPreferHeader}`);
+    const waitSec = Number(waitMatch[1]);
+    assert.ok(waitSec >= 5 && waitSec <= 44, `Expected 5 <= waitSec <= 44, got ${waitSec}`);
+
+    // 2. Large output (> 4.1 MB Content-Length) with includeBase64: false -> skips buffering, returns noVocalsUrl
+    mockContentLength = String(5_500_000);
+    const largeRes = await runDemucsVocalRemoval(
+      { audioBuffer: Buffer.from('RIFF_TEST_WAV'), mimeType: 'audio/wav' },
+      { REPLICATE_API_TOKEN: 'r8_test_budget_token' },
+      { maxPollMs: 52_000, includeBase64: false, maxDirectBinaryBytes: 4_100_000 }
+    );
+    assert.equal(largeRes.ok, true);
+    if (largeRes.ok) {
+      assert.equal(largeRes.audioBase64, '');
+      assert.equal(largeRes.audioBuffer, undefined);
+      assert.equal(largeRes.noVocalsUrl, deliveryUrl);
+    }
+  } finally {
+    globalThis.fetch = prevFetch;
+    clearDemucsVersionCache();
+  }
+});
+
+test('runDemucsVocalRemoval sets failedBeforeGpu: true when Replicate fails before creating prediction', async () => {
+  clearDemucsVersionCache();
+  const prevFetch = globalThis.fetch;
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.endsWith('/v1/files')) {
+      return new Response('Upstream unavailable', { status: 503 });
+    }
+    if (url.includes('/v1/models/cjwbw/demucs')) {
+      return new Response('Insufficient credit', { status: 402 });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }) as typeof fetch;
+
+  try {
+    const res = await runDemucsVocalRemoval(
+      { audioBuffer: Buffer.from('RIFF_SMALL'), mimeType: 'audio/wav' },
+      { REPLICATE_API_TOKEN: 'r8_test_token' }
+    );
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.equal(res.status, 402);
+      assert.equal(res.failedBeforeGpu, true);
+    }
+  } finally {
+    globalThis.fetch = prevFetch;
+    clearDemucsVersionCache();
+  }
+});
+
 
 

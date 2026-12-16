@@ -7,6 +7,7 @@ import {
   expandSpeechMasksWithVad,
   extractInstrumentalTrack,
   getCachedInstrumentalTrack,
+  isTrustedDemucsDeliveryUrl,
   isTrueStereo,
   MAX_VERCEL_BINARY_UPLOAD_BYTES,
   resetVocalApiSessionState,
@@ -390,4 +391,92 @@ test('extractInstrumentalTrack sends Accept: audio/mpeg and decodes direct binar
     resetVocalApiSessionState();
   }
 });
+
+test('isTrustedDemucsDeliveryUrl strictly allows HTTPS replicate.delivery hosts only', () => {
+  assert.equal(isTrustedDemucsDeliveryUrl('https://replicate.delivery/pbxt/abc/no_vocals.mp3'), true);
+  assert.equal(isTrustedDemucsDeliveryUrl('https://pbxt.replicate.delivery/track.mp3'), true);
+  assert.equal(isTrustedDemucsDeliveryUrl('http://replicate.delivery/track.mp3'), false);
+  assert.equal(isTrustedDemucsDeliveryUrl('https://replicate.delivery.evil.com/track.mp3'), false);
+  assert.equal(isTrustedDemucsDeliveryUrl('https://user:pass@replicate.delivery/track.mp3'), false);
+  assert.equal(isTrustedDemucsDeliveryUrl('https://127.0.0.1/track.mp3'), false);
+});
+
+test('extractInstrumentalTrack downloads directly from trusted Replicate audioUrl JSON response and rejects untrusted URLs', async () => {
+  clearInstrumentalTrackCache();
+  resetVocalApiSessionState();
+  const prevFetch = globalThis.fetch;
+
+  const returnedSamples = new Float32Array(8000).fill(0.42);
+  const wavBuf = encodeWav16BitPcm([returnedSamples, returnedSamples], 16000);
+  const trustedUrl = 'https://replicate.delivery/pbxt/long_video_no_vocals.wav';
+  const fetchedUrls: string[] = [];
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    fetchedUrls.push(url);
+    if (url === '/api/remove-vocals') {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          audioUrl: trustedUrl,
+          mimeType: 'audio/wav',
+          engine: 'demucs',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url === trustedUrl) {
+      return new Response(wavBuf, {
+        status: 200,
+        headers: { 'Content-Type': 'audio/wav' },
+      });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }) as typeof fetch;
+
+  try {
+    const fakeFile = { name: 'long_demucs.mp4', size: 8192 } as unknown as File;
+    const origBuf = makeAudioBuffer(16000, 0.5, () => 0.5, 2);
+    const result = await extractInstrumentalTrack(fakeFile, origBuf, {
+      preferAiDemucs: true,
+      hasVocalRemovalApi: true,
+    });
+    assert.deepEqual(fetchedUrls, ['/api/remove-vocals', trustedUrl]);
+    assert.equal(result.mode, 'demucs');
+    assert.ok(Math.abs(result.buffer.getChannelData(0)[100] - 0.42) < 0.01);
+
+    // Untrusted audioUrl MUST NOT be fetched and MUST fall back cleanly to Tier 2
+    fetchedUrls.length = 0;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      fetchedUrls.push(url);
+      if (url === '/api/remove-vocals') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            audioUrl: 'https://evil.example.com/steal.mp3',
+            mimeType: 'audio/mpeg',
+            engine: 'demucs',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      throw new Error(`Should never fetch untrusted URL: ${url}`);
+    }) as typeof fetch;
+
+    const fakeFile2 = { name: 'untrusted_demucs.mp4', size: 4096 } as unknown as File;
+    const fallbackRes = await extractInstrumentalTrack(fakeFile2, origBuf, {
+      preferAiDemucs: true,
+      hasVocalRemovalApi: true,
+    });
+    assert.deepEqual(fetchedUrls, ['/api/remove-vocals']);
+    assert.notEqual(fallbackRes.mode, 'demucs');
+    assert.match(fallbackRes.fallbackReason || '', /Replicate/i);
+  } finally {
+    globalThis.fetch = prevFetch;
+    clearInstrumentalTrackCache();
+    resetVocalApiSessionState();
+  }
+});
+
 

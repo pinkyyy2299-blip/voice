@@ -252,3 +252,97 @@ test('handleVaultHttpRequest enforces locked/session guards, upgrades v1 legacy 
     globalThis.fetch = prevFetch;
   }
 });
+
+test('handleVaultHttpRequest fails closed (502) on profile query error and rejects missing x-session-token (401)', async () => {
+  const prevFetch = globalThis.fetch;
+
+  // 1. Missing x-session-token when non-admin/non-agency has active_session_token -> 401 SESSION_REPLACED
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.endsWith('/auth/v1/user')) {
+      return new Response(
+        JSON.stringify({ id: 'uid-vault-strict', email: 'strict@khmerstudio.vn' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/rest/v1/profiles')) {
+      return new Response(
+        JSON.stringify([
+          {
+            role: 'user',
+            plan: 'pro',
+            status: 'active',
+            active_session_token: 'sess_required_xyz',
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }) as typeof fetch;
+
+  try {
+    const missingSessionRes = await handleVaultHttpRequest({
+      method: 'GET',
+      headers: { authorization: 'Bearer user_jwt_strict' },
+      env: TEST_ENV,
+    });
+    assert.equal(missingSessionRes.status, 401);
+    assert.equal(missingSessionRes.body.code, 'SESSION_REPLACED');
+
+    // 2. Upstream profile query returns HTTP 500 -> fail-closed 502 PROFILE_VERIFICATION_FAILED
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith('/auth/v1/user')) {
+        return new Response(
+          JSON.stringify({ id: 'uid-vault-strict', email: 'strict@khmerstudio.vn' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/rest/v1/profiles')) {
+        return new Response('Internal DB Error', { status: 500 });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    }) as typeof fetch;
+
+    const db500Res = await handleVaultHttpRequest({
+      method: 'GET',
+      headers: {
+        authorization: 'Bearer user_jwt_strict',
+        'x-session-token': 'sess_required_xyz',
+      },
+      env: TEST_ENV,
+    });
+    assert.equal(db500Res.status, 502);
+    assert.equal(db500Res.body.code, 'PROFILE_VERIFICATION_FAILED');
+
+    // 3. Network error during profile query -> fail-closed 502 PROFILE_VERIFICATION_FAILED
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith('/auth/v1/user')) {
+        return new Response(
+          JSON.stringify({ id: 'uid-vault-strict', email: 'strict@khmerstudio.vn' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/rest/v1/profiles')) {
+        throw new Error('ECONNRESET');
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    }) as typeof fetch;
+
+    const networkErrRes = await handleVaultHttpRequest({
+      method: 'GET',
+      headers: {
+        authorization: 'Bearer user_jwt_strict',
+        'x-session-token': 'sess_required_xyz',
+      },
+      env: TEST_ENV,
+    });
+    assert.equal(networkErrRes.status, 502);
+    assert.equal(networkErrRes.body.code, 'PROFILE_VERIFICATION_FAILED');
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+

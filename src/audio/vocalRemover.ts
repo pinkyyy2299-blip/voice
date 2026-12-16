@@ -654,6 +654,18 @@ async function readServerErrorDetail(res: Response): Promise<string> {
  * - Tier 2: Browser zero-cost Stereo Mid-Side Cancellation (`stereo_cancel`) for True Stereo
  *           or Speech-Band VAD Mute (`vad_mute`) for Mono clips, preserving `fallbackReason` for Admin diagnostics.
  */
+export function isTrustedDemucsDeliveryUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === 'replicate.delivery' || host.endsWith('.replicate.delivery');
+  } catch {
+    return false;
+  }
+}
+
 export async function extractInstrumentalTrack(
   file: File | null,
   originalBuffer: AudioBuffer,
@@ -744,10 +756,45 @@ export async function extractInstrumentalTrack(
             const payload = (await res.json()) as {
               ok?: boolean;
               audioBase64?: string;
+              audioUrl?: string;
               mimeType?: string;
               error?: string;
             };
-            if (payload?.ok && typeof payload.audioBase64 === 'string' && payload.audioBase64) {
+            if (payload?.ok && typeof payload.audioUrl === 'string' && payload.audioUrl.trim()) {
+              const directUrl = payload.audioUrl.trim();
+              if (!isTrustedDemucsDeliveryUrl(directUrl)) {
+                fallbackReason = 'Đường dẫn tải tệp nhạc nền Demucs không thuộc tên miền Replicate hợp lệ.';
+              } else {
+                const directRes = await fetch(directUrl, {
+                  method: 'GET',
+                  signal: options.signal,
+                });
+                if (directRes.ok) {
+                  const directBuf = await directRes.arrayBuffer();
+                  if (directBuf.byteLength > 0) {
+                    const directMime =
+                      payload.mimeType ||
+                      (directRes.headers.get('content-type') || '').split(';')[0].trim() ||
+                      'audio/mpeg';
+                    const noVocalsBuffer = await decodeReturnedInstrumentalBytes(
+                      new Uint8Array(directBuf),
+                      directMime
+                    );
+                    const result: InstrumentalExtractionResult = {
+                      buffer: noVocalsBuffer,
+                      mode: 'demucs',
+                    };
+                    if (file) {
+                      instrumentalTrackCache.set(file, result);
+                    }
+                    return result;
+                  }
+                  fallbackReason = 'Tệp nhạc nền tải từ Replicate Delivery rỗng.';
+                } else {
+                  fallbackReason = `Không thể tải tệp nhạc nền Demucs trực tiếp (HTTP ${directRes.status}).`;
+                }
+              }
+            } else if (payload?.ok && typeof payload.audioBase64 === 'string' && payload.audioBase64) {
               const bytes = base64ToUint8Array(payload.audioBase64);
               const noVocalsBuffer = await decodeReturnedInstrumentalBytes(
                 bytes,
@@ -761,11 +808,12 @@ export async function extractInstrumentalTrack(
                 instrumentalTrackCache.set(file, result);
               }
               return result;
+            } else {
+              fallbackReason =
+                typeof payload?.error === 'string' && payload.error.trim()
+                  ? payload.error.trim()
+                  : 'Phản hồi Demucs thiếu dữ liệu âm thanh no_vocals.';
             }
-            fallbackReason =
-              typeof payload?.error === 'string' && payload.error.trim()
-                ? payload.error.trim()
-                : 'Phản hồi Demucs thiếu dữ liệu âm thanh no_vocals.';
           }
         } else {
           const detail = await readServerErrorDetail(res);

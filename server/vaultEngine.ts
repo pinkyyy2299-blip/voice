@@ -322,52 +322,76 @@ async function verifyVaultCaller(
         headers: buildUserJwtHeaders(supabaseAnonKey, accessToken),
       });
     }
-    if (profileRes.ok) {
-      const rows = (await profileRes.json().catch(() => [])) as Array<{
-        role?: string;
-        plan?: string;
-        status?: string;
-        active_session_token?: string | null;
-      }>;
-      const profile = Array.isArray(rows) ? rows[0] : null;
-      if (profile) {
-        if (profile.status === 'locked') {
-          return {
+    if (!profileRes.ok) {
+      return {
+        ok: false,
+        response: {
+          status: 502,
+          body: {
             ok: false,
-            response: {
-              status: 403,
-              body: {
-                ok: false,
-                code: 'ACCOUNT_LOCKED',
-                error: 'Tài khoản của bạn đang bị khóa.',
-              },
-            },
-          };
-        }
+            code: 'PROFILE_VERIFICATION_FAILED',
+            error: `Không thể xác minh trạng thái tài khoản trên Supabase (HTTP ${profileRes.status}).`,
+          },
+        },
+      };
+    }
 
-        const isSessionExempt = profile.role === 'admin' || profile.plan === 'agency';
-        const activeDbToken =
-          typeof profile.active_session_token === 'string'
-            ? profile.active_session_token.trim()
-            : '';
-        const clientSessionToken = readHeaderValue(headers, 'x-session-token');
-        if (!isSessionExempt && activeDbToken && clientSessionToken && clientSessionToken !== activeDbToken) {
-          return {
-            ok: false,
-            response: {
-              status: 401,
-              body: {
-                ok: false,
-                code: 'SESSION_REPLACED',
-                error: 'Tài khoản đã được đăng nhập trên thiết bị khác. Vui lòng đăng nhập lại.',
-              },
+    const rows = (await profileRes.json().catch(() => [])) as Array<{
+      role?: string;
+      plan?: string;
+      status?: string;
+      active_session_token?: string | null;
+    }>;
+    const profile = Array.isArray(rows) ? rows[0] : null;
+    if (profile) {
+      if (profile.status === 'locked') {
+        return {
+          ok: false,
+          response: {
+            status: 403,
+            body: {
+              ok: false,
+              code: 'ACCOUNT_LOCKED',
+              error: 'Tài khoản của bạn đang bị khóa.',
             },
-          };
-        }
+          },
+        };
+      }
+
+      const isSessionExempt = profile.role === 'admin' || profile.plan === 'agency';
+      const activeDbToken =
+        typeof profile.active_session_token === 'string'
+          ? profile.active_session_token.trim()
+          : '';
+      const clientSessionToken = readHeaderValue(headers, 'x-session-token');
+      if (!isSessionExempt && activeDbToken && (!clientSessionToken || clientSessionToken !== activeDbToken)) {
+        return {
+          ok: false,
+          response: {
+            status: 401,
+            body: {
+              ok: false,
+              code: 'SESSION_REPLACED',
+              error: clientSessionToken
+                ? 'Tài khoản đã được đăng nhập trên thiết bị khác. Vui lòng đăng nhập lại.'
+                : 'Thiếu mã phiên đăng nhập hợp lệ (x-session-token). Vui lòng đăng nhập lại.',
+            },
+          },
+        };
       }
     }
   } catch {
-    // Allow vault read/write if profile check hits a transient timeout; RLS still enforces user_id = auth.uid()
+    return {
+      ok: false,
+      response: {
+        status: 502,
+        body: {
+          ok: false,
+          code: 'PROFILE_VERIFICATION_FAILED',
+          error: 'Không thể kết nối máy chủ xác minh trạng thái tài khoản. Vui lòng thử lại sau.',
+        },
+      },
+    };
   }
 
   return { ok: true, userId, accessToken };

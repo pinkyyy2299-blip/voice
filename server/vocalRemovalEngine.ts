@@ -9,6 +9,7 @@
  */
 
 export const MAX_VOCAL_REMOVAL_BYTES = 20 * 1024 * 1024; // 20 MB binary ceiling
+export const MAX_DIRECT_BINARY_RESPONSE_BYTES = 4_100_000; // Safe ceiling under Vercel 4.5 MB response limit
 const MAX_DATA_URI_FALLBACK_BYTES = 1.5 * 1024 * 1024; // Only fallback to data URI below 1.5 MB
 const MAX_DOWNLOADED_STEM_BYTES = 35 * 1024 * 1024; // 35 MB safety cap
 const POLL_INTERVAL_MS = 1500;
@@ -51,11 +52,17 @@ export interface VocalRemovalRequest {
 
 export interface VocalRemovalRunOptions {
   maxPollMs?: number;
+  /** When false, skips Base64 encoding to halve RAM when returning binary or direct URL. Defaults to true. */
+  includeBase64?: boolean;
+  /** Optional direct-binary byte cap (e.g. 4_100_000 on Vercel); if Content-Length exceeds it and includeBase64 is false, skips server-side download and returns `noVocalsUrl`. */
+  maxDirectBinaryBytes?: number;
 }
 
 export interface VocalRemovalSuccess {
   ok: true;
   audioBase64: string;
+  audioBuffer?: Buffer;
+  noVocalsUrl?: string;
   mimeType: string;
   engine: 'demucs';
 }
@@ -70,6 +77,8 @@ export interface VocalRemovalFailure {
     | 'DEMUCS_FAILED'
     | 'DEMUCS_TIMEOUT';
   error: string;
+  /** True when the failure happened before Replicate accepted/started a GPU prediction (safe to refund rate-limit quota). */
+  failedBeforeGpu?: boolean;
 }
 
 export type VocalRemovalResult = VocalRemovalSuccess | VocalRemovalFailure;
@@ -359,11 +368,10 @@ interface ReplicatePredictionPayload {
 async function createDemucsPrediction(
   token: string,
   audioUrl: string,
-  maxPollMs: number
+  maxPollMs: number,
+  startedAt: number
 ): Promise<ReplicatePredictionPayload> {
   let lastError: ReplicateApiError | null = null;
-  const preferWaitSec = Math.min(50, Math.max(5, Math.floor((maxPollMs - 2_000) / 1000)));
-  const createFetchTimeoutMs = Math.max(SINGLE_FETCH_TIMEOUT_MS, preferWaitSec * 1000 + 8_000);
 
   for (const modelSlug of DEMUCS_MODELS) {
     let versionId: string;
@@ -383,6 +391,16 @@ async function createDemucsPrediction(
       );
       continue;
     }
+
+    // Dynamically reserve 8s for download & response serialization inside Vercel's maxDuration budget
+    const elapsedMs = Date.now() - startedAt;
+    const remainingTotalMs = Math.max(0, maxPollMs - elapsedMs);
+    const remainingForWaitMs = Math.max(0, remainingTotalMs - 8_000);
+    const preferWaitSec = Math.min(50, Math.max(5, Math.floor(remainingForWaitMs / 1000)));
+    const createFetchTimeoutMs = Math.max(
+      6_000,
+      Math.min(preferWaitSec * 1000 + 4_000, Math.max(6_000, remainingTotalMs - 4_000))
+    );
 
     const res = await fetchWithTimeout(
       'https://api.replicate.com/v1/predictions',
@@ -570,18 +588,30 @@ export async function runDemucsVocalRemoval(
       : DEFAULT_MAX_POLL_DURATION_MS
   );
 
+  const includeBase64 = options.includeBase64 !== false;
+  const maxDirectBinaryBytes =
+    typeof options.maxDirectBinaryBytes === 'number' &&
+    Number.isFinite(options.maxDirectBinaryBytes) &&
+    options.maxDirectBinaryBytes > 0
+      ? options.maxDirectBinaryBytes
+      : undefined;
+
+  let predictionCreatedOnReplicate = false;
+
   try {
     const safeMime = normalizeAudioMimeType(input.mimeType);
     const startedAt = Date.now();
     const audioUrl = await resolveReplicateAudioInputUrl(token, input.audioBuffer, safeMime);
-    let prediction = await createDemucsPrediction(token, audioUrl, maxPollMs);
+    let prediction = await createDemucsPrediction(token, audioUrl, maxPollMs, startedAt);
+    predictionCreatedOnReplicate = true;
 
     while (
       prediction.status !== 'succeeded' &&
       prediction.status !== 'failed' &&
       prediction.status !== 'canceled'
     ) {
-      if (Date.now() - startedAt >= maxPollMs) {
+      const remainingBeforeDelayMs = maxPollMs - (Date.now() - startedAt);
+      if (remainingBeforeDelayMs <= 0) {
         return {
           ok: false,
           status: 504,
@@ -604,13 +634,28 @@ export async function runDemucsVocalRemoval(
         };
       }
 
-      await delay(POLL_INTERVAL_MS);
-      const pollRes = await fetchWithTimeout(pollUrl, {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${token}`,
+      await delay(Math.min(POLL_INTERVAL_MS, Math.max(100, remainingBeforeDelayMs)));
+      const remainingPollMs = maxPollMs - (Date.now() - startedAt);
+      if (remainingPollMs <= 0) {
+        return {
+          ok: false,
+          status: 504,
+          code: 'DEMUCS_TIMEOUT',
+          error: `Tác vụ tách giọng AI Demucs vượt quá thời gian chờ (${Math.round(maxPollMs / 1000)} giây).`,
+        };
+      }
+
+      const pollTimeoutMs = Math.max(4_000, Math.min(SINGLE_FETCH_TIMEOUT_MS, remainingPollMs));
+      const pollRes = await fetchWithTimeout(
+        pollUrl,
+        {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
         },
-      });
+        pollTimeoutMs
+      );
       if (!pollRes.ok) {
         const detail = await readTrimmedErrorText(pollRes);
         return {
@@ -645,7 +690,8 @@ export async function runDemucsVocalRemoval(
       };
     }
 
-    const downloadRes = await fetchWithTimeout(noVocalsUrl, { method: 'GET' }, 30_000);
+    const remainingDownloadMs = Math.max(4_000, Math.min(30_000, maxPollMs - (Date.now() - startedAt)));
+    const downloadRes = await fetchWithTimeout(noVocalsUrl, { method: 'GET' }, remainingDownloadMs);
     if (!downloadRes.ok) {
       const detail = await readTrimmedErrorText(downloadRes);
       return {
@@ -656,6 +702,7 @@ export async function runDemucsVocalRemoval(
       };
     }
 
+    const outMime = guessMimeFromUrlOrHeader(noVocalsUrl, downloadRes.headers.get('content-type'));
     const contentLength = Number(downloadRes.headers.get('content-length') || '0');
     if (Number.isFinite(contentLength) && contentLength > MAX_DOWNLOADED_STEM_BYTES) {
       return {
@@ -663,6 +710,28 @@ export async function runDemucsVocalRemoval(
         status: 502,
         code: 'DEMUCS_FAILED',
         error: 'File nhạc nền trả về từ Demucs vượt kích thước tối đa cho phép.',
+      };
+    }
+
+    // If caller can consume a direct Replicate URL and file exceeds Vercel's binary response cap,
+    // skip buffering the whole file in serverless RAM and return `noVocalsUrl` immediately.
+    if (
+      !includeBase64 &&
+      maxDirectBinaryBytes &&
+      Number.isFinite(contentLength) &&
+      contentLength > maxDirectBinaryBytes
+    ) {
+      try {
+        await downloadRes.body?.cancel();
+      } catch {
+        // Ignore stream cancellation errors
+      }
+      return {
+        ok: true,
+        audioBase64: '',
+        noVocalsUrl,
+        mimeType: outMime,
+        engine: 'demucs',
       };
     }
 
@@ -677,11 +746,12 @@ export async function runDemucsVocalRemoval(
     }
 
     const outBuffer = Buffer.from(arrayBuf);
-    const outMime = guessMimeFromUrlOrHeader(noVocalsUrl, downloadRes.headers.get('content-type'));
 
     return {
       ok: true,
-      audioBase64: outBuffer.toString('base64'),
+      audioBase64: includeBase64 ? outBuffer.toString('base64') : '',
+      audioBuffer: outBuffer,
+      noVocalsUrl,
       mimeType: outMime,
       engine: 'demucs',
     };
@@ -692,6 +762,7 @@ export async function runDemucsVocalRemoval(
         status: err.status,
         code: 'DEMUCS_FAILED',
         error: err.message,
+        failedBeforeGpu: !predictionCreatedOnReplicate,
       };
     }
     return {
@@ -699,6 +770,7 @@ export async function runDemucsVocalRemoval(
       status: 502,
       code: 'DEMUCS_FAILED',
       error: err instanceof Error ? err.message : 'Lỗi kết nối dịch vụ tách giọng AI Demucs.',
+      failedBeforeGpu: !predictionCreatedOnReplicate,
     };
   }
 }

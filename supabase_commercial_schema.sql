@@ -354,6 +354,7 @@ begin
 
   update public.profiles
   set active_session_token = trim(p_token),
+      last_active_at = now(),
       updated_at = now()
   where id = v_uid;
 
@@ -483,11 +484,13 @@ begin
     and status = 'pending'
     and expires_at <= now();
 
-  -- Reuse existing unexpired pending order for the exact same plan to avoid duplicate rows
+  -- Reuse existing unexpired pending order only if plan, price, and duration still match current pricing
   select * into v_order
   from public.payment_orders
   where user_id = v_uid
     and plan_id = v_plan.id
+    and amount_vnd = v_plan.price_vnd
+    and duration_days = v_plan.duration_days
     and status = 'pending'
     and expires_at > now()
   order by created_at desc
@@ -803,6 +806,7 @@ declare
   v_count_24h integer := 0;
   v_oldest_24h timestamptz;
   v_retry_sec integer := 60;
+  v_usage_id uuid;
 begin
   if p_user_id is null then
     return jsonb_build_object(
@@ -819,6 +823,11 @@ begin
 
   -- Serialize concurrent checks per user to prevent burst bypass across serverless instances
   perform pg_advisory_xact_lock(hashtext('vocal_rl:' || p_user_id::text));
+
+  -- Automatically prune old usage history (> 30 days) for this user to keep the table compact
+  delete from public.vocal_removal_usage
+  where user_id = p_user_id
+    and created_at < now() - interval '30 days';
 
   if v_plan = 'free' then
     v_limit_10m := 3;
@@ -872,9 +881,10 @@ begin
   end if;
 
   insert into public.vocal_removal_usage (user_id)
-  values (p_user_id);
+  values (p_user_id)
+  returning id into v_usage_id;
 
-  return jsonb_build_object('allowed', true);
+  return jsonb_build_object('allowed', true, 'usage_id', v_usage_id);
 end;
 $$;
 

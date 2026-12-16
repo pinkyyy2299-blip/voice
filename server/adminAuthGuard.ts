@@ -441,6 +441,194 @@ export function checkUserVocalRemovalRateLimit(
   return { allowed: true };
 }
 
+export type VocalRemovalQuotaResult =
+  | { ok: true; usageId?: string }
+  | ActiveUserAuthFailure;
+
+/**
+ * Consumes 1 vocal-removal rate-limit quota unit for an already authenticated active user.
+ * Call this AFTER validating request payload and confirming REPLICATE_API_TOKEN is configured
+ * so users never lose quota on malformed/oversized uploads or unconfigured servers.
+ */
+export async function consumeUserVocalRemovalQuota(
+  auth: ActiveUserAuthSuccess,
+  env: Record<string, string | undefined> = process.env,
+  nowMs: number = Date.now()
+): Promise<VocalRemovalQuotaResult> {
+  if (auth.role === 'admin') {
+    return { ok: true };
+  }
+
+  if (auth.mode === 'local') {
+    const rl = checkUserVocalRemovalRateLimit(auth.userId, auth.role, nowMs);
+    if (rl.allowed === false) {
+      return {
+        ok: false,
+        status: 429,
+        code: 'RATE_LIMITED',
+        error: `Bạn đã vượt giới hạn ${VOCAL_REMOVAL_RATE_LIMIT_MAX} lượt tách giọng AI trong 10 phút. Vui lòng thử lại sau.`,
+        retryAfterSec: rl.retryAfterSec,
+      };
+    }
+    return { ok: true, usageId: String(nowMs) };
+  }
+
+  const { supabaseUrl, supabaseAnonKey } = resolveSupabasePublicEnv(
+    env as Record<string, unknown>
+  );
+  const supaConfig = validateSupabaseConfig(supabaseUrl, supabaseAnonKey);
+  if (!supaConfig.valid) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'AUTH_NOT_CONFIGURED',
+      error: 'Hệ thống xác thực Supabase chưa được cấu hình.',
+    };
+  }
+
+  const baseUrl = supaConfig.url.replace(/\/+$/, '');
+  const serviceRoleKey = cleanEnvString(env.SUPABASE_SERVICE_ROLE_KEY);
+
+  if (serviceRoleKey) {
+    try {
+      const rpcRes = await fetchJsonWithTimeout(
+        `${baseUrl}/rest/v1/rpc/check_and_record_vocal_removal`,
+        {
+          method: 'POST',
+          headers: buildSupabaseServiceHeaders(serviceRoleKey, {
+            'Content-Type': 'application/json',
+          }),
+          body: JSON.stringify({
+            p_user_id: auth.userId,
+            p_role: auth.role,
+            p_plan: auth.plan ?? 'free',
+          }),
+        }
+      );
+
+      if (rpcRes.ok) {
+        const rpcData = (await rpcRes.json().catch(() => null)) as {
+          allowed?: unknown;
+          retry_after_sec?: unknown;
+          reason?: unknown;
+          usage_id?: unknown;
+        } | null;
+
+        if (rpcData && rpcData.allowed === false) {
+          const retryAfterSec =
+            typeof rpcData.retry_after_sec === 'number' &&
+            Number.isFinite(rpcData.retry_after_sec) &&
+            rpcData.retry_after_sec > 0
+              ? Math.ceil(rpcData.retry_after_sec)
+              : 60;
+          const reason =
+            typeof rpcData.reason === 'string' && rpcData.reason.trim()
+              ? rpcData.reason.trim()
+              : 'Bạn đã vượt hạn mức tách giọng AI cho phép. Vui lòng thử lại sau.';
+          return {
+            ok: false,
+            status: 429,
+            code: 'RATE_LIMITED',
+            error: reason,
+            retryAfterSec,
+          };
+        }
+
+        const usageId =
+          typeof rpcData?.usage_id === 'string' && rpcData.usage_id.trim()
+            ? rpcData.usage_id.trim()
+            : undefined;
+        return { ok: true, usageId };
+      }
+
+      return {
+        ok: false,
+        status: 502,
+        code: 'AUTH_UPSTREAM_ERROR',
+        upstreamStatus: rpcRes.status,
+        error: `Không thể kiểm tra hạn mức tách giọng AI trên Supabase (HTTP ${rpcRes.status}).`,
+      };
+    } catch {
+      return {
+        ok: false,
+        status: 502,
+        code: 'AUTH_UPSTREAM_ERROR',
+        error: 'Không thể kết nối máy chủ Supabase để kiểm tra hạn mức tách giọng AI.',
+      };
+    }
+  }
+
+  if (!isProductionRuntime(env)) {
+    // RAM Map fallback ONLY when service_role key is absent in local development
+    const rl = checkUserVocalRemovalRateLimit(auth.userId, auth.role, nowMs);
+    if (rl.allowed === false) {
+      return {
+        ok: false,
+        status: 429,
+        code: 'RATE_LIMITED',
+        error: `Bạn đã vượt giới hạn ${VOCAL_REMOVAL_RATE_LIMIT_MAX} lượt tách giọng AI trong 10 phút. Vui lòng thử lại sau.`,
+        retryAfterSec: rl.retryAfterSec,
+      };
+    }
+    return { ok: true, usageId: String(nowMs) };
+  }
+
+  return {
+    ok: false,
+    status: 503,
+    code: 'AUTH_NOT_CONFIGURED',
+    error: 'Máy chủ Production chưa cấu hình SUPABASE_SERVICE_ROLE_KEY cho bộ giới hạn tách giọng AI.',
+  };
+}
+
+/**
+ * Best-effort rollback of a single vocal-removal quota record when Replicate fails
+ * before creating a GPU prediction (e.g. upload network error or Replicate outage).
+ */
+export async function refundUserVocalRemovalQuota(
+  auth: ActiveUserAuthSuccess,
+  usageId: string | undefined,
+  env: Record<string, string | undefined> = process.env
+): Promise<void> {
+  if (auth.role === 'admin' || !usageId) return;
+
+  if (auth.mode === 'local' || !cleanEnvString(env.SUPABASE_SERVICE_ROLE_KEY)) {
+    const existing = vocalRemovalRequestLog.get(auth.userId);
+    if (!existing || existing.length === 0) return;
+    const targetTs = Number(usageId);
+    const idx = Number.isFinite(targetTs)
+      ? existing.lastIndexOf(targetTs)
+      : existing.length - 1;
+    if (idx >= 0) {
+      existing.splice(idx, 1);
+      vocalRemovalRequestLog.set(auth.userId, existing);
+    }
+    return;
+  }
+
+  const { supabaseUrl, supabaseAnonKey } = resolveSupabasePublicEnv(
+    env as Record<string, unknown>
+  );
+  const supaConfig = validateSupabaseConfig(supabaseUrl, supabaseAnonKey);
+  const serviceRoleKey = cleanEnvString(env.SUPABASE_SERVICE_ROLE_KEY);
+  if (!supaConfig.valid || !serviceRoleKey) return;
+
+  const baseUrl = supaConfig.url.replace(/\/+$/, '');
+  try {
+    await fetchJsonWithTimeout(
+      `${baseUrl}/rest/v1/vocal_removal_usage?id=eq.${encodeURIComponent(
+        usageId
+      )}&user_id=eq.${encodeURIComponent(auth.userId)}`,
+      {
+        method: 'DELETE',
+        headers: buildSupabaseServiceHeaders(serviceRoleKey),
+      }
+    );
+  } catch {
+    // Best-effort cleanup; never throw over the actual Demucs error
+  }
+}
+
 /**
  * Shared active-user authentication, license/status check, and optional per-user rate limit
  * for protected server endpoints (`/api/remove-vocals` and AI/TTS/Media routes in `server.ts`).
@@ -681,91 +869,7 @@ export async function verifyActiveUserRequest(
     }
   }
 
-  // Step 5: Distributed Supabase RPC Rate Limit (exempt for active Admin)
-  if (enforceRateLimit && role !== 'admin') {
-    if (serviceRoleKey) {
-      try {
-        const rpcRes = await fetchJsonWithTimeout(
-          `${baseUrl}/rest/v1/rpc/check_and_record_vocal_removal`,
-          {
-            method: 'POST',
-            headers: buildSupabaseServiceHeaders(serviceRoleKey, {
-              'Content-Type': 'application/json',
-            }),
-            body: JSON.stringify({
-              p_user_id: userId,
-              p_role: role,
-              p_plan: plan,
-            }),
-          }
-        );
-
-        if (rpcRes.ok) {
-          const rpcData = (await rpcRes.json().catch(() => null)) as {
-            allowed?: unknown;
-            retry_after_sec?: unknown;
-            reason?: unknown;
-          } | null;
-
-          if (rpcData && rpcData.allowed === false) {
-            const retryAfterSec =
-              typeof rpcData.retry_after_sec === 'number' &&
-              Number.isFinite(rpcData.retry_after_sec) &&
-              rpcData.retry_after_sec > 0
-                ? Math.ceil(rpcData.retry_after_sec)
-                : 60;
-            const reason =
-              typeof rpcData.reason === 'string' && rpcData.reason.trim()
-                ? rpcData.reason.trim()
-                : 'Bạn đã vượt hạn mức tách giọng AI cho phép. Vui lòng thử lại sau.';
-            return {
-              ok: false,
-              status: 429,
-              code: 'RATE_LIMITED',
-              error: reason,
-              retryAfterSec,
-            };
-          }
-        } else {
-          return {
-            ok: false,
-            status: 502,
-            code: 'AUTH_UPSTREAM_ERROR',
-            upstreamStatus: rpcRes.status,
-            error: `Không thể kiểm tra hạn mức tách giọng AI trên Supabase (HTTP ${rpcRes.status}).`,
-          };
-        }
-      } catch {
-        return {
-          ok: false,
-          status: 502,
-          code: 'AUTH_UPSTREAM_ERROR',
-          error: 'Không thể kết nối máy chủ Supabase để kiểm tra hạn mức tách giọng AI.',
-        };
-      }
-    } else if (!isProductionRuntime(env)) {
-      // RAM Map fallback ONLY when service_role key is absent in local development
-      const rl = checkUserVocalRemovalRateLimit(userId, role, nowMs);
-      if (rl.allowed === false) {
-        return {
-          ok: false,
-          status: 429,
-          code: 'RATE_LIMITED',
-          error: `Bạn đã vượt giới hạn ${VOCAL_REMOVAL_RATE_LIMIT_MAX} lượt tách giọng AI trong 10 phút. Vui lòng thử lại sau.`,
-          retryAfterSec: rl.retryAfterSec,
-        };
-      }
-    } else {
-      return {
-        ok: false,
-        status: 503,
-        code: 'AUTH_NOT_CONFIGURED',
-        error: 'Máy chủ Production chưa cấu hình SUPABASE_SERVICE_ROLE_KEY cho bộ giới hạn tách giọng AI.',
-      };
-    }
-  }
-
-  return {
+  const verifiedAuth: ActiveUserAuthSuccess = {
     ok: true,
     userId,
     email,
@@ -773,4 +877,14 @@ export async function verifyActiveUserRequest(
     plan,
     mode: 'supabase',
   };
+
+  // Step 5: Distributed Supabase RPC Rate Limit (exempt for active Admin)
+  if (enforceRateLimit && role !== 'admin') {
+    const quota = await consumeUserVocalRemovalQuota(verifiedAuth, env, nowMs);
+    if (quota.ok === false) {
+      return quota;
+    }
+  }
+
+  return verifiedAuth;
 }

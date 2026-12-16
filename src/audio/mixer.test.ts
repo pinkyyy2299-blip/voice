@@ -483,6 +483,37 @@ test('renderStudioMix preserves 100% original video audio outside speech masks, 
   }
 });
 
+test('renderStudioMix runs a single OfflineAudioContext pass and reuses voiceOnlyBlob when no original audio or BGM is active', async () => {
+  const mock = installMockOfflineAudioContext();
+  try {
+    const voiceBuf = makeFakeAudioBuffer(24000, 1.0, (_i, t) => 0.3 * Math.sin(2 * Math.PI * 440 * t), 1);
+
+    const result = await renderStudioMix({
+      voiceSegments: [
+        {
+          id: 'line_solo',
+          buffer: voiceBuf,
+          alreadyTrimmed: true,
+        },
+      ],
+      settings: {
+        ...BASE_MIXER_SETTINGS,
+        bgmSelection: 'none',
+        keepOriginalVideoAudio: false,
+      },
+      customBgmList: [],
+    });
+
+    assert.equal(mock.createdContexts.length, 1);
+    assert.equal(result.mixedBlob, result.voiceOnlyBlob);
+    assert.equal(result.mixedPeaks, result.voicePeaks);
+    assert.equal(result.bgmUsed, false);
+    assert.equal(result.hasOriginalVideoAudioMixed, false);
+  } finally {
+    mock.restore();
+  }
+});
+
 test('renderStudioMix in demucs mode uses unified 90%/25% gains (baseGain=0.90, speechGain=0.225) without hard-muting', async () => {
   const mock = installMockOfflineAudioContext();
   try {

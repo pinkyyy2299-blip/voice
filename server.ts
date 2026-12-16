@@ -27,13 +27,20 @@ import {
 import type { SpeakerDetectionMode, VisualKeyframe } from './src/types.ts';
 import type { ModelTaskPurpose } from './src/utils/geminiModelSelector.ts';
 import {
+  MAX_DIRECT_BINARY_RESPONSE_BYTES,
   fetchReplicateUsageSummary,
   hasConfiguredVocalRemovalApi,
   parseVocalRemovalInput,
   runDemucsVocalRemoval,
   wantsBinaryAudioResponse,
 } from './server/vocalRemovalEngine.ts';
-import { verifyActiveUserRequest, verifyAdminRequest } from './server/adminAuthGuard.ts';
+import {
+  consumeUserVocalRemovalQuota,
+  refundUserVocalRemovalQuota,
+  verifyActiveUserRequest,
+  verifyAdminRequest,
+  type ActiveUserAuthSuccess,
+} from './server/adminAuthGuard.ts';
 import { processVietqrWebhookRequest } from './server/vietqrWebhookEngine.ts';
 import { handleVaultHttpRequest } from './server/vaultEngine.ts';
 
@@ -158,6 +165,7 @@ app.post(
   async (req: Request, res: Response, next: NextFunction) => {
     const auth = await verifyActiveUserRequest(req.headers, process.env, {
       requireSessionToken: true,
+      enforceRateLimit: false,
     });
     if (auth.ok === false) {
       res.setHeader('Cache-Control', 'no-store');
@@ -172,6 +180,7 @@ app.post(
       });
       return;
     }
+    res.locals.vocalRemovalAuth = auth;
     next();
   },
   express.raw({ type: ['audio/*', 'application/octet-stream'], limit: '20mb' }),
@@ -203,8 +212,30 @@ app.post(
       return;
     }
 
-    const result = await runDemucsVocalRemoval(parsed.data);
+    const auth = res.locals.vocalRemovalAuth as ActiveUserAuthSuccess;
+    const quota = await consumeUserVocalRemovalQuota(auth, process.env);
+    if (quota.ok === false) {
+      if (quota.retryAfterSec) {
+        res.setHeader('Retry-After', String(quota.retryAfterSec));
+      }
+      res.status(quota.status).json({
+        ok: false,
+        code: quota.code,
+        error: quota.error,
+        ...(quota.upstreamStatus ? { upstreamStatus: quota.upstreamStatus } : {}),
+      });
+      return;
+    }
+
+    const wantsBinary = wantsBinaryAudioResponse(req.headers.accept);
+    const result = await runDemucsVocalRemoval(parsed.data, process.env, {
+      includeBase64: !wantsBinary,
+      maxDirectBinaryBytes: wantsBinary ? MAX_DIRECT_BINARY_RESPONSE_BYTES : undefined,
+    });
     if (result.ok === false) {
+      if (result.failedBeforeGpu) {
+        await refundUserVocalRemovalQuota(auth, quota.usageId, process.env);
+      }
       res.status(result.status).json({
         ok: false,
         code: result.code,
@@ -213,16 +244,37 @@ app.post(
       return;
     }
 
-    if (wantsBinaryAudioResponse(req.headers.accept)) {
-      const binaryBuf = Buffer.from(result.audioBase64, 'base64');
-      res.setHeader('Content-Type', result.mimeType || 'audio/mpeg');
-      res.setHeader('Content-Length', String(binaryBuf.length));
-      res.setHeader('X-Vocal-Removal-Engine', result.engine);
-      res.status(200).send(binaryBuf);
-      return;
+    if (wantsBinary) {
+      if (
+        result.audioBuffer &&
+        result.audioBuffer.length > 0 &&
+        result.audioBuffer.length <= MAX_DIRECT_BINARY_RESPONSE_BYTES
+      ) {
+        res.setHeader('Content-Type', result.mimeType || 'audio/mpeg');
+        res.setHeader('Content-Length', String(result.audioBuffer.length));
+        res.setHeader('X-Vocal-Removal-Engine', result.engine);
+        res.status(200).send(result.audioBuffer);
+        return;
+      }
+      if (result.noVocalsUrl) {
+        res.status(200).json({
+          ok: true,
+          audioUrl: result.noVocalsUrl,
+          mimeType: result.mimeType || 'audio/mpeg',
+          engine: result.engine,
+        });
+        return;
+      }
     }
 
-    res.json(result);
+    const audioBase64 =
+      result.audioBase64 || (result.audioBuffer ? result.audioBuffer.toString('base64') : '');
+    res.json({
+      ok: true,
+      audioBase64,
+      mimeType: result.mimeType,
+      engine: result.engine,
+    });
   }
 );
 

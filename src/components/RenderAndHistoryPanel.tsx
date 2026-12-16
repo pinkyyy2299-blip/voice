@@ -106,7 +106,7 @@ interface RenderAndHistoryPanelProps {
   collapsibleInStep3?: boolean;
 }
 
-export const RenderAndHistoryPanel: React.FC<RenderAndHistoryPanelProps> = ({
+export const RenderAndHistoryPanel: React.FC<RenderAndHistoryPanelProps> = React.memo(({
   voiceMode,
   theme,
   settings,
@@ -811,4 +811,5 @@ export const RenderAndHistoryPanel: React.FC<RenderAndHistoryPanelProps> = ({
       ) : null}
     </section>
   );
-};
+});
+RenderAndHistoryPanel.displayName = 'RenderAndHistoryPanel';

@@ -53,7 +53,7 @@ interface DialogueTimelineSectionProps {
   isAdmin?: boolean;
 }
 
-export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = ({
+export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = React.memo(({
   voiceMode,
   lines,
   characters,
@@ -672,4 +672,5 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = (
       </div>
     </section>
   );
-};
+});
+DialogueTimelineSection.displayName = 'DialogueTimelineSection';

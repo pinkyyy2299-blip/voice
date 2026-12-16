@@ -41,7 +41,7 @@ const CATEGORY_BADGE_STYLES: Record<string, string> = {
     'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30',
 };
 
-export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
+export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = React.memo(({
   settings,
   onUpdateSettings,
   customBgmList,
@@ -632,4 +632,5 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = ({
       </div>
     </section>
   );
-};
+});
+AudioMixerPanel.displayName = 'AudioMixerPanel';

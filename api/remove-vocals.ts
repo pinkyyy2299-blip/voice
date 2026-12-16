@@ -1,6 +1,11 @@
 import type { IncomingMessage, ServerResponse } from 'http';
-import { verifyActiveUserRequest } from '../server/adminAuthGuard.ts';
 import {
+  consumeUserVocalRemovalQuota,
+  refundUserVocalRemovalQuota,
+  verifyActiveUserRequest,
+} from '../server/adminAuthGuard.ts';
+import {
+  MAX_DIRECT_BINARY_RESPONSE_BYTES,
   MAX_VOCAL_REMOVAL_BYTES,
   parseVocalRemovalInput,
   runDemucsVocalRemoval,
@@ -79,8 +84,10 @@ export default async function handler(
     return;
   }
 
+  // Step 1: Verify active user & single session WITHOUT charging rate-limit quota yet
   const auth = await verifyActiveUserRequest(req.headers, process.env, {
     requireSessionToken: true,
+    enforceRateLimit: false,
   });
   if (auth.ok === false) {
     if (auth.retryAfterSec) {
@@ -95,6 +102,7 @@ export default async function handler(
     return;
   }
 
+  // Step 2: Check server configuration before charging quota
   if (!process.env.REPLICATE_API_TOKEN?.trim()) {
     sendJson(res, 501, {
       ok: false,
@@ -104,6 +112,7 @@ export default async function handler(
     return;
   }
 
+  // Step 3: Read & validate audio payload before charging quota
   const contentType = String(req.headers['content-type'] || '');
   const isJson = contentType.toLowerCase().includes('application/json');
 
@@ -158,8 +167,32 @@ export default async function handler(
     return;
   }
 
-  const result = await runDemucsVocalRemoval(parsed.data, process.env, { maxPollMs: 52_000 });
+  // Step 4: Charge rate-limit quota ONLY after auth, config, and audio payload are valid
+  const quota = await consumeUserVocalRemovalQuota(auth, process.env);
+  if (quota.ok === false) {
+    if (quota.retryAfterSec) {
+      res.setHeader('Retry-After', String(quota.retryAfterSec));
+    }
+    sendJson(res, quota.status, {
+      ok: false,
+      code: quota.code,
+      error: quota.error,
+      ...(quota.upstreamStatus ? { upstreamStatus: quota.upstreamStatus } : {}),
+    });
+    return;
+  }
+
+  const wantsBinary = wantsBinaryAudioResponse(req.headers.accept);
+  const result = await runDemucsVocalRemoval(parsed.data, process.env, {
+    maxPollMs: 52_000,
+    includeBase64: !wantsBinary,
+    maxDirectBinaryBytes: wantsBinary ? MAX_DIRECT_BINARY_RESPONSE_BYTES : undefined,
+  });
+
   if (result.ok === false) {
+    if (result.failedBeforeGpu) {
+      await refundUserVocalRemovalQuota(auth, quota.usageId, process.env);
+    }
     sendJson(res, result.status, {
       ok: false,
       code: result.code,
@@ -168,16 +201,50 @@ export default async function handler(
     return;
   }
 
-  if (wantsBinaryAudioResponse(req.headers.accept)) {
-    const binaryBuf = Buffer.from(result.audioBase64, 'base64');
-    res.statusCode = 200;
-    res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('Content-Type', result.mimeType || 'audio/mpeg');
-    res.setHeader('Content-Length', String(binaryBuf.length));
-    res.setHeader('X-Vocal-Removal-Engine', result.engine);
-    res.end(binaryBuf);
+  if (wantsBinary) {
+    if (
+      result.audioBuffer &&
+      result.audioBuffer.length > 0 &&
+      result.audioBuffer.length <= MAX_DIRECT_BINARY_RESPONSE_BYTES
+    ) {
+      res.statusCode = 200;
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', result.mimeType || 'audio/mpeg');
+      res.setHeader('Content-Length', String(result.audioBuffer.length));
+      res.setHeader('X-Vocal-Removal-Engine', result.engine);
+      res.end(result.audioBuffer);
+      return;
+    }
+
+    // Long videos (> ~6 min) exceed Vercel's 4.5 MB response cap: return Replicate HTTPS URL for direct download
+    if (result.noVocalsUrl) {
+      sendJson(res, 200, {
+        ok: true,
+        audioUrl: result.noVocalsUrl,
+        mimeType: result.mimeType || 'audio/mpeg',
+        engine: result.engine,
+      });
+      return;
+    }
+  }
+
+  // Non-binary JSON callers (strip internal Buffer so JSON stays compact)
+  const audioBase64 =
+    result.audioBase64 || (result.audioBuffer ? result.audioBuffer.toString('base64') : '');
+  if (!audioBase64 && result.noVocalsUrl) {
+    sendJson(res, 200, {
+      ok: true,
+      audioUrl: result.noVocalsUrl,
+      mimeType: result.mimeType || 'audio/mpeg',
+      engine: result.engine,
+    });
     return;
   }
 
-  sendJson(res, 200, result);
+  sendJson(res, 200, {
+    ok: true,
+    audioBase64,
+    mimeType: result.mimeType,
+    engine: result.engine,
+  });
 }

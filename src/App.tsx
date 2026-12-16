@@ -2339,6 +2339,7 @@ export default function App() {
     clearInstrumentalTrackCache();
     clearDecodedAudioCache();
     preparedMediaCacheRef.current = null;
+    visualKeyframesCacheRef.current = null;
     lastFailedActionRef.current = null;
     lastMediaActionRef.current = null;
 
@@ -7110,7 +7111,27 @@ export default function App() {
       </footer>
 
       {/* Lazy-Loaded Heavy Studio Modals (fetched on demand via React.lazy + Suspense) */}
-      <Suspense fallback={null}>
+      <Suspense
+        fallback={
+          isApiKeyModalOpen ||
+          isLicenseModalOpen ||
+          (commercialAccess.isAdmin && isAdminModalOpen) ||
+          isSyncPreviewOpen ||
+          (commercialAccess.isAdmin && isDiagnosticsModalOpen) ||
+          isClearCacheModalOpen ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs"
+            >
+              <div className="flex items-center gap-2.5 rounded-xl border border-white/10 bg-[#111A2E] px-4 py-3 text-xs font-medium text-slate-200 shadow-2xl">
+                <Loader2 className="h-4 w-4 animate-spin text-cyan-400" aria-hidden="true" />
+                <span>Đang tải bảng điều khiển…</span>
+              </div>
+            </div>
+          ) : null
+        }
+      >
         {/* API Key Pool & Auto-Failover Modal */}
         {isApiKeyModalOpen ? (
           <ApiKeyManagerModal

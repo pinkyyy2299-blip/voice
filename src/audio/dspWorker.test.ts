@@ -2,9 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { executeDspWorkerRequest } from './dspWorker';
 import {
+  DSP_WORKER_JOB_TIMEOUT_MS,
   applyStereoMidSideVocalCancelAsync,
   audioBufferToWavBlobAsync,
   encodeWav16BitPcmAsync,
+  resetDspWorkerStateForTesting,
+  setDspWorkerJobTimeoutMsForTesting,
   timeStretchAudioBufferAsync,
 } from './dspWorkerClient';
 import { timeStretchAudioBuffer, timeStretchChannelArrays } from './timeStretcher';
@@ -147,3 +150,36 @@ test('stripRecordingBlobs drops heavy audioBlob/voiceOnlyBlob from React history
   assert.equal('audioBlob' in meta, false);
   assert.equal('voiceOnlyBlob' in meta, false);
 });
+
+test('dspWorkerClient enforces 30s default timeout, terminates hung worker, and falls back synchronously', async () => {
+  assert.equal(DSP_WORKER_JOB_TIMEOUT_MS, 30_000);
+
+  const prevWorker = globalThis.Worker;
+  let terminateCalled = 0;
+
+  class HungMockWorker {
+    onmessage: ((ev: MessageEvent) => void) | null = null;
+    onerror: ((ev: Event) => void) | null = null;
+    postMessage(): void {
+      // Intentionally never replies to simulate a frozen DSP worker
+    }
+    terminate(): void {
+      terminateCalled += 1;
+    }
+  }
+
+  (globalThis as unknown as { Worker: unknown }).Worker = HungMockWorker;
+  resetDspWorkerStateForTesting();
+  setDspWorkerJobTimeoutMsForTesting(30);
+
+  try {
+    const ch0 = new Float32Array(256).fill(0.15);
+    const wavAb = await encodeWav16BitPcmAsync([ch0], 16000);
+    assert.equal(terminateCalled, 1);
+    assert.deepEqual(new Uint8Array(wavAb), new Uint8Array(encodeWav16BitPcm([ch0], 16000)));
+  } finally {
+    resetDspWorkerStateForTesting();
+    (globalThis as unknown as { Worker: unknown }).Worker = prevWorker;
+  }
+});
+
