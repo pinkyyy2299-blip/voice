@@ -1046,13 +1046,13 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                     <span className="font-bold text-cyan-700 dark:text-cyan-300 block mb-0.5">
                       Bước 2 · Tạo Key miễn phí
                     </span>
-                    Chọn <strong>Create API key</strong> (miễn phí, không cần thẻ ngân hàng) rồi sao chép mã <span className="font-mono">AIzaSy...</span>
+                    Chọn <strong>Create API key</strong> → chọn dòng 2 → tạo dự án (<strong>Create a project</strong>) → chọn <strong>Create key</strong> (tạo thêm key cho đến khi đạt giới hạn của tài khoản).
                   </li>
                   <li className="rounded-lg bg-white/80 dark:bg-slate-950/60 border border-slate-200/80 dark:border-white/10 p-2.5">
                     <span className="font-bold text-cyan-700 dark:text-cyan-300 block mb-0.5">
                       Bước 3 · Dán &amp; Xoay vòng
                     </span>
-                    Dán vào ô bên dưới. Khuyên thêm 2–3 Gmail phụ để chạy mượt liên tục không lo lỗi 429.
+                    Copy tất cả key bạn có, dán vào tab <strong>&quot;Nhập danh sách hàng loạt&quot;</strong> → chọn <strong>Lưu danh sách Key</strong>. <strong>Lời khuyên:</strong> Dùng thêm nhiều tài khoản Gmail để tạo thêm key sẽ giúp bạn tạo được nhiều video, nhanh và mượt hơn.
                   </li>
                 </ol>
               </div>
