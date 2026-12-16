@@ -1052,7 +1052,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                     <span className="font-bold text-cyan-700 dark:text-cyan-300 block mb-0.5">
                       Bước 3 · Dán &amp; Xoay vòng
                     </span>
-                    Copy tất cả key bạn có, dán vào tab <strong>&quot;Nhập danh sách hàng loạt&quot;</strong> → chọn <strong>Lưu danh sách Key</strong>. <strong>Lời khuyên:</strong> Dùng thêm nhiều tài khoản Gmail để tạo thêm key sẽ giúp bạn tạo được nhiều video, nhanh và mượt hơn.
+                    Copy tất cả key bạn có dán vào mục <strong>&quot;Nhập danh sách hàng loạt&quot;</strong> → chọn <strong>Lưu danh sách Key</strong>. <strong>Lời khuyên:</strong> dùng thêm nhiều tài khoản Gmail để tạo thêm key sẽ giúp bạn tạo được nhiều video, nhanh và mượt hơn.
                   </li>
                 </ol>
               </div>

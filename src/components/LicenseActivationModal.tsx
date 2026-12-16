@@ -3,6 +3,7 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowLeft,
+  ArrowUpRight,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -10,12 +11,12 @@ import {
   Clock,
   Copy,
   Crown,
-  ExternalLink,
   History,
   KeyRound,
   Loader2,
   MessageCircle,
   QrCode,
+  Send,
   Sparkles,
   X,
   Zap,
@@ -27,8 +28,9 @@ import type {
   UserProfile,
 } from '../types';
 import {
-  AUTHOR_SUPPORT_FACEBOOK_URL,
   AUTHOR_SUPPORT_NAME,
+  AUTHOR_SUPPORT_TELEGRAM_URL,
+  AUTHOR_SUPPORT_ZALO_URL,
   buildVietQrImageUrl,
   evaluateCommercialAccess,
   formatDurationLabel,
@@ -769,18 +771,28 @@ export const LicenseActivationModal: React.FC<LicenseActivationModalProps> = ({
                           <p className="leading-relaxed">
                             Quản trị viên hãy vào <strong>Quản trị (Admin) → Thanh toán VietQR</strong> để nhập Ngân hàng &amp; Số tài khoản nhận tiền, hoặc liên hệ trực tiếp hỗ trợ:
                           </p>
-                          <div className="flex flex-wrap items-center gap-3 pt-0.5">
+                          <div className="flex flex-wrap items-center gap-2 pt-0.5">
                             <span>
                               Tác giả: <strong>{AUTHOR_SUPPORT_NAME}</strong>
                             </span>
                             <a
-                              href={AUTHOR_SUPPORT_FACEBOOK_URL}
+                              href={AUTHOR_SUPPORT_ZALO_URL}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 font-semibold text-cyan-800 dark:text-cyan-300 underline"
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 bg-[#0068FF] hover:bg-[#0057D9] text-white font-semibold transition-colors"
                             >
-                              <span>Facebook hỗ trợ</span>
-                              <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                              <span>Zalo hỗ trợ</span>
+                              <ArrowUpRight className="w-3 h-3" aria-hidden="true" />
+                            </a>
+                            <a
+                              href={AUTHOR_SUPPORT_TELEGRAM_URL}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 bg-[#0EA5E9] hover:bg-[#0284C7] text-white font-semibold transition-colors"
+                            >
+                              <Send className="w-3 h-3" aria-hidden="true" />
+                              <span>Telegram hỗ trợ</span>
+                              <ArrowUpRight className="w-3 h-3" aria-hidden="true" />
                             </a>
                           </div>
                         </div>
@@ -1076,15 +1088,33 @@ export const LicenseActivationModal: React.FC<LicenseActivationModalProps> = ({
                         {AUTHOR_SUPPORT_NAME}
                       </strong>
                     </div>
-                    <a
-                      href={AUTHOR_SUPPORT_FACEBOOK_URL}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 font-semibold text-cyan-700 dark:text-cyan-400 hover:underline"
-                    >
-                      <span>Facebook hỗ trợ</span>
-                      <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-                    </a>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <a
+                        href={AUTHOR_SUPPORT_ZALO_URL}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        data-testid="license-zalo-support-link"
+                        className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold bg-[#0068FF] hover:bg-[#0057D9] text-white shadow-sm shadow-blue-500/25 transition-colors"
+                      >
+                        <span className="w-4 h-4 rounded-full bg-white text-[#0068FF] text-[7px] tracking-tighter font-extrabold inline-flex items-center justify-center shrink-0 leading-none">
+                          Zalo
+                        </span>
+                        <span>Zalo hỗ trợ</span>
+                        <ArrowUpRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      </a>
+
+                      <a
+                        href={AUTHOR_SUPPORT_TELEGRAM_URL}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        data-testid="license-telegram-support-link"
+                        className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold bg-[#0EA5E9] hover:bg-[#0284C7] text-white shadow-sm shadow-sky-500/25 transition-colors"
+                      >
+                        <Send className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span>Telegram hỗ trợ</span>
+                        <ArrowUpRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      </a>
+                    </div>
                   </div>
 
                   <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200/80 dark:border-white/10">

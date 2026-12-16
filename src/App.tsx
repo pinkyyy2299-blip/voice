@@ -155,6 +155,8 @@ import {
 } from './utils/geminiModelSelector';
 import { evaluateAccountAccess } from './utils/authCrypto';
 import {
+  AUTHOR_SUPPORT_TELEGRAM_URL,
+  AUTHOR_SUPPORT_ZALO_URL,
   checkVideoDurationAllowance,
   evaluateCommercialAccess,
   FORCED_LOGOUT_MESSAGE,
@@ -311,6 +313,7 @@ import {
   type StudioStepNumber,
 } from './components/StudioStepperBar';
 import { Step3VideoPreviewStage } from './components/Step3VideoPreviewStage';
+import { SupportContactWidget } from './components/SupportContactWidget';
 
 const ApiKeyManagerModal = lazy(() =>
   import('./components/ApiKeyManagerModal').then((m) => ({
@@ -7755,23 +7758,53 @@ export default function App() {
             </span>
           </div>
 
-          {commercialAccess.isAdmin ? (
-            <div className="flex items-center gap-2.5">
-              <span className="hidden md:inline font-mono text-[10px] text-cyan-700 dark:text-cyan-300/80">
-                {hasVocalRemovalApi ? 'Demucs AI' : 'VAD+Stereo'} • WSOLA • FFmpeg Copy
-              </span>
-              <button
-                type="button"
-                onClick={() => setIsDiagnosticsModalOpen(true)}
-                data-testid="footer-open-diagnostics-button"
-                title="Mở Nhật ký hệ thống (Diagnostics)"
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-[#16213A] hover:bg-slate-200 dark:hover:bg-[#1e2d4f] border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white transition-colors"
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <div
+              data-testid="footer-support-links"
+              className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300"
+            >
+              <span className="font-semibold">Hỗ trợ 24/7:</span>
+              <a
+                href={AUTHOR_SUPPORT_ZALO_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="footer-zalo-support-link"
+                className="font-semibold text-[#0068FF] dark:text-sky-400 hover:underline"
               >
-                <Terminal className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Nhật ký hệ thống</span>
-              </button>
+                Zalo
+              </a>
+              <span className="text-slate-300 dark:text-slate-600 select-none" aria-hidden="true">
+                |
+              </span>
+              <a
+                href={AUTHOR_SUPPORT_TELEGRAM_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="footer-telegram-support-link"
+                className="font-semibold text-[#0EA5E9] dark:text-cyan-400 hover:underline"
+              >
+                Telegram
+              </a>
             </div>
-          ) : null}
+
+            {commercialAccess.isAdmin ? (
+              <div className="flex items-center gap-2.5">
+                <span className="hidden md:inline font-mono text-[10px] text-cyan-700 dark:text-cyan-300/80">
+                  {hasVocalRemovalApi ? 'Demucs AI' : 'VAD+Stereo'} • WSOLA • FFmpeg Copy
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setIsDiagnosticsModalOpen(true)}
+                  data-testid="footer-open-diagnostics-button"
+                  title="Mở Nhật ký hệ thống (Diagnostics)"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-[#16213A] hover:bg-slate-200 dark:hover:bg-[#1e2d4f] border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white transition-colors"
+                >
+                  <Terminal className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Nhật ký hệ thống</span>
+                </button>
+              </div>
+            ) : null}
+          </div>
         </div>
       </footer>
 
@@ -7912,6 +7945,9 @@ export default function App() {
           />
         ) : null}
       </Suspense>
+
+      {/* Floating CSKH Support Widget (Zalo & Telegram) */}
+      <SupportContactWidget userEmail={currentUser.email} />
 
       {/* Corner Toast Notifications */}
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />

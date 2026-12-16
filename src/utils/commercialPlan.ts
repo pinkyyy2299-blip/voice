@@ -21,7 +21,8 @@ export const PRICING_SEED_VERSION = 2;
 export const PAYMENT_ORDER_TTL_MS = 15 * 60 * 1000; // 15 minutes
 
 export const AUTHOR_SUPPORT_NAME = 'Hà Mạnh Tùng';
-export const AUTHOR_SUPPORT_FACEBOOK_URL = 'https://www.facebook.com/HamanhTung.99';
+export const AUTHOR_SUPPORT_ZALO_URL = 'https://zalo.me/0373567823';
+export const AUTHOR_SUPPORT_TELEGRAM_URL = 'https://t.me/hmt2299';
 
 export const FORCED_LOGOUT_MESSAGE =
   'Tài khoản đã được đăng nhập trên một thiết bị khác (hoặc vừa bị khóa). Vui lòng đăng nhập lại.';

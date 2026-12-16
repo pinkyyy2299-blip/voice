@@ -2,6 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { LicenseKeyRecord, PaymentOrderRecord, UserProfile } from '../types';
 import {
+  AUTHOR_SUPPORT_NAME,
+  AUTHOR_SUPPORT_TELEGRAM_URL,
+  AUTHOR_SUPPORT_ZALO_URL,
   buildUnusedLicenseKeysCsv,
   buildVietQrImageUrl,
   checkVideoDurationAllowance,
@@ -356,4 +359,10 @@ test('commercialPlan: Admin overview stats & filters accurately count paid, expi
   assert.equal(matchesAdminAccountFilter(profiles[3], 'expired', nowMs), true);
   assert.equal(matchesAdminAccountFilter(profiles[4], 'locked', nowMs), true);
   assert.equal(matchesAdminAccountFilter(profiles[5], 'expiring_soon', nowMs), false);
+});
+
+test('commercialPlan: Support contact constants expose official Zalo and Telegram URLs', () => {
+  assert.equal(AUTHOR_SUPPORT_NAME, 'Hà Mạnh Tùng');
+  assert.equal(AUTHOR_SUPPORT_ZALO_URL, 'https://zalo.me/0373567823');
+  assert.equal(AUTHOR_SUPPORT_TELEGRAM_URL, 'https://t.me/hmt2299');
 });

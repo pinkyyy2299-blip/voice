@@ -1,20 +1,22 @@
 import React, { useState } from 'react';
 import {
+  ArrowUpRight,
   AudioLines,
   CalendarClock,
   CheckCircle2,
-  ExternalLink,
   LogOut,
   Mail,
   Moon,
+  Send,
   ShieldAlert,
   Sun,
 } from 'lucide-react';
 import type { ThemeMode, UserProfile } from '../types';
 import type { AccountAccessEvaluation } from '../utils/authCrypto';
 import {
-  AUTHOR_SUPPORT_FACEBOOK_URL,
   AUTHOR_SUPPORT_NAME,
+  AUTHOR_SUPPORT_TELEGRAM_URL,
+  AUTHOR_SUPPORT_ZALO_URL,
 } from '../utils/commercialPlan';
 
 interface AccountStatusGateProps {
@@ -123,16 +125,35 @@ export const AccountStatusGate: React.FC<AccountStatusGateProps> = ({
               <span>{isLocked ? 'Liên hệ quản trị viên' : 'Liên hệ gia hạn gói'}</span>
             </button>
 
-            <a
-              href={AUTHOR_SUPPORT_FACEBOOK_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              data-testid="account-status-facebook-support-link"
-              className="w-full py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
-            >
-              <span>Facebook hỗ trợ ({AUTHOR_SUPPORT_NAME})</span>
-              <ExternalLink className="w-4 h-4 shrink-0" aria-hidden="true" />
-            </a>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <a
+                href={AUTHOR_SUPPORT_ZALO_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="account-status-zalo-support-link"
+                title={`Zalo hỗ trợ (${AUTHOR_SUPPORT_NAME})`}
+                className="w-full py-2.5 px-4 rounded-xl bg-[#0068FF] hover:bg-[#0057D9] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors shadow-sm shadow-blue-500/25"
+              >
+                <span className="w-4 h-4 rounded-full bg-white text-[#0068FF] text-[7px] tracking-tighter font-extrabold inline-flex items-center justify-center shrink-0 leading-none">
+                  Zalo
+                </span>
+                <span>Zalo hỗ trợ</span>
+                <ArrowUpRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              </a>
+
+              <a
+                href={AUTHOR_SUPPORT_TELEGRAM_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="account-status-telegram-support-link"
+                title={`Telegram hỗ trợ (${AUTHOR_SUPPORT_NAME})`}
+                className="w-full py-2.5 px-4 rounded-xl bg-[#0EA5E9] hover:bg-[#0284C7] text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors shadow-sm shadow-sky-500/25"
+              >
+                <Send className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>Telegram hỗ trợ</span>
+                <ArrowUpRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              </a>
+            </div>
 
             <button
               type="button"
