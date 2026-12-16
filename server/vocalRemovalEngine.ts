@@ -4,7 +4,7 @@
  *
  * Uses Replicate Files API (`POST /v1/files`) + cached `latest_version.id` (6h RAM TTL)
  * on `cjwbw/demucs` (fallback `ryan5453/demucs`) with `stem: "vocals"`,
- * `output_format: "mp3"`, `mp3_bitrate: 128` so both upload & response stay well under
+ * `output_format: "mp3"`, `mp3_bitrate: 96` so both upload & response stay well under
  * Vercel Serverless's 4.5 MB payload limit while preserving full music/SFX in `no_vocals`.
  */
 
@@ -88,6 +88,17 @@ export function hasConfiguredVocalRemovalApi(
   env: Record<string, string | undefined> = process.env
 ): boolean {
   return Boolean(env.REPLICATE_API_TOKEN?.trim());
+}
+
+/**
+ * Returns true when the caller explicitly requests raw binary audio (`Accept: audio/mpeg` or `audio/*`),
+ * allowing `/api/remove-vocals` to stream binary bytes directly and avoid 33% Base64 JSON overhead on Vercel.
+ */
+export function wantsBinaryAudioResponse(
+  acceptHeader: string | string[] | undefined
+): boolean {
+  const raw = Array.isArray(acceptHeader) ? acceptHeader.join(',') : acceptHeader || '';
+  return /(?:^|[,\s])audio\/(?:mpeg|mp3|\*)(?=$|[\s;,])/i.test(raw);
 }
 
 export function normalizeAudioMimeType(rawMime?: string | null): string {
@@ -388,7 +399,7 @@ async function createDemucsPrediction(
             audio: audioUrl,
             stem: 'vocals',
             output_format: 'mp3',
-            mp3_bitrate: 128,
+            mp3_bitrate: 96,
           },
         }),
       },

@@ -31,9 +31,11 @@ import {
   hasConfiguredVocalRemovalApi,
   parseVocalRemovalInput,
   runDemucsVocalRemoval,
+  wantsBinaryAudioResponse,
 } from './server/vocalRemovalEngine.ts';
 import { verifyActiveUserRequest, verifyAdminRequest } from './server/adminAuthGuard.ts';
 import { processVietqrWebhookRequest } from './server/vietqrWebhookEngine.ts';
+import { handleVaultHttpRequest } from './server/vaultEngine.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -92,15 +94,31 @@ function sendEngineError(
 
 const app = express();
 
-// Global HTTP security headers for API & SPA responses
+// Global HTTP security headers for API & SPA responses (X-Frame-Options only in prod so dev preview iframe works)
 app.use((_req: Request, res: Response, next: NextFunction) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'DENY');
+  if (IS_PROD) {
+    res.setHeader('X-Frame-Options', 'DENY');
+  }
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   next();
 });
 
-app.use(express.json({ limit: '25mb' }));
+const LARGE_INLINE_MEDIA_JSON_PATHS = new Set([
+  '/api/analyze-media',
+  '/api/transcribe-media',
+  '/api/detect-speakers',
+]);
+const standardJsonParser = express.json({ limit: '1mb' });
+const largeInlineMediaJsonParser = express.json({ limit: '25mb' });
+
+app.use((req: Request, res: Response, next: NextFunction) => {
+  if (LARGE_INLINE_MEDIA_JSON_PATHS.has(req.path)) {
+    next();
+    return;
+  }
+  standardJsonParser(req, res, next);
+});
 
 // Active authenticated user guard for AI/TTS/Media routes (does NOT share Demucs vocal-removal rate limit)
 async function requireActiveAiUser(
@@ -134,12 +152,15 @@ app.get('/api/health', (_req: Request, res: Response) => {
   });
 });
 
-// 0C. AI Vocal Separation Endpoint via Demucs (supports JSON { audioBase64, mimeType } or raw binary audio <= 20MB)
+// 0C. AI Vocal Separation Endpoint via Demucs (supports raw binary audio <= 20MB or JSON { audioBase64, mimeType })
 app.post(
   '/api/remove-vocals',
   async (req: Request, res: Response, next: NextFunction) => {
-    const auth = await verifyActiveUserRequest(req.headers, process.env);
+    const auth = await verifyActiveUserRequest(req.headers, process.env, {
+      requireSessionToken: true,
+    });
     if (auth.ok === false) {
+      res.setHeader('Cache-Control', 'no-store');
       if (auth.retryAfterSec) {
         res.setHeader('Retry-After', String(auth.retryAfterSec));
       }
@@ -147,6 +168,7 @@ app.post(
         ok: false,
         code: auth.code,
         error: auth.error,
+        ...(auth.upstreamStatus ? { upstreamStatus: auth.upstreamStatus } : {}),
       });
       return;
     }
@@ -154,6 +176,7 @@ app.post(
   },
   express.raw({ type: ['audio/*', 'application/octet-stream'], limit: '20mb' }),
   async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     if (!hasConfiguredVocalRemovalApi()) {
       res.status(501).json({
         ok: false,
@@ -187,6 +210,15 @@ app.post(
         code: result.code,
         error: result.error,
       });
+      return;
+    }
+
+    if (wantsBinaryAudioResponse(req.headers.accept)) {
+      const binaryBuf = Buffer.from(result.audioBase64, 'base64');
+      res.setHeader('Content-Type', result.mimeType || 'audio/mpeg');
+      res.setHeader('Content-Length', String(binaryBuf.length));
+      res.setHeader('X-Vocal-Removal-Engine', result.engine);
+      res.status(200).send(binaryBuf);
       return;
     }
 
@@ -227,6 +259,25 @@ app.get('/api/replicate-usage', async (req: Request, res: Response) => {
   }
 
   res.json(summary);
+});
+
+// 0D-2. Server-side AES-256-GCM BYOK API Key Vault Endpoint (uses VAULT_MASTER_SECRET)
+app.all('/api/vault', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Pragma', 'no-cache');
+  const method = req.method.toUpperCase();
+  if (method !== 'GET' && method !== 'POST' && method !== 'PUT') {
+    res.setHeader('Allow', 'GET, POST, PUT');
+    res.status(405).json({ ok: false, code: 'METHOD_NOT_ALLOWED', error: 'Method Not Allowed' });
+    return;
+  }
+  const result = await handleVaultHttpRequest({
+    method,
+    headers: req.headers,
+    body: req.body,
+    env: process.env,
+  });
+  res.status(result.status).json(result.body);
 });
 
 // 0E. Automated VietQR Payment Webhook Endpoint (SePay + Casso -> atomic Supabase RPC)
@@ -318,7 +369,11 @@ app.post('/api/translate', requireActiveAiUser, async (req: Request, res: Respon
 });
 
 // 1B. Multimodal Media Analysis (Inline Base64 <= ~12MB binary payload)
-app.post('/api/analyze-media', requireActiveAiUser, async (req: Request, res: Response) => {
+app.post(
+  '/api/analyze-media',
+  requireActiveAiUser,
+  largeInlineMediaJsonParser,
+  async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
   try {
     const {
@@ -396,7 +451,11 @@ app.post('/api/analyze-media', requireActiveAiUser, async (req: Request, res: Re
 });
 
 // 1B-2. Stage 1A (Smart Auto > 60s): Fast Audio Transcription & Speaker Diarization
-app.post('/api/transcribe-media', requireActiveAiUser, async (req: Request, res: Response) => {
+app.post(
+  '/api/transcribe-media',
+  requireActiveAiUser,
+  largeInlineMediaJsonParser,
+  async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
   try {
     const {
@@ -547,7 +606,11 @@ app.post(
 );
 
 // 1D. Quick Audio+Visual Speaker Detection (Inline Base64 <= ~12MB)
-app.post('/api/detect-speakers', requireActiveAiUser, async (req: Request, res: Response) => {
+app.post(
+  '/api/detect-speakers',
+  requireActiveAiUser,
+  largeInlineMediaJsonParser,
+  async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
   try {
     const { mediaBase64, mimeType, analysisModel, strictModel, visualKeyframes } = (req.body ?? {}) as {

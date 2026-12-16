@@ -350,3 +350,44 @@ test('extractInstrumentalTrack sends raw binary Content-Type: audio/wav and uses
   }
 });
 
+test('extractInstrumentalTrack sends Accept: audio/mpeg and decodes direct binary audio/* response without JSON Base64 overhead', async () => {
+  clearInstrumentalTrackCache();
+  resetVocalApiSessionState();
+  const prevFetch = globalThis.fetch;
+
+  const returnedSamples = new Float32Array(8000).fill(0.35);
+  const wavBuf = encodeWav16BitPcm([returnedSamples, returnedSamples], 16000);
+
+  let capturedAccept = '';
+
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const hdrs = init?.headers as Record<string, string> | undefined;
+    capturedAccept = hdrs?.['Accept'] || '';
+    return new Response(wavBuf, {
+      status: 200,
+      headers: {
+        'Content-Type': 'audio/wav',
+        'X-Vocal-Removal-Engine': 'demucs',
+      },
+    });
+  }) as typeof fetch;
+
+  try {
+    const fakeFile = { name: 'demucs_binary.mp4', size: 2048 } as unknown as File;
+    const origBuf = makeAudioBuffer(16000, 0.5, () => 0.5, 2);
+    const result = await extractInstrumentalTrack(fakeFile, origBuf, {
+      preferAiDemucs: true,
+      hasVocalRemovalApi: true,
+    });
+    assert.match(capturedAccept, /audio\/mpeg/i);
+    assert.equal(result.mode, 'demucs');
+    assert.equal(result.buffer.numberOfChannels, 2);
+    assert.equal(result.buffer.sampleRate, 16000);
+    assert.ok(Math.abs(result.buffer.getChannelData(0)[100] - 0.35) < 0.01);
+  } finally {
+    globalThis.fetch = prevFetch;
+    clearInstrumentalTrackCache();
+    resetVocalApiSessionState();
+  }
+});
+

@@ -21,8 +21,8 @@ import {
 } from 'lucide-react';
 import type {
   MixerSettings,
+  RecordingHistoryItem,
   RecordingTake,
-  StoredRecordingRecord,
   ThemeMode,
   VoiceMode,
 } from '../types';
@@ -83,15 +83,15 @@ interface RenderAndHistoryPanelProps {
   canRender: boolean;
   statusMessage?: string;
   activeTake: RecordingTake | null;
-  history: StoredRecordingRecord[];
+  history: RecordingHistoryItem[];
   isLoadingHistory?: boolean;
   playingHistoryTakeId: string | null;
   waveformPlaySignal: WaveformPlaySignal | null;
   onWaveformPlaybackChange: (takeId: string, isPlaying: boolean) => void;
-  onSelectTake: (take: StoredRecordingRecord) => void;
-  onPlayPauseTake: (take: StoredRecordingRecord) => void;
-  onDownloadTake: (take: StoredRecordingRecord, variant: 'mix' | 'voice') => void;
-  onRestoreScript: (take: StoredRecordingRecord) => void;
+  onSelectTake: (take: RecordingHistoryItem) => void;
+  onPlayPauseTake: (take: RecordingHistoryItem) => void;
+  onDownloadTake: (take: RecordingHistoryItem, variant: 'mix' | 'voice') => void;
+  onRestoreScript: (take: RecordingHistoryItem) => void;
   onRenameTake: (id: string, nextTitle: string) => void;
   onDeleteTake: (id: string) => void;
   onClearAllTakes: () => void;
@@ -151,7 +151,7 @@ export const RenderAndHistoryPanel: React.FC<RenderAndHistoryPanelProps> = ({
   const [confirmClearAll, setConfirmClearAll] = useState<boolean>(false);
   const [isDrawerOpen, setIsDrawerOpen] = useState<boolean>(!collapsibleInStep3);
 
-  const startRename = (item: StoredRecordingRecord) => {
+  const startRename = (item: RecordingHistoryItem) => {
     setEditingId(item.id);
     setEditingDraft(item.title);
     setDownloadMenuId(null);
@@ -464,7 +464,7 @@ export const RenderAndHistoryPanel: React.FC<RenderAndHistoryPanelProps> = ({
       <VideoExportSection
         hasVideoSource={hasVideoSource}
         hasActiveAudio={Boolean(activeTake)}
-        hasVoiceOnlyAudio={Boolean(activeTake?.voiceOnlyBlob)}
+        hasVoiceOnlyAudio={Boolean(activeTake?.hasVoiceOnlyAudio || activeTake?.voiceOnlyBlob)}
         hasOriginalVideoAudioMixed={Boolean(activeTake?.hasOriginalVideoAudioMixed)}
         canExportMp4={canExportMp4}
         canUseAutoSaveFolder={canUseAutoSaveFolder}
@@ -561,7 +561,7 @@ export const RenderAndHistoryPanel: React.FC<RenderAndHistoryPanelProps> = ({
               const isSelected = activeTake?.id === item.id;
               const isPlayingThis = playingHistoryTakeId === item.id;
               const isEditing = editingId === item.id;
-              const hasVoiceOnly = Boolean(item.voiceOnlyBlob);
+              const hasVoiceOnly = Boolean(item.hasVoiceOnlyAudio);
               const isDownloadOpen = downloadMenuId === item.id;
 
               return (

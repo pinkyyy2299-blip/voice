@@ -1,4 +1,5 @@
 import { encodeWav16BitPcm } from './wavEncoder';
+import { encodeWav16BitPcmAsync } from './dspWorkerClient';
 import { computeAudioAmplitudeMetrics } from '../utils/mediaResponseParser';
 import { seedDecodedAudioCache } from './mixer';
 import { LONG_MEDIA_CHUNK_THRESHOLD_SEC } from './silenceChunker';
@@ -299,7 +300,7 @@ export async function extractMono16kWavFromFile(file: File): Promise<ExtractedAu
     throw new SilentMediaError('Video không có âm thanh để tách thoại.');
   }
 
-  const wavArrayBuffer = encodeWav16BitPcm([monoData], chosenSampleRate);
+  const wavArrayBuffer = await encodeWav16BitPcmAsync([monoData], chosenSampleRate);
   if (!isValidWavHeader(wavArrayBuffer)) {
     throw new Error('Dữ liệu WAV tách ra không hợp lệ (thiếu header RIFF/WAVE hoặc không có mẫu âm thanh).');
   }

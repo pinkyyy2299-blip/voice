@@ -93,6 +93,8 @@ test('verifyActiveUserRequest in Supabase Mode enforces 401 token, 403 locked/ex
     },
   };
 
+  const rpcUsageCounts = new Map<string, number>();
+
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     const headers = (init?.headers || {}) as Record<string, string>;
@@ -115,6 +117,36 @@ test('verifyActiveUserRequest in Supabase Mode enforces 401 token, 403 locked/ex
       const uid = m ? decodeURIComponent(m[1]) : '';
       const row = mockProfiles[uid];
       return new Response(JSON.stringify(row ? [row] : []), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (url.endsWith('/rest/v1/rpc/check_and_record_vocal_removal')) {
+      const body = JSON.parse(String(init?.body || '{}')) as {
+        p_user_id?: string;
+        p_role?: string;
+      };
+      if (body.p_role === 'admin') {
+        return new Response(JSON.stringify({ allowed: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      const uid = body.p_user_id || '';
+      const count = rpcUsageCounts.get(uid) ?? 0;
+      if (count >= VOCAL_REMOVAL_RATE_LIMIT_MAX) {
+        return new Response(
+          JSON.stringify({
+            allowed: false,
+            retry_after_sec: 120,
+            reason: 'Bạn đã vượt giới hạn 8 lượt tách giọng AI trong 10 phút.',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      rpcUsageCounts.set(uid, count + 1);
+      return new Response(JSON.stringify({ allowed: true }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
@@ -267,11 +299,19 @@ test('verifyAdminRequest and verifyActiveUserRequest omit Authorization header o
           {
             role: isAdmin ? 'admin' : 'user',
             status: 'active',
+            plan: isAdmin ? 'agency' : 'pro',
             expires_at: '2027-01-01T00:00:00.000Z',
           },
         ]),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
+    }
+
+    if (url.endsWith('/rest/v1/rpc/check_and_record_vocal_removal')) {
+      return new Response(JSON.stringify({ allowed: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
     }
 
     return new Response('Not Found', { status: 404 });
@@ -504,4 +544,161 @@ test('api/health HEAD responds with 200, Cache-Control: no-store, and empty body
   assert.equal(res.statusCode, 200);
   assert.equal(headers['cache-control'], 'no-store');
   assert.equal(endedBody, undefined);
+});
+
+test('verifyActiveUserRequest enforces Single Active Session (x-session-token) and distributed free/pro Supabase RPC rate limits', async () => {
+  resetVocalRemovalRateLimitForTesting();
+  const prevFetch = globalThis.fetch;
+
+  const rpcPayloads: Array<Record<string, unknown>> = [];
+  let rpcAllow = true;
+
+  const profiles: Record<
+    string,
+    { role: string; status: string; plan: string; expires_at: string | null; active_session_token: string }
+  > = {
+    'free-user': {
+      role: 'user',
+      status: 'active',
+      plan: 'free',
+      expires_at: '2027-01-01T00:00:00.000Z',
+      active_session_token: 'sess-active-device-A',
+    },
+    'agency-user': {
+      role: 'user',
+      status: 'active',
+      plan: 'agency',
+      expires_at: '2027-01-01T00:00:00.000Z',
+      active_session_token: 'sess-agency-1',
+    },
+  };
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const headers = (init?.headers || {}) as Record<string, string>;
+
+    if (url.endsWith('/auth/v1/user')) {
+      const uid = (headers.Authorization || '').replace(/^Bearer\s+/i, '');
+      if (uid in profiles) {
+        return new Response(JSON.stringify({ id: uid, email: `${uid}@studio.vn` }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ msg: 'Invalid' }), { status: 401 });
+    }
+
+    if (url.includes('/rest/v1/profiles')) {
+      const m = url.match(/id=eq\.([^&]+)/);
+      const uid = m ? decodeURIComponent(m[1]) : '';
+      return new Response(JSON.stringify(profiles[uid] ? [profiles[uid]] : []), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (url.endsWith('/rest/v1/rpc/check_and_record_vocal_removal')) {
+      const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+      rpcPayloads.push(body);
+      if (!rpcAllow) {
+        return new Response(
+          JSON.stringify({
+            allowed: false,
+            retry_after_sec: 300,
+            reason: 'Bạn đã đạt hạn mức 5 lượt tách giọng AI trong 24 giờ cho gói Dùng thử.',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ allowed: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    // 1. Mismatched x-session-token for free/pro user -> 401 SESSION_REPLACED
+    const replaced = await verifyActiveUserRequest(
+      { authorization: 'Bearer free-user', 'x-session-token': 'sess-old-device-B' },
+      SUPA_ENV,
+      { nowMs: T_BASE, enforceRateLimit: false }
+    );
+    assert.equal(replaced.ok, false);
+    if (!replaced.ok) {
+      assert.equal(replaced.status, 401);
+      assert.equal(replaced.code, 'SESSION_REPLACED');
+    }
+
+    // 2. Missing x-session-token when requireSessionToken: true (/api/remove-vocals) -> 401 SESSION_REPLACED
+    const missingToken = await verifyActiveUserRequest(
+      { authorization: 'Bearer free-user' },
+      SUPA_ENV,
+      { nowMs: T_BASE, requireSessionToken: true }
+    );
+    assert.equal(missingToken.ok, false);
+    if (!missingToken.ok) {
+      assert.equal(missingToken.status, 401);
+      assert.equal(missingToken.code, 'SESSION_REPLACED');
+    }
+
+    // 3. Matching x-session-token -> calls distributed RPC with plan='free' and succeeds
+    rpcAllow = true;
+    const validSession = await verifyActiveUserRequest(
+      { authorization: 'Bearer free-user', 'x-session-token': 'sess-active-device-A' },
+      SUPA_ENV,
+      { nowMs: T_BASE, requireSessionToken: true }
+    );
+    assert.equal(validSession.ok, true);
+    assert.equal(rpcPayloads.length, 1);
+    assert.deepEqual(rpcPayloads[0], {
+      p_user_id: 'free-user',
+      p_role: 'user',
+      p_plan: 'free',
+    });
+
+    // 4. Distributed RPC returns allowed=false -> 429 RATE_LIMITED with retryAfterSec
+    rpcAllow = false;
+    const trialLimited = await verifyActiveUserRequest(
+      { authorization: 'Bearer free-user', 'x-session-token': 'sess-active-device-A' },
+      SUPA_ENV,
+      { nowMs: T_BASE, requireSessionToken: true }
+    );
+    assert.equal(trialLimited.ok, false);
+    if (!trialLimited.ok) {
+      assert.equal(trialLimited.status, 429);
+      assert.equal(trialLimited.code, 'RATE_LIMITED');
+      assert.equal(trialLimited.retryAfterSec, 300);
+    }
+
+    // 5. Agency user is exempt from Single Active Session lock even with different session token
+    rpcAllow = true;
+    const agencyMultiDevice = await verifyActiveUserRequest(
+      { authorization: 'Bearer agency-user', 'x-session-token': 'sess-agency-2' },
+      SUPA_ENV,
+      { nowMs: T_BASE, requireSessionToken: true }
+    );
+    assert.equal(agencyMultiDevice.ok, true);
+
+    // 6. Production without SUPABASE_SERVICE_ROLE_KEY returns 503 for distributed vocal rate limit
+    const prodNoServiceKey = await verifyActiveUserRequest(
+      { authorization: 'Bearer free-user', 'x-session-token': 'sess-active-device-A' },
+      {
+        VITE_SUPABASE_URL: SUPA_ENV.VITE_SUPABASE_URL,
+        VITE_SUPABASE_ANON_KEY: SUPA_ENV.VITE_SUPABASE_ANON_KEY,
+        VERCEL: '1',
+      },
+      { nowMs: T_BASE, requireSessionToken: true, enforceRateLimit: true }
+    );
+    assert.equal(prodNoServiceKey.ok, false);
+    if (!prodNoServiceKey.ok) {
+      assert.equal(prodNoServiceKey.status, 503);
+      assert.equal(prodNoServiceKey.code, 'AUTH_NOT_CONFIGURED');
+    }
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetVocalRemovalRateLimitForTesting();
+  }
 });

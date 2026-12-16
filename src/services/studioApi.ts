@@ -43,6 +43,7 @@ import {
   clientTranslateVietnameseToKhmer,
 } from './clientGeminiEngine';
 import { getSupabaseClient } from './supabaseClient';
+import { getStoredSessionToken } from './commercialService';
 import {
   extractModelText,
   type MediaAnalysisAttemptDiagnostic,
@@ -734,6 +735,10 @@ async function buildAuthenticatedServerApiHeaders(
       if (accessToken) {
         headers.Authorization = `Bearer ${accessToken}`;
       }
+      const sessionToken = getStoredSessionToken();
+      if (sessionToken) {
+        headers['x-session-token'] = sessionToken;
+      }
     } else {
       headers['x-local-demo-user'] = '1';
     }
@@ -794,6 +799,7 @@ async function parseServerApiError(
     /429|RESOURCE_EXHAUSTED|quota/i.test(`${message} ${rawError}`);
   const isServerSessionAuthError =
     body?.code === 'UNAUTHORIZED' ||
+    body?.code === 'SESSION_REPLACED' ||
     body?.code === 'ACCOUNT_LOCKED' ||
     body?.code === 'PLAN_EXPIRED' ||
     body?.code === 'AUTH_NOT_CONFIGURED';

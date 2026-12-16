@@ -417,7 +417,10 @@ export async function processVietqrWebhookRequest(
           p_order_code: orderCode,
           p_paid_amount: Math.round(tx.amount),
           p_provider: tx.provider,
-          p_gateway_tx_id: tx.referenceId ?? null,
+          p_gateway_tx_id:
+            tx.referenceId && tx.referenceId.trim()
+              ? `${tx.provider}:${tx.referenceId.trim()}`
+              : null,
         }),
       });
     } catch {

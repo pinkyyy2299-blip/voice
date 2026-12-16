@@ -16,7 +16,10 @@ import {
   type VideoSyncedSegmentInput,
 } from './timelineMath';
 import { trimAudioBufferSilence } from './silenceTrimmer';
-import { timeStretchAudioBuffer } from './timeStretcher';
+import {
+  audioBufferToWavBlobAsync,
+  timeStretchAudioBufferAsync,
+} from './dspWorkerClient';
 import {
   expandSpeechMasksWithVad,
   type InstrumentalMode,
@@ -759,18 +762,32 @@ export async function renderStudioMix(params: {
     bgmSource.stop(totalDurationSec);
   }
 
-  // Track C: Schedule Khmer Voice lines in Master Mix using WSOLA pitch-preserving time-stretch
+  // Track C: Pre-stretch Khmer Voice lines off-main-thread via WSOLA DSP Web Worker
   const voiceById = new Map(preparedSegments.map((s) => [s.id, s]));
   const stretchedVoiceById = new Map<string, AudioBuffer>();
+  const uniqueVoiceEvents: ScheduledVoiceEvent[] = [];
+  const seenVoiceEventIds = new Set<string>();
+  for (const vEv of timeline.voiceEvents) {
+    if (!seenVoiceEventIds.has(vEv.id)) {
+      seenVoiceEventIds.add(vEv.id);
+      uniqueVoiceEvents.push(vEv);
+    }
+  }
+
+  await Promise.all(
+    uniqueVoiceEvents.map(async (vEv) => {
+      const seg = voiceById.get(vEv.id);
+      if (!seg) return;
+      const processed =
+        Math.abs(vEv.playbackRate - 1) > 0.02
+          ? await timeStretchAudioBufferAsync(seg.buffer, vEv.playbackRate)
+          : seg.buffer;
+      stretchedVoiceById.set(vEv.id, processed);
+    })
+  );
+
   const getPitchPreservedVoiceBuffer = (vEv: ScheduledVoiceEvent, rawBuf: AudioBuffer): AudioBuffer => {
-    const cached = stretchedVoiceById.get(vEv.id);
-    if (cached) return cached;
-    const processed =
-      Math.abs(vEv.playbackRate - 1) > 0.02
-        ? timeStretchAudioBuffer(rawBuf, vEv.playbackRate)
-        : rawBuf;
-    stretchedVoiceById.set(vEv.id, processed);
-    return processed;
+    return stretchedVoiceById.get(vEv.id) ?? rawBuf;
   };
 
   for (const vEv of timeline.voiceEvents) {
@@ -807,9 +824,15 @@ export async function renderStudioMix(params: {
     voiceCtx.startRendering(),
   ]);
 
+  // Offload heavy 16-bit PCM WAV encoding for both tracks to the DSP Web Worker
+  const [mixedBlob, voiceOnlyBlob] = await Promise.all([
+    audioBufferToWavBlobAsync(mixedBuffer),
+    audioBufferToWavBlobAsync(voiceOnlyBuffer),
+  ]);
+
   return {
-    mixedBlob: audioBufferToWavBlob(mixedBuffer),
-    voiceOnlyBlob: audioBufferToWavBlob(voiceOnlyBuffer),
+    mixedBlob,
+    voiceOnlyBlob,
     mixedPeaks: computeWaveformPeaks(mixedBuffer.getChannelData(0), 100),
     voicePeaks: computeWaveformPeaks(voiceOnlyBuffer.getChannelData(0), 100),
     durationSec: totalDurationSec,

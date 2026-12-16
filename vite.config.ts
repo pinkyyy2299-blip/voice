@@ -3,7 +3,11 @@ import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig, loadEnv} from 'vite';
-import {resolveSupabasePublicEnv} from './src/utils/supabaseEnv.ts';
+import {
+  isForbiddenSupabaseSecretKey,
+  resolveSupabasePublicEnv,
+  validateSupabaseConfig,
+} from './src/utils/supabaseEnv.ts';
 
 export default defineConfig(({mode}) => {
   const fileEnv = loadEnv(mode, process.cwd(), '');
@@ -12,10 +16,27 @@ export default defineConfig(({mode}) => {
     process.env as Record<string, unknown>
   );
 
+  const validatedSupabase = validateSupabaseConfig(
+    resolvedSupabase.supabaseUrl,
+    resolvedSupabase.supabaseAnonKey
+  );
+  if (
+    resolvedSupabase.supabaseAnonKey &&
+    isForbiddenSupabaseSecretKey(resolvedSupabase.supabaseAnonKey)
+  ) {
+    throw new Error(
+      `[SECURITY BUILD GUARD] ${validatedSupabase.reason || 'Phát hiện Supabase Secret Key (sb_secret_ hoặc JWT service_role) trong biến môi trường frontend! Đã dừng build để chống rò rỉ khóa bí mật.'}`
+    );
+  }
+
   return {
     define: {
-      __APP_SUPABASE_URL__: JSON.stringify(resolvedSupabase.supabaseUrl),
-      __APP_SUPABASE_ANON_KEY__: JSON.stringify(resolvedSupabase.supabaseAnonKey),
+      __APP_SUPABASE_URL__: JSON.stringify(
+        validatedSupabase.valid ? validatedSupabase.url : resolvedSupabase.supabaseUrl
+      ),
+      __APP_SUPABASE_ANON_KEY__: JSON.stringify(
+        validatedSupabase.valid ? validatedSupabase.anonKey : ''
+      ),
     },
     plugins: [
       react(),

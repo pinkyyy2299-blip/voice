@@ -345,13 +345,25 @@ export interface StoredRecordingRecord {
   modelUsed?: string;
   audioBlob: Blob;
   voiceOnlyBlob?: Blob;
+  hasVoiceOnlyAudio?: boolean;
   mixedPeaks: number[];
   voicePeaks: number[];
   hasOriginalVideoAudioMixed?: boolean;
   scriptSnapshot: RecordingScriptSnapshot;
 }
 
-export interface RecordingTake extends StoredRecordingRecord {
+/**
+ * Lightweight recording history metadata stored in React state (no audioBlob/voiceOnlyBlob in RAM).
+ * Blobs are hydrated on-demand from IndexedDB strictly for the active take, downloads, or MP4 muxing.
+ */
+export interface RecordingHistoryItem
+  extends Omit<StoredRecordingRecord, 'audioBlob' | 'voiceOnlyBlob'> {
+  hasVoiceOnlyAudio: boolean;
+}
+
+export interface RecordingTake extends RecordingHistoryItem {
+  audioBlob?: Blob;
+  voiceOnlyBlob?: Blob;
   mixedWavUrl: string;
   voiceOnlyWavUrl: string;
 }

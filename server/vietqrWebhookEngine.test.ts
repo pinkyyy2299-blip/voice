@@ -9,7 +9,7 @@ import {
   readWebhookHeaderValue,
   verifyVietqrWebhookSecret,
 } from './vietqrWebhookEngine.ts';
-import vietqrWebhookHandler from '../api/vietqr-webhook.ts';
+import vietqrWebhookHandler, { config as webhookConfig } from '../api/vietqr-webhook.ts';
 
 const LEGACY_JWT_SERVICE_KEY =
   'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.signature123';
@@ -228,7 +228,7 @@ test('processVietqrWebhookRequest sends proper Supabase headers for both legacy 
     p_order_code: 'KVSNEW0001',
     p_paid_amount: 299000,
     p_provider: 'sepay',
-    p_gateway_tx_id: 'FT2606019999',
+    p_gateway_tx_id: 'sepay:FT2606019999',
   });
 
   // 2. Modern sb_secret_... key -> sends ONLY apikey, NEVER Authorization: Bearer
@@ -334,6 +334,7 @@ test('api/vietqr-webhook Vercel handler accepts Authorization: Apikey <secret> a
     );
     assert.equal(cassoResult.statusCode, 200);
     assert.equal(cassoResult.payload.success, true);
+    assert.equal(webhookConfig.maxDuration, 15);
   } finally {
     globalThis.fetch = prevFetch;
     if (prevSecret === undefined) delete process.env.VIETQR_WEBHOOK_SECRET;

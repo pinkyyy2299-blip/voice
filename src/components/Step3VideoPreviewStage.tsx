@@ -120,6 +120,10 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
   const [dubAudioUrl, setDubAudioUrl] = useState<string | null>(null);
 
   useEffect(() => {
+    if (activeTake?.mixedWavUrl) {
+      setDubAudioUrl(activeTake.mixedWavUrl);
+      return;
+    }
     if (!activeTake?.audioBlob) {
       setDubAudioUrl(null);
       return;
@@ -129,7 +133,7 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
     return () => {
       URL.revokeObjectURL(url);
     };
-  }, [activeTake?.id, activeTake?.audioBlob]);
+  }, [activeTake?.id, activeTake?.mixedWavUrl, activeTake?.audioBlob]);
 
   // Switch automatically to 'dub' whenever a fresh take finishes rendering
   const prevTakeIdRef = useRef<string | null>(activeTake?.id ?? null);

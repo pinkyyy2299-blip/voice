@@ -156,15 +156,7 @@ values
   ('pro_180', 'Pro 6 Tháng', 'pro', 180, 299000, 'Phổ biến', 'Lựa chọn được ưa chuộng nhất: 6 tháng ổn định, không giới hạn video & tự động lưu thư mục', true, 3),
   ('pro_365', 'Pro 1 Năm', 'pro', 365, 499000, 'Tiết kiệm 30%', 'Chi phí tối ưu cho cả năm làm việc liên tục, mở khóa trọn bộ công cụ lồng tiếng & ghép MP4', true, 4),
   ('pro_lifetime', 'Key Vĩnh Viễn', 'pro', 36500, 1499000, 'Mua 1 lần', 'Thanh toán 1 lần duy nhất, sử dụng trọn đời không cần gia hạn — mở khóa toàn bộ tính năng Pro', true, 5)
-on conflict (id) do update set
-  name = excluded.name,
-  plan = excluded.plan,
-  duration_days = excluded.duration_days,
-  price_vnd = excluded.price_vnd,
-  badge = excluded.badge,
-  description = excluded.description,
-  sort_order = excluded.sort_order,
-  updated_at = now();
+on conflict (id) do nothing;
 
 -- 8. VietQR Payment Orders Table
 create table if not exists public.payment_orders (
@@ -193,6 +185,16 @@ create index if not exists idx_payment_orders_code on public.payment_orders (ord
 create unique index if not exists idx_payment_orders_gateway_tx_id_unique
   on public.payment_orders (gateway_tx_id)
   where gateway_tx_id is not null;
+
+-- 9. Distributed AI Vocal Removal Usage Table (Anti-abuse Rate Limit across Serverless instances)
+create table if not exists public.vocal_removal_usage (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_vocal_removal_usage_user_created
+  on public.vocal_removal_usage (user_id, created_at desc);
 
 -- Enable Supabase Realtime on payment_orders for instant auto-unlock upon webhook/admin approval
 do $$
@@ -230,6 +232,7 @@ alter table public.usage_logs enable row level security;
 alter table public.payment_settings enable row level security;
 alter table public.pricing_plans enable row level security;
 alter table public.payment_orders enable row level security;
+alter table public.vocal_removal_usage enable row level security;
 
 -- profiles: users read own row; admins read & update all rows
 drop policy if exists "Users read own profile" on public.profiles;
@@ -316,6 +319,13 @@ drop policy if exists "Users read own payment orders" on public.payment_orders;
 create policy "Users read own payment orders"
   on public.payment_orders for select
   using (auth.uid() = user_id or public.is_admin_user());
+
+-- vocal_removal_usage: service_role (bypasses RLS) & active Admins ONLY
+drop policy if exists "Admins manage vocal removal usage" on public.vocal_removal_usage;
+create policy "Admins manage vocal removal usage"
+  on public.vocal_removal_usage for all
+  using (public.is_admin_user())
+  with check (public.is_admin_user());
 
 -- ============================================================================
 -- RPC 1: Register Single Active Session Token
@@ -441,6 +451,7 @@ declare
   v_alphabet text := 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   v_code text;
   v_attempts integer := 0;
+  v_recent_orders integer := 0;
   v_order public.payment_orders%rowtype;
 begin
   if v_uid is null then
@@ -471,6 +482,41 @@ begin
   where user_id = v_uid
     and status = 'pending'
     and expires_at <= now();
+
+  -- Reuse existing unexpired pending order for the exact same plan to avoid duplicate rows
+  select * into v_order
+  from public.payment_orders
+  where user_id = v_uid
+    and plan_id = v_plan.id
+    and status = 'pending'
+    and expires_at > now()
+  order by created_at desc
+  limit 1;
+
+  if found then
+    return jsonb_build_object(
+      'ok', true,
+      'success', true,
+      'reused', true,
+      'order', to_jsonb(v_order)
+    );
+  end if;
+
+  -- Anti-spam: limit to max 5 newly created payment orders per user within 15 minutes
+  select count(*) into v_recent_orders
+  from public.payment_orders
+  where user_id = v_uid
+    and created_at > now() - interval '15 minutes';
+
+  if v_recent_orders >= 5 then
+    return jsonb_build_object(
+      'ok', false,
+      'success', false,
+      'code', 'TOO_MANY_ORDERS',
+      'error', 'Bạn đã tạo quá 5 đơn thanh toán trong 15 phút. Vui lòng chờ vài phút rồi thử lại.',
+      'message', 'Bạn đã tạo quá 5 đơn thanh toán trong 15 phút. Vui lòng chờ vài phút rồi thử lại.'
+    );
+  end if;
 
   loop
     v_attempts := v_attempts + 1;
@@ -732,6 +778,107 @@ end;
 $$;
 
 -- ============================================================================
+-- RPC 6: Distributed Replicate Vocal Removal Rate Limiter (service_role ONLY)
+-- - admin: unlimited
+-- - free (3-day trial): max 3 req / 10 minutes AND max 5 req / 24 hours
+-- - pro / agency: max 8 req / 10 minutes AND max 30 req / 24 hours
+-- ============================================================================
+create or replace function public.check_and_record_vocal_removal(
+  p_user_id uuid,
+  p_role text default 'user',
+  p_plan text default 'free'
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_role text := lower(trim(coalesce(p_role, 'user')));
+  v_plan text := lower(trim(coalesce(p_plan, 'free')));
+  v_limit_10m integer;
+  v_limit_24h integer;
+  v_count_10m integer := 0;
+  v_oldest_10m timestamptz;
+  v_count_24h integer := 0;
+  v_oldest_24h timestamptz;
+  v_retry_sec integer := 60;
+begin
+  if p_user_id is null then
+    return jsonb_build_object(
+      'allowed', false,
+      'retry_after_sec', 60,
+      'reason', 'Thiếu định danh tài khoản hợp lệ.'
+    );
+  end if;
+
+  -- Active Admin accounts are exempt from rate limits
+  if v_role = 'admin' then
+    return jsonb_build_object('allowed', true);
+  end if;
+
+  -- Serialize concurrent checks per user to prevent burst bypass across serverless instances
+  perform pg_advisory_xact_lock(hashtext('vocal_rl:' || p_user_id::text));
+
+  if v_plan = 'free' then
+    v_limit_10m := 3;
+    v_limit_24h := 5;
+  else
+    v_limit_10m := 8;
+    v_limit_24h := 30;
+  end if;
+
+  select count(*), min(created_at)
+  into v_count_10m, v_oldest_10m
+  from public.vocal_removal_usage
+  where user_id = p_user_id
+    and created_at > now() - interval '10 minutes';
+
+  if v_count_10m >= v_limit_10m then
+    v_retry_sec := greatest(
+      1,
+      ceil(extract(epoch from (coalesce(v_oldest_10m, now()) + interval '10 minutes' - now())))::int
+    );
+    return jsonb_build_object(
+      'allowed', false,
+      'retry_after_sec', v_retry_sec,
+      'reason', format(
+        'Bạn đã vượt giới hạn %s lượt tách giọng AI trong 10 phút. Vui lòng thử lại sau.',
+        v_limit_10m
+      )
+    );
+  end if;
+
+  select count(*), min(created_at)
+  into v_count_24h, v_oldest_24h
+  from public.vocal_removal_usage
+  where user_id = p_user_id
+    and created_at > now() - interval '24 hours';
+
+  if v_count_24h >= v_limit_24h then
+    v_retry_sec := greatest(
+      1,
+      ceil(extract(epoch from (coalesce(v_oldest_24h, now()) + interval '24 hours' - now())))::int
+    );
+    return jsonb_build_object(
+      'allowed', false,
+      'retry_after_sec', v_retry_sec,
+      'reason', format(
+        'Bạn đã đạt hạn mức %s lượt tách giọng AI trong 24 giờ cho gói %s. Vui lòng thử lại sau.',
+        v_limit_24h,
+        case when v_plan = 'free' then 'Dùng thử' else upper(v_plan) end
+      )
+    );
+  end if;
+
+  insert into public.vocal_removal_usage (user_id)
+  values (p_user_id);
+
+  return jsonb_build_object('allowed', true);
+end;
+$$;
+
+-- ============================================================================
 -- EXPLICIT RPC EXECUTION GRANTS (Least Privilege)
 -- ============================================================================
 grant execute on function
@@ -746,4 +893,13 @@ from public, anon, authenticated;
 
 grant execute on function public.system_confirm_payment_order(text, integer, text, text)
 to service_role;
+
+revoke all on function public.check_and_record_vocal_removal(uuid, text, text)
+from public, anon, authenticated;
+
+grant execute on function public.check_and_record_vocal_removal(uuid, text, text)
+to service_role;
+
+-- Reload PostgREST schema cache so new columns & RPC signatures take effect immediately
+notify pgrst, 'reload schema';
 

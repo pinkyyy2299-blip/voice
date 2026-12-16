@@ -12,8 +12,17 @@ import {
   encodeWav16BitPcm,
   parseGeminiAudioBytes,
 } from './wavEncoder';
+import {
+  applyStereoMidSideVocalCancelChannels,
+  makeButterworthLowPassCoeffs,
+} from './stereoVocalCancelKernel';
+import {
+  applyStereoMidSideVocalCancelAsync,
+  encodeWav16BitPcmAsync,
+} from './dspWorkerClient';
 import { addDiagnosticLog } from '../utils/diagnosticsLog';
 import { getSupabaseClient } from '../services/supabaseClient';
+import { getStoredSessionToken } from '../services/commercialService';
 
 export type InstrumentalMode = 'demucs' | 'stereo_cancel' | 'vad_mute';
 
@@ -135,23 +144,6 @@ interface BiquadCoeffs {
   a2: number;
 }
 
-function makeButterworthLowPassCoeffs(cutoffHz: number, sampleRate: number): BiquadCoeffs {
-  const nyquist = sampleRate * 0.5;
-  const freq = Math.max(10, Math.min(cutoffHz, nyquist * 0.9));
-  const w0 = (2 * Math.PI * freq) / sampleRate;
-  const cosW0 = Math.cos(w0);
-  const sinW0 = Math.sin(w0);
-  const alpha = sinW0 / Math.SQRT2; // Butterworth Q = 1/sqrt(2)
-  const a0 = 1 + alpha;
-  return {
-    b0: (1 - cosW0) / 2 / a0,
-    b1: (1 - cosW0) / a0,
-    b2: (1 - cosW0) / 2 / a0,
-    a1: (-2 * cosW0) / a0,
-    a2: (1 - alpha) / a0,
-  };
-}
-
 function makeButterworthHighPassCoeffs(cutoffHz: number, sampleRate: number): BiquadCoeffs {
   const nyquist = sampleRate * 0.5;
   const freq = Math.max(10, Math.min(cutoffHz, nyquist * 0.9));
@@ -212,46 +204,14 @@ export function applyStereoMidSideVocalCancel(buffer: AudioBuffer): AudioBuffer 
     return buffer;
   }
 
-  const length = buffer.length;
-  const sampleRate = buffer.sampleRate;
-  const left = buffer.getChannelData(0);
-  const right = buffer.getChannelData(1);
-
-  const out = allocateCompatibleAudioBuffer(2, length, sampleRate);
-  const outL = out.getChannelData(0);
-  const outR = out.getChannelData(1);
-
-  const lp = makeButterworthLowPassCoeffs(CROSSOVER_FREQ_HZ, sampleRate);
-
-  // Direct Form II Transposed biquad state for Left & Right 160Hz LPF
-  let z1L = 0;
-  let z2L = 0;
-  let z1R = 0;
-  let z2R = 0;
-
-  for (let i = 0; i < length; i++) {
-    const xL = left[i];
-    const xR = right[i];
-
-    const lowL = lp.b0 * xL + z1L;
-    z1L = lp.b1 * xL - lp.a1 * lowL + z2L;
-    z2L = lp.b2 * xL - lp.a2 * lowL;
-
-    const lowR = lp.b0 * xR + z1R;
-    z1R = lp.b1 * xR - lp.a1 * lowR + z2R;
-    z2R = lp.b2 * xR - lp.a2 * lowR;
-
-    const highL = xL - lowL;
-    const highR = xR - lowR;
-
-    const bass = (lowL + lowR) * 0.5;
-    const sideL = (highL - highR) * 0.75;
-    const sideR = (highR - highL) * 0.75;
-
-    outL[i] = Math.tanh(bass + sideL);
-    outR[i] = Math.tanh(bass + sideR);
-  }
-
+  const [outL, outR] = applyStereoMidSideVocalCancelChannels(
+    buffer.getChannelData(0),
+    buffer.getChannelData(1),
+    buffer.sampleRate
+  );
+  const out = allocateCompatibleAudioBuffer(2, buffer.length, buffer.sampleRate);
+  out.getChannelData(0).set(outL);
+  out.getChannelData(1).set(outR);
   return out;
 }
 
@@ -576,6 +536,48 @@ export function encodeBufferForVocalApi(
   return encodeWav16BitPcm([resampledMono], chosen.targetRate);
 }
 
+async function encodeBufferForVocalApiAsync(
+  buffer: AudioBuffer,
+  maxBytes = MAX_VERCEL_BINARY_UPLOAD_BYTES
+): Promise<ArrayBuffer> {
+  const srcRate = Math.max(8000, buffer.sampleRate);
+  const srcLen = buffer.length;
+  const stereo = isTrueStereo(buffer);
+
+  const candidates: Array<{ channels: 1 | 2; targetRate: number }> = stereo
+    ? [
+        { channels: 2, targetRate: Math.min(22050, srcRate) },
+        { channels: 2, targetRate: Math.min(16000, srcRate) },
+        { channels: 2, targetRate: Math.min(12000, srcRate) },
+        { channels: 1, targetRate: Math.min(16000, srcRate) },
+        { channels: 1, targetRate: Math.min(12000, srcRate) },
+        { channels: 1, targetRate: Math.min(8000, srcRate) },
+      ]
+    : [
+        { channels: 1, targetRate: Math.min(16000, srcRate) },
+        { channels: 1, targetRate: Math.min(12000, srcRate) },
+        { channels: 1, targetRate: Math.min(8000, srcRate) },
+      ];
+
+  let chosen = candidates[candidates.length - 1];
+  for (const cand of candidates) {
+    if (estimateWavBytes(srcLen, srcRate, cand.targetRate, cand.channels) <= maxBytes) {
+      chosen = cand;
+      break;
+    }
+  }
+
+  if (chosen.channels === 2) {
+    const ch0 = resampleChannelLinear(buffer.getChannelData(0), srcRate, chosen.targetRate);
+    const ch1 = resampleChannelLinear(buffer.getChannelData(1), srcRate, chosen.targetRate);
+    return encodeWav16BitPcmAsync([ch0, ch1], chosen.targetRate, { transferInputs: true });
+  }
+
+  const mono = mixBufferToMono(buffer);
+  const resampledMono = resampleChannelLinear(mono, srcRate, chosen.targetRate);
+  return encodeWav16BitPcmAsync([resampledMono], chosen.targetRate, { transferInputs: true });
+}
+
 async function decodeReturnedInstrumentalBytes(
   bytes: Uint8Array,
   mimeType: string
@@ -678,14 +680,17 @@ export async function extractInstrumentalTrack(
     fallbackReason =
       'HTTP 501: REPLICATE_API_TOKEN chưa được cấu hình trên máy chủ (đã bỏ qua trong phiên).';
   } else if (typeof fetch === 'function') {
-    // Tier 1: Server-side AI Vocal Separation (Demucs) via raw binary audio/wav
+    // Tier 1: Server-side AI Vocal Separation (Demucs) via raw binary audio/wav (encoded in DSP Worker)
     try {
-      const wavArrayBuffer = encodeBufferForVocalApi(
+      const wavArrayBuffer = await encodeBufferForVocalApiAsync(
         originalBuffer,
         MAX_VERCEL_BINARY_UPLOAD_BYTES
       );
       if (wavArrayBuffer.byteLength <= MAX_VERCEL_BINARY_UPLOAD_BYTES) {
-        const requestHeaders: Record<string, string> = { 'Content-Type': 'audio/wav' };
+        const requestHeaders: Record<string, string> = {
+          'Content-Type': 'audio/wav',
+          Accept: 'audio/mpeg, application/json',
+        };
         const supabase = getSupabaseClient();
         if (supabase) {
           try {
@@ -696,6 +701,14 @@ export async function extractInstrumentalTrack(
             }
           } catch {
             // Proceed without Bearer header so server rejects cleanly with 401
+          }
+          try {
+            const sessionToken = getStoredSessionToken();
+            if (sessionToken) {
+              requestHeaders['x-session-token'] = sessionToken;
+            }
+          } catch {
+            // Ignore restricted storage errors
           }
         } else {
           requestHeaders['x-local-demo-user'] = '1';
@@ -709,31 +722,51 @@ export async function extractInstrumentalTrack(
         });
 
         if (res.ok) {
-          const payload = (await res.json()) as {
-            ok?: boolean;
-            audioBase64?: string;
-            mimeType?: string;
-            error?: string;
-          };
-          if (payload?.ok && typeof payload.audioBase64 === 'string' && payload.audioBase64) {
-            const bytes = base64ToUint8Array(payload.audioBase64);
-            const noVocalsBuffer = await decodeReturnedInstrumentalBytes(
-              bytes,
-              payload.mimeType || 'audio/mpeg'
-            );
-            const result: InstrumentalExtractionResult = {
-              buffer: noVocalsBuffer,
-              mode: 'demucs',
-            };
-            if (file) {
-              instrumentalTrackCache.set(file, result);
+          const resContentType = (res.headers.get('content-type') || '').toLowerCase();
+          if (resContentType.startsWith('audio/')) {
+            const binaryArrayBuf = await res.arrayBuffer();
+            if (binaryArrayBuf.byteLength > 0) {
+              const noVocalsBuffer = await decodeReturnedInstrumentalBytes(
+                new Uint8Array(binaryArrayBuf),
+                resContentType.split(';')[0].trim() || 'audio/mpeg'
+              );
+              const result: InstrumentalExtractionResult = {
+                buffer: noVocalsBuffer,
+                mode: 'demucs',
+              };
+              if (file) {
+                instrumentalTrackCache.set(file, result);
+              }
+              return result;
             }
-            return result;
+            fallbackReason = 'Phản hồi âm thanh nhị phân Demucs rỗng.';
+          } else {
+            const payload = (await res.json()) as {
+              ok?: boolean;
+              audioBase64?: string;
+              mimeType?: string;
+              error?: string;
+            };
+            if (payload?.ok && typeof payload.audioBase64 === 'string' && payload.audioBase64) {
+              const bytes = base64ToUint8Array(payload.audioBase64);
+              const noVocalsBuffer = await decodeReturnedInstrumentalBytes(
+                bytes,
+                payload.mimeType || 'audio/mpeg'
+              );
+              const result: InstrumentalExtractionResult = {
+                buffer: noVocalsBuffer,
+                mode: 'demucs',
+              };
+              if (file) {
+                instrumentalTrackCache.set(file, result);
+              }
+              return result;
+            }
+            fallbackReason =
+              typeof payload?.error === 'string' && payload.error.trim()
+                ? payload.error.trim()
+                : 'Phản hồi Demucs thiếu dữ liệu âm thanh no_vocals.';
           }
-          fallbackReason =
-            typeof payload?.error === 'string' && payload.error.trim()
-              ? payload.error.trim()
-              : 'Phản hồi Demucs thiếu dữ liệu âm thanh no_vocals.';
         } else {
           const detail = await readServerErrorDetail(res);
           fallbackReason = detail;
@@ -779,7 +812,7 @@ export async function extractInstrumentalTrack(
   // Tier 2: Browser Zero-Cost Fallback (Stereo Mid-Side Cancellation or Speech-Band VAD Mute)
   let fallbackResult: InstrumentalExtractionResult;
   if (isTrueStereo(originalBuffer)) {
-    const cancelledBuffer = applyStereoMidSideVocalCancel(originalBuffer);
+    const cancelledBuffer = await applyStereoMidSideVocalCancelAsync(originalBuffer);
     fallbackResult = {
       buffer: cancelledBuffer,
       mode: 'stereo_cancel',

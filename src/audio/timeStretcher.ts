@@ -157,28 +157,29 @@ function findBestWsolaOffset(
 }
 
 /**
- * Time-stretches an AudioBuffer by `rate` (0.85..1.45) using WSOLA while preserving pitch.
- * - `rate > 1.0`: speeds up / compresses duration (`outDuration ~= inDuration / rate`).
- * - `rate < 1.0`: slows down / expands duration (`outDuration ~= inDuration / rate`).
- * - `Math.abs(rate - 1) <= 0.02`: returns original `buffer` unchanged with 0ms overhead.
+ * Pure TypedArray WSOLA time-stretcher (zero AudioBuffer/WebAudio dependency).
+ * Used directly inside the DSP Web Worker and wrapped by `timeStretchAudioBuffer`.
  */
-export function timeStretchAudioBuffer(buffer: AudioBuffer, rate: number): AudioBuffer {
-  if (!buffer || buffer.length === 0 || !Number.isFinite(rate) || rate <= 0) {
-    return buffer;
+export function timeStretchChannelArrays(
+  channels: Float32Array[],
+  sampleRate: number,
+  rate: number
+): Float32Array[] {
+  const numChannels = channels.length;
+  const inLen = channels[0]?.length ?? 0;
+  if (numChannels === 0 || inLen === 0 || !Number.isFinite(rate) || rate <= 0) {
+    return channels.map((ch) => new Float32Array(ch));
   }
 
   if (Math.abs(rate - 1) <= TIME_STRETCH_PASSTHROUGH_EPSILON) {
-    return buffer;
+    return channels.map((ch) => new Float32Array(ch));
   }
 
   const clampedRate = Math.max(TIME_STRETCH_MIN_RATE, Math.min(TIME_STRETCH_MAX_RATE, rate));
   if (Math.abs(clampedRate - 1) <= TIME_STRETCH_PASSTHROUGH_EPSILON) {
-    return buffer;
+    return channels.map((ch) => new Float32Array(ch));
   }
 
-  const sampleRate = buffer.sampleRate;
-  const numChannels = Math.max(1, buffer.numberOfChannels);
-  const inLen = buffer.length;
   const outLen = Math.max(1, Math.round(inLen / clampedRate));
 
   // Window size: 28ms (forced even so synthesisHop = winSize / 2 is exact 50% COLA)
@@ -189,10 +190,10 @@ export function timeStretchAudioBuffer(buffer: AudioBuffer, rate: number): Audio
 
   // Very short clips shorter than 1.5 windows: linear boundary-safe trim/pad fallback
   if (inLen < winSize + synthesisHop) {
-    const outBuffer = allocateOutputAudioBuffer(numChannels, outLen, sampleRate);
+    const outChannels = Array.from({ length: numChannels }, () => new Float32Array(outLen));
     for (let ch = 0; ch < numChannels; ch++) {
-      const src = buffer.getChannelData(ch);
-      const dst = outBuffer.getChannelData(ch);
+      const src = channels[ch];
+      const dst = outChannels[ch];
       const copyLen = Math.min(inLen, outLen);
       dst.set(src.subarray(0, copyLen));
       // Gentle 4ms fade-out if truncated
@@ -201,12 +202,7 @@ export function timeStretchAudioBuffer(buffer: AudioBuffer, rate: number): Audio
         dst[copyLen - 1 - i] *= i / fadeSamples;
       }
     }
-    return outBuffer;
-  }
-
-  const channels: Float32Array[] = [];
-  for (let ch = 0; ch < numChannels; ch++) {
-    channels.push(buffer.getChannelData(ch));
+    return outChannels;
   }
 
   // Build mono reference signal for phase-locked Stereo/Multi-channel correlation
@@ -226,7 +222,7 @@ export function timeStretchAudioBuffer(buffer: AudioBuffer, rate: number): Audio
   }
 
   const hann = buildPeriodicHannWindow(winSize);
-  const outChannels = Array.from({ length: numChannels }, () => new Float32Array(outLen));
+  const accChannels = Array.from({ length: numChannels }, () => new Float32Array(outLen));
   const normWeights = new Float32Array(outLen);
   const maxStartPos = inLen - winSize;
 
@@ -256,18 +252,16 @@ export function timeStretchAudioBuffer(buffer: AudioBuffer, rate: number): Audio
       const inIdx = inPos + n;
       normWeights[outIdx] += w;
       for (let ch = 0; ch < numChannels; ch++) {
-        outChannels[ch][outIdx] += channels[ch][inIdx] * w;
+        accChannels[ch][outIdx] += channels[ch][inIdx] * w;
       }
     }
 
     prevInPos = inPos;
   }
 
-  const outBuffer = allocateOutputAudioBuffer(numChannels, outLen, sampleRate);
   for (let ch = 0; ch < numChannels; ch++) {
     const src = channels[ch];
-    const acc = outChannels[ch];
-    const dst = outBuffer.getChannelData(ch);
+    const acc = accChannels[ch];
     for (let i = 0; i < outLen; i++) {
       const w = normWeights[i];
       let sample: number;
@@ -285,9 +279,45 @@ export function timeStretchAudioBuffer(buffer: AudioBuffer, rate: number): Audio
       } else if (sample < -1) {
         sample = -1;
       }
-      dst[i] = sample;
+      acc[i] = sample;
     }
   }
 
+  return accChannels;
+}
+
+/**
+ * Time-stretches an AudioBuffer by `rate` (0.85..1.45) using WSOLA while preserving pitch.
+ * - `rate > 1.0`: speeds up / compresses duration (`outDuration ~= inDuration / rate`).
+ * - `rate < 1.0`: slows down / expands duration (`outDuration ~= inDuration / rate`).
+ * - `Math.abs(rate - 1) <= 0.02`: returns original `buffer` unchanged with 0ms overhead.
+ */
+export function timeStretchAudioBuffer(buffer: AudioBuffer, rate: number): AudioBuffer {
+  if (!buffer || buffer.length === 0 || !Number.isFinite(rate) || rate <= 0) {
+    return buffer;
+  }
+
+  if (Math.abs(rate - 1) <= TIME_STRETCH_PASSTHROUGH_EPSILON) {
+    return buffer;
+  }
+
+  const clampedRate = Math.max(TIME_STRETCH_MIN_RATE, Math.min(TIME_STRETCH_MAX_RATE, rate));
+  if (Math.abs(clampedRate - 1) <= TIME_STRETCH_PASSTHROUGH_EPSILON) {
+    return buffer;
+  }
+
+  const numChannels = Math.max(1, buffer.numberOfChannels);
+  const channels: Float32Array[] = [];
+  for (let ch = 0; ch < numChannels; ch++) {
+    channels.push(buffer.getChannelData(ch));
+  }
+
+  const stretched = timeStretchChannelArrays(channels, buffer.sampleRate, clampedRate);
+  const outLen = stretched[0]?.length ?? Math.max(1, Math.round(buffer.length / clampedRate));
+  const outBuffer = allocateOutputAudioBuffer(numChannels, outLen, buffer.sampleRate);
+  for (let ch = 0; ch < numChannels; ch++) {
+    outBuffer.getChannelData(ch).set(stretched[ch]);
+  }
   return outBuffer;
 }
+

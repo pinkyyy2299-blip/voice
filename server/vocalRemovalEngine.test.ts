@@ -6,11 +6,12 @@ import {
   fetchReplicateUsageSummary,
   resolveReplicateHardwareRate,
   runDemucsVocalRemoval,
+  wantsBinaryAudioResponse,
 } from './vocalRemovalEngine';
 import { verifyAdminRequest } from './adminAuthGuard';
 import { computeEstimatedRemainingBalance } from '../src/services/replicateAdminService';
 
-test('runDemucsVocalRemoval uploads via Replicate Files API, caches latest_version.id, requests mp3 128kbps with Prefer: wait=50', async () => {
+test('runDemucsVocalRemoval uploads via Replicate Files API, caches latest_version.id, requests mp3 96kbps with Prefer: wait=50', async () => {
   clearDemucsVersionCache();
   const prevFetch = globalThis.fetch;
   const calls: Array<{ url: string; method: string; headers: Record<string, string>; body?: unknown }> = [];
@@ -60,7 +61,7 @@ test('runDemucsVocalRemoval uploads via Replicate Files API, caches latest_versi
       assert.equal(parsed.input.audio, 'https://api.replicate.com/v1/files/file_123');
       assert.equal(parsed.input.stem, 'vocals');
       assert.equal(parsed.input.output_format, 'mp3');
-      assert.equal(parsed.input.mp3_bitrate, 128);
+      assert.equal(parsed.input.mp3_bitrate, 96);
 
       return new Response(
         JSON.stringify({
@@ -472,4 +473,15 @@ test('computeEstimatedRemainingBalance filters by Vietnam startDateYmd and flags
   assert.equal(healthy.isLowBalance, false);
   assert.equal(healthy.isDepleted, false);
 });
+
+test('wantsBinaryAudioResponse detects explicit audio/mpeg Accept headers while preserving JSON default', () => {
+  assert.equal(wantsBinaryAudioResponse('audio/mpeg, application/json'), true);
+  assert.equal(wantsBinaryAudioResponse('audio/mp3'), true);
+  assert.equal(wantsBinaryAudioResponse('AUDIO/*'), true);
+  assert.equal(wantsBinaryAudioResponse(['application/json', 'audio/mpeg']), true);
+  assert.equal(wantsBinaryAudioResponse('application/json'), false);
+  assert.equal(wantsBinaryAudioResponse('*/*'), false);
+  assert.equal(wantsBinaryAudioResponse(undefined), false);
+});
+
 

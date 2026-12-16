@@ -4,6 +4,7 @@ import {
   MAX_VOCAL_REMOVAL_BYTES,
   parseVocalRemovalInput,
   runDemucsVocalRemoval,
+  wantsBinaryAudioResponse,
 } from '../server/vocalRemovalEngine.ts';
 
 export const config = {
@@ -78,7 +79,9 @@ export default async function handler(
     return;
   }
 
-  const auth = await verifyActiveUserRequest(req.headers, process.env);
+  const auth = await verifyActiveUserRequest(req.headers, process.env, {
+    requireSessionToken: true,
+  });
   if (auth.ok === false) {
     if (auth.retryAfterSec) {
       res.setHeader('Retry-After', String(auth.retryAfterSec));
@@ -87,6 +90,7 @@ export default async function handler(
       ok: false,
       code: auth.code,
       error: auth.error,
+      ...(auth.upstreamStatus ? { upstreamStatus: auth.upstreamStatus } : {}),
     });
     return;
   }
@@ -161,6 +165,17 @@ export default async function handler(
       code: result.code,
       error: result.error,
     });
+    return;
+  }
+
+  if (wantsBinaryAudioResponse(req.headers.accept)) {
+    const binaryBuf = Buffer.from(result.audioBase64, 'base64');
+    res.statusCode = 200;
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Type', result.mimeType || 'audio/mpeg');
+    res.setHeader('Content-Length', String(binaryBuf.length));
+    res.setHeader('X-Vocal-Removal-Engine', result.engine);
+    res.end(binaryBuf);
     return;
   }
 

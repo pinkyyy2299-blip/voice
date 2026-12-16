@@ -53,6 +53,7 @@ export type HeaderLookupInput =
       authorization?: string | string[] | undefined;
       'x-local-admin-demo'?: string | string[] | undefined;
       'x-local-demo-user'?: string | string[] | undefined;
+      'x-session-token'?: string | string[] | undefined;
       [key: string]: string | string[] | undefined;
     };
 
@@ -362,6 +363,7 @@ export interface ActiveUserAuthSuccess {
   userId: string;
   email: string;
   role: 'admin' | 'user';
+  plan?: 'free' | 'pro' | 'agency';
   mode: 'supabase' | 'local';
 }
 
@@ -370,6 +372,7 @@ export interface ActiveUserAuthFailure {
   status: 401 | 403 | 429 | 500 | 502 | 503;
   code:
     | 'UNAUTHORIZED'
+    | 'SESSION_REPLACED'
     | 'ACCOUNT_LOCKED'
     | 'PLAN_EXPIRED'
     | 'FORBIDDEN'
@@ -386,6 +389,7 @@ export type ActiveUserAuthResult = ActiveUserAuthSuccess | ActiveUserAuthFailure
 export interface VerifyActiveUserOptions {
   nowMs?: number;
   enforceRateLimit?: boolean;
+  requireSessionToken?: boolean;
 }
 
 const vocalRemovalRequestLog = new Map<string, number[]>();
@@ -560,15 +564,17 @@ export async function verifyActiveUserRequest(
     };
   }
 
-  // Step 2: Fetch `role, status, expires_at` from `profiles` (with 1-time user JWT fallback)
+  // Step 2: Fetch `role, status, expires_at, plan, active_session_token` from `profiles` (with 1-time user JWT fallback)
   const serviceRoleKey = cleanEnvString(env.SUPABASE_SERVICE_ROLE_KEY);
 
   let role: 'admin' | 'user' = 'user';
+  let plan: 'free' | 'pro' | 'agency' = 'free';
   let status = '';
   let expiresAtRaw = '';
+  let activeSessionToken = '';
 
   try {
-    const profileUrl = `${baseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=role,status,expires_at`;
+    const profileUrl = `${baseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=role,status,expires_at,plan,active_session_token`;
     const profileRes = await fetchProfileWithFallback({
       profileUrl,
       serviceRoleKey,
@@ -589,8 +595,20 @@ export async function verifyActiveUserRequest(
     }
 
     const rows = (await profileRes.json()) as
-      | Array<{ role?: unknown; status?: unknown; expires_at?: unknown }>
-      | { role?: unknown; status?: unknown; expires_at?: unknown };
+      | Array<{
+          role?: unknown;
+          status?: unknown;
+          expires_at?: unknown;
+          plan?: unknown;
+          active_session_token?: unknown;
+        }>
+      | {
+          role?: unknown;
+          status?: unknown;
+          expires_at?: unknown;
+          plan?: unknown;
+          active_session_token?: unknown;
+        };
     const row = Array.isArray(rows) ? rows[0] : rows;
     if (!row || typeof row !== 'object') {
       return {
@@ -603,8 +621,12 @@ export async function verifyActiveUserRequest(
 
     const rawRole = typeof row.role === 'string' ? row.role.trim().toLowerCase() : '';
     role = rawRole === 'admin' ? 'admin' : 'user';
+    const rawPlan = typeof row.plan === 'string' ? row.plan.trim().toLowerCase() : '';
+    plan = rawPlan === 'agency' ? 'agency' : rawPlan === 'pro' ? 'pro' : 'free';
     status = typeof row.status === 'string' ? row.status.trim().toLowerCase() : 'active';
     expiresAtRaw = typeof row.expires_at === 'string' ? row.expires_at.trim() : '';
+    activeSessionToken =
+      typeof row.active_session_token === 'string' ? row.active_session_token.trim() : '';
   } catch {
     return {
       ok: false,
@@ -624,6 +646,28 @@ export async function verifyActiveUserRequest(
     };
   }
 
+  // Step 3B: Enforce Single Active Session for non-admin & non-agency accounts
+  if (role !== 'admin' && plan !== 'agency' && activeSessionToken) {
+    const reqSessionToken = readHeaderValue(headers, 'x-session-token');
+    if (reqSessionToken) {
+      if (reqSessionToken !== activeSessionToken) {
+        return {
+          ok: false,
+          status: 401,
+          code: 'SESSION_REPLACED',
+          error: 'Tài khoản đã được đăng nhập trên thiết bị khác. Vui lòng đăng nhập lại.',
+        };
+      }
+    } else if (options.requireSessionToken === true) {
+      return {
+        ok: false,
+        status: 401,
+        code: 'SESSION_REPLACED',
+        error: 'Thiếu mã phiên đăng nhập hợp lệ (x-session-token). Vui lòng đăng nhập lại.',
+      };
+    }
+  }
+
   // Step 4: Enforce subscription/trial expiration for non-admin accounts (active admins are exempt)
   if (role !== 'admin') {
     const expiresMs = expiresAtRaw ? Date.parse(expiresAtRaw) : NaN;
@@ -637,16 +681,86 @@ export async function verifyActiveUserRequest(
     }
   }
 
-  // Step 5: Sliding-window rate limit per userId (max 8 req / 10 min; exempt for active Admin)
-  if (enforceRateLimit) {
-    const rl = checkUserVocalRemovalRateLimit(userId, role, nowMs);
-    if (rl.allowed === false) {
+  // Step 5: Distributed Supabase RPC Rate Limit (exempt for active Admin)
+  if (enforceRateLimit && role !== 'admin') {
+    if (serviceRoleKey) {
+      try {
+        const rpcRes = await fetchJsonWithTimeout(
+          `${baseUrl}/rest/v1/rpc/check_and_record_vocal_removal`,
+          {
+            method: 'POST',
+            headers: buildSupabaseServiceHeaders(serviceRoleKey, {
+              'Content-Type': 'application/json',
+            }),
+            body: JSON.stringify({
+              p_user_id: userId,
+              p_role: role,
+              p_plan: plan,
+            }),
+          }
+        );
+
+        if (rpcRes.ok) {
+          const rpcData = (await rpcRes.json().catch(() => null)) as {
+            allowed?: unknown;
+            retry_after_sec?: unknown;
+            reason?: unknown;
+          } | null;
+
+          if (rpcData && rpcData.allowed === false) {
+            const retryAfterSec =
+              typeof rpcData.retry_after_sec === 'number' &&
+              Number.isFinite(rpcData.retry_after_sec) &&
+              rpcData.retry_after_sec > 0
+                ? Math.ceil(rpcData.retry_after_sec)
+                : 60;
+            const reason =
+              typeof rpcData.reason === 'string' && rpcData.reason.trim()
+                ? rpcData.reason.trim()
+                : 'Bạn đã vượt hạn mức tách giọng AI cho phép. Vui lòng thử lại sau.';
+            return {
+              ok: false,
+              status: 429,
+              code: 'RATE_LIMITED',
+              error: reason,
+              retryAfterSec,
+            };
+          }
+        } else {
+          return {
+            ok: false,
+            status: 502,
+            code: 'AUTH_UPSTREAM_ERROR',
+            upstreamStatus: rpcRes.status,
+            error: `Không thể kiểm tra hạn mức tách giọng AI trên Supabase (HTTP ${rpcRes.status}).`,
+          };
+        }
+      } catch {
+        return {
+          ok: false,
+          status: 502,
+          code: 'AUTH_UPSTREAM_ERROR',
+          error: 'Không thể kết nối máy chủ Supabase để kiểm tra hạn mức tách giọng AI.',
+        };
+      }
+    } else if (!isProductionRuntime(env)) {
+      // RAM Map fallback ONLY when service_role key is absent in local development
+      const rl = checkUserVocalRemovalRateLimit(userId, role, nowMs);
+      if (rl.allowed === false) {
+        return {
+          ok: false,
+          status: 429,
+          code: 'RATE_LIMITED',
+          error: `Bạn đã vượt giới hạn ${VOCAL_REMOVAL_RATE_LIMIT_MAX} lượt tách giọng AI trong 10 phút. Vui lòng thử lại sau.`,
+          retryAfterSec: rl.retryAfterSec,
+        };
+      }
+    } else {
       return {
         ok: false,
-        status: 429,
-        code: 'RATE_LIMITED',
-        error: `Bạn đã vượt giới hạn ${VOCAL_REMOVAL_RATE_LIMIT_MAX} lượt tách giọng AI trong 10 phút. Vui lòng thử lại sau.`,
-        retryAfterSec: rl.retryAfterSec,
+        status: 503,
+        code: 'AUTH_NOT_CONFIGURED',
+        error: 'Máy chủ Production chưa cấu hình SUPABASE_SERVICE_ROLE_KEY cho bộ giới hạn tách giọng AI.',
       };
     }
   }
@@ -656,6 +770,7 @@ export async function verifyActiveUserRequest(
     userId,
     email,
     role,
+    plan,
     mode: 'supabase',
   };
 }

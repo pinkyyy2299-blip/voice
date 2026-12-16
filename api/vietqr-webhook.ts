@@ -4,6 +4,10 @@ import {
   type WebhookHeaderInput,
 } from '../server/vietqrWebhookEngine.ts';
 
+export const config = {
+  maxDuration: 15,
+};
+
 interface VercelLikeRequest extends Omit<IncomingMessage, 'headers'> {
   headers: WebhookHeaderInput;
   body?: unknown;

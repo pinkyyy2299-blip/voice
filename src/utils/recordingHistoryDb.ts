@@ -1,4 +1,8 @@
-import type { RecordingScriptSnapshot, StoredRecordingRecord } from '../types';
+import type {
+  RecordingHistoryItem,
+  RecordingScriptSnapshot,
+  StoredRecordingRecord,
+} from '../types';
 import type { FileSystemDirectoryHandleLike } from './autoSaveFolder';
 import {
   enforceHistoryLimit,
@@ -168,6 +172,81 @@ export async function loadRecordingsFromDb(
     return {
       ok: false,
       data: [],
+      unavailable: true,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    db?.close();
+  }
+}
+
+/**
+ * Strips heavy audioBlob/voiceOnlyBlob references from a StoredRecordingRecord
+ * so React state keeps only lightweight metadata + waveform peaks in RAM.
+ */
+export function stripRecordingBlobs(
+  record: StoredRecordingRecord | (RecordingHistoryItem & { audioBlob?: Blob; voiceOnlyBlob?: Blob })
+): RecordingHistoryItem {
+  const { audioBlob: _audioBlob, voiceOnlyBlob, ...rest } = record as StoredRecordingRecord;
+  return {
+    ...rest,
+    hasVoiceOnlyAudio: Boolean(voiceOnlyBlob || record.hasVoiceOnlyAudio),
+  };
+}
+
+/**
+ * Loads up to 10 most recent recording metadata entries (WITHOUT retaining audio Blobs in RAM).
+ * Blobs remain stored on disk in IndexedDB and are fetched on-demand via `loadRecordingBlobsFromDb`.
+ */
+export async function loadRecordingHistoryMetaFromDb(
+  userId?: string
+): Promise<RecordingDbResult<RecordingHistoryItem[]>> {
+  const res = await loadRecordingsFromDb(userId);
+  if (!res.ok) {
+    return {
+      ok: false,
+      data: [],
+      unavailable: res.unavailable,
+      error: res.error,
+    };
+  }
+  return {
+    ok: true,
+    data: res.data.map(stripRecordingBlobs),
+  };
+}
+
+/**
+ * Fetches audioBlob & optional voiceOnlyBlob on-demand for a single recording ID from IndexedDB.
+ */
+export async function loadRecordingBlobsFromDb(
+  id: string
+): Promise<RecordingDbResult<{ audioBlob: Blob; voiceOnlyBlob?: Blob } | null>> {
+  if (!id || !isIndexedDbSupported()) {
+    return { ok: false, data: null, unavailable: !isIndexedDbSupported() };
+  }
+  let db: IDBDatabase | null = null;
+  try {
+    db = await openRecordingDb();
+    const record = await runTransaction<StoredRecordingRecord | undefined>(
+      db,
+      'readonly',
+      (store) => store.get(id)
+    );
+    if (!record || !(record.audioBlob instanceof Blob)) {
+      return { ok: true, data: null };
+    }
+    return {
+      ok: true,
+      data: {
+        audioBlob: record.audioBlob,
+        voiceOnlyBlob: record.voiceOnlyBlob instanceof Blob ? record.voiceOnlyBlob : undefined,
+      },
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      data: null,
       unavailable: true,
       error: err instanceof Error ? err.message : String(err),
     };

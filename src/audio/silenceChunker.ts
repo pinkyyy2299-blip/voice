@@ -1,5 +1,6 @@
 import type { MediaAnalysisApiResponse } from '../types';
 import { encodeWav16BitPcm } from './wavEncoder';
+import { encodeWav16BitPcmAsync } from './dspWorkerClient';
 import { normalizeMediaAnalysisPayload } from '../utils/mediaResponseParser';
 
 export const LONG_MEDIA_CHUNK_THRESHOLD_SEC = 30; // Auto-split videos & audio > 30 seconds into parallel 18–24s slices
@@ -208,6 +209,60 @@ export function splitMonoSamplesIntoWavChunks(
         ? downsampleMonoSamplesLinear(rawSlice, sampleRate, CHUNK_WAV_MAX_SAMPLE_RATE)
         : rawSlice;
     const wavAb = encodeWav16BitPcm([slice], targetSampleRate);
+    const wavBlob = new Blob([wavAb], { type: 'audio/wav' });
+
+    chunks.push({
+      chunkIndex: i,
+      totalChunks,
+      offsetSeconds: startSec,
+      durationSeconds: Math.max(0.1, endSec - startSec),
+      wavBlob,
+      sizeBytes: wavBlob.size,
+      mimeType: 'audio/wav',
+      sampleRate: targetSampleRate,
+    });
+  }
+
+  return chunks;
+}
+
+/**
+ * Off-main-thread async version of `splitMonoSamplesIntoWavChunks` that encodes each
+ * chunk WAV inside the DSP Web Worker using Transferable ArrayBuffers.
+ */
+export async function splitMonoSamplesIntoWavChunksAsync(
+  samples: Float32Array,
+  sampleRate: number,
+  options?: {
+    minChunkSec?: number;
+    maxChunkSec?: number;
+  }
+): Promise<AudioChunkSlice[]> {
+  if (!samples || samples.length === 0 || sampleRate <= 0) return [];
+
+  const totalSec = samples.length / sampleRate;
+  const splitSecs = findSilenceSplitPoints(samples, sampleRate, options);
+  const boundaries: number[] = [0, ...splitSecs, totalSec];
+  const totalChunks = boundaries.length - 1;
+  const targetSampleRate =
+    sampleRate > CHUNK_WAV_MAX_SAMPLE_RATE ? CHUNK_WAV_MAX_SAMPLE_RATE : sampleRate;
+
+  const chunks: AudioChunkSlice[] = [];
+  for (let i = 0; i < totalChunks; i++) {
+    const startSec = boundaries[i];
+    const endSec = boundaries[i + 1];
+    const startSample = Math.max(0, Math.floor(startSec * sampleRate));
+    const endSample = Math.min(samples.length, Math.ceil(endSec * sampleRate));
+    if (endSample <= startSample) continue;
+
+    const rawSlice = samples.subarray(startSample, endSample);
+    const isDownsampled = sampleRate > CHUNK_WAV_MAX_SAMPLE_RATE;
+    const slice = isDownsampled
+      ? downsampleMonoSamplesLinear(rawSlice, sampleRate, CHUNK_WAV_MAX_SAMPLE_RATE)
+      : rawSlice;
+    const wavAb = await encodeWav16BitPcmAsync([slice], targetSampleRate, {
+      transferInputs: isDownsampled,
+    });
     const wavBlob = new Blob([wavAb], { type: 'audio/wav' });
 
     chunks.push({

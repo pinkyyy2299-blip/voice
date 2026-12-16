@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   AudioLines,
@@ -28,6 +28,7 @@ import type {
   MixerSettings,
   PipelineProgress,
   PipelineTimingSummary,
+  RecordingHistoryItem,
   RecordingTake,
   ScriptContextId,
   Step1InputTab,
@@ -91,10 +92,12 @@ import {
   clearAutoSaveFolderHandle,
   deleteRecordingFromDb,
   loadAutoSaveFolderHandle,
-  loadRecordingsFromDb,
+  loadRecordingBlobsFromDb,
+  loadRecordingHistoryMetaFromDb,
   renameRecordingInDb,
   saveAutoSaveFolderHandle,
   saveRecordingToDb,
+  stripRecordingBlobs,
   updateRecordingScriptSnapshotInDb,
 } from './utils/recordingHistoryDb';
 import {
@@ -215,11 +218,14 @@ import {
   type SpeakerBatchPlan,
 } from './audio/ttsBatchSplitter';
 import { trimAudioBufferSilence } from './audio/silenceTrimmer';
-import { encodeWav16BitPcm } from './audio/wavEncoder';
+import {
+  encodeWav16BitPcmAsync,
+  terminateDspWorker,
+} from './audio/dspWorkerClient';
 import {
   LONG_MEDIA_CHUNK_THRESHOLD_SEC,
   mergeChunkedMediaResponses,
-  splitMonoSamplesIntoWavChunks,
+  splitMonoSamplesIntoWavChunksAsync,
   type AudioChunkSlice,
 } from './audio/silenceChunker';
 import {
@@ -274,25 +280,48 @@ import { PipelineStatusBar } from './components/PipelineStatusBar';
 import { AudioMixerPanel } from './components/AudioMixerPanel';
 import { RenderAndHistoryPanel } from './components/RenderAndHistoryPanel';
 import type { WaveformPlaySignal } from './components/WaveformPlayerCard';
-import {
-  ApiKeyManagerModal,
-  type ApiKeyModalTab,
-} from './components/ApiKeyManagerModal';
-import { SyncVideoPreviewModal } from './components/SyncVideoPreviewModal';
-import { DiagnosticsModal } from './components/DiagnosticsModal';
+import type { ApiKeyModalTab } from './components/ApiKeyManagerModal';
 import { ToastContainer } from './components/ToastContainer';
 import { AuthGateScreen } from './components/AuthGateScreen';
 import { AccountMenuHeader } from './components/AccountMenuHeader';
 import { AccountStatusGate } from './components/AccountStatusGate';
 import { SystemAnnouncementBanner } from './components/SystemAnnouncementBanner';
-import { LicenseActivationModal } from './components/LicenseActivationModal';
-import { AdminDashboardModal } from './components/AdminDashboardModal';
 import {
   StudioStepperBar,
   type StudioStepNumber,
 } from './components/StudioStepperBar';
 import { Step3VideoPreviewStage } from './components/Step3VideoPreviewStage';
-import { ClearCacheModal } from './components/ClearCacheModal';
+
+const ApiKeyManagerModal = lazy(() =>
+  import('./components/ApiKeyManagerModal').then((m) => ({
+    default: m.ApiKeyManagerModal,
+  }))
+);
+const SyncVideoPreviewModal = lazy(() =>
+  import('./components/SyncVideoPreviewModal').then((m) => ({
+    default: m.SyncVideoPreviewModal,
+  }))
+);
+const DiagnosticsModal = lazy(() =>
+  import('./components/DiagnosticsModal').then((m) => ({
+    default: m.DiagnosticsModal,
+  }))
+);
+const LicenseActivationModal = lazy(() =>
+  import('./components/LicenseActivationModal').then((m) => ({
+    default: m.LicenseActivationModal,
+  }))
+);
+const AdminDashboardModal = lazy(() =>
+  import('./components/AdminDashboardModal').then((m) => ({
+    default: m.AdminDashboardModal,
+  }))
+);
+const ClearCacheModal = lazy(() =>
+  import('./components/ClearCacheModal').then((m) => ({
+    default: m.ClearCacheModal,
+  }))
+);
 
 const THEME_STORAGE_KEY = 'khmer_studio_theme_v1';
 
@@ -557,9 +586,14 @@ export default function App() {
     stage: 'idle',
     message: 'Sẵn sàng biên kịch, phân vai và lồng tiếng Khmer bản xứ.',
   });
-  const [history, setHistory] = useState<StoredRecordingRecord[]>([]);
+  const [history, setHistory] = useState<RecordingHistoryItem[]>([]);
   const [isLoadingHistory, setIsLoadingHistory] = useState<boolean>(true);
   const [activeTakeId, setActiveTakeId] = useState<string | null>(null);
+  const [activeTakeBlobs, setActiveTakeBlobs] = useState<{
+    takeId: string;
+    audioBlob: Blob;
+    voiceOnlyBlob?: Blob;
+  } | null>(null);
   const [playingHistoryTakeId, setPlayingHistoryTakeId] = useState<string | null>(null);
   const [waveformPlaySignal, setWaveformPlaySignal] =
     useState<WaveformPlaySignal | null>(null);
@@ -569,8 +603,20 @@ export default function App() {
     voiceOnlyWavUrl: string;
   } | null>(null);
 
-  const historyRef = useRef<StoredRecordingRecord[]>([]);
+  const historyRef = useRef<RecordingHistoryItem[]>([]);
   historyRef.current = history;
+
+  const activeTakeBlobsRef = useRef<{
+    takeId: string;
+    audioBlob: Blob;
+    voiceOnlyBlob?: Blob;
+  } | null>(null);
+  activeTakeBlobsRef.current = activeTakeBlobs;
+
+  // Fallback RAM map used ONLY if IndexedDB is unavailable (e.g. strict Private/Incognito mode)
+  const unavailableIdbBlobFallbackRef = useRef<
+    Map<string, { audioBlob: Blob; voiceOnlyBlob?: Blob }>
+  >(new Map());
 
   const activeTakeUrlsRef = useRef<{
     takeId: string;
@@ -1034,17 +1080,19 @@ export default function App() {
     });
   }, [updateApiKeyStateSync]);
 
-  // Hydrate up to 10 persisted WAV recordings from IndexedDB scoped to the active account
+  // Hydrate up to 10 persisted WAV metadata entries (WITHOUT keeping audio Blobs in RAM)
   useEffect(() => {
     if (!currentUser?.id) {
       setHistory([]);
       setActiveTakeId(null);
+      setActiveTakeBlobs(null);
+      unavailableIdbBlobFallbackRef.current.clear();
       setIsLoadingHistory(false);
       return;
     }
     let cancelled = false;
     setIsLoadingHistory(true);
-    loadRecordingsFromDb(currentUser.id)
+    loadRecordingHistoryMetaFromDb(currentUser.id)
       .then((res) => {
         if (cancelled) return;
         if (res.ok && res.data.length > 0) {
@@ -1053,6 +1101,7 @@ export default function App() {
         } else {
           setHistory([]);
           setActiveTakeId(null);
+          setActiveTakeBlobs(null);
         }
       })
       .finally(() => {
@@ -1128,6 +1177,7 @@ export default function App() {
     return () => {
       window.removeEventListener('beforeunload', revokeLiveUrls);
       previewPlayer.dispose();
+      terminateDspWorker();
       toastTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
       toastTimersRef.current = [];
       revokeLiveUrls();
@@ -1223,11 +1273,89 @@ export default function App() {
     [history, activeTakeId]
   );
 
+  // Lazy-load audio Blobs from IndexedDB strictly for the single currently active take
+  const activeRecordId = activeRecord?.id ?? null;
+
+  const resolveTakeBlobsOnDemand = useCallback(
+    async (
+      takeId: string,
+      inlineRecord?: { audioBlob?: Blob; voiceOnlyBlob?: Blob } | null
+    ): Promise<{ audioBlob: Blob; voiceOnlyBlob?: Blob } | null> => {
+      if (inlineRecord?.audioBlob instanceof Blob) {
+        return {
+          audioBlob: inlineRecord.audioBlob,
+          voiceOnlyBlob: inlineRecord.voiceOnlyBlob,
+        };
+      }
+      if (activeTakeBlobsRef.current && activeTakeBlobsRef.current.takeId === takeId) {
+        return {
+          audioBlob: activeTakeBlobsRef.current.audioBlob,
+          voiceOnlyBlob: activeTakeBlobsRef.current.voiceOnlyBlob,
+        };
+      }
+      const fallback = unavailableIdbBlobFallbackRef.current.get(takeId);
+      if (fallback) {
+        return fallback;
+      }
+      const res = await loadRecordingBlobsFromDb(takeId);
+      if (res.ok && res.data) {
+        return res.data;
+      }
+      return null;
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!activeRecordId) {
+      setActiveTakeBlobs(null);
+      return;
+    }
+    if (activeTakeBlobsRef.current?.takeId === activeRecordId) {
+      return;
+    }
+    const fallback = unavailableIdbBlobFallbackRef.current.get(activeRecordId);
+    if (fallback) {
+      setActiveTakeBlobs({
+        takeId: activeRecordId,
+        audioBlob: fallback.audioBlob,
+        voiceOnlyBlob: fallback.voiceOnlyBlob,
+      });
+      return;
+    }
+    let cancelled = false;
+    setActiveTakeBlobs(null);
+    loadRecordingBlobsFromDb(activeRecordId)
+      .then((res) => {
+        if (cancelled) return;
+        if (res.ok && res.data) {
+          setActiveTakeBlobs({
+            takeId: activeRecordId,
+            audioBlob: res.data.audioBlob,
+            voiceOnlyBlob: res.data.voiceOnlyBlob,
+          });
+        } else {
+          setActiveTakeBlobs(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setActiveTakeBlobs(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeRecordId]);
+
   // Strict on-demand Object URL lifecycle: allocate only for the currently active take
   // and immediately revoke previous URLs whenever switching, deleting, clearing, or unmounting.
-  const activeRecordId = activeRecord?.id ?? null;
-  const activeRecordAudioBlob = activeRecord?.audioBlob ?? null;
-  const activeRecordVoiceBlob = activeRecord?.voiceOnlyBlob ?? null;
+  const activeRecordAudioBlob =
+    activeTakeBlobs && activeTakeBlobs.takeId === activeRecordId
+      ? activeTakeBlobs.audioBlob
+      : null;
+  const activeRecordVoiceBlob =
+    activeTakeBlobs && activeTakeBlobs.takeId === activeRecordId
+      ? activeTakeBlobs.voiceOnlyBlob ?? null
+      : null;
 
   useEffect(() => {
     if (!activeRecordId || !activeRecordAudioBlob) {
@@ -1258,12 +1386,15 @@ export default function App() {
   const activeTake = useMemo<RecordingTake | null>(() => {
     if (!activeRecord) return null;
     const urlsMatch = activeTakeUrls && activeTakeUrls.takeId === activeRecord.id;
+    const blobsMatch = activeTakeBlobs && activeTakeBlobs.takeId === activeRecord.id;
     return {
       ...activeRecord,
+      audioBlob: blobsMatch ? activeTakeBlobs.audioBlob : undefined,
+      voiceOnlyBlob: blobsMatch ? activeTakeBlobs.voiceOnlyBlob : undefined,
       mixedWavUrl: urlsMatch ? activeTakeUrls.mixedWavUrl : '',
       voiceOnlyWavUrl: urlsMatch ? activeTakeUrls.voiceOnlyWavUrl : '',
     };
-  }, [activeRecord, activeTakeUrls]);
+  }, [activeRecord, activeTakeBlobs, activeTakeUrls]);
 
   const pauseWaveformPlayer = useCallback(() => {
     playSignalSeqRef.current += 1;
@@ -1466,7 +1597,7 @@ export default function App() {
       mediaFile?: File | null;
       mediaPreviewUrl?: string | null;
       mediaDurationSec?: number | null;
-      record?: StoredRecordingRecord | null;
+      record?: StoredRecordingRecord | RecordingHistoryItem | null;
       scriptTitle?: string;
       isAutoPilot?: boolean;
       translateMs?: number;
@@ -1514,11 +1645,24 @@ export default function App() {
         );
         return { ok: false };
       }
-      if (!targetRecord?.audioBlob) {
+      if (!targetRecord) {
         pushToast(
           'warning',
           'Chưa có bản thu lồng tiếng để ghép',
           'Hãy bấm "Tạo lồng tiếng & Mix âm thanh" trước khi ghép video.'
+        );
+        return { ok: false };
+      }
+
+      const resolvedBlobs = await resolveTakeBlobsOnDemand(
+        targetRecord.id,
+        targetRecord as Partial<StoredRecordingRecord>
+      );
+      if (!resolvedBlobs?.audioBlob) {
+        pushToast(
+          'warning',
+          'Không tìm thấy dữ liệu âm thanh của bản thu',
+          'Hãy bấm "Tạo lồng tiếng & Mix âm thanh" lại trước khi ghép video.'
         );
         return { ok: false };
       }
@@ -1536,9 +1680,9 @@ export default function App() {
       videoExportAbortRef.current = controller;
 
       const chosenAudioBlob =
-        exportTrackMode === 'voice' && targetRecord.voiceOnlyBlob
-          ? targetRecord.voiceOnlyBlob
-          : targetRecord.audioBlob;
+        exportTrackMode === 'voice' && resolvedBlobs.voiceOnlyBlob
+          ? resolvedBlobs.voiceOnlyBlob
+          : resolvedBlobs.audioBlob;
 
       const exportStartedAt = performance.now();
       setIsExportingVideo(true);
@@ -1716,6 +1860,7 @@ export default function App() {
       originalAudioPercent,
       pauseWaveformPlayer,
       pushToast,
+      resolveTakeBlobsOnDemand,
       saveVideoBlobWithFallback,
       scriptTitle,
     ]
@@ -2213,6 +2358,8 @@ export default function App() {
     setSystemAnnouncement(null);
     setHistory([]);
     setActiveTakeId(null);
+    setActiveTakeBlobs(null);
+    unavailableIdbBlobFallbackRef.current.clear();
     setActiveTakeUrls(null);
     setCharacters(INITIAL_CHARACTERS);
     setLines(INITIAL_LINES);
@@ -3235,7 +3382,7 @@ export default function App() {
           Boolean(prepared.monoSamples && prepared.sampleRate);
 
         if (isLongChunkable && prepared.monoSamples && prepared.sampleRate) {
-          const chunks: AudioChunkSlice[] = splitMonoSamplesIntoWavChunks(
+          const chunks: AudioChunkSlice[] = await splitMonoSamplesIntoWavChunksAsync(
             prepared.monoSamples,
             prepared.sampleRate
           );
@@ -4551,7 +4698,7 @@ export default function App() {
 
       const rawDecoded = decodeBase64GeminiAudio(res.audioBase64, res.sampleRate);
       const trimmedBuffer = trimAudioBufferSilence(rawDecoded, { threshold: 0.01 });
-      const trimmedWavBytes = encodeWav16BitPcm(
+      const trimmedWavBytes = await encodeWav16BitPcmAsync(
         [trimmedBuffer.getChannelData(0)],
         trimmedBuffer.sampleRate
       );
@@ -5303,11 +5450,7 @@ export default function App() {
               newlyCachedKeys.push(k);
             }
 
-            // Encode trimmed individual mono channel to 16-bit WAV for persistent IndexedDB per-line cache
-            const wavBytes = encodeWav16BitPcm(
-              [sliceBuffer.getChannelData(0)],
-              sliceBuffer.sampleRate
-            );
+            // Offload trimmed individual mono channel 16-bit WAV encoding to DSP Web Worker for IndexedDB cache
             const resolvedPersistentKey = buildPersistentTtsCacheKey({
               khmerText: task.khmerText,
               voiceName: task.voiceId,
@@ -5316,20 +5459,26 @@ export default function App() {
               actingNote: task.line.actingNote,
               voiceProfileStyle: task.voiceProfileStyle,
             });
-            void saveCachedTtsAudioToDb(
-              task.persistentCacheKey,
-              wavBytes,
-              sliceBuffer.sampleRate,
-              effectiveModelName
+            const primaryPersistentKey = task.persistentCacheKey;
+            const sliceRate = sliceBuffer.sampleRate;
+            void encodeWav16BitPcmAsync([sliceBuffer.getChannelData(0)], sliceRate).then(
+              (wavBytes) => {
+                void saveCachedTtsAudioToDb(
+                  primaryPersistentKey,
+                  wavBytes,
+                  sliceRate,
+                  effectiveModelName
+                );
+                if (resolvedPersistentKey !== primaryPersistentKey) {
+                  void saveCachedTtsAudioToDb(
+                    resolvedPersistentKey,
+                    wavBytes,
+                    sliceRate,
+                    effectiveModelName
+                  );
+                }
+              }
             );
-            if (resolvedPersistentKey !== task.persistentCacheKey) {
-              void saveCachedTtsAudioToDb(
-                resolvedPersistentKey,
-                wavBytes,
-                sliceBuffer.sampleRate,
-                effectiveModelName
-              );
-            }
           };
 
           const synthesizeIndividualLine = async (
@@ -5757,6 +5906,7 @@ export default function App() {
         modelUsed,
         audioBlob: mixResult.mixedBlob,
         voiceOnlyBlob: mixResult.voiceOnlyBlob,
+        hasVoiceOnlyAudio: Boolean(mixResult.voiceOnlyBlob),
         mixedPeaks: mixResult.mixedPeaks,
         voicePeaks: mixResult.voicePeaks,
         hasOriginalVideoAudioMixed: Boolean(
@@ -5765,14 +5915,31 @@ export default function App() {
         scriptSnapshot,
       };
 
+      // Keep ONLY lightweight metadata + waveform peaks in React `history` state (zero Blobs in history array)
+      const newMetaRecord = stripRecordingBlobs(newRecord);
       const { kept: nextHistory, evictedIds } = enforceHistoryLimit(
-        [newRecord, ...historyRef.current],
+        [newMetaRecord, ...historyRef.current],
         MAX_RECORDING_HISTORY
       );
       setHistory(nextHistory);
       setActiveTakeId(newRecord.id);
+      setActiveTakeBlobs({
+        takeId: newRecord.id,
+        audioBlob: newRecord.audioBlob,
+        voiceOnlyBlob: newRecord.voiceOnlyBlob,
+      });
 
       const saveResult = await saveRecordingToDb(newRecord, currentUser?.id);
+      if (saveResult.unavailable) {
+        // Only retain fallback RAM Blobs when IndexedDB itself is blocked (Incognito mode)
+        unavailableIdbBlobFallbackRef.current.set(newRecord.id, {
+          audioBlob: newRecord.audioBlob,
+          voiceOnlyBlob: newRecord.voiceOnlyBlob,
+        });
+        for (const evictedId of evictedIds) {
+          unavailableIdbBlobFallbackRef.current.delete(evictedId);
+        }
+      }
 
       const renderElapsedSec = ((performance.now() - renderStartedAt) / 1000).toFixed(1);
       const resolvedTranslateMs =
@@ -6051,7 +6218,7 @@ export default function App() {
       }
     },
     onExportVideo: () => {
-      if (hasVideoSource && activeRecord?.audioBlob) {
+      if (hasVideoSource && activeRecord) {
         void handleExportDubbedVideo();
       }
     },
@@ -6084,7 +6251,7 @@ export default function App() {
   }, []);
 
   // Persistent History Actions: Play/Pause, Download WAV, Restore Script, Rename, Delete, Clear All
-  const handlePlayPauseTake = (record: StoredRecordingRecord) => {
+  const handlePlayPauseTake = (record: RecordingHistoryItem) => {
     previewPlayer.stop();
     setPlayingAudioKey(null);
     setPlayingPreviewCharacterId(null);
@@ -6109,28 +6276,39 @@ export default function App() {
   };
 
   const handleDownloadTake = (
-    record: StoredRecordingRecord,
+    record: RecordingHistoryItem,
     variant: 'mix' | 'voice'
   ) => {
-    const targetBlob =
-      variant === 'voice' && record.voiceOnlyBlob
-        ? record.voiceOnlyBlob
-        : record.audioBlob;
-    if (!targetBlob) return;
+    void (async () => {
+      const blobs = await resolveTakeBlobsOnDemand(record.id);
+      if (!blobs) {
+        pushToast(
+          'warning',
+          'Không tìm thấy tệp âm thanh',
+          'Bản thu này không còn dữ liệu WAV trong bộ nhớ trình duyệt.'
+        );
+        return;
+      }
+      const targetBlob =
+        variant === 'voice' && blobs.voiceOnlyBlob
+          ? blobs.voiceOnlyBlob
+          : blobs.audioBlob;
+      if (!targetBlob) return;
 
-    const tempUrl = URL.createObjectURL(targetBlob);
-    const link = document.createElement('a');
-    link.href = tempUrl;
-    link.download = sanitizeWavDownloadFilename(record.title, variant);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    window.setTimeout(() => {
-      URL.revokeObjectURL(tempUrl);
-    }, 1000);
+      const tempUrl = URL.createObjectURL(targetBlob);
+      const link = document.createElement('a');
+      link.href = tempUrl;
+      link.download = sanitizeWavDownloadFilename(record.title, variant);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.setTimeout(() => {
+        URL.revokeObjectURL(tempUrl);
+      }, 1000);
+    })();
   };
 
-  const handleRestoreScript = (record: StoredRecordingRecord) => {
+  const handleRestoreScript = (record: RecordingHistoryItem) => {
     const snapshot = cloneScriptSnapshot(record.scriptSnapshot);
     if (snapshot.lines.length === 0) {
       pushToast(
@@ -6212,10 +6390,14 @@ export default function App() {
     if (playingHistoryTakeId === id) {
       pauseWaveformPlayer();
     }
+    unavailableIdbBlobFallbackRef.current.delete(id);
     const nextHistory = historyRef.current.filter((t) => t.id !== id);
     setHistory(nextHistory);
     if (activeTakeId === id) {
       setActiveTakeId(nextHistory[0]?.id ?? null);
+      if (activeTakeBlobsRef.current?.takeId === id) {
+        setActiveTakeBlobs(null);
+      }
     }
     void deleteRecordingFromDb(id);
     pushToast('info', 'Đã xóa bản thu khỏi lịch sử');
@@ -6223,8 +6405,10 @@ export default function App() {
 
   const handleClearAllTakes = () => {
     pauseWaveformPlayer();
+    unavailableIdbBlobFallbackRef.current.clear();
     setHistory([]);
     setActiveTakeId(null);
+    setActiveTakeBlobs(null);
     setPlayingHistoryTakeId(null);
     void clearAllRecordingsFromDb(currentUser?.id);
     pushToast('info', 'Đã xóa toàn bộ lịch sử bản thu của tài khoản này');
@@ -6925,94 +7109,105 @@ export default function App() {
         </div>
       </footer>
 
-      {/* API Key Pool & Auto-Failover Modal */}
-      <ApiKeyManagerModal
-        open={isApiKeyModalOpen}
-        initialTab={apiKeyModalInitialTab}
-        onClose={() => setIsApiKeyModalOpen(false)}
-        apiKeyState={apiKeyState}
-        hasSystemEnvKey={hasSystemEnvKey}
-        onAddKey={handleAddApiKey}
-        onBulkAddKeys={handleBulkAddKeys}
-        onSelectActiveKey={handleSelectActiveKey}
-        onDeleteKey={handleDeleteApiKey}
-        onRenameKey={handleRenameApiKey}
-        onMoveKey={handleMoveApiKey}
-        onToggleAutoRotate={handleToggleAutoRotate}
-        onUpdateKeyStatus={handleUpdateKeyStatus}
-        onResetAllStatuses={handleResetAllStatuses}
-        syncState={accountSyncState}
-        authMode={currentUser.authMode}
-        onNotify={(tone, title, desc) => pushToast(tone, title, desc)}
-      />
+      {/* Lazy-Loaded Heavy Studio Modals (fetched on demand via React.lazy + Suspense) */}
+      <Suspense fallback={null}>
+        {/* API Key Pool & Auto-Failover Modal */}
+        {isApiKeyModalOpen ? (
+          <ApiKeyManagerModal
+            open={isApiKeyModalOpen}
+            initialTab={apiKeyModalInitialTab}
+            onClose={() => setIsApiKeyModalOpen(false)}
+            apiKeyState={apiKeyState}
+            hasSystemEnvKey={hasSystemEnvKey}
+            onAddKey={handleAddApiKey}
+            onBulkAddKeys={handleBulkAddKeys}
+            onSelectActiveKey={handleSelectActiveKey}
+            onDeleteKey={handleDeleteApiKey}
+            onRenameKey={handleRenameApiKey}
+            onMoveKey={handleMoveApiKey}
+            onToggleAutoRotate={handleToggleAutoRotate}
+            onUpdateKeyStatus={handleUpdateKeyStatus}
+            onResetAllStatuses={handleResetAllStatuses}
+            syncState={accountSyncState}
+            authMode={currentUser.authMode}
+            onNotify={(tone, title, desc) => pushToast(tone, title, desc)}
+          />
+        ) : null}
 
-      {/* License Key Activation & Plan Upgrade Modal */}
-      <LicenseActivationModal
-        open={isLicenseModalOpen}
-        onClose={() => setIsLicenseModalOpen(false)}
-        profile={currentUser}
-        onActivated={(updatedProfile, message) => {
-          setCurrentUser(updatedProfile);
-          pushToast('success', 'Kích hoạt gói thành công!', message);
-        }}
-      />
+        {/* License Key Activation & Plan Upgrade Modal */}
+        {isLicenseModalOpen ? (
+          <LicenseActivationModal
+            open={isLicenseModalOpen}
+            onClose={() => setIsLicenseModalOpen(false)}
+            profile={currentUser}
+            onActivated={(updatedProfile, message) => {
+              setCurrentUser(updatedProfile);
+              pushToast('success', 'Kích hoạt gói thành công!', message);
+            }}
+          />
+        ) : null}
 
-      {/* Commercial Admin Dashboard Modal (Rendered strictly ONLY when role === 'admin') */}
-      {commercialAccess.isAdmin ? (
-        <AdminDashboardModal
-          open={isAdminModalOpen}
-          onClose={() => setIsAdminModalOpen(false)}
-          adminUser={currentUser}
-          onAnnouncementUpdated={(nextAnn) => {
-            setSystemAnnouncement(nextAnn);
-            setDismissedAnnouncementKey(null);
-          }}
-          onSelfProfileUpdated={(updated) => setCurrentUser(updated)}
-          onNotify={(tone, title, desc) => pushToast(tone, title, desc)}
-        />
-      ) : null}
+        {/* Commercial Admin Dashboard Modal (Rendered strictly ONLY when role === 'admin') */}
+        {commercialAccess.isAdmin && isAdminModalOpen ? (
+          <AdminDashboardModal
+            open={isAdminModalOpen}
+            onClose={() => setIsAdminModalOpen(false)}
+            adminUser={currentUser}
+            onAnnouncementUpdated={(nextAnn) => {
+              setSystemAnnouncement(nextAnn);
+              setDismissedAnnouncementKey(null);
+            }}
+            onSelfProfileUpdated={(updated) => setCurrentUser(updated)}
+            onNotify={(tone, title, desc) => pushToast(tone, title, desc)}
+          />
+        ) : null}
 
-      {/* Synchronized Original Video + Dubbed WAV NLE Preview Modal */}
-      <SyncVideoPreviewModal
-        open={isSyncPreviewOpen}
-        onClose={() => setIsSyncPreviewOpen(false)}
-        videoUrl={mediaPreviewUrl}
-        videoFileName={mediaFile?.name || 'Video gốc'}
-        take={activeTake}
-        lines={lines}
-        characters={visibleCharacters}
-        voiceMode={voiceMode}
-        lineTimingMetrics={lineTimingMetrics}
-        originalSpeechDuckLevel={mixerSettings.originalSpeechDuckLevel}
-        isExportingVideo={isExportingVideo}
-        exportProgressPercent={exportProgressPercent}
-        canExportMp4={commercialAccess.canExportMp4}
-        onExportVideo={() => void handleExportDubbedVideo()}
-        onOpenUpgradeModal={() => setIsLicenseModalOpen(true)}
-      />
+        {/* Synchronized Original Video + Dubbed WAV NLE Preview Modal */}
+        {isSyncPreviewOpen ? (
+          <SyncVideoPreviewModal
+            open={isSyncPreviewOpen}
+            onClose={() => setIsSyncPreviewOpen(false)}
+            videoUrl={mediaPreviewUrl}
+            videoFileName={mediaFile?.name || 'Video gốc'}
+            take={activeTake}
+            lines={lines}
+            characters={visibleCharacters}
+            voiceMode={voiceMode}
+            lineTimingMetrics={lineTimingMetrics}
+            originalSpeechDuckLevel={mixerSettings.originalSpeechDuckLevel}
+            isExportingVideo={isExportingVideo}
+            exportProgressPercent={exportProgressPercent}
+            canExportMp4={commercialAccess.canExportMp4}
+            onExportVideo={() => void handleExportDubbedVideo()}
+            onOpenUpgradeModal={() => setIsLicenseModalOpen(true)}
+          />
+        ) : null}
 
-      {/* Session Diagnostics & Activity Log Modal (Admin only) */}
-      {commercialAccess.isAdmin ? (
-        <DiagnosticsModal
-          open={isDiagnosticsModalOpen}
-          onClose={() => setIsDiagnosticsModalOpen(false)}
-          authMode={currentUser.authMode}
-          activeModel={lastUsedAnalysisModel}
-          onNotify={(tone, title, desc) => pushToast(tone, title, desc)}
-        />
-      ) : null}
+        {/* Session Diagnostics & Activity Log Modal (Admin only) */}
+        {commercialAccess.isAdmin && isDiagnosticsModalOpen ? (
+          <DiagnosticsModal
+            open={isDiagnosticsModalOpen}
+            onClose={() => setIsDiagnosticsModalOpen(false)}
+            authMode={currentUser.authMode}
+            activeModel={lastUsedAnalysisModel}
+            onNotify={(tone, title, desc) => pushToast(tone, title, desc)}
+          />
+        ) : null}
 
-      {/* Clear Cache Confirmation Modal */}
-      <ClearCacheModal
-        open={isClearCacheModalOpen}
-        onClose={() => setIsClearCacheModalOpen(false)}
-        onConfirmClear={handleClearAllStudioCache}
-        isClearing={isClearingCache}
-        inMemoryVoiceCount={synthesizedLineCacheRef.current.size}
-        inMemoryPreviewCount={cachedPreviewKeys.size}
-        hasInstrumentalCache={Boolean(getCachedInstrumentalTrack(mediaFile))}
-        isAdmin={commercialAccess.isAdmin}
-      />
+        {/* Clear Cache Confirmation Modal */}
+        {isClearCacheModalOpen ? (
+          <ClearCacheModal
+            open={isClearCacheModalOpen}
+            onClose={() => setIsClearCacheModalOpen(false)}
+            onConfirmClear={handleClearAllStudioCache}
+            isClearing={isClearingCache}
+            inMemoryVoiceCount={synthesizedLineCacheRef.current.size}
+            inMemoryPreviewCount={cachedPreviewKeys.size}
+            hasInstrumentalCache={Boolean(getCachedInstrumentalTrack(mediaFile))}
+            isAdmin={commercialAccess.isAdmin}
+          />
+        ) : null}
+      </Suspense>
 
       {/* Corner Toast Notifications */}
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />

@@ -15,6 +15,7 @@ import {
 } from '../utils/apiKeyManager';
 import { decryptVaultPayload, encryptVaultPayload } from '../utils/authCrypto';
 import { getAuthBackendMode, getSupabaseClient } from './supabaseClient';
+import { getStoredSessionToken } from './commercialService';
 import type { StorageLike } from './authService';
 import { addDiagnosticLog } from '../utils/diagnosticsLog';
 
@@ -35,6 +36,32 @@ export interface AccountSyncResult {
 export interface SyncStorageAdapter {
   local?: StorageLike | null;
   forceMode?: AuthBackendMode;
+  vaultEndpoint?: string;
+}
+
+async function buildSupabaseVaultAuthHeaders(): Promise<Record<string, string> | null> {
+  const supabase = getSupabaseClient();
+  if (!supabase) return null;
+  try {
+    const { data } = await supabase.auth.getSession();
+    const accessToken = data?.session?.access_token?.trim();
+    if (!accessToken) return null;
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${accessToken}`,
+      Accept: 'application/json',
+    };
+    try {
+      const sessionToken = getStoredSessionToken();
+      if (sessionToken) {
+        headers['x-session-token'] = sessionToken;
+      }
+    } catch {
+      // Ignore restricted storage errors
+    }
+    return headers;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -236,7 +263,8 @@ function claimLegacyUnscopedKeysOnce(storage: StorageLike | null): ApiKeyState |
 
 /**
  * Loads the authenticated user's isolated API Key Vault & settings.
- * - Cloud Mode (Supabase): fetches from `user_api_vault` and decrypts AES-GCM ciphertext using `userId`.
+ * - Cloud Mode (Supabase): calls `/api/vault` (server-side AES-256-GCM with `VAULT_MASTER_SECRET`),
+ *   preserving transparent fallback decryption for legacy `v1` browser-encrypted records.
  * - Local Mode: loads strictly from `api_keys_<userId>` and `settings_<userId>`.
  */
 export async function loadAccountVault(
@@ -245,35 +273,111 @@ export async function loadAccountVault(
 ): Promise<AccountVaultData> {
   const mode = adapter?.forceMode ?? getAuthBackendMode();
   const storage = getLocalStorage(adapter);
+  const vaultEndpoint = adapter?.vaultEndpoint ?? '/api/vault';
 
   if (mode === 'supabase') {
-    const supabase = getSupabaseClient();
-    if (supabase) {
-      try {
-        const { data, error } = await supabase
-          .from('user_api_vault')
-          .select('encrypted_keys, settings, updated_at')
-          .eq('user_id', userId)
-          .maybeSingle();
+    let fallbackToDirectSupabase = true;
 
-        if (!error && data) {
-          const decrypted =
-            typeof data.encrypted_keys === 'string'
-              ? await decryptVaultPayload<ApiKeyState>(userId, data.encrypted_keys)
-              : null;
-          const apiKeyState = sanitizeAccountApiKeyState(decrypted);
-          const settings = sanitizeSettingsSnapshot(data.settings);
-          // Refresh local encrypted offline cache for this user
-          await writeLocalUserVault(userId, apiKeyState, settings, storage);
-          return {
-            apiKeyState,
-            settings,
-            source: 'supabase',
-            syncedAtIso: typeof data.updated_at === 'string' ? data.updated_at : new Date().toISOString(),
-          };
+    if (typeof fetch === 'function') {
+      const authHeaders = await buildSupabaseVaultAuthHeaders();
+      if (authHeaders) {
+        try {
+          const res = await fetch(vaultEndpoint, {
+            method: 'GET',
+            headers: authHeaders,
+          });
+          if (res.ok) {
+            const payload = (await res.json().catch(() => null)) as {
+              ok?: boolean;
+              found?: boolean;
+              format?: 'v2' | 'v1_legacy' | 'empty';
+              apiKeyState?: unknown;
+              legacyEncryptedKeys?: unknown;
+              settings?: unknown;
+              updatedAt?: unknown;
+            } | null;
+
+            if (payload?.ok) {
+              fallbackToDirectSupabase = false;
+              if (payload.found && payload.format === 'v2' && payload.apiKeyState) {
+                const apiKeyState = sanitizeAccountApiKeyState(payload.apiKeyState);
+                const settings = sanitizeSettingsSnapshot(payload.settings);
+                await writeLocalUserVault(userId, apiKeyState, settings, storage);
+                return {
+                  apiKeyState,
+                  settings,
+                  source: 'supabase',
+                  syncedAtIso:
+                    typeof payload.updatedAt === 'string'
+                      ? payload.updatedAt
+                      : new Date().toISOString(),
+                };
+              }
+              if (
+                payload.found &&
+                payload.format === 'v1_legacy' &&
+                typeof payload.legacyEncryptedKeys === 'string'
+              ) {
+                const decryptedLegacy = await decryptVaultPayload<ApiKeyState>(
+                  userId,
+                  payload.legacyEncryptedKeys
+                );
+                const apiKeyState = sanitizeAccountApiKeyState(decryptedLegacy);
+                const settings = sanitizeSettingsSnapshot(payload.settings);
+                await writeLocalUserVault(userId, apiKeyState, settings, storage);
+                return {
+                  apiKeyState,
+                  settings,
+                  source: 'supabase',
+                  syncedAtIso:
+                    typeof payload.updatedAt === 'string'
+                      ? payload.updatedAt
+                      : new Date().toISOString(),
+                };
+              }
+            }
+          } else if (res.status === 401 || res.status === 403 || res.status === 422) {
+            fallbackToDirectSupabase = false;
+          }
+        } catch {
+          // Transient network failure -> allow fallback below
         }
-      } catch {
-        // Fall through to per-user local cache on transient network error
+      }
+    }
+
+    if (fallbackToDirectSupabase) {
+      const supabase = getSupabaseClient();
+      if (supabase) {
+        try {
+          const { data, error } = await supabase
+            .from('user_api_vault')
+            .select('encrypted_keys, settings, updated_at')
+            .eq('user_id', userId)
+            .maybeSingle();
+
+          if (!error && data) {
+            const decrypted =
+              typeof data.encrypted_keys === 'string'
+                ? await decryptVaultPayload<ApiKeyState>(userId, data.encrypted_keys)
+                : null;
+            if (decrypted) {
+              const apiKeyState = sanitizeAccountApiKeyState(decrypted);
+              const settings = sanitizeSettingsSnapshot(data.settings);
+              await writeLocalUserVault(userId, apiKeyState, settings, storage);
+              return {
+                apiKeyState,
+                settings,
+                source: 'supabase',
+                syncedAtIso:
+                  typeof data.updated_at === 'string'
+                    ? data.updated_at
+                    : new Date().toISOString(),
+              };
+            }
+          }
+        } catch {
+          // Fall through to per-user local cache on transient network error
+        }
       }
     }
   }
@@ -315,7 +419,8 @@ export async function loadAccountVault(
 
 /**
  * Encrypts and persists the active user's API Key Pool & settings.
- * - Cloud Mode (Supabase): AES-GCM encrypts before upserting into `user_api_vault` (never plaintext!).
+ * - Cloud Mode (Supabase): sends to `/api/vault` so the server encrypts using AES-256-GCM
+ *   with `VAULT_MASTER_SECRET` (automatically upgrading legacy v1 records to v2 on save).
  * - Local Mode: AES-GCM encrypts into `api_keys_<userId>` and stores preferences in `settings_<userId>`.
  */
 export async function syncAccountVault(
@@ -326,6 +431,7 @@ export async function syncAccountVault(
 ): Promise<AccountSyncResult> {
   const mode = adapter?.forceMode ?? getAuthBackendMode();
   const storage = getLocalStorage(adapter);
+  const vaultEndpoint = adapter?.vaultEndpoint ?? '/api/vault';
   const cleanKeys = sanitizeAccountApiKeyState(apiKeyState);
   const cleanSettings = sanitizeSettingsSnapshot(settings);
   const nowIso = new Date().toISOString();
@@ -335,67 +441,139 @@ export async function syncAccountVault(
     await writeLocalUserVault(userId, cleanKeys, cleanSettings, storage);
 
     if (mode === 'supabase') {
-      const supabase = getSupabaseClient();
-      if (!supabase) {
-        return {
-          ok: false,
-          mode,
-          error: 'Chưa kết nối được Supabase.',
+      let shouldFallbackLegacyDirect = false;
+
+      if (typeof fetch === 'function') {
+        const authHeaders = await buildSupabaseVaultAuthHeaders();
+        if (authHeaders) {
+          try {
+            const res = await fetch(vaultEndpoint, {
+              method: 'POST',
+              headers: {
+                ...authHeaders,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                apiKeyState: cleanKeys,
+                settings: cleanSettings,
+              }),
+            });
+
+            const payload = (await res.json().catch(() => null)) as {
+              ok?: boolean;
+              code?: string;
+              error?: string;
+              syncedAtIso?: string;
+            } | null;
+
+            if (res.ok && payload?.ok) {
+              return {
+                ok: true,
+                mode,
+                syncedAtIso:
+                  typeof payload.syncedAtIso === 'string' ? payload.syncedAtIso : nowIso,
+              };
+            }
+
+            if (
+              res.status === 404 ||
+              (res.status === 503 && payload?.code === 'VAULT_MASTER_SECRET_NOT_CONFIGURED')
+            ) {
+              shouldFallbackLegacyDirect = true;
+              addDiagnosticLog({
+                level: 'warn',
+                category: 'supabase',
+                message:
+                  'Server Vault v2 chưa bật VAULT_MASTER_SECRET — dùng tạm đồng bộ mã hóa v1 phía trình duyệt.',
+              });
+            } else {
+              const errMsg =
+                payload?.error || `Không thể đồng bộ Kho API Key lên /api/vault (HTTP ${res.status}).`;
+              addDiagnosticLog({
+                level: 'error',
+                category: 'supabase',
+                message: 'Đồng bộ Kho API Key (/api/vault v2) thất bại',
+                detail: `${payload?.code || `HTTP_${res.status}`}: ${errMsg}`,
+              });
+              return {
+                ok: false,
+                mode,
+                error: errMsg,
+              };
+            }
+          } catch {
+            shouldFallbackLegacyDirect = true;
+          }
+        } else {
+          shouldFallbackLegacyDirect = true;
+        }
+      } else {
+        shouldFallbackLegacyDirect = true;
+      }
+
+      if (shouldFallbackLegacyDirect) {
+        const supabase = getSupabaseClient();
+        if (!supabase) {
+          return {
+            ok: false,
+            mode,
+            error: 'Chưa kết nối được Supabase.',
+          };
+        }
+        const encryptedKeys = await encryptVaultPayload(userId, cleanKeys);
+        const basePayload = {
+          user_id: userId,
+          encrypted_keys: encryptedKeys,
+          settings: cleanSettings,
+          updated_at: nowIso,
         };
-      }
-      const encryptedKeys = await encryptVaultPayload(userId, cleanKeys);
-      const basePayload = {
-        user_id: userId,
-        encrypted_keys: encryptedKeys,
-        settings: cleanSettings,
-        updated_at: nowIso,
-      };
-      let { error } = await supabase.from('user_api_vault').upsert(
-        {
-          ...basePayload,
-          key_count: cleanKeys.keys.length,
-        },
-        { onConflict: 'user_id' }
-      );
-      if (
-        error &&
-        (error.code === 'PGRST204' ||
-          error.code === '42703' ||
-          /key_count/i.test(error.message || ''))
-      ) {
-        const retry = await supabase
-          .from('user_api_vault')
-          .upsert(basePayload, { onConflict: 'user_id' });
-        error = retry.error;
-      }
-      if (
-        error &&
-        (error.code === 'PGRST204' ||
-          error.code === '42703' ||
-          /settings/i.test(error.message || ''))
-      ) {
-        const retryMinimal = await supabase.from('user_api_vault').upsert(
+        let { error } = await supabase.from('user_api_vault').upsert(
           {
-            user_id: userId,
-            encrypted_keys: encryptedKeys,
-            updated_at: nowIso,
+            ...basePayload,
+            key_count: cleanKeys.keys.length,
           },
           { onConflict: 'user_id' }
         );
-        error = retryMinimal.error;
-      }
-      if (error) {
-        addDiagnosticLog({
-          level: 'error',
-          category: 'supabase',
-          message: 'Đồng bộ Kho API Key lên Supabase thất bại',
-          detail: `${error.code || 'ERR'}: ${error.message || 'Unknown error'}`,
-        });
-        return {
-          ok: false,
-          mode,
-          error: error.message || 'Không thể đồng bộ lên bảng user_api_vault.',
-        };
+        if (
+          error &&
+          (error.code === 'PGRST204' ||
+            error.code === '42703' ||
+            /key_count/i.test(error.message || ''))
+        ) {
+          const retry = await supabase
+            .from('user_api_vault')
+            .upsert(basePayload, { onConflict: 'user_id' });
+          error = retry.error;
+        }
+        if (
+          error &&
+          (error.code === 'PGRST204' ||
+            error.code === '42703' ||
+            /settings/i.test(error.message || ''))
+        ) {
+          const retryMinimal = await supabase.from('user_api_vault').upsert(
+            {
+              user_id: userId,
+              encrypted_keys: encryptedKeys,
+              updated_at: nowIso,
+            },
+            { onConflict: 'user_id' }
+          );
+          error = retryMinimal.error;
+        }
+        if (error) {
+          addDiagnosticLog({
+            level: 'error',
+            category: 'supabase',
+            message: 'Đồng bộ Kho API Key lên Supabase thất bại',
+            detail: `${error.code || 'ERR'}: ${error.message || 'Unknown error'}`,
+          });
+          return {
+            ok: false,
+            mode,
+            error: error.message || 'Không thể đồng bộ lên bảng user_api_vault.',
+          };
+        }
       }
     }
 

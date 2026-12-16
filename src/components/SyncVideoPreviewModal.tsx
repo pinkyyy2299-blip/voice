@@ -88,7 +88,15 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
   const [takeAudioUrl, setTakeAudioUrl] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!open || !take?.audioBlob) {
+    if (!open) {
+      setTakeAudioUrl(null);
+      return;
+    }
+    if (take?.mixedWavUrl) {
+      setTakeAudioUrl(take.mixedWavUrl);
+      return;
+    }
+    if (!take?.audioBlob) {
       setTakeAudioUrl(null);
       return;
     }
@@ -97,7 +105,7 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
     return () => {
       URL.revokeObjectURL(url);
     };
-  }, [open, take?.id, take?.audioBlob]);
+  }, [open, take?.id, take?.mixedWavUrl, take?.audioBlob]);
 
   // Strictly enforce mutual exclusion between dubbed audio and original video track
   const applyExclusiveAudio = (mode: 'dub' | 'original', volPercent: number) => {
@@ -279,15 +287,26 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
   };
 
   const handleDownloadWav = () => {
-    const blob = take.audioBlob;
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = sanitizeWavDownloadFilename(take.title || videoFileName, 'mix');
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    const filename = sanitizeWavDownloadFilename(take.title || videoFileName, 'mix');
+    if (take.audioBlob) {
+      const url = URL.createObjectURL(take.audioBlob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      return;
+    }
+    if (take.mixedWavUrl) {
+      const link = document.createElement('a');
+      link.href = take.mixedWavUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    }
   };
 
   const playheadPercent = Math.max(
