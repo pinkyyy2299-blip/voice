@@ -815,16 +815,20 @@ async function buildAuthenticatedServerApiHeaders(
     headers['x-zero-config-job-id'] = activeZeroConfigJobId;
   }
   try {
+    const sessionToken = getStoredSessionToken()?.trim();
+    if (sessionToken && !headers['x-session-token']) {
+      headers['x-session-token'] = sessionToken;
+    }
+  } catch {
+    // Ignore storage lookup errors
+  }
+  try {
     const supabase = getSupabaseClient();
     if (supabase) {
       const { data } = await supabase.auth.getSession();
       const accessToken = data?.session?.access_token?.trim();
       if (accessToken) {
         headers.Authorization = `Bearer ${accessToken}`;
-      }
-      const sessionToken = getStoredSessionToken();
-      if (sessionToken) {
-        headers['x-session-token'] = sessionToken;
       }
     } else {
       headers['x-local-demo-user'] = '1';

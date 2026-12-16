@@ -2,6 +2,7 @@ import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ZERO_CONFIG_MAX_DURATION_SEC,
+  ZERO_CONFIG_MAX_FOLLOWUP_CALLS,
   ZERO_CONFIG_MAX_VIDEOS,
   enforceZeroConfigTrialAccess,
   getZeroConfigTrialStatus,
@@ -280,5 +281,38 @@ describe('zeroConfigTrialGuard', () => {
     assert.equal(status.used, 3);
     assert.equal(status.remaining, 0);
     assert.equal(status.exhausted, true);
+  });
+
+  it('allows up to 60 follow-up TTS/preview calls with used=0, then blocks the 61st with ZERO_CONFIG_TRIAL_EXHAUSTED', async () => {
+    const env = { GEMINI_API_KEY: 'server-key' };
+    const t0 = 1_700_000_000_000;
+    assert.equal(ZERO_CONFIG_MAX_FOLLOWUP_CALLS, 60);
+
+    for (let i = 1; i <= ZERO_CONFIG_MAX_FOLLOWUP_CALLS; i++) {
+      const res = await enforceZeroConfigTrialAccess({
+        auth: LOCAL_USER,
+        customApiKey: null,
+        consumeSlot: false,
+        env,
+        nowMs: t0 + i * 100,
+      });
+      assert.equal(res.allowed, true, `Expected follow-up call #${i} to be allowed`);
+      if (res.allowed) {
+        assert.equal(res.used, 0);
+      }
+    }
+
+    const blocked61 = await enforceZeroConfigTrialAccess({
+      auth: LOCAL_USER,
+      customApiKey: null,
+      consumeSlot: false,
+      env,
+      nowMs: t0 + 70_000,
+    });
+    assert.equal(blocked61.allowed, false);
+    if (blocked61.allowed === false) {
+      assert.equal(blocked61.status, 403);
+      assert.equal(blocked61.code, 'ZERO_CONFIG_TRIAL_EXHAUSTED');
+    }
   });
 });

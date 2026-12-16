@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildAnalysisCacheKey,
   clearAllStudioCacheFromDb,
   clearMemoryStudioCacheForTesting,
   getCachedAnalysisFromDb,
@@ -39,4 +40,33 @@ test('getStudioCacheStats and clearAllStudioCacheFromDb inspect and wipe both an
 
   assert.equal(await getCachedAnalysisFromDb('test_analysis_1'), null);
   assert.equal(await getCachedTtsAudioFromDb('test_tts_1'), null);
+});
+
+test('buildAnalysisCacheKey preserves legacy hash when glossaryFingerprint is omitted/empty and changes hash when glossary is active or modified', async () => {
+  const bytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+  const legacyHash = await buildAnalysisCacheKey(bytes, {
+    context: 'sales_livestream',
+    forcedSpeakerMode: 'single',
+  });
+  const emptyGlossaryHash = await buildAnalysisCacheKey(bytes, {
+    context: 'sales_livestream',
+    forcedSpeakerMode: 'single',
+    glossaryFingerprint: '   ',
+  });
+  assert.equal(emptyGlossaryHash, legacyHash);
+
+  const withGlossaryA = await buildAnalysisCacheKey(bytes, {
+    context: 'sales_livestream',
+    forcedSpeakerMode: 'single',
+    glossaryFingerprint: 'Shop ABC=>សប អេប៊ីស៊ី',
+  });
+  const withGlossaryB = await buildAnalysisCacheKey(bytes, {
+    context: 'sales_livestream',
+    forcedSpeakerMode: 'single',
+    glossaryFingerprint: 'Shop ABC=>Shop ABC|VIP=>វីអាយភី',
+  });
+
+  assert.notEqual(withGlossaryA, legacyHash);
+  assert.notEqual(withGlossaryB, legacyHash);
+  assert.notEqual(withGlossaryA, withGlossaryB);
 });

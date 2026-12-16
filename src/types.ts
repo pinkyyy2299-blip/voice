@@ -349,6 +349,7 @@ export interface StoredRecordingRecord {
   audioBlob: Blob;
   voiceOnlyBlob?: Blob;
   hasVoiceOnlyAudio?: boolean;
+  voiceOnlySameAsMixed?: boolean;
   mixedPeaks: number[];
   voicePeaks: number[];
   hasOriginalVideoAudioMixed?: boolean;

@@ -236,11 +236,17 @@ export async function loadRecordingBlobsFromDb(
     if (!record || !(record.audioBlob instanceof Blob)) {
       return { ok: true, data: null };
     }
+    const hydratedVoiceOnlyBlob =
+      record.voiceOnlySameAsMixed === true
+        ? record.audioBlob
+        : record.voiceOnlyBlob instanceof Blob
+          ? record.voiceOnlyBlob
+          : undefined;
     return {
       ok: true,
       data: {
         audioBlob: record.audioBlob,
-        voiceOnlyBlob: record.voiceOnlyBlob instanceof Blob ? record.voiceOnlyBlob : undefined,
+        voiceOnlyBlob: hydratedVoiceOnlyBlob,
       },
     };
   } catch (err) {
@@ -255,6 +261,21 @@ export async function loadRecordingBlobsFromDb(
   }
 }
 
+function isQuotaExceededError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: unknown; code?: unknown; message?: unknown };
+  if (e.name === 'QuotaExceededError' || e.name === 'NS_ERROR_DOM_QUOTA_REACHED') {
+    return true;
+  }
+  if (e.code === 22 || e.code === 1014) {
+    return true;
+  }
+  if (typeof e.message === 'string' && /QuotaExceededError|quota/i.test(e.message)) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Saves a new recording Blob + metadata + scriptSnapshot into IndexedDB scoped to `userId`,
  * enforcing the strict MAX_RECORDING_HISTORY (10) cap within that user's recordings.
@@ -267,13 +288,60 @@ export async function saveRecordingToDb(
     return { ok: false, data: { evictedIds: [] }, unavailable: true };
   }
   let db: IDBDatabase | null = null;
+  const quotaEvictedIds: string[] = [];
   try {
     db = await openRecordingDb();
     const effectiveUserId = userId || record.userId;
-    const scopedRecord: StoredRecordingRecord = effectiveUserId
-      ? { ...record, userId: effectiveUserId }
-      : record;
-    await runTransaction(db, 'readwrite', (store) => store.put(scopedRecord));
+    const isSameVoiceAsMixed = Boolean(
+      record.voiceOnlyBlob && record.voiceOnlyBlob === record.audioBlob
+    );
+    const scopedRecord: StoredRecordingRecord = {
+      ...record,
+      ...(effectiveUserId ? { userId: effectiveUserId } : {}),
+      ...(isSameVoiceAsMixed
+        ? {
+            voiceOnlyBlob: undefined,
+            hasVoiceOnlyAudio: true,
+            voiceOnlySameAsMixed: true,
+          }
+        : {}),
+    };
+
+    const MAX_QUOTA_RETRIES = 2;
+    let saved = false;
+    for (let attempt = 0; attempt <= MAX_QUOTA_RETRIES; attempt++) {
+      try {
+        await runTransaction(db, 'readwrite', (store) => store.put(scopedRecord));
+        saved = true;
+        break;
+      } catch (putErr) {
+        if (!isQuotaExceededError(putErr) || attempt >= MAX_QUOTA_RETRIES) {
+          throw putErr;
+        }
+        const existingAll = await runTransaction<StoredRecordingRecord[]>(db, 'readonly', (store) =>
+          store.getAll()
+        );
+        const oldestCandidate = (Array.isArray(existingAll) ? existingAll : [])
+          .filter(
+            (item) =>
+              item &&
+              typeof item.id === 'string' &&
+              item.id !== scopedRecord.id &&
+              (effectiveUserId ? item.userId === effectiveUserId : true)
+          )
+          .sort((a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0))[0];
+
+        if (!oldestCandidate) {
+          throw putErr;
+        }
+        await runTransaction(db, 'readwrite', (store) => store.delete(oldestCandidate.id));
+        quotaEvictedIds.push(oldestCandidate.id);
+      }
+    }
+
+    if (!saved) {
+      return { ok: false, data: { evictedIds: quotaEvictedIds }, unavailable: true };
+    }
 
     const allRecords = await runTransaction<StoredRecordingRecord[]>(db, 'readonly', (store) =>
       store.getAll()
@@ -293,11 +361,12 @@ export async function saveRecordingToDb(
       );
     }
 
-    return { ok: true, data: { evictedIds } };
+    const allEvictedIds = Array.from(new Set([...quotaEvictedIds, ...evictedIds]));
+    return { ok: true, data: { evictedIds: allEvictedIds } };
   } catch (err) {
     return {
       ok: false,
-      data: { evictedIds: [] },
+      data: { evictedIds: quotaEvictedIds },
       unavailable: true,
       error: err instanceof Error ? err.message : String(err),
     };

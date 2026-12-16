@@ -288,6 +288,11 @@ export const AudioMixerPanel: React.FC<AudioMixerPanelProps> = React.memo(({
                     );
                   })}
                 </div>
+                {!isAdmin && settings.vocalRemovalMode === 'demucs' ? (
+                  <p className="text-[10px] text-amber-700 dark:text-amber-300/90 leading-snug pt-0.5">
+                    Mẹo: Chọn Tự động thông minh để tự bỏ qua AI với video thuần lời nói, giúp tiết kiệm hạn mức tách giọng.
+                  </p>
+                ) : null}
               </div>
 
               <div>

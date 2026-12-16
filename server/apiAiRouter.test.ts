@@ -150,3 +150,105 @@ test('api/ai enforces 0-Config 60s video duration ceiling on ?op=analyze-media w
     else process.env.GEMINI_API_KEY = prevGeminiKey;
   }
 });
+
+test('api/ai enforces x-session-token (401 SESSION_REPLACED) in Supabase Mode on ?op=translate and allows matching session token', async () => {
+  const prevSupaUrl = process.env.VITE_SUPABASE_URL;
+  const prevSupaAnon = process.env.VITE_SUPABASE_ANON_KEY;
+  const prevServiceRole = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const prevGeminiKey = process.env.GEMINI_API_KEY;
+  const prevFetch = globalThis.fetch;
+
+  process.env.VITE_SUPABASE_URL = 'https://demo-session-check.supabase.co';
+  process.env.VITE_SUPABASE_ANON_KEY = 'sb_publishable_demo_anon_key_1234567890';
+  process.env.SUPABASE_SERVICE_ROLE_KEY = 'sb_secret_demo_service_key_1234567890';
+  delete process.env.GEMINI_API_KEY;
+
+  const futureExpiry = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    if (url.includes('/auth/v1/user')) {
+      return new Response(
+        JSON.stringify({ id: 'supa-user-session-1', email: 'pro@studio.vn' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/rest/v1/profiles')) {
+      return new Response(
+        JSON.stringify([
+          {
+            role: 'user',
+            plan: 'pro',
+            status: 'active',
+            expires_at: futureExpiry,
+            active_session_token: 'sess_token_active_12345',
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('not found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    // 1. Missing x-session-token -> 401 SESSION_REPLACED
+    const missingTokRes = createMockRes();
+    await aiHandler(
+      {
+        method: 'POST',
+        url: '/api/ai?op=translate',
+        headers: {
+          authorization: 'Bearer fake-supa-jwt',
+        },
+        body: { inputText: 'Xin chào' },
+      } as unknown as VercelLikeRequest,
+      missingTokRes.res
+    );
+    assert.equal(missingTokRes.getStatus(), 401);
+    assert.equal(missingTokRes.getBody().code, 'SESSION_REPLACED');
+
+    // 2. Wrong x-session-token -> 401 SESSION_REPLACED
+    const wrongTokRes = createMockRes();
+    await aiHandler(
+      {
+        method: 'POST',
+        url: '/api/ai?op=translate',
+        headers: {
+          authorization: 'Bearer fake-supa-jwt',
+          'x-session-token': 'sess_token_old_device_999',
+        },
+        body: { inputText: 'Xin chào' },
+      } as unknown as VercelLikeRequest,
+      wrongTokRes.res
+    );
+    assert.equal(wrongTokRes.getStatus(), 401);
+    assert.equal(wrongTokRes.getBody().code, 'SESSION_REPLACED');
+
+    // 3. Matching x-session-token -> passes session guard (reaches 0-Config disabled 501, NOT 401)
+    const validTokRes = createMockRes();
+    await aiHandler(
+      {
+        method: 'POST',
+        url: '/api/ai?op=translate',
+        headers: {
+          authorization: 'Bearer fake-supa-jwt',
+          'x-session-token': 'sess_token_active_12345',
+        },
+        body: { inputText: 'Xin chào' },
+      } as unknown as VercelLikeRequest,
+      validTokRes.res
+    );
+    assert.notEqual(validTokRes.getStatus(), 401);
+    assert.equal(validTokRes.getStatus(), 501);
+    assert.equal(validTokRes.getBody().code, 'ZERO_CONFIG_DISABLED');
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevSupaUrl === undefined) delete process.env.VITE_SUPABASE_URL;
+    else process.env.VITE_SUPABASE_URL = prevSupaUrl;
+    if (prevSupaAnon === undefined) delete process.env.VITE_SUPABASE_ANON_KEY;
+    else process.env.VITE_SUPABASE_ANON_KEY = prevSupaAnon;
+    if (prevServiceRole === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    else process.env.SUPABASE_SERVICE_ROLE_KEY = prevServiceRole;
+    if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGeminiKey;
+  }
+});

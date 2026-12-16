@@ -2,10 +2,12 @@ import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildReplicateOutOfCreditMessage,
+  buildVietqrAnomalyMessage,
   buildVietqrOrderConfirmedMessage,
   isTelegramConfigured,
   notifyReplicateOutOfCredit,
   notifyVietqrOrderConfirmed,
+  notifyVietqrWebhookAnomaly,
   resetTelegramAlertCooldownsForTesting,
   sendTelegramAlert,
 } from './telegramNotifier.ts';
@@ -256,6 +258,91 @@ describe('telegramNotifier', () => {
     // Also verify direct helper no-op without config
     await notifyVietqrOrderConfirmed(
       { orderCode: 'KVS0000001', amountVnd: 50000, provider: 'casso' },
+      {}
+    );
+  });
+
+  it('sends Telegram anomaly alert on INSUFFICIENT_AMOUNT and still returns HTTP 200 safely when Telegram fails', async () => {
+    const telegramPayloads: string[] = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('api.telegram.org')) {
+        telegramPayloads.push(String(init?.body || ''));
+        throw new Error('Telegram unreachable during anomaly alert');
+      }
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          code: 'INSUFFICIENT_AMOUNT',
+          error: 'Số tiền chuyển khoản thấp hơn giá trị đơn hàng.',
+          expected_amount: 159000,
+          paid_amount: 50000,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const env = {
+      VIETQR_WEBHOOK_SECRET: 'super-secret-webhook',
+      SUPABASE_URL: 'https://demo.supabase.co',
+      SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_test_key',
+      TELEGRAM_BOT_TOKEN: '123:bot_token',
+      TELEGRAM_CHAT_ID: '999888',
+    };
+
+    const response = await processVietqrWebhookRequest(
+      { authorization: 'Apikey super-secret-webhook' },
+      {
+        transferType: 'in',
+        transferAmount: 50000,
+        content: 'Thanh toan KVSLOW1234',
+        referenceCode: 'FT_UNDERPAID_1',
+      },
+      env,
+      mockFetch
+    );
+
+    assert.equal(response.status, 200);
+    assert.equal(response.payload.ok, true);
+    assert.equal(response.payload.confirmedCount, 0);
+    assert.equal(telegramPayloads.length, 1);
+    assert.match(telegramPayloads[0], /INSUFFICIENT_AMOUNT/);
+    assert.match(telegramPayloads[0], /KVSLOW1234/);
+    assert.match(telegramPayloads[0], /50\.000đ/);
+    assert.match(telegramPayloads[0], /159\.000đ/);
+
+    // Ignored transaction without KVS order code MUST NOT trigger any Telegram alert
+    let ignoredTelegramCalled = false;
+    const ignoredRes = await processVietqrWebhookRequest(
+      { authorization: 'Apikey super-secret-webhook' },
+      {
+        transferType: 'in',
+        transferAmount: 100000,
+        content: 'Chuyen tien an trua',
+      },
+      env,
+      async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.includes('api.telegram.org')) ignoredTelegramCalled = true;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+    );
+    assert.equal(ignoredRes.status, 200);
+    assert.equal(ignoredRes.payload.ignoredCount, 1);
+    assert.equal(ignoredTelegramCalled, false);
+
+    // Direct message builder redacts secrets safely & helper no-ops without config
+    const formatted = buildVietqrAnomalyMessage({
+      code: 'SUPABASE_RPC_ERROR',
+      orderCode: 'KVSRPC9999',
+      paidAmountVnd: 59000,
+      provider: 'sepay',
+      detail: 'HTTP 500 sb_secret_leaked12345678',
+    });
+    assert.equal(formatted.includes('sb_secret_leaked12345678'), false);
+    assert.equal(formatted.includes('[REDACTED]'), true);
+    await notifyVietqrWebhookAnomaly(
+      { code: 'SUPABASE_RPC_NETWORK_ERROR', orderCode: 'KVS0000002' },
       {}
     );
   });

@@ -290,6 +290,7 @@ export default async function handler(
 
   const auth = await verifyActiveUserRequest(req.headers, process.env, {
     enforceRateLimit: false,
+    requireSessionToken: op !== 'test-key',
   });
   if (auth.ok === false) {
     sendJson(res, auth.status, {

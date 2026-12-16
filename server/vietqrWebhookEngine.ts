@@ -22,7 +22,10 @@ import {
   isJwtLikeSupabaseKey,
   redactSupabaseSecrets,
 } from './supabaseServerAuth.ts';
-import { notifyVietqrOrderConfirmed } from './telegramNotifier.ts';
+import {
+  notifyVietqrOrderConfirmed,
+  notifyVietqrWebhookAnomaly,
+} from './telegramNotifier.ts';
 
 export { buildSupabaseServiceHeaders, isJwtLikeSupabaseKey };
 
@@ -425,6 +428,18 @@ export async function processVietqrWebhookRequest(
         }),
       });
     } catch {
+      await notifyVietqrWebhookAnomaly(
+        {
+          code: 'SUPABASE_RPC_NETWORK_ERROR',
+          orderCode,
+          paidAmountVnd: Math.round(tx.amount),
+          provider: tx.provider,
+          referenceId: tx.referenceId,
+          detail: 'Không thể kết nối Supabase để xác nhận đơn thanh toán.',
+        },
+        env,
+        fetchImpl
+      );
       return {
         status: 502,
         payload: {
@@ -441,6 +456,18 @@ export async function processVietqrWebhookRequest(
         serviceRoleKey,
         webhookSecret,
       ]);
+      await notifyVietqrWebhookAnomaly(
+        {
+          code: 'SUPABASE_RPC_ERROR',
+          orderCode,
+          paidAmountVnd: Math.round(tx.amount),
+          provider: tx.provider,
+          referenceId: tx.referenceId,
+          detail: `Supabase RPC HTTP ${rpcRes.status}${supabaseDetail?.message ? ` — ${supabaseDetail.message}` : ''}`,
+        },
+        env,
+        fetchImpl
+      );
       return {
         status: 502,
         payload: {
@@ -489,6 +516,28 @@ export async function processVietqrWebhookRequest(
         alreadyPaid,
       });
     } else {
+      if (rpcPayload.code === 'INSUFFICIENT_AMOUNT') {
+        const expectedAmount =
+          typeof rpcPayload.expected_amount === 'number' && Number.isFinite(rpcPayload.expected_amount)
+            ? Math.round(rpcPayload.expected_amount)
+            : undefined;
+        await notifyVietqrWebhookAnomaly(
+          {
+            code: 'INSUFFICIENT_AMOUNT',
+            orderCode,
+            paidAmountVnd: Math.round(tx.amount),
+            expectedAmountVnd: expectedAmount,
+            provider: tx.provider,
+            referenceId: tx.referenceId,
+            detail:
+              typeof rpcPayload.error === 'string'
+                ? rpcPayload.error
+                : 'Số tiền chuyển khoản thấp hơn giá trị đơn hàng.',
+          },
+          env,
+          fetchImpl
+        );
+      }
       details.push({
         orderCode,
         amount: Math.round(tx.amount),

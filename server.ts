@@ -140,6 +140,7 @@ async function requireActiveAiUser(
 ): Promise<void> {
   const auth = await verifyActiveUserRequest(req.headers, process.env, {
     enforceRateLimit: false,
+    requireSessionToken: req.path !== '/api/test-key',
   });
   if (auth.ok === false) {
     res.setHeader('Cache-Control', 'no-store');

@@ -22,6 +22,7 @@ import { buildSupabaseServiceHeaders } from './supabaseServerAuth.ts';
 export const ZERO_CONFIG_MAX_VIDEOS = 3;
 export const ZERO_CONFIG_MAX_DURATION_SEC = 60;
 export const ZERO_CONFIG_GRACE_MINUTES = 30;
+export const ZERO_CONFIG_MAX_FOLLOWUP_CALLS = 60;
 
 export interface ZeroConfigTrialStatus {
   enabled: boolean;
@@ -69,6 +70,7 @@ export interface EnforceZeroConfigParams {
 
 interface LocalTrialRecord {
   used: number;
+  followupCalls: number;
   activeJobId: string | null;
   activeJobExpiresAtMs: number;
 }
@@ -102,6 +104,7 @@ function consumeLocalTrialSlot(params: {
   const graceMs = ZERO_CONFIG_GRACE_MINUTES * 60 * 1000;
   const rec: LocalTrialRecord = localZeroConfigStore.get(userId) ?? {
     used: 0,
+    followupCalls: 0,
     activeJobId: null,
     activeJobExpiresAtMs: 0,
   };
@@ -140,8 +143,19 @@ function consumeLocalTrialSlot(params: {
   }
 
   // Follow-up stage (TTS / Auto-Cast / Speaker Detect):
+  // Enforce hard follow-up ceiling first so 0-Config cannot be abused to burn server GEMINI_API_KEY.
+  if (rec.followupCalls >= ZERO_CONFIG_MAX_FOLLOWUP_CALLS) {
+    return {
+      allowed: false,
+      used: rec.used,
+      remaining: 0,
+    };
+  }
+
   // Allow if user still has remaining quota OR is finishing their active video within grace window.
   if (rec.used < ZERO_CONFIG_MAX_VIDEOS || matchesActiveJob || withinGrace) {
+    rec.followupCalls += 1;
+    localZeroConfigStore.set(userId, rec);
     return {
       allowed: true,
       used: rec.used,
@@ -407,6 +421,7 @@ export async function enforceZeroConfigTrialAccess(
             p_max_runs: ZERO_CONFIG_MAX_VIDEOS,
             p_consume_slot: consumeSlot,
             p_grace_minutes: ZERO_CONFIG_GRACE_MINUTES,
+            p_max_followups: ZERO_CONFIG_MAX_FOLLOWUP_CALLS,
           }),
         }
       );

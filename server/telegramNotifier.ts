@@ -37,6 +37,16 @@ export interface ReplicateOutOfCreditTelegramPayload {
   detail?: string;
 }
 
+export interface VietqrAnomalyTelegramPayload {
+  code: 'INSUFFICIENT_AMOUNT' | 'SUPABASE_RPC_ERROR' | 'SUPABASE_RPC_NETWORK_ERROR' | string;
+  orderCode: string;
+  paidAmountVnd?: number;
+  expectedAmountVnd?: number;
+  provider?: string;
+  referenceId?: string;
+  detail?: string;
+}
+
 function cleanSecret(raw: string | undefined): string {
   if (typeof raw !== 'string') return '';
   return raw.trim().replace(/^["']|["']$/g, '');
@@ -56,6 +66,8 @@ function formatVndInteger(amount: number): string {
 function sanitizeTelegramText(text: string): string {
   return text
     .replace(/\br8_[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]')
+    .replace(/\bsb_secret_[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]')
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[REDACTED]')
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
     .slice(0, 1500);
 }
@@ -210,5 +222,50 @@ export async function notifyReplicateOutOfCredit(
     await sendTelegramAlert(message, env, fetchImpl, timeoutMs);
   } catch {
     // Never propagate Telegram notification errors into Demucs / usage routes
+  }
+}
+
+export function buildVietqrAnomalyMessage(payload: VietqrAnomalyTelegramPayload): string {
+  const providerLabel = payload.provider ? payload.provider.toUpperCase() : 'VIETQR';
+  const headline =
+    payload.code === 'INSUFFICIENT_AMOUNT'
+      ? '[CẢNH BÁO VietQR] Khách chuyển khoản THIẾU TIỀN so với giá gói'
+      : payload.code === 'SUPABASE_RPC_NETWORK_ERROR'
+        ? '[CẢNH BÁO VietQR] Lỗi mạng khi gọi Supabase RPC xác nhận đơn'
+        : '[CẢNH BÁO VietQR] Lỗi hệ thống khi xác nhận đơn thanh toán';
+
+  const lines = [
+    headline,
+    `• Sự cố: ${sanitizeTelegramText(payload.code || 'UNKNOWN').slice(0, 64)}`,
+    `• Mã đơn: ${sanitizeTelegramText(payload.orderCode || 'N/A').slice(0, 32)}`,
+    `• Cổng webhook: ${providerLabel}`,
+  ];
+  if (typeof payload.paidAmountVnd === 'number' && Number.isFinite(payload.paidAmountVnd)) {
+    lines.push(`• Số tiền đã nhận: ${formatVndInteger(payload.paidAmountVnd)}`);
+  }
+  if (typeof payload.expectedAmountVnd === 'number' && Number.isFinite(payload.expectedAmountVnd)) {
+    lines.push(`• Giá trị đơn hàng: ${formatVndInteger(payload.expectedAmountVnd)}`);
+  }
+  if (payload.referenceId && payload.referenceId.trim()) {
+    lines.push(`• Mã tham chiếu: ${sanitizeTelegramText(payload.referenceId.trim()).slice(0, 64)}`);
+  }
+  if (payload.detail && payload.detail.trim()) {
+    lines.push(`• Chi tiết: ${sanitizeTelegramText(payload.detail.trim()).slice(0, 220)}`);
+  }
+  return lines.join('\n');
+}
+
+export async function notifyVietqrWebhookAnomaly(
+  payload: VietqrAnomalyTelegramPayload,
+  env: Record<string, string | undefined> = process.env,
+  fetchImpl: typeof fetch = fetch,
+  timeoutMs: number = TELEGRAM_ALERT_TIMEOUT_MS
+): Promise<void> {
+  if (!isTelegramConfigured(env)) return;
+  try {
+    const message = buildVietqrAnomalyMessage(payload);
+    await sendTelegramAlert(message, env, fetchImpl, timeoutMs);
+  } catch {
+    // Never propagate Telegram notification errors into webhook processing
   }
 }

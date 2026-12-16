@@ -3439,9 +3439,26 @@ export default function App() {
           prepared.transport === 'inline'
             ? new Uint8Array(base64ToArrayBuffer(prepared.base64))
             : prepared.blob;
+        const activeGlossaryEntries = glossaryRef.current
+          .filter((g) => g.enabled)
+          .map((g) => ({
+            source: g.source.trim(),
+            target: g.target.trim(),
+          }))
+          .filter((g) => g.source.length > 0 && g.target.length > 0)
+          .sort(
+            (a, b) =>
+              a.source.toLowerCase().localeCompare(b.source.toLowerCase()) ||
+              a.target.localeCompare(b.target)
+          );
+        const glossaryFingerprint =
+          activeGlossaryEntries.length > 0
+            ? activeGlossaryEntries.map((g) => `${g.source}=>${g.target}`).join('|')
+            : undefined;
         analysisCacheKey = await buildAnalysisCacheKey(bytesForHash, {
           context: selectedContext,
           forcedSpeakerMode: forcedSpeakerMode || 'auto',
+          glossaryFingerprint,
         });
       } catch {
         analysisCacheKey = '';

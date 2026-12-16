@@ -121,6 +121,7 @@ export async function buildAnalysisCacheKey(
     forcedSpeakerMode?: string;
     analysisModel?: string;
     promptVersion?: string;
+    glossaryFingerprint?: string;
   }
 ): Promise<string> {
   const rawBytes =
@@ -131,7 +132,12 @@ export async function buildAnalysisCacheKey(
         : payloadBytes;
 
   const contentHash = await computeSha256Hex(rawBytes);
-  const metaSuffix = `${meta.promptVersion || ANALYSIS_PROMPT_VERSION}|${ANALYSIS_CACHE_FLOW_ID}|${meta.context}|${meta.forcedSpeakerMode || 'auto'}|${meta.analysisModel || 'auto'}`;
+  const baseMetaSuffix = `${meta.promptVersion || ANALYSIS_PROMPT_VERSION}|${ANALYSIS_CACHE_FLOW_ID}|${meta.context}|${meta.forcedSpeakerMode || 'auto'}|${meta.analysisModel || 'auto'}`;
+  const trimmedGlossary =
+    typeof meta.glossaryFingerprint === 'string' ? meta.glossaryFingerprint.trim() : '';
+  const metaSuffix = trimmedGlossary
+    ? `${baseMetaSuffix}|glossary=${trimmedGlossary}`
+    : baseMetaSuffix;
   const metaHash = await computeSha256Hex(metaSuffix);
   return `an_${contentHash}_${metaHash.slice(0, 12)}`;
 }

@@ -20,10 +20,58 @@ create table if not exists public.profiles (
 
 alter table public.profiles add column if not exists last_active_at timestamptz;
 alter table public.profiles add column if not exists zero_config_trial_used integer not null default 0;
+alter table public.profiles add column if not exists zero_config_followup_calls integer not null default 0;
 alter table public.profiles add column if not exists zero_config_active_job_id text;
 alter table public.profiles add column if not exists zero_config_active_job_expires_at timestamptz;
+alter table public.profiles add column if not exists normalized_email text;
 
--- Auto-create profile row with 3-day Free Trial on new auth signup
+create index if not exists idx_profiles_normalized_email
+  on public.profiles (normalized_email);
+
+-- Pure canonical email normalizer (anti-abuse for Gmail dot/+tag aliases)
+create or replace function public.normalize_account_email(p_email text)
+returns text
+language plpgsql
+immutable
+as $$
+declare
+  v_clean text := lower(trim(coalesce(p_email, '')));
+  v_at_pos integer;
+  v_local text;
+  v_domain text;
+  v_plus_pos integer;
+begin
+  if v_clean = '' then
+    return '';
+  end if;
+
+  v_at_pos := position('@' in v_clean);
+  if v_at_pos <= 1 then
+    return v_clean;
+  end if;
+
+  v_local := substring(v_clean from 1 for v_at_pos - 1);
+  v_domain := substring(v_clean from v_at_pos + 1);
+
+  if v_domain in ('gmail.com', 'googlemail.com') then
+    v_plus_pos := position('+' in v_local);
+    if v_plus_pos > 0 then
+      v_local := substring(v_local from 1 for v_plus_pos - 1);
+    end if;
+    v_local := replace(v_local, '.', '');
+    return v_local || '@gmail.com';
+  end if;
+
+  return v_clean;
+end;
+$$;
+
+-- Idempotent backfill for existing profiles missing normalized_email
+update public.profiles
+set normalized_email = public.normalize_account_email(email)
+where normalized_email is null;
+
+-- Auto-create profile row with 3-day Free Trial on new auth signup (blocks repeated Gmail alias trials)
 create or replace function public.handle_new_auth_user()
 returns trigger
 language plpgsql
@@ -32,20 +80,47 @@ set search_path = public
 as $$
 declare
   v_name text;
+  v_email text;
+  v_norm_email text;
+  v_duplicate_trial boolean := false;
 begin
+  v_email := lower(trim(coalesce(new.email, '')));
+  v_norm_email := public.normalize_account_email(v_email);
   v_name := coalesce(
     nullif(trim(new.raw_user_meta_data->>'full_name'), ''),
     split_part(coalesce(new.email, 'user'), '@', 1)
   );
-  insert into public.profiles (id, email, full_name, role, plan, expires_at, status)
+
+  if v_norm_email <> '' then
+    select exists (
+      select 1
+      from public.profiles
+      where normalized_email = v_norm_email
+        and id <> new.id
+    ) into v_duplicate_trial;
+  end if;
+
+  insert into public.profiles (
+    id,
+    email,
+    normalized_email,
+    full_name,
+    role,
+    plan,
+    expires_at,
+    status,
+    zero_config_trial_used
+  )
   values (
     new.id,
-    lower(coalesce(new.email, '')),
+    v_email,
+    nullif(v_norm_email, ''),
     v_name,
     'user',
     'free',
-    now() + interval '3 days',
-    'active'
+    case when v_duplicate_trial then now() else now() + interval '3 days' end,
+    'active',
+    case when v_duplicate_trial then 3 else 0 end
   )
   on conflict (id) do nothing;
   return new;
@@ -808,8 +883,9 @@ $$;
 -- ============================================================================
 -- RPC 6: Distributed Replicate Vocal Removal Rate Limiter (service_role ONLY)
 -- - admin: unlimited
--- - free (3-day trial): max 3 req / 10 minutes AND max 5 req / 24 hours
--- - pro / agency: max 8 req / 10 minutes AND max 30 req / 24 hours
+-- - free (3-day trial): max 3 / 10m, 3 / 24h, 5 / 30d
+-- - pro: max 6 / 10m, 15 / 24h, 180 / 30d
+-- - agency: max 10 / 10m, 40 / 24h, 600 / 30d
 -- ============================================================================
 drop function if exists public.check_and_record_vocal_removal(uuid, text, text);
 
@@ -834,10 +910,13 @@ declare
   end;
   v_limit_10m integer;
   v_limit_24h integer;
+  v_limit_30d integer;
   v_count_10m integer := 0;
   v_oldest_10m timestamptz;
   v_count_24h integer := 0;
   v_oldest_24h timestamptz;
+  v_count_30d integer := 0;
+  v_oldest_30d timestamptz;
   v_retry_sec integer := 60;
   v_usage_id uuid;
 begin
@@ -865,12 +944,24 @@ begin
   where user_id = p_user_id
     and created_at < now() - interval '30 days';
 
-  if v_plan = 'free' then
-    v_limit_10m := 3;
-    v_limit_24h := 5;
+  -- Probabilistic light cleanup of stale usage_logs (> 90 days)
+  if random() < 0.05 then
+    delete from public.usage_logs
+    where created_at < now() - interval '90 days';
+  end if;
+
+  if v_plan = 'agency' then
+    v_limit_10m := 10;
+    v_limit_24h := 40;
+    v_limit_30d := 600;
+  elsif v_plan = 'pro' then
+    v_limit_10m := 6;
+    v_limit_24h := 15;
+    v_limit_30d := 180;
   else
-    v_limit_10m := 8;
-    v_limit_24h := 30;
+    v_limit_10m := 3;
+    v_limit_24h := 3;
+    v_limit_30d := 5;
   end if;
 
   select count(*), min(created_at)
@@ -916,6 +1007,28 @@ begin
     );
   end if;
 
+  select count(*), min(created_at)
+  into v_count_30d, v_oldest_30d
+  from public.vocal_removal_usage
+  where user_id = p_user_id
+    and created_at > now() - interval '30 days';
+
+  if v_count_30d >= v_limit_30d then
+    v_retry_sec := greatest(
+      1,
+      ceil(extract(epoch from (coalesce(v_oldest_30d, now()) + interval '30 days' - now())))::int
+    );
+    return jsonb_build_object(
+      'allowed', false,
+      'retry_after_sec', v_retry_sec,
+      'reason', format(
+        'Bạn đã đạt hạn mức %s lượt tách giọng AI trong 30 ngày cho gói %s. Vui lòng chọn chế độ Nhanh trình duyệt hoặc nâng cấp gói.',
+        v_limit_30d,
+        case when v_plan = 'free' then 'Dùng thử' else upper(v_plan) end
+      )
+    );
+  end if;
+
   insert into public.vocal_removal_usage (user_id, audio_duration_sec)
   values (p_user_id, v_safe_duration)
   returning id into v_usage_id;
@@ -926,15 +1039,18 @@ $$;
 
 -- ============================================================================
 -- RPC 7: Backend 0-Config 3-Video Trial Limiter (service_role ONLY)
--- Enforces max 3 short videos (<= 60s) on server GEMINI_API_KEY without personal key.
+-- Enforces max 3 short videos (<= 60s) and max 60 follow-up calls on server GEMINI_API_KEY.
 -- Never stored in client localStorage; serialized per user via advisory lock.
 -- ============================================================================
+drop function if exists public.consume_zero_config_trial(uuid, text, integer, boolean, integer);
+
 create or replace function public.consume_zero_config_trial(
   p_user_id uuid,
   p_job_id text default null,
   p_max_runs integer default 3,
   p_consume_slot boolean default true,
-  p_grace_minutes integer default 30
+  p_grace_minutes integer default 30,
+  p_max_followups integer default 60
 )
 returns jsonb
 language plpgsql
@@ -946,7 +1062,9 @@ declare
   v_clean_job text := nullif(left(trim(coalesce(p_job_id, '')), 120), '');
   v_max integer := greatest(1, least(20, coalesce(p_max_runs, 3)));
   v_grace integer := greatest(5, least(120, coalesce(p_grace_minutes, 30)));
+  v_max_followups integer := greatest(1, least(500, coalesce(p_max_followups, 60)));
   v_used integer := 0;
+  v_followups integer := 0;
   v_has_active_job boolean := false;
 begin
   if p_user_id is null then
@@ -977,28 +1095,32 @@ begin
   end if;
 
   v_used := greatest(0, coalesce(v_profile.zero_config_trial_used, 0));
+  v_followups := greatest(0, coalesce(v_profile.zero_config_followup_calls, 0));
   v_has_active_job := (
     v_profile.zero_config_active_job_expires_at is not null
     and v_profile.zero_config_active_job_expires_at > now()
   );
 
-  -- Same job ID within active window -> idempotent reuse (do not double-charge retries or multi-stage runs)
-  if v_clean_job is not null
-     and v_has_active_job
-     and v_profile.zero_config_active_job_id = v_clean_job then
-    return jsonb_build_object(
-      'allowed', true,
-      'trial_used', v_used,
-      'trial_limit', v_max,
-      'trial_remaining', greatest(0, v_max - v_used),
-      'reused_job', true
-    );
-  end if;
-
-  -- Follow-up steps (TTS / auto-cast / speaker detection) do not consume a new video slot:
-  -- allow if user still has remaining videos OR an active in-progress trial video job.
+  -- Follow-up steps (TTS / auto-cast / speaker detection) do not consume a new video slot,
+  -- but are strictly capped by zero_config_followup_calls <= p_max_followups (default 60).
   if not coalesce(p_consume_slot, true) then
+    if v_followups >= v_max_followups then
+      return jsonb_build_object(
+        'allowed', false,
+        'code', 'ZERO_CONFIG_TRIAL_EXHAUSTED',
+        'trial_used', v_used,
+        'trial_limit', v_max,
+        'trial_remaining', 0,
+        'error', 'Bạn đã dùng hết hạn mức gọi thử 0-Config miễn phí. Hãy thêm Gemini API Key miễn phí (chỉ mất 60 giây) để tiếp tục!'
+      );
+    end if;
+
     if v_used < v_max or v_has_active_job then
+      update public.profiles
+      set zero_config_followup_calls = coalesce(zero_config_followup_calls, 0) + 1,
+          updated_at = now()
+      where id = p_user_id;
+
       return jsonb_build_object(
         'allowed', true,
         'trial_used', v_used,
@@ -1015,6 +1137,19 @@ begin
       'trial_limit', v_max,
       'trial_remaining', 0,
       'error', 'Bạn đã dùng hết 3 lượt video trải nghiệm 0-Config miễn phí. Hãy thêm Gemini API Key miễn phí (chỉ mất 60 giây) để tiếp tục!'
+    );
+  end if;
+
+  -- Same job ID within active window -> idempotent reuse (do not double-charge retries or multi-stage runs)
+  if v_clean_job is not null
+     and v_has_active_job
+     and v_profile.zero_config_active_job_id = v_clean_job then
+    return jsonb_build_object(
+      'allowed', true,
+      'trial_used', v_used,
+      'trial_limit', v_max,
+      'trial_remaining', greatest(0, v_max - v_used),
+      'reused_job', true
     );
   end if;
 
@@ -1071,10 +1206,10 @@ from public, anon, authenticated;
 grant execute on function public.check_and_record_vocal_removal(uuid, text, text, double precision)
 to service_role;
 
-revoke all on function public.consume_zero_config_trial(uuid, text, integer, boolean, integer)
+revoke all on function public.consume_zero_config_trial(uuid, text, integer, boolean, integer, integer)
 from public, anon, authenticated;
 
-grant execute on function public.consume_zero_config_trial(uuid, text, integer, boolean, integer)
+grant execute on function public.consume_zero_config_trial(uuid, text, integer, boolean, integer, integer)
 to service_role;
 
 -- Reload PostgREST schema cache so new columns & RPC signatures take effect immediately
