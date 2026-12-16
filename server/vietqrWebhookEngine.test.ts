@@ -94,7 +94,8 @@ test('verifyVietqrWebhookSecret supports Node IncomingHttpHeaders and Fetch Head
 
 test('isJwtLikeSupabaseKey and buildSupabaseRpcHeaders handle both sb_secret_... and legacy eyJ... JWT keys accurately', () => {
   assert.equal(isJwtLikeSupabaseKey(LEGACY_JWT_SERVICE_KEY), true);
-  assert.equal(isJwtLikeSupabaseKey('part1.part2.part3'), true);
+  assert.equal(isJwtLikeSupabaseKey('part1.part2.part3'), false);
+  assert.equal(isJwtLikeSupabaseKey('eyJOnlyTwo.parts'), false);
   assert.equal(isJwtLikeSupabaseKey(MODERN_SB_SECRET_KEY), false);
   assert.equal(isJwtLikeSupabaseKey('sb_secret_a.b.c'), false);
 
@@ -109,9 +110,12 @@ test('isJwtLikeSupabaseKey and buildSupabaseRpcHeaders handle both sb_secret_...
   assert.equal(modernHeaders['Content-Type'], 'application/json');
 });
 
-test('extractOrderCodeFromText and extractVietqrTransactions parse SePay incoming and Casso batch payloads with rounded integer amounts', () => {
+test('extractOrderCodeFromText and extractVietqrTransactions parse SePay incoming and Casso batch payloads with glued KVS fallback and rounded integer amounts', () => {
   assert.equal(extractOrderCodeFromText('Thanh toan goi pro kvsab12cd3 cam on'), 'KVSAB12CD3');
   assert.equal(extractOrderCodeFromText('MBVCB.12345.KVS9X8Y7Z6.CT tu 012345'), 'KVS9X8Y7Z6');
+  // Bank memos without spaces around the order code (glued prefix/suffix)
+  assert.equal(extractOrderCodeFromText('MBVCB998877KVS2A3B4C5NGUYENVANA'), 'KVS2A3B4C5');
+  assert.equal(extractOrderCodeFromText('CTKVS7H8J9K2'), 'KVS7H8J9K2');
   assert.equal(extractOrderCodeFromText('KVS123 too short'), null);
   assert.equal(extractOrderCodeFromText('Chuyen tien an trua'), null);
 
@@ -198,10 +202,15 @@ test('processVietqrWebhookRequest sends proper Supabase headers for both legacy 
   );
   assert.equal(missingRole.status, 501);
 
-  // 1. Legacy eyJ... JWT key -> includes BOTH apikey AND Authorization: Bearer
+  // 1. Legacy eyJ... JWT key -> includes BOTH apikey AND Authorization: Bearer + p_gateway_tx_id
   const sepayJwtRes = await processVietqrWebhookRequest(
     { authorization: `Apikey ${WEBHOOK_ENV_JWT.VIETQR_WEBHOOK_SECRET}` },
-    { transferType: 'in', transferAmount: 299000, content: 'CT VietQR kvsnew0001' },
+    {
+      transferType: 'in',
+      transferAmount: 299000,
+      content: 'CT VietQR kvsnew0001',
+      referenceCode: 'FT2606019999',
+    },
     WEBHOOK_ENV_JWT,
     mockFetch
   );
@@ -219,6 +228,7 @@ test('processVietqrWebhookRequest sends proper Supabase headers for both legacy 
     p_order_code: 'KVSNEW0001',
     p_paid_amount: 299000,
     p_provider: 'sepay',
+    p_gateway_tx_id: 'FT2606019999',
   });
 
   // 2. Modern sb_secret_... key -> sends ONLY apikey, NEVER Authorization: Bearer

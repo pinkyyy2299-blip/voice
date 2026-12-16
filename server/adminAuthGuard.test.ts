@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import {
   buildSupabaseProfileRestHeaders,
   isJwtLikeSupabaseKey,
+  isProductionRuntime,
   resetVocalRemovalRateLimitForTesting,
   verifyActiveUserRequest,
   verifyAdminRequest,
   VOCAL_REMOVAL_RATE_LIMIT_MAX,
   VOCAL_REMOVAL_RATE_LIMIT_WINDOW_MS,
 } from './adminAuthGuard.ts';
+import healthHandler from '../api/health.ts';
 
 const SUPA_ENV = {
   VITE_SUPABASE_URL: 'https://demo-project.supabase.co',
@@ -334,4 +336,172 @@ test('verifyAdminRequest and verifyActiveUserRequest omit Authorization header o
     globalThis.fetch = prevFetch;
     resetVocalRemovalRateLimitForTesting();
   }
+});
+
+test('verifyAdminRequest falls back once to caller session JWT when service_role query fails, and surfaces upstreamStatus if both fail', async () => {
+  const prevFetch = globalThis.fetch;
+  const profileCalls: Array<Record<string, string>> = [];
+  let mode: 'fallback_succeeds' | 'both_fail' = 'fallback_succeeds';
+
+  const modernSecret = 'sb_secret_broken_or_rotated_key_123';
+  const anonKey = 'sb_publishable_valid_anon_key_123456';
+  const userJwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhZG1pbiJ9.sig';
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const headers = (init?.headers || {}) as Record<string, string>;
+
+    if (url.endsWith('/auth/v1/user')) {
+      return new Response(JSON.stringify({ id: 'admin-uid', email: 'boss@studio.vn' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (url.includes('/rest/v1/profiles')) {
+      profileCalls.push({ ...headers });
+      if (headers.apikey === modernSecret) {
+        return new Response(
+          JSON.stringify({ message: `Invalid key ${modernSecret}` }),
+          { status: 401, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (mode === 'fallback_succeeds' && headers.apikey === anonKey && headers.Authorization === `Bearer ${userJwt}`) {
+        return new Response(JSON.stringify([{ role: 'admin', status: 'active' }]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ message: `Upstream error with ${userJwt}` }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const env = {
+      VITE_SUPABASE_URL: 'https://demo-project.supabase.co',
+      VITE_SUPABASE_ANON_KEY: anonKey,
+      SUPABASE_SERVICE_ROLE_KEY: modernSecret,
+    };
+
+    // 1. Primary service-role query fails -> single fallback to user JWT succeeds
+    mode = 'fallback_succeeds';
+    const recovered = await verifyAdminRequest({ authorization: `Bearer ${userJwt}` }, env);
+    assert.equal(recovered.ok, true);
+    assert.equal(profileCalls.length, 2);
+    assert.equal(profileCalls[0].apikey, modernSecret);
+    assert.equal(profileCalls[1].apikey, anonKey);
+    assert.equal(profileCalls[1].Authorization, `Bearer ${userJwt}`);
+
+    // 2. Both fail -> returns 502 with upstreamStatus=500 and redacted detail (no secret leaked)
+    mode = 'both_fail';
+    const failed = await verifyAdminRequest({ authorization: `Bearer ${userJwt}` }, env);
+    assert.equal(failed.ok, false);
+    if (!failed.ok) {
+      assert.equal(failed.status, 502);
+      assert.equal(failed.upstreamStatus, 500);
+      assert.equal(failed.upstreamDetail?.includes(userJwt), false);
+    }
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('verifyAdminRequest and verifyActiveUserRequest strictly reject locked admins and block Local Demo Mode on Production/Vercel', async () => {
+  resetVocalRemovalRateLimitForTesting();
+  const prevFetch = globalThis.fetch;
+
+  // 1. Local Demo Mode MUST return 503 when VERCEL=1 or NODE_ENV=production
+  assert.equal(isProductionRuntime({ VERCEL: '1' }), true);
+  assert.equal(isProductionRuntime({ NODE_ENV: 'production' }), true);
+  assert.equal(isProductionRuntime({ NODE_ENV: 'development' }), false);
+
+  const vercelAdminBlocked = await verifyAdminRequest(
+    { 'x-local-admin-demo': '1' },
+    { VERCEL: '1' }
+  );
+  assert.equal(vercelAdminBlocked.ok, false);
+  if (!vercelAdminBlocked.ok) {
+    assert.equal(vercelAdminBlocked.status, 503);
+  }
+
+  const prodUserBlocked = await verifyActiveUserRequest(
+    { 'x-local-demo-user': '1', 'x-local-admin-demo': '1' },
+    { NODE_ENV: 'production' }
+  );
+  assert.equal(prodUserBlocked.ok, false);
+  if (!prodUserBlocked.ok) {
+    assert.equal(prodUserBlocked.status, 503);
+    assert.equal(prodUserBlocked.code, 'AUTH_NOT_CONFIGURED');
+  }
+
+  // 2. Locked admin MUST be rejected by BOTH verifyAdminRequest AND verifyActiveUserRequest
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.endsWith('/auth/v1/user')) {
+      return new Response(JSON.stringify({ id: 'locked-admin', email: 'locked@studio.vn' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/rest/v1/profiles')) {
+      return new Response(
+        JSON.stringify([{ role: 'admin', status: 'locked', expires_at: null }]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const lockedAdminRes = await verifyAdminRequest(
+      { authorization: 'Bearer locked-admin-jwt' },
+      SUPA_ENV
+    );
+    assert.equal(lockedAdminRes.ok, false);
+    if (!lockedAdminRes.ok) {
+      assert.equal(lockedAdminRes.status, 403);
+    }
+
+    const lockedActiveRes = await verifyActiveUserRequest(
+      { authorization: 'Bearer locked-admin-jwt' },
+      SUPA_ENV,
+      { nowMs: T_BASE }
+    );
+    assert.equal(lockedActiveRes.ok, false);
+    if (!lockedActiveRes.ok) {
+      assert.equal(lockedActiveRes.status, 403);
+      assert.equal(lockedActiveRes.code, 'ACCOUNT_LOCKED');
+    }
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetVocalRemovalRateLimitForTesting();
+  }
+});
+
+test('api/health HEAD responds with 200, Cache-Control: no-store, and empty body', () => {
+  const headers: Record<string, string> = {};
+  let endedBody: unknown = '__UNSET__';
+  const res = {
+    statusCode: 0,
+    setHeader: (k: string, v: string) => {
+      headers[k.toLowerCase()] = v;
+    },
+    end: (chunk?: unknown) => {
+      endedBody = chunk;
+    },
+  };
+
+  healthHandler(
+    { method: 'HEAD' } as unknown as Parameters<typeof healthHandler>[0],
+    res as unknown as Parameters<typeof healthHandler>[1]
+  );
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(headers['cache-control'], 'no-store');
+  assert.equal(endedBody, undefined);
 });

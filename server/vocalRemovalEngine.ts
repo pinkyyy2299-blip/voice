@@ -908,12 +908,16 @@ export async function fetchReplicateUsageSummary(
     Accept: 'application/json',
   };
 
+  const REPLICATE_USAGE_PAGE_TIMEOUT_MS = 7_000;
+  const REPLICATE_USAGE_TOTAL_BUDGET_MS = 23_000;
+  const requestStartedAtMs = Date.now();
+
   try {
     const fetchAccountTask = async (): Promise<ReplicateAccountInfo | null> => {
       const res = await fetchWithTimeout(
         'https://api.replicate.com/v1/account',
         { method: 'GET', headers: authHeaders },
-        15_000
+        REPLICATE_USAGE_PAGE_TIMEOUT_MS
       );
       if (!res.ok) {
         const detail = await readTrimmedErrorText(res);
@@ -945,10 +949,20 @@ export async function fetchReplicateUsageSummary(
         if (!isAllowedReplicateUrl(nextUrl)) {
           break;
         }
+        const remainingBudgetMs =
+          REPLICATE_USAGE_TOTAL_BUDGET_MS - (Date.now() - requestStartedAtMs);
+        if (remainingBudgetMs < 1_500 && pagesScanned > 0) {
+          hasMorePages = true;
+          break;
+        }
+        const pageTimeoutMs = Math.min(
+          REPLICATE_USAGE_PAGE_TIMEOUT_MS,
+          Math.max(1_500, remainingBudgetMs)
+        );
         const res = await fetchWithTimeout(
           nextUrl,
           { method: 'GET', headers: authHeaders },
-          15_000
+          pageTimeoutMs
         );
         if (!res.ok) {
           const detail = await readTrimmedErrorText(res);

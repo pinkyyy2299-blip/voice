@@ -53,6 +53,8 @@ async function readJsonBody(req: VercelLikeRequest): Promise<unknown> {
       total += buf.length;
       if (total > MAX_WEBHOOK_BODY_BYTES) {
         settled = true;
+        if (typeof req.resume === 'function') req.resume();
+        if (typeof req.destroy === 'function') req.destroy();
         reject(new Error('PAYLOAD_TOO_LARGE'));
         return;
       }

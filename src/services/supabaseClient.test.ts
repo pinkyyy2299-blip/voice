@@ -17,6 +17,7 @@ import {
   LOCAL_SESSION_STORAGE_KEY,
   withAuthTimeout,
 } from './authService';
+import publicConfigHandler from '../../api/public-config';
 
 function createMemoryStore(initial?: Record<string, string>) {
   const map = new Map<string, string>(Object.entries(initial ?? {}));
@@ -228,4 +229,90 @@ test('withAuthTimeout returns resolved value immediately when fast and falls bac
   assert.equal(timed.timedOut, true);
   assert.equal(timed.value, null);
   assert.ok(elapsed < 500, `Expected timeout fallback quickly, got ${elapsed}ms`);
+});
+
+test('validateSupabaseConfig strictly rejects sb_secret_ and JWT service_role keys with warning', () => {
+  const validUrl = 'https://prod-studio.supabase.co';
+
+  // 1. Modern sb_secret_ key MUST be rejected
+  const sbSecretRes = validateSupabaseConfig(validUrl, 'sb_secret_live_1234567890abcdef');
+  assert.equal(sbSecretRes.valid, false);
+  assert.equal(sbSecretRes.keyValid, false);
+  assert.equal(sbSecretRes.anonKey, '');
+  assert.ok(sbSecretRes.reason?.toLowerCase().includes('secret key'));
+
+  // 2. Legacy JWT with payload role === 'service_role' MUST be rejected
+  const serviceRoleJwt =
+    'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJvbGUiOiJzZXJ2aWNlX3JvbGUifQ.fakeSig12345';
+  const jwtServiceRes = validateSupabaseConfig(validUrl, serviceRoleJwt);
+  assert.equal(jwtServiceRes.valid, false);
+  assert.equal(jwtServiceRes.keyValid, false);
+  assert.equal(jwtServiceRes.anonKey, '');
+  assert.ok(jwtServiceRes.reason?.toLowerCase().includes('secret key'));
+
+  // 3. Legacy JWT with payload role === 'anon' MUST still be accepted
+  const anonJwt =
+    'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJvbGUiOiJhbm9uIn0.fakeSig12345';
+  const jwtAnonRes = validateSupabaseConfig(validUrl, anonJwt);
+  assert.equal(jwtAnonRes.valid, true);
+  assert.equal(jwtAnonRes.keyValid, true);
+});
+
+test('api/public-config handler enforces GET, Cache-Control: no-store, and never exposes sb_secret_ keys', () => {
+  const prevUrl = process.env.VITE_SUPABASE_URL;
+  const prevAnon = process.env.VITE_SUPABASE_ANON_KEY;
+
+  const invoke = (method: string) => {
+    let statusCode = 200;
+    const headers: Record<string, string> = {};
+    let payload: unknown = null;
+    const res = {
+      setHeader: (k: string, v: string) => {
+        headers[k.toLowerCase()] = v;
+      },
+      status(code: number) {
+        statusCode = code;
+        return this;
+      },
+      json(data: unknown) {
+        payload = data;
+      },
+      end(data?: string) {
+        payload = data ? JSON.parse(data) : null;
+      },
+    };
+    publicConfigHandler(
+      { method } as unknown as Parameters<typeof publicConfigHandler>[0],
+      res as unknown as Parameters<typeof publicConfigHandler>[1]
+    );
+    return { statusCode, headers, payload: payload as Record<string, unknown> };
+  };
+
+  try {
+    // Non-GET rejected with 405
+    const postRes = invoke('POST');
+    assert.equal(postRes.statusCode, 405);
+    assert.equal(postRes.headers['cache-control'], 'no-store');
+
+    // Valid publishable key returned
+    process.env.VITE_SUPABASE_URL = 'https://safe-proj.supabase.co';
+    process.env.VITE_SUPABASE_ANON_KEY = 'sb_publishable_safe_public_key_123456';
+    const okRes = invoke('GET');
+    assert.equal(okRes.statusCode, 200);
+    assert.equal(okRes.headers['cache-control'], 'no-store');
+    assert.equal(okRes.payload.supabaseUrl, 'https://safe-proj.supabase.co');
+    assert.equal(okRes.payload.supabaseAnonKey, 'sb_publishable_safe_public_key_123456');
+
+    // Misconfigured sb_secret_ key MUST NEVER be leaked
+    process.env.VITE_SUPABASE_ANON_KEY = 'sb_secret_should_never_leak_99999999';
+    const blockedRes = invoke('GET');
+    assert.equal(blockedRes.statusCode, 200);
+    assert.equal(blockedRes.payload.supabaseUrl, '');
+    assert.equal(blockedRes.payload.supabaseAnonKey, '');
+  } finally {
+    if (prevUrl === undefined) delete process.env.VITE_SUPABASE_URL;
+    else process.env.VITE_SUPABASE_URL = prevUrl;
+    if (prevAnon === undefined) delete process.env.VITE_SUPABASE_ANON_KEY;
+    else process.env.VITE_SUPABASE_ANON_KEY = prevAnon;
+  }
 });

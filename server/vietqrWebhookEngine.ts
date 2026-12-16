@@ -17,6 +17,13 @@
 
 import crypto from 'crypto';
 import { cleanEnvString, resolveSupabasePublicEnv } from '../src/utils/supabaseEnv.ts';
+import {
+  buildSupabaseServiceHeaders,
+  isJwtLikeSupabaseKey,
+  redactSupabaseSecrets,
+} from './supabaseServerAuth.ts';
+
+export { buildSupabaseServiceHeaders, isJwtLikeSupabaseKey };
 
 export type VietqrProvider = 'sepay' | 'casso';
 
@@ -82,6 +89,7 @@ export interface VietqrWebhookResponse {
 }
 
 export const VIETQR_ORDER_CODE_REGEX = /\bKVS[A-Z0-9]{7}\b/i;
+export const VIETQR_ORDER_CODE_FALLBACK_REGEX = /KVS[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{7}/i;
 
 const AUTHORIZATION_SECRET_REGEX = /^(?:apikey|api[_-]?key|bearer)\s*:?\s+(.+)$/i;
 
@@ -134,45 +142,16 @@ function timingSafeEqualStrings(a: string, b: string): boolean {
 }
 
 /**
- * Returns true ONLY for legacy JWT-formatted Supabase keys (`eyJ...` or 3 non-empty dot-separated parts).
- * Modern Supabase opaque secret keys (`sb_secret_...`) return false and MUST NOT be placed in
- * `Authorization: Bearer`, otherwise Supabase Gateway returns HTTP 400.
- */
-export function isJwtLikeSupabaseKey(key: string): boolean {
-  const trimmed = key.trim();
-  if (!trimmed || trimmed.startsWith('sb_secret_')) return false;
-  if (trimmed.startsWith('eyJ')) return true;
-  const parts = trimmed.split('.');
-  return parts.length === 3 && parts.every((part) => part.trim().length > 0);
-}
-
-/**
  * Builds Supabase PostgREST RPC headers compatible with both `sb_secret_...` and legacy JWT keys.
  */
 export function buildSupabaseRpcHeaders(serviceRoleKey: string): Record<string, string> {
-  const cleanKey = serviceRoleKey.trim();
-  const headers: Record<string, string> = {
-    apikey: cleanKey,
+  return buildSupabaseServiceHeaders(serviceRoleKey, {
     'Content-Type': 'application/json',
-    Accept: 'application/json',
-  };
-  if (isJwtLikeSupabaseKey(cleanKey)) {
-    headers.Authorization = `Bearer ${cleanKey}`;
-  }
-  return headers;
+  });
 }
 
 function redactSecretStrings(text: string, secrets: string[]): string {
-  let out = text;
-  for (const secret of secrets) {
-    if (!secret || secret.length < 4) continue;
-    out = out.split(secret).join('[REDACTED]');
-  }
-  out = out
-    .replace(/\bsb_secret_[A-Za-z0-9._-]+\b/g, '[REDACTED]')
-    .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[REDACTED]')
-    .replace(/\b(?:Bearer|Apikey|Api[_-]?Key)\s+[A-Za-z0-9._-]+\b/gi, '[REDACTED]');
-  return out.trim().slice(0, 400);
+  return redactSupabaseSecrets(text, secrets);
 }
 
 async function readSanitizedSupabaseErrorDetail(
@@ -289,7 +268,9 @@ export function verifyVietqrWebhookSecret(
 export function extractOrderCodeFromText(text: string | null | undefined): string | null {
   if (typeof text !== 'string' || !text.trim()) return null;
   const match = text.match(VIETQR_ORDER_CODE_REGEX);
-  return match ? match[0].toUpperCase() : null;
+  if (match) return match[0].toUpperCase();
+  const gluedMatch = text.match(VIETQR_ORDER_CODE_FALLBACK_REGEX);
+  return gluedMatch ? gluedMatch[0].toUpperCase() : null;
 }
 
 function parsePositiveIntegerAmount(raw: unknown): number {
@@ -436,6 +417,7 @@ export async function processVietqrWebhookRequest(
           p_order_code: orderCode,
           p_paid_amount: Math.round(tx.amount),
           p_provider: tx.provider,
+          p_gateway_tx_id: tx.referenceId ?? null,
         }),
       });
     } catch {

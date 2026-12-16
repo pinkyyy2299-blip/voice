@@ -94,9 +94,57 @@ export function resolveSupabasePublicEnv(
   };
 }
 
+function decodeBase64UrlToUtf8(segment: string): string | null {
+  try {
+    const normalized = segment.replace(/-/g, '+').replace(/_/g, '/');
+    const padLen = (4 - (normalized.length % 4)) % 4;
+    const padded = normalized + '='.repeat(padLen);
+    if (typeof atob === 'function') {
+      return atob(padded);
+    }
+    if (typeof Buffer !== 'undefined') {
+      return Buffer.from(padded, 'base64').toString('utf8');
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Returns true if the provided key is a Supabase private/secret key that MUST NEVER
+ * be exposed to browsers: either a modern `sb_secret_...` key or a JWT whose payload
+ * contains `role === 'service_role'`.
+ */
+export function isForbiddenSupabaseSecretKey(rawKey: string): boolean {
+  const key = rawKey.trim();
+  if (!key) return false;
+  if (key.toLowerCase().startsWith('sb_secret_')) return true;
+
+  const parts = key.split('.');
+  if (parts.length === 3 && parts[1]) {
+    const decoded = decodeBase64UrlToUtf8(parts[1]);
+    if (decoded) {
+      try {
+        const payload = JSON.parse(decoded) as { role?: unknown };
+        if (
+          typeof payload?.role === 'string' &&
+          payload.role.trim().toLowerCase() === 'service_role'
+        ) {
+          return true;
+        }
+      } catch {
+        // Not valid JSON JWT payload
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Validates Supabase URL (must be https://) and Public Key.
  * Accepts BOTH legacy JWT anon keys (`eyJ...`) AND new Supabase publishable keys (`sb_publishable_...`).
+ * Strictly rejects private `sb_secret_...` keys and JWT keys with `role === 'service_role'`.
  */
 export function validateSupabaseConfig(
   rawUrl: unknown,
@@ -118,14 +166,31 @@ export function validateSupabaseConfig(
     }
   }
 
-  // Accept legacy JWT keys (`eyJ...`), new Supabase publishable keys (`sb_publishable_...`),
-  // and any valid non-whitespace public key of reasonable length (>= 16 chars).
+  const isSecretKey = hasKey && isForbiddenSupabaseSecretKey(anonKey);
+
+  // Accept legacy JWT anon keys (`eyJ...`), new Supabase publishable keys (`sb_publishable_...`),
+  // and any valid non-whitespace public key of reasonable length (>= 16 chars) — never secret keys.
   const keyValid =
     hasKey &&
+    !isSecretKey &&
     !/\s/.test(anonKey) &&
     (anonKey.startsWith('sb_publishable_')
       ? anonKey.length >= 20
       : anonKey.length >= 16);
+
+  if (isSecretKey) {
+    return {
+      valid: false,
+      url,
+      anonKey: '',
+      hasUrl,
+      urlValid,
+      hasKey,
+      keyValid: false,
+      reason:
+        'Cảnh báo: Phát hiện nhầm Secret Key (sb_secret_ hoặc JWT service_role)! Tuyệt đối không dùng khóa bí mật ở frontend, vui lòng thay bằng Anon/Publishable Key.',
+    };
+  }
 
   if (!hasUrl && !hasKey) {
     return {

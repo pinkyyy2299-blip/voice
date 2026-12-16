@@ -23,6 +23,7 @@ interface VercelLikeResponse extends ServerResponse {
 }
 
 function sendJson(res: VercelLikeResponse, statusCode: number, payload: unknown): void {
+  res.setHeader('Cache-Control', 'no-store');
   if (typeof res.status === 'function') {
     const statusRes = res.status(statusCode);
     if (typeof statusRes?.json === 'function') {
@@ -47,6 +48,8 @@ async function readRawRequestBody(req: IncomingMessage, maxBytes: number): Promi
       total += buf.length;
       if (total > maxBytes) {
         settled = true;
+        if (typeof req.resume === 'function') req.resume();
+        if (typeof req.destroy === 'function') req.destroy();
         reject(new Error('PAYLOAD_TOO_LARGE'));
         return;
       }

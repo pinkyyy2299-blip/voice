@@ -1,12 +1,20 @@
 /**
- * Shared server-side Admin authentication & authorization guard for both
- * Express (`server.ts`) and Vercel Serverless (`api/*.ts`).
+ * Shared server-side Admin & Active-User authentication and authorization guard
+ * for both Express (`server.ts`) and Vercel Serverless (`api/*.ts`).
  *
+ * Security invariants:
  * - When Supabase is configured on the server: strictly verifies the caller's
  *   `Authorization: Bearer <token>` against Supabase Auth (`/auth/v1/user`)
- *   and confirms `profiles.role === 'admin'` in PostgREST.
- * - When running in Local Demo Mode (no Supabase env configured on server):
- *   permits access only when header `x-local-admin-demo: 1` is explicitly sent.
+ *   and confirms `public.profiles` role/status/expiration in PostgREST.
+ * - Uses shared `buildSupabaseServiceHeaders` (`sb_secret_...` never sent in
+ *   `Authorization: Bearer`), and falls back once to the verified user's own
+ *   session JWT (`apikey: anonKey`, `Authorization: Bearer <accessToken>`) if
+ *   the service-role query returns `!res.ok`.
+ * - Admin guard requires BOTH `role === 'admin'` AND `status === 'active'`.
+ * - Active-user guard rejects `status === 'locked'` for ALL accounts (including
+ *   locked admins); only active admins are exempt from `expires_at` and rate limits.
+ * - Local Demo Mode (`x-local-admin-demo` / `x-local-demo-user`) is STRICTLY
+ *   disabled whenever `NODE_ENV === 'production'` OR `VERCEL` is set (returns `503`).
  */
 
 import {
@@ -14,6 +22,13 @@ import {
   resolveSupabasePublicEnv,
   validateSupabaseConfig,
 } from '../src/utils/supabaseEnv.ts';
+import {
+  buildSupabaseServiceHeaders,
+  isJwtLikeSupabaseKey,
+  redactSupabaseSecrets,
+} from './supabaseServerAuth.ts';
+
+export { buildSupabaseServiceHeaders, isJwtLikeSupabaseKey };
 
 export interface AdminAuthSuccess {
   ok: true;
@@ -24,8 +39,10 @@ export interface AdminAuthSuccess {
 
 export interface AdminAuthFailure {
   ok: false;
-  status: 401 | 403 | 500;
+  status: 401 | 403 | 500 | 502 | 503;
   error: string;
+  upstreamStatus?: number;
+  upstreamDetail?: string;
 }
 
 export type AdminAuthResult = AdminAuthSuccess | AdminAuthFailure;
@@ -35,8 +52,21 @@ export type HeaderLookupInput =
   | {
       authorization?: string | string[] | undefined;
       'x-local-admin-demo'?: string | string[] | undefined;
+      'x-local-demo-user'?: string | string[] | undefined;
       [key: string]: string | string[] | undefined;
     };
+
+/**
+ * Returns true when running in Production or on Vercel (`NODE_ENV === 'production'` or `VERCEL` set).
+ * Local Demo Mode bypass headers MUST NEVER be accepted when this returns true.
+ */
+export function isProductionRuntime(
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  const nodeEnv = cleanEnvString(env.NODE_ENV).toLowerCase();
+  const vercelFlag = cleanEnvString(env.VERCEL);
+  return nodeEnv === 'production' || vercelFlag.length > 0;
+}
 
 function readHeaderValue(headers: HeaderLookupInput, name: string): string {
   if (!headers) return '';
@@ -54,25 +84,10 @@ function readHeaderValue(headers: HeaderLookupInput, name: string): string {
 }
 
 /**
- * Returns true only for legacy JWT-formatted Supabase keys (starting with `eyJ`
- * and having 3 non-empty dot-separated segments). Modern opaque secret keys
- * (`sb_secret_...`) return false and MUST NOT be placed in `Authorization: Bearer`.
- */
-export function isJwtLikeSupabaseKey(key: string): boolean {
-  const trimmed = key.trim();
-  if (!trimmed || trimmed.startsWith('sb_secret_')) return false;
-  if (!trimmed.startsWith('eyJ')) return false;
-  const parts = trimmed.split('.');
-  return parts.length === 3 && parts.every((part) => part.trim().length > 0);
-}
-
-/**
  * Builds PostgREST headers for querying `public.profiles`.
- * - When `SUPABASE_SERVICE_ROLE_KEY` is configured: always sets `apikey: serviceRoleKey`,
- *   and ONLY attaches `Authorization: Bearer ${serviceRoleKey}` if the key is a legacy JWT (`eyJ...`).
- *   For modern `sb_secret_...` keys, `Authorization` is omitted so Supabase API Gateway does not reject with HTTP 400.
- * - When `SUPABASE_SERVICE_ROLE_KEY` is not configured: falls back to `apikey: anonKey`
- *   with the verified caller's session JWT (`Authorization: Bearer ${userAccessToken}`).
+ * - When `SUPABASE_SERVICE_ROLE_KEY` is configured: delegates to `buildSupabaseServiceHeaders`
+ *   (always sets `apikey`, attaches `Authorization: Bearer` ONLY for legacy `eyJ...` JWTs).
+ * - Otherwise falls back to `apikey: anonKey` + caller's verified session JWT.
  */
 export function buildSupabaseProfileRestHeaders(
   serviceRoleKey: string,
@@ -81,16 +96,15 @@ export function buildSupabaseProfileRestHeaders(
 ): Record<string, string> {
   const cleanServiceKey = serviceRoleKey.trim();
   if (cleanServiceKey) {
-    const headers: Record<string, string> = {
-      apikey: cleanServiceKey,
-      Accept: 'application/json',
-    };
-    if (isJwtLikeSupabaseKey(cleanServiceKey)) {
-      headers.Authorization = `Bearer ${cleanServiceKey}`;
-    }
-    return headers;
+    return buildSupabaseServiceHeaders(cleanServiceKey);
   }
+  return buildUserSessionProfileHeaders(anonKey, userAccessToken);
+}
 
+function buildUserSessionProfileHeaders(
+  anonKey: string,
+  userAccessToken: string
+): Record<string, string> {
   return {
     apikey: anonKey,
     Authorization: `Bearer ${userAccessToken}`,
@@ -118,6 +132,71 @@ async function fetchJsonWithTimeout(
   }
 }
 
+async function readSanitizedUpstreamError(
+  res: Response,
+  secrets: string[]
+): Promise<string | undefined> {
+  try {
+    const raw = await res.text();
+    if (!raw || !raw.trim()) return undefined;
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const msg =
+        (typeof parsed?.message === 'string' && parsed.message) ||
+        (typeof parsed?.error === 'string' && parsed.error) ||
+        (typeof parsed?.hint === 'string' && parsed.hint) ||
+        raw;
+      return redactSupabaseSecrets(msg.replace(/\s+/g, ' '), secrets);
+    } catch {
+      return redactSupabaseSecrets(raw.replace(/\s+/g, ' '), secrets);
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Fetches a user's profile row from PostgREST.
+ * Uses `SUPABASE_SERVICE_ROLE_KEY` first (when configured), and automatically falls back
+ * ONCE to the caller's verified session JWT (`apikey: anonKey`, `Authorization: Bearer ${accessToken}`)
+ * if the service-role query returns `!res.ok`.
+ */
+async function fetchProfileWithFallback(params: {
+  profileUrl: string;
+  serviceRoleKey: string;
+  anonKey: string;
+  accessToken: string;
+}): Promise<Response> {
+  const { profileUrl, serviceRoleKey, anonKey, accessToken } = params;
+  const cleanServiceKey = serviceRoleKey.trim();
+
+  if (cleanServiceKey) {
+    const primaryRes = await fetchJsonWithTimeout(profileUrl, {
+      method: 'GET',
+      headers: buildSupabaseServiceHeaders(cleanServiceKey),
+    });
+    if (primaryRes.ok) {
+      return primaryRes;
+    }
+
+    // Automatic single fallback to verified caller session JWT (permitted by RLS "Users read own profile")
+    try {
+      const fallbackRes = await fetchJsonWithTimeout(profileUrl, {
+        method: 'GET',
+        headers: buildUserSessionProfileHeaders(anonKey, accessToken),
+      });
+      return fallbackRes;
+    } catch {
+      return primaryRes;
+    }
+  }
+
+  return fetchJsonWithTimeout(profileUrl, {
+    method: 'GET',
+    headers: buildUserSessionProfileHeaders(anonKey, accessToken),
+  });
+}
+
 export async function verifyAdminRequest(
   headers: HeaderLookupInput,
   env: Record<string, string | undefined> = process.env
@@ -127,8 +206,16 @@ export async function verifyAdminRequest(
   );
   const supaConfig = validateSupabaseConfig(supabaseUrl, supabaseAnonKey);
 
-  // Local Demo Mode (only when server has no Supabase project configured)
+  // Local Demo Mode — strictly blocked on Production / Vercel
   if (!supaConfig.valid) {
+    if (isProductionRuntime(env)) {
+      return {
+        ok: false,
+        status: 503,
+        error: 'Hệ thống xác thực Supabase chưa được cấu hình trên môi trường Production.',
+      };
+    }
+
     const localDemoFlag = readHeaderValue(headers, 'x-local-admin-demo');
     if (localDemoFlag === '1') {
       return {
@@ -193,36 +280,62 @@ export async function verifyAdminRequest(
     };
   }
 
-  // Step 2: Check `profiles.role === 'admin'` using service_role key (if configured) or caller's Bearer JWT
+  // Step 2: Check `profiles.role === 'admin'` AND `profiles.status === 'active'`
   const serviceRoleKey = cleanEnvString(env.SUPABASE_SERVICE_ROLE_KEY);
-  const profileHeaders = buildSupabaseProfileRestHeaders(
-    serviceRoleKey,
-    supaConfig.anonKey,
-    accessToken
-  );
 
   try {
-    const profileUrl = `${baseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=role`;
-    const profileRes = await fetchJsonWithTimeout(profileUrl, {
-      method: 'GET',
-      headers: profileHeaders,
+    const profileUrl = `${baseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=role,status`;
+    const profileRes = await fetchProfileWithFallback({
+      profileUrl,
+      serviceRoleKey,
+      anonKey: supaConfig.anonKey,
+      accessToken,
     });
+
     if (!profileRes.ok) {
+      const upstreamDetail = await readSanitizedUpstreamError(profileRes, [
+        serviceRoleKey,
+        supaConfig.anonKey,
+        accessToken,
+      ]);
+      const mappedStatus: 403 | 502 =
+        profileRes.status === 401 || profileRes.status === 403 ? 403 : 502;
       return {
         ok: false,
-        status: 403,
-        error: 'Không có quyền truy cập dữ liệu Quản trị viên.',
+        status: mappedStatus,
+        upstreamStatus: profileRes.status,
+        ...(upstreamDetail ? { upstreamDetail } : {}),
+        error: `Không thể xác minh quyền Quản trị viên từ Supabase (HTTP ${profileRes.status}).`,
       };
     }
 
-    const rows = (await profileRes.json()) as Array<{ role?: unknown }> | { role?: unknown };
+    const rows = (await profileRes.json()) as
+      | Array<{ role?: unknown; status?: unknown }>
+      | { role?: unknown; status?: unknown };
     const row = Array.isArray(rows) ? rows[0] : rows;
-    const role = typeof row?.role === 'string' ? row.role.trim().toLowerCase() : '';
+    if (!row || typeof row !== 'object') {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Không tìm thấy hồ sơ Quản trị viên hợp lệ.',
+      };
+    }
+
+    const role = typeof row.role === 'string' ? row.role.trim().toLowerCase() : '';
+    const status = typeof row.status === 'string' ? row.status.trim().toLowerCase() : '';
+
     if (role !== 'admin') {
       return {
         ok: false,
         status: 403,
         error: 'Chỉ tài khoản Quản trị viên (Admin) mới được xem thống kê Replicate.',
+      };
+    }
+    if (status !== 'active') {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Tài khoản Quản trị viên đang bị tạm khóa hoặc chưa kích hoạt.',
       };
     }
 
@@ -254,16 +367,18 @@ export interface ActiveUserAuthSuccess {
 
 export interface ActiveUserAuthFailure {
   ok: false;
-  status: 401 | 403 | 429 | 500;
+  status: 401 | 403 | 429 | 500 | 502 | 503;
   code:
     | 'UNAUTHORIZED'
     | 'ACCOUNT_LOCKED'
     | 'PLAN_EXPIRED'
     | 'FORBIDDEN'
     | 'RATE_LIMITED'
-    | 'AUTH_UPSTREAM_ERROR';
+    | 'AUTH_UPSTREAM_ERROR'
+    | 'AUTH_NOT_CONFIGURED';
   error: string;
   retryAfterSec?: number;
+  upstreamStatus?: number;
 }
 
 export type ActiveUserAuthResult = ActiveUserAuthSuccess | ActiveUserAuthFailure;
@@ -297,7 +412,7 @@ export function checkUserVocalRemovalRateLimit(
   role: 'admin' | 'user',
   nowMs: number = Date.now()
 ): { allowed: true } | { allowed: false; retryAfterSec: number } {
-  // Admin accounts are exempt from rate limiting
+  // Active Admin accounts are exempt from rate limiting
   if (role === 'admin') {
     return { allowed: true };
   }
@@ -323,13 +438,15 @@ export function checkUserVocalRemovalRateLimit(
 }
 
 /**
- * Shared active-user authentication, license/status check, and per-user rate limit
- * for paid server endpoints such as `POST /api/remove-vocals` (Express + Vercel).
+ * Shared active-user authentication, license/status check, and optional per-user rate limit
+ * for protected server endpoints (`/api/remove-vocals` and AI/TTS/Media routes in `server.ts`).
  *
  * - Supabase Mode: validates `Authorization: Bearer <token>` via `/auth/v1/user` and checks
  *   `profiles.role`, `profiles.status`, and `profiles.expires_at`.
- *   Returns 401 if missing/invalid token, 403 if non-admin & (locked or expired), 429 if rate-limited.
- * - Local Demo Mode (no Supabase env on server): accepts ONLY when `x-local-demo-user: 1` is sent.
+ *   Returns 401 if missing/invalid token; 403 if `status === 'locked'` (for ALL accounts including admin)
+ *   or if non-admin & expired; 429 if rate-limited (exempt for active admin).
+ * - Local Demo Mode (ONLY when `NODE_ENV !== 'production'` AND `!env.VERCEL` AND no Supabase configured):
+ *   accepts ONLY when `x-local-demo-user: 1` is sent. On Production/Vercel without Supabase, returns `503`.
  */
 export async function verifyActiveUserRequest(
   headers: HeaderLookupInput,
@@ -344,15 +461,24 @@ export async function verifyActiveUserRequest(
   );
   const supaConfig = validateSupabaseConfig(supabaseUrl, supabaseAnonKey);
 
-  // Local Demo Mode (only when server has no Supabase project configured)
+  // Local Demo Mode — strictly disabled on Production / Vercel
   if (!supaConfig.valid) {
+    if (isProductionRuntime(env)) {
+      return {
+        ok: false,
+        status: 503,
+        code: 'AUTH_NOT_CONFIGURED',
+        error: 'Hệ thống xác thực Supabase chưa được cấu hình trên môi trường Production.',
+      };
+    }
+
     const localDemoUser = readHeaderValue(headers, 'x-local-demo-user');
     if (localDemoUser !== '1') {
       return {
         ok: false,
         status: 401,
         code: 'UNAUTHORIZED',
-        error: 'Yêu cầu xác thực phiên người dùng hợp lệ để tách giọng AI.',
+        error: 'Yêu cầu xác thực phiên người dùng hợp lệ để tiếp tục.',
       };
     }
 
@@ -388,7 +514,7 @@ export async function verifyActiveUserRequest(
       ok: false,
       status: 401,
       code: 'UNAUTHORIZED',
-      error: 'Thiếu token đăng nhập (Authorization: Bearer) để sử dụng tách giọng AI.',
+      error: 'Thiếu token đăng nhập (Authorization: Bearer) để sử dụng dịch vụ.',
     };
   }
 
@@ -434,13 +560,8 @@ export async function verifyActiveUserRequest(
     };
   }
 
-  // Step 2: Fetch `role, status, expires_at` from `profiles`
+  // Step 2: Fetch `role, status, expires_at` from `profiles` (with 1-time user JWT fallback)
   const serviceRoleKey = cleanEnvString(env.SUPABASE_SERVICE_ROLE_KEY);
-  const profileHeaders = buildSupabaseProfileRestHeaders(
-    serviceRoleKey,
-    supaConfig.anonKey,
-    accessToken
-  );
 
   let role: 'admin' | 'user' = 'user';
   let status = '';
@@ -448,16 +569,22 @@ export async function verifyActiveUserRequest(
 
   try {
     const profileUrl = `${baseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=role,status,expires_at`;
-    const profileRes = await fetchJsonWithTimeout(profileUrl, {
-      method: 'GET',
-      headers: profileHeaders,
+    const profileRes = await fetchProfileWithFallback({
+      profileUrl,
+      serviceRoleKey,
+      anonKey: supaConfig.anonKey,
+      accessToken,
     });
+
     if (!profileRes.ok) {
+      const mappedStatus: 403 | 502 =
+        profileRes.status === 401 || profileRes.status === 403 ? 403 : 502;
       return {
         ok: false,
-        status: 403,
-        code: 'FORBIDDEN',
-        error: 'Không thể xác minh trạng thái tài khoản trên hệ thống.',
+        status: mappedStatus,
+        code: mappedStatus === 403 ? 'FORBIDDEN' : 'AUTH_UPSTREAM_ERROR',
+        upstreamStatus: profileRes.status,
+        error: `Không thể xác minh trạng thái tài khoản trên hệ thống (HTTP ${profileRes.status}).`,
       };
     }
 
@@ -487,29 +614,30 @@ export async function verifyActiveUserRequest(
     };
   }
 
-  // Step 3: Enforce account lock & subscription/trial expiration for non-admin accounts
-  if (role !== 'admin') {
-    if (status === 'locked') {
-      return {
-        ok: false,
-        status: 403,
-        code: 'ACCOUNT_LOCKED',
-        error: 'Tài khoản đang bị tạm khóa. Vui lòng liên hệ Quản trị viên.',
-      };
-    }
+  // Step 3: Enforce account lock for ALL accounts (including admin)
+  if (status === 'locked') {
+    return {
+      ok: false,
+      status: 403,
+      code: 'ACCOUNT_LOCKED',
+      error: 'Tài khoản đang bị tạm khóa. Vui lòng liên hệ Quản trị viên.',
+    };
+  }
 
+  // Step 4: Enforce subscription/trial expiration for non-admin accounts (active admins are exempt)
+  if (role !== 'admin') {
     const expiresMs = expiresAtRaw ? Date.parse(expiresAtRaw) : NaN;
     if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) {
       return {
         ok: false,
         status: 403,
         code: 'PLAN_EXPIRED',
-        error: 'Tài khoản đã hết hạn sử dụng. Vui lòng gia hạn gói để tiếp tục tách giọng AI.',
+        error: 'Tài khoản đã hết hạn sử dụng. Vui lòng gia hạn gói để tiếp tục sử dụng dịch vụ.',
       };
     }
   }
 
-  // Step 4: Sliding-window rate limit per userId (max 8 req / 10 min; unlimited for Admin)
+  // Step 5: Sliding-window rate limit per userId (max 8 req / 10 min; exempt for active Admin)
   if (enforceRateLimit) {
     const rl = checkUserVocalRemovalRateLimit(userId, role, nowMs);
     if (rl.allowed === false) {
@@ -531,4 +659,3 @@ export async function verifyActiveUserRequest(
     mode: 'supabase',
   };
 }
-

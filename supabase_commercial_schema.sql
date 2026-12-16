@@ -18,6 +18,8 @@ create table if not exists public.profiles (
   updated_at timestamptz not null default now()
 );
 
+alter table public.profiles add column if not exists last_active_at timestamptz;
+
 -- Auto-create profile row with 3-day Free Trial on new auth signup
 create or replace function public.handle_new_auth_user()
 returns trigger
@@ -179,12 +181,18 @@ create table if not exists public.payment_orders (
   created_at timestamptz not null default now(),
   expires_at timestamptz not null default (now() + interval '15 minutes'),
   paid_at timestamptz,
-  approved_by text
+  approved_by text,
+  gateway_tx_id text
 );
+
+alter table public.payment_orders add column if not exists gateway_tx_id text;
 
 create index if not exists idx_payment_orders_user_created on public.payment_orders (user_id, created_at desc);
 create index if not exists idx_payment_orders_created_at on public.payment_orders (created_at desc);
 create index if not exists idx_payment_orders_code on public.payment_orders (order_code);
+create unique index if not exists idx_payment_orders_gateway_tx_id_unique
+  on public.payment_orders (gateway_tx_id)
+  where gateway_tx_id is not null;
 
 -- Enable Supabase Realtime on payment_orders for instant auto-unlock upon webhook/admin approval
 do $$
@@ -261,11 +269,18 @@ create policy "Admins manage announcements"
   using (public.is_admin_user())
   with check (public.is_admin_user());
 
--- usage_logs: users insert own logs; admins read all logs
+-- usage_logs: users insert own logs (user_email must match authenticated user's profile email); admins read all logs
 drop policy if exists "Users insert own usage logs" on public.usage_logs;
 create policy "Users insert own usage logs"
   on public.usage_logs for insert
-  with check (auth.uid() = user_id);
+  with check (
+    auth.uid() = user_id
+    and exists (
+      select 1 from public.profiles p
+      where p.id = auth.uid()
+        and lower(p.email) = lower(user_email)
+    )
+  );
 
 drop policy if exists "Admins read usage logs" on public.usage_logs;
 create policy "Admins read usage logs"
@@ -352,6 +367,7 @@ declare
   v_profile record;
   v_base_time timestamptz;
   v_next_expiry timestamptz;
+  v_next_plan text;
 begin
   if v_uid is null then
     return jsonb_build_object('ok', false, 'error', 'Vui lòng đăng nhập trước khi kích hoạt mã.');
@@ -380,6 +396,12 @@ begin
     v_next_expiry := v_base_time + make_interval(days => v_key.duration_days);
   end if;
 
+  v_next_plan := case
+    when v_key.plan = 'agency' then 'agency'
+    when v_profile.plan = 'agency' and v_profile.expires_at > now() then 'agency'
+    else v_key.plan
+  end;
+
   update public.license_keys
   set is_used = true,
       used_by_user_id = v_uid,
@@ -388,18 +410,14 @@ begin
   where id = v_key.id;
 
   update public.profiles
-  set plan = case
-        when v_key.plan = 'agency' then 'agency'
-        when v_profile.plan = 'agency' and v_profile.expires_at > now() then 'agency'
-        else v_key.plan
-      end,
+  set plan = v_next_plan,
       expires_at = v_next_expiry,
       updated_at = now()
   where id = v_uid;
 
   return jsonb_build_object(
     'ok', true,
-    'plan', v_key.plan,
+    'plan', v_next_plan,
     'duration_days', v_key.duration_days,
     'expires_at', v_next_expiry
   );
@@ -566,11 +584,16 @@ $$;
 
 -- ============================================================================
 -- RPC 5: Automated VietQR Webhook Payment Confirmation (Atomic + Idempotent, service_role ONLY)
+-- Supports both 3-arg legacy calls and 4-arg calls with p_gateway_tx_id deduplication.
+-- Confirms orders within 24 hours of created_at (even if status transitioned to expired after 15m).
 -- ============================================================================
+drop function if exists public.system_confirm_payment_order(text, integer, text);
+
 create or replace function public.system_confirm_payment_order(
   p_order_code text,
   p_paid_amount integer,
-  p_provider text default 'vietqr_webhook'
+  p_provider text default 'vietqr_webhook',
+  p_gateway_tx_id text default null
 )
 returns jsonb
 language plpgsql
@@ -580,6 +603,8 @@ as $$
 declare
   v_clean_code text := upper(trim(coalesce(p_order_code, '')));
   v_provider text := coalesce(nullif(trim(coalesce(p_provider, '')), ''), 'vietqr_webhook');
+  v_gateway_tx_id text := nullif(trim(coalesce(p_gateway_tx_id, '')), '');
+  v_existing_tx_order public.payment_orders%rowtype;
   v_order public.payment_orders%rowtype;
   v_profile public.profiles%rowtype;
   v_base_time timestamptz;
@@ -592,6 +617,29 @@ begin
 
   if coalesce(p_paid_amount, 0) <= 0 then
     return jsonb_build_object('ok', false, 'code', 'INVALID_AMOUNT', 'error', 'Số tiền thanh toán không hợp lệ.');
+  end if;
+
+  -- Deduplicate by bank/gateway transaction ID when provided
+  if v_gateway_tx_id is not null then
+    select * into v_existing_tx_order
+    from public.payment_orders
+    where gateway_tx_id = v_gateway_tx_id
+    for update;
+
+    if found then
+      if upper(v_existing_tx_order.order_code) = v_clean_code then
+        return jsonb_build_object(
+          'ok', true,
+          'already_paid', true,
+          'order', to_jsonb(v_existing_tx_order)
+        );
+      end if;
+      return jsonb_build_object(
+        'ok', false,
+        'code', 'DUPLICATE_GATEWAY_TX',
+        'error', 'Mã giao dịch ngân hàng này đã được xử lý cho một đơn thanh toán khác.'
+      );
+    end if;
   end if;
 
   select * into v_order
@@ -611,11 +659,21 @@ begin
     );
   end if;
 
-  if v_order.status <> 'pending' then
+  -- Allow confirming pending or recently-expired orders within 24 hours from creation
+  if v_order.status not in ('pending', 'expired') then
     return jsonb_build_object(
       'ok', false,
-      'code', 'ORDER_NOT_PENDING',
-      'error', 'Đơn thanh toán không còn ở trạng thái chờ thanh toán.',
+      'code', 'ORDER_NOT_CONFIRMABLE',
+      'error', 'Đơn thanh toán không còn ở trạng thái hợp lệ để xác nhận.',
+      'status', v_order.status
+    );
+  end if;
+
+  if v_order.created_at < now() - interval '24 hours' then
+    return jsonb_build_object(
+      'ok', false,
+      'code', 'ORDER_WINDOW_EXPIRED',
+      'error', 'Đơn thanh toán đã quá hạn xác nhận 24 giờ kể từ lúc tạo.',
       'status', v_order.status
     );
   end if;
@@ -651,7 +709,9 @@ begin
   update public.payment_orders
   set status = 'paid',
       paid_at = now(),
-      approved_by = v_provider
+      approved_by = v_provider,
+      gateway_tx_id = coalesce(gateway_tx_id, v_gateway_tx_id),
+      user_email = coalesce(nullif(trim(coalesce(user_email, '')), ''), v_profile.email)
   where id = v_order.id
   returning * into v_order;
 
@@ -681,9 +741,9 @@ grant execute on function
   public.admin_approve_order(uuid)
 to authenticated;
 
-revoke all on function public.system_confirm_payment_order(text, integer, text)
+revoke all on function public.system_confirm_payment_order(text, integer, text, text)
 from public, anon, authenticated;
 
-grant execute on function public.system_confirm_payment_order(text, integer, text)
+grant execute on function public.system_confirm_payment_order(text, integer, text, text)
 to service_role;
 

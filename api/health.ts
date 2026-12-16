@@ -27,6 +27,13 @@ export default function handler(req: IncomingMessage, res: VercelLikeResponse): 
     return;
   }
 
+  if (req.method === 'HEAD') {
+    res.statusCode = 200;
+    res.setHeader('Cache-Control', 'no-store');
+    res.end();
+    return;
+  }
+
   // Never exposes raw GEMINI_API_KEY or REPLICATE_API_TOKEN — booleans only
   sendJson(res, 200, {
     ok: true,

@@ -415,7 +415,7 @@ test('verifyAdminRequest enforces Admin role in Supabase mode and local demo hea
       );
     }
     if (url.includes('/rest/v1/profiles')) {
-      return new Response(JSON.stringify([{ role: mockRole }]), {
+      return new Response(JSON.stringify([{ role: mockRole, status: 'active' }]), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });

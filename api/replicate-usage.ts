@@ -37,10 +37,19 @@ export default async function handler(
 
   const auth = await verifyAdminRequest(req.headers, process.env);
   if (auth.ok === false) {
+    const code =
+      auth.status === 403
+        ? 'FORBIDDEN'
+        : auth.status === 503
+          ? 'AUTH_NOT_CONFIGURED'
+          : auth.status >= 500
+            ? 'AUTH_UPSTREAM_ERROR'
+            : 'UNAUTHORIZED';
     sendJson(res, auth.status, {
       ok: false,
-      code: auth.status === 403 ? 'FORBIDDEN' : 'UNAUTHORIZED',
+      code,
       error: auth.error,
+      ...(auth.upstreamStatus ? { upstreamStatus: auth.upstreamStatus } : {}),
     });
     return;
   }

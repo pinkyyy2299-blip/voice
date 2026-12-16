@@ -3,7 +3,10 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import fs from 'fs/promises';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { resolveSupabasePublicEnv } from './src/utils/supabaseEnv.ts';
+import {
+  resolveSupabasePublicEnv,
+  validateSupabaseConfig,
+} from './src/utils/supabaseEnv.ts';
 import {
   formatServerGeminiError,
   resolveServerUploadMediaMime,
@@ -88,7 +91,38 @@ function sendEngineError(
 }
 
 const app = express();
+
+// Global HTTP security headers for API & SPA responses
+app.use((_req: Request, res: Response, next: NextFunction) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
 app.use(express.json({ limit: '25mb' }));
+
+// Active authenticated user guard for AI/TTS/Media routes (does NOT share Demucs vocal-removal rate limit)
+async function requireActiveAiUser(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  const auth = await verifyActiveUserRequest(req.headers, process.env, {
+    enforceRateLimit: false,
+  });
+  if (auth.ok === false) {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(auth.status).json({
+      ok: false,
+      code: auth.code,
+      error: auth.error,
+      ...(auth.upstreamStatus ? { upstreamStatus: auth.upstreamStatus } : {}),
+    });
+    return;
+  }
+  next();
+}
 
 // Health check (never exposes GEMINI_API_KEY or REPLICATE_API_TOKEN)
 app.get('/api/health', (_req: Request, res: Response) => {
@@ -165,10 +199,19 @@ app.get('/api/replicate-usage', async (req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
   const auth = await verifyAdminRequest(req.headers, process.env);
   if (auth.ok === false) {
+    const code =
+      auth.status === 403
+        ? 'FORBIDDEN'
+        : auth.status === 503
+          ? 'AUTH_NOT_CONFIGURED'
+          : auth.status >= 500
+            ? 'AUTH_UPSTREAM_ERROR'
+            : 'UNAUTHORIZED';
     res.status(auth.status).json({
       ok: false,
-      code: auth.status === 403 ? 'FORBIDDEN' : 'UNAUTHORIZED',
+      code,
       error: auth.error,
+      ...(auth.upstreamStatus ? { upstreamStatus: auth.upstreamStatus } : {}),
     });
     return;
   }
@@ -193,20 +236,21 @@ app.post('/api/vietqr-webhook', async (req: Request, res: Response) => {
   res.status(result.status).json(result.payload);
 });
 
-// Public runtime config for browser Supabase initialization (only public URL + Anon/Publishable Key; never private secrets)
+// Public runtime config for browser Supabase initialization (only validated public URL + Anon/Publishable Key; never private secrets)
 app.get('/api/public-config', (_req: Request, res: Response) => {
   const { supabaseUrl, supabaseAnonKey } = resolveSupabasePublicEnv(
     process.env as Record<string, unknown>
   );
+  const validated = validateSupabaseConfig(supabaseUrl, supabaseAnonKey);
   res.setHeader('Cache-Control', 'no-store');
   res.json({
-    supabaseUrl,
-    supabaseAnonKey,
+    supabaseUrl: validated.valid ? validated.url : '',
+    supabaseAnonKey: validated.valid ? validated.anonKey : '',
   });
 });
 
 // 0. Lightweight API Key Validation Endpoint (never logs or echoes the raw key)
-app.post('/api/test-key', async (req: Request, res: Response) => {
+app.post('/api/test-key', requireActiveAiUser, async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
   const result = await serverTestGeminiApiKey(customApiKey);
   if (result.ok) {
@@ -230,7 +274,7 @@ app.post('/api/test-key', async (req: Request, res: Response) => {
 });
 
 // 0B. List Available generateContent Models for the Active API Key (Pro-priority ranked + raw models for 15-min discovery)
-app.post('/api/models/list', async (req: Request, res: Response) => {
+app.post('/api/models/list', requireActiveAiUser, async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
   try {
     const result = await serverListAvailableAnalysisModels(customApiKey);
@@ -245,7 +289,7 @@ app.post('/api/models/list', async (req: Request, res: Response) => {
 });
 
 // 1. Natural Spoken Khmer Scriptwriter & Translator
-app.post('/api/translate', async (req: Request, res: Response) => {
+app.post('/api/translate', requireActiveAiUser, async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
   try {
     const { inputText, context, voiceMode, analysisModel, strictModel } = (req.body ?? {}) as {
@@ -274,7 +318,7 @@ app.post('/api/translate', async (req: Request, res: Response) => {
 });
 
 // 1B. Multimodal Media Analysis (Inline Base64 <= ~12MB binary payload)
-app.post('/api/analyze-media', async (req: Request, res: Response) => {
+app.post('/api/analyze-media', requireActiveAiUser, async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
   try {
     const {
@@ -352,7 +396,7 @@ app.post('/api/analyze-media', async (req: Request, res: Response) => {
 });
 
 // 1B-2. Stage 1A (Smart Auto > 60s): Fast Audio Transcription & Speaker Diarization
-app.post('/api/transcribe-media', async (req: Request, res: Response) => {
+app.post('/api/transcribe-media', requireActiveAiUser, async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
   try {
     const {
@@ -391,7 +435,7 @@ app.post('/api/transcribe-media', async (req: Request, res: Response) => {
 });
 
 // 1B-3. Stage 1B (Smart Auto > 60s): Pro Colloquial Khmer Translation from Transcript
-app.post('/api/translate-transcript', async (req: Request, res: Response) => {
+app.post('/api/translate-transcript', requireActiveAiUser, async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
   try {
     const {
@@ -429,6 +473,7 @@ app.post('/api/translate-transcript', async (req: Request, res: Response) => {
 // 1C. Multimodal Media Analysis via Gemini Files API (Raw binary upload up to 65MB)
 app.post(
   '/api/analyze-media/upload',
+  requireActiveAiUser,
   express.raw({ type: '*/*', limit: '65mb' }),
   async (req: Request, res: Response) => {
     const customApiKey = extractRequestApiKey(req);
@@ -502,7 +547,7 @@ app.post(
 );
 
 // 1D. Quick Audio+Visual Speaker Detection (Inline Base64 <= ~12MB)
-app.post('/api/detect-speakers', async (req: Request, res: Response) => {
+app.post('/api/detect-speakers', requireActiveAiUser, async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
   try {
     const { mediaBase64, mimeType, analysisModel, strictModel, visualKeyframes } = (req.body ?? {}) as {
@@ -534,6 +579,7 @@ app.post('/api/detect-speakers', async (req: Request, res: Response) => {
 // 1E. Quick Audio+Visual Speaker Detection via Gemini Files API (Raw binary upload up to 65MB)
 app.post(
   '/api/detect-speakers/upload',
+  requireActiveAiUser,
   express.raw({ type: '*/*', limit: '65mb' }),
   async (req: Request, res: Response) => {
     const customApiKey = extractRequestApiKey(req);
@@ -575,7 +621,7 @@ app.post(
 );
 
 // 2. Smart Auto-Casting (Voice ID + Character Profile + Khmer Greeting)
-app.post('/api/auto-cast', async (req: Request, res: Response) => {
+app.post('/api/auto-cast', requireActiveAiUser, async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
   try {
     const { lines, context, voiceMode, characterNames, analysisModel, strictModel } = (req.body ??
@@ -613,7 +659,7 @@ app.post('/api/auto-cast', async (req: Request, res: Response) => {
 });
 
 // 3. Single-Speaker / Single-Line TTS (1-speaker combined, preview, or segmented per-line)
-app.post('/api/tts/line', async (req: Request, res: Response) => {
+app.post('/api/tts/line', requireActiveAiUser, async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
   try {
     const { text, voiceName, gender, style, expressive, ttsModel, pureTextOnly, strictModel } =
@@ -650,7 +696,7 @@ app.post('/api/tts/line', async (req: Request, res: Response) => {
 });
 
 // 4. Combined 1-Request Dual-Speaker TTS (multiSpeakerVoiceConfig)
-app.post('/api/tts/multispeaker', async (req: Request, res: Response) => {
+app.post('/api/tts/multispeaker', requireActiveAiUser, async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
   try {
     const { lines, speakers, ttsModel, pureTextOnly, strictModel } = (req.body ?? {}) as {

@@ -42,6 +42,7 @@ import {
   clientTranslateTranscriptToKhmer,
   clientTranslateVietnameseToKhmer,
 } from './clientGeminiEngine';
+import { getSupabaseClient } from './supabaseClient';
 import {
   extractModelText,
   type MediaAnalysisAttemptDiagnostic,
@@ -720,6 +721,28 @@ function buildServerApiHeaders(
   return headers;
 }
 
+async function buildAuthenticatedServerApiHeaders(
+  customApiKey: string | null,
+  extra?: Record<string, string>
+): Promise<Record<string, string>> {
+  const headers = buildServerApiHeaders(customApiKey, extra);
+  try {
+    const supabase = getSupabaseClient();
+    if (supabase) {
+      const { data } = await supabase.auth.getSession();
+      const accessToken = data?.session?.access_token?.trim();
+      if (accessToken) {
+        headers.Authorization = `Bearer ${accessToken}`;
+      }
+    } else {
+      headers['x-local-demo-user'] = '1';
+    }
+  } catch {
+    // Proceed without mutating auth header so server enforces 401 cleanly
+  }
+  return headers;
+}
+
 async function parseServerApiError(
   res: Response,
   endpoint: string,
@@ -769,8 +792,14 @@ async function parseServerApiError(
     Boolean(body?.isRateLimit) ||
     status === 429 ||
     /429|RESOURCE_EXHAUSTED|quota/i.test(`${message} ${rawError}`);
+  const isServerSessionAuthError =
+    body?.code === 'UNAUTHORIZED' ||
+    body?.code === 'ACCOUNT_LOCKED' ||
+    body?.code === 'PLAN_EXPIRED' ||
+    body?.code === 'AUTH_NOT_CONFIGURED';
   const isInvalidKey =
     !isUnsupportedEndpoint &&
+    !isServerSessionAuthError &&
     (Boolean(body?.isInvalidKey) ||
       status === 401 ||
       (status === 400 && /API_KEY_INVALID|API key not valid/i.test(`${message} ${rawError}`)));
@@ -825,9 +854,12 @@ async function postServerJson<T>(
   fallbackModel?: string,
   signal?: AbortSignal
 ): Promise<T> {
+  const headers = await buildAuthenticatedServerApiHeaders(customApiKey, {
+    'Content-Type': 'application/json',
+  });
   const res = await fetch(endpoint, {
     method: 'POST',
-    headers: buildServerApiHeaders(customApiKey, { 'Content-Type': 'application/json' }),
+    headers,
     body: JSON.stringify(payload),
     ...(signal ? { signal } : {}),
   });
@@ -845,9 +877,10 @@ async function postServerBinary<T>(
   fallbackModel?: string,
   signal?: AbortSignal
 ): Promise<T> {
+  const headers = await buildAuthenticatedServerApiHeaders(customApiKey, extraHeaders);
   const res = await fetch(endpoint, {
     method: 'POST',
-    headers: buildServerApiHeaders(customApiKey, extraHeaders),
+    headers,
     body: blob,
     ...(signal ? { signal } : {}),
   });
@@ -2500,9 +2533,12 @@ async function testGeminiApiKeyViaServerProxy(
   try {
     return await withTimeout(
       async (sig) => {
+        const headers = await buildAuthenticatedServerApiHeaders(customApiKey, {
+          'Content-Type': 'application/json',
+        });
         const res = await fetch('/api/test-key', {
           method: 'POST',
-          headers: buildServerApiHeaders(customApiKey, { 'Content-Type': 'application/json' }),
+          headers,
           body: JSON.stringify({}),
           signal: sig,
         });
