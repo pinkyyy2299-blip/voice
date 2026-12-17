@@ -143,6 +143,8 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   onCloseRef.current = onClose;
   const adminUserRef = useRef(adminUser);
   adminUserRef.current = adminUser;
+  const detailTargetUserRef = useRef(detailTargetUser);
+  detailTargetUserRef.current = detailTargetUser;
 
   const loadData = useCallback(async () => {
     setIsLoading(true);
@@ -187,11 +189,11 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     void loadData();
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setDetailTargetUser((prev) => {
-          if (prev) return null;
+        if (detailTargetUserRef.current) {
+          setDetailTargetUser(null);
+        } else {
           onCloseRef.current();
-          return null;
-        });
+        }
       }
     };
     window.addEventListener('keydown', handleKey);

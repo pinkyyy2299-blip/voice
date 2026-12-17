@@ -108,7 +108,7 @@ export default defineConfig(({mode}) => {
               },
               {
                 name: 'studio-admin',
-                test: /src[\\/](components[\\/](AdminDashboardModal|AdminVietQrTab|LicenseActivationModal|ApiKeyManagerModal|DiagnosticsModal)|services[\\/](commercialService|paymentService))/,
+                test: /src[\\/](components[\\/](AdminDashboardModal|AdminVietQrTab|AdminUserDetailDrawer|AdminReplicateUsageTab|LicenseActivationModal|ApiKeyManagerModal|DiagnosticsModal)|services[\\/](commercialService|paymentService|adminUserDetailsService|replicateAdminService))/,
                 priority: 12,
               },
               {

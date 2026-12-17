@@ -33,6 +33,7 @@ export default async function handler(
 
   const auth = await verifyActiveUserRequest(req.headers, process.env, {
     enforceRateLimit: false,
+    allowExpired: true,
   });
   if (auth.ok === false) {
     sendJson(res, auth.status, {

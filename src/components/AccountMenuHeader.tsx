@@ -107,12 +107,18 @@ export const AccountMenuHeader: React.FC<AccountMenuHeaderProps> = ({
 
   const initials = getUserAvatarInitials(profile.fullName, profile.email);
   const commercialAccess = evaluateCommercialAccess(profile);
-  const planBadge = commercialAccess.isLifetime
+  const planBadge = commercialAccess.isAdmin
     ? {
-        label: profile.plan === 'agency' ? 'AGENCY Vĩnh viễn' : 'PRO Vĩnh viễn',
-        className: 'text-amber-800 dark:text-amber-300 bg-amber-500/20',
+        label: 'Admin',
+        className:
+          'text-amber-800 dark:text-amber-300 bg-gradient-to-r from-amber-500/20 to-cyan-500/20 border border-amber-500/30',
       }
-    : (PLAN_LABELS[profile.plan] ?? PLAN_LABELS.free);
+    : commercialAccess.isLifetime
+      ? {
+          label: profile.plan === 'agency' ? 'AGENCY Vĩnh viễn' : 'PRO Vĩnh viễn',
+          className: 'text-amber-800 dark:text-amber-300 bg-amber-500/20',
+        }
+      : (PLAN_LABELS[profile.plan] ?? PLAN_LABELS.free);
 
   const syncLabel =
     syncState === 'syncing'
@@ -240,7 +246,7 @@ export const AccountMenuHeader: React.FC<AccountMenuHeaderProps> = ({
                 </span>
                 <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded shrink-0 ${planBadge.className}`}>
                   {planBadge.label}
-                  {profile.role === 'admin' ? ' · Admin' : ''}
+                  {profile.role === 'admin' && !commercialAccess.isAdmin ? ' · Admin' : ''}
                 </span>
               </div>
               <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">

@@ -299,39 +299,51 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
         <button
           type="button"
           data-testid={
-            commercialAccess.isExpired
-              ? 'header-renew-button'
-              : commercialAccess.isTrialActive
-                ? 'header-upgrade-pro-button'
-                : 'header-plan-status-button'
+            commercialAccess.isAdmin
+              ? 'header-plan-status-button'
+              : commercialAccess.isExpired
+                ? 'header-renew-button'
+                : commercialAccess.isTrialActive
+                  ? 'header-upgrade-pro-button'
+                  : 'header-plan-status-button'
           }
-          onClick={() => handleActionClick(onOpenLicenseModal)}
+          onClick={() => handleActionClick(commercialAccess.isAdmin ? onOpenAdminModal : onOpenLicenseModal)}
           className={`w-full rounded-xl p-3 text-left border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
-            commercialAccess.isExpired
-              ? 'bg-red-500/10 hover:bg-red-500/15 border-red-500/35 text-red-700 dark:text-red-300'
-              : commercialAccess.isPaidActive
-                ? 'bg-amber-500/10 hover:bg-amber-500/15 border-amber-500/30 text-amber-800 dark:text-amber-200'
-                : 'bg-gradient-to-br from-amber-500/12 to-cyan-500/10 hover:from-amber-500/18 hover:to-cyan-500/15 border-amber-500/35 text-slate-900 dark:text-white'
+            commercialAccess.isAdmin
+              ? 'bg-gradient-to-br from-amber-500/15 to-cyan-500/12 hover:from-amber-500/20 hover:to-cyan-500/18 border-amber-500/35 text-amber-800 dark:text-amber-200'
+              : commercialAccess.isExpired
+                ? 'bg-red-500/10 hover:bg-red-500/15 border-red-500/35 text-red-700 dark:text-red-300'
+                : commercialAccess.isPaidActive
+                  ? 'bg-amber-500/10 hover:bg-amber-500/15 border-amber-500/30 text-amber-800 dark:text-amber-200'
+                  : 'bg-gradient-to-br from-amber-500/12 to-cyan-500/10 hover:from-amber-500/18 hover:to-cyan-500/15 border-amber-500/35 text-slate-900 dark:text-white'
           }`}
         >
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 text-xs font-bold truncate">
-              {commercialAccess.isPaidActive ? (
+              {commercialAccess.isAdmin ? (
+                <Shield className="w-3.5 h-3.5 text-amber-500 dark:text-amber-400 shrink-0" aria-hidden="true" />
+              ) : commercialAccess.isPaidActive ? (
                 <Crown className="w-3.5 h-3.5 text-amber-500 shrink-0" aria-hidden="true" />
               ) : (
                 <QrCode className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" aria-hidden="true" />
               )}
-              <span className="truncate">{commercialAccess.planDisplayLabel}</span>
+              <span className="truncate">
+                {commercialAccess.isAdmin
+                  ? 'Quản trị viên (Admin)'
+                  : commercialAccess.planDisplayLabel}
+              </span>
             </span>
           </div>
           <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-1 leading-snug">
-            {commercialAccess.isExpired
-              ? 'Gia hạn ngay qua VietQR'
-              : commercialAccess.isPaidActive
-                ? commercialAccess.isLifetime
-                  ? 'Bản quyền trọn đời · Quản lý gói'
-                  : 'Gia hạn / Xem giao dịch VietQR'
-                : 'Nâng cấp PRO · Thanh toán VietQR'}
+            {commercialAccess.isAdmin
+              ? 'Toàn quyền hệ thống · Vĩnh viễn'
+              : commercialAccess.isExpired
+                ? 'Gia hạn ngay qua VietQR'
+                : commercialAccess.isPaidActive
+                  ? commercialAccess.isLifetime
+                    ? 'Bản quyền trọn đời · Quản lý gói'
+                    : 'Gia hạn / Xem giao dịch VietQR'
+                  : 'Nâng cấp PRO · Thanh toán VietQR'}
           </p>
         </button>
 

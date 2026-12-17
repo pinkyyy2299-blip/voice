@@ -754,6 +754,7 @@ export default function App() {
   );
 
   const activeRecordRef = useRef<RecordingHistoryItem | null>(null);
+  const subtitleHistorySyncTimerRef = useRef<number | null>(null);
 
   const resetSubtitleEditScope = useCallback(() => {
     setSubtitleEditScope('global');
@@ -761,21 +762,28 @@ export default function App() {
   }, []);
 
   const syncSubtitleOverridesToActiveRecord = useCallback((nextLines: DialogueLine[]) => {
-    const rec = activeRecordRef.current;
-    if (!rec) return;
-    if (!rec.scriptSnapshot.lines.some((sl) => nextLines.some((l) => l.id === sl.id))) {
-      return;
+    if (subtitleHistorySyncTimerRef.current !== null) {
+      window.clearTimeout(subtitleHistorySyncTimerRef.current);
+      subtitleHistorySyncTimerRef.current = null;
     }
-    const updatedSnapshot = cloneScriptSnapshot({
-      ...rec.scriptSnapshot,
-      lines: nextLines,
-    });
-    setHistory((prev) =>
-      prev.map((item) =>
-        item.id === rec.id ? { ...item, scriptSnapshot: updatedSnapshot } : item
-      )
-    );
-    void updateRecordingScriptSnapshotInDb(rec.id, updatedSnapshot);
+    subtitleHistorySyncTimerRef.current = window.setTimeout(() => {
+      subtitleHistorySyncTimerRef.current = null;
+      const rec = activeRecordRef.current;
+      if (!rec) return;
+      if (!rec.scriptSnapshot.lines.some((sl) => nextLines.some((l) => l.id === sl.id))) {
+        return;
+      }
+      const updatedSnapshot = cloneScriptSnapshot({
+        ...rec.scriptSnapshot,
+        lines: nextLines,
+      });
+      setHistory((prev) =>
+        prev.map((item) =>
+          item.id === rec.id ? { ...item, scriptSnapshot: updatedSnapshot } : item
+        )
+      );
+      void updateRecordingScriptSnapshotInDb(rec.id, updatedSnapshot);
+    }, 300);
   }, []);
 
   const handlePatchSubtitleStyle = useCallback(
@@ -1278,10 +1286,10 @@ export default function App() {
         glossaryRef.current = resolvedGlossary;
         setGlossary(resolvedGlossary);
 
-        // Snapshot hydrated fingerprint so newly registered accounts with 0 edits do NOT trigger a redundant upsert
+        // Snapshot hydrated fingerprint so newly registered accounts with 0 edits do NOT trigger a redundant upsert.
+        // Intentionally omit `activeKeyId` so automatic key rotation during parallel Batch/TTS never spams `/api/vault`.
         lastSyncedFingerprintRef.current = JSON.stringify({
           userId: targetUserId,
-          activeKeyId: vault.apiKeyState.activeKeyId,
           autoRotateOn429: vault.apiKeyState.autoRotateOn429,
           keys: vault.apiKeyState.keys.map((k) => [k.id, k.label, k.key]),
           autoAnalyzeOnDrop: resolvedAutoAnalyze,
@@ -1338,7 +1346,6 @@ export default function App() {
 
     const currentFingerprint = JSON.stringify({
       userId,
-      activeKeyId: apiKeyState.activeKeyId,
       autoRotateOn429: apiKeyState.autoRotateOn429,
       keys: apiKeyState.keys.map((k) => [k.id, k.label, k.key]),
       autoAnalyzeOnDrop,
@@ -1348,6 +1355,7 @@ export default function App() {
     });
 
     if (lastSyncedFingerprintRef.current === currentFingerprint) {
+      setAccountSyncState((prev) => (prev === 'syncing' ? 'synced' : prev));
       return;
     }
 
@@ -1645,6 +1653,10 @@ export default function App() {
       terminateDspWorker();
       toastTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
       toastTimersRef.current = [];
+      if (subtitleHistorySyncTimerRef.current !== null) {
+        window.clearTimeout(subtitleHistorySyncTimerRef.current);
+        subtitleHistorySyncTimerRef.current = null;
+      }
       revokeLiveUrls();
     };
   }, []);
@@ -2870,6 +2882,10 @@ export default function App() {
     if (syncDebounceTimerRef.current !== null) {
       window.clearTimeout(syncDebounceTimerRef.current);
       syncDebounceTimerRef.current = null;
+    }
+    if (subtitleHistorySyncTimerRef.current !== null) {
+      window.clearTimeout(subtitleHistorySyncTimerRef.current);
+      subtitleHistorySyncTimerRef.current = null;
     }
     hydratedUserIdRef.current = null;
 

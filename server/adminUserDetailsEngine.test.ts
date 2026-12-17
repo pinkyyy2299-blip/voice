@@ -41,11 +41,11 @@ test('adminUserDetailsEngine: pure helpers validate UUIDs, aggregate usage_logs,
   assert.equal(estimateDemucsGpuSecForAudio(100), 18);
 
   const usage = aggregateAdminUserUsageLogs([
-    { id: 'u1', action: 'export_video', video_duration_sec: 45, details: 'Export 9:16', created_at: '2026-12-15T10:00:00Z' },
+    { id: 'u1', action: 'export_video', video_duration_sec: 45, detail: 'Export 9:16', created_at: '2026-12-15T10:00:00Z' },
     { id: 'u2', action: 'export_video', video_duration_sec: 60.5, details: 'Export 16:9', created_at: '2026-12-15T09:00:00Z' },
-    { id: 'u3', action: 'analyze_video', video_duration_sec: 45, details: 'Analyze', created_at: '2026-12-15T08:00:00Z' },
-    { id: 'u4', action: 'translate_script', video_duration_sec: 0, details: 'Translate', created_at: '2026-12-15T07:00:00Z' },
-    { id: 'u5', action: 'generate_tts', video_duration_sec: 0, details: 'TTS', created_at: '2026-12-15T06:00:00Z' },
+    { id: 'u3', action: 'analyze_video', video_duration_sec: 45, detail: 'Analyze', created_at: '2026-12-15T08:00:00Z' },
+    { id: 'u4', action: 'translate_script', video_duration_sec: 0, detail: 'Translate', created_at: '2026-12-15T07:00:00Z' },
+    { id: 'u5', action: 'generate_tts', video_duration_sec: 0, detail: 'TTS', created_at: '2026-12-15T06:00:00Z' },
   ]);
   assert.equal(usage.exportVideoCount, 2);
   assert.equal(usage.analyzeVideoCount, 1);
@@ -55,6 +55,8 @@ test('adminUserDetailsEngine: pure helpers validate UUIDs, aggregate usage_logs,
   assert.equal(usage.totalActions, 5);
   assert.equal(usage.totalVideoDurationSec, 150.5);
   assert.equal(usage.recentActivities.length, 5);
+  assert.equal(usage.recentActivities[0].details, 'Export 9:16');
+  assert.equal(usage.recentActivities[1].details, 'Export 16:9');
 
   const demucs = aggregateAdminUserDemucsUsage(
     [
@@ -242,11 +244,24 @@ test('handleAdminUserDetailsRequest decrypts v2 (AES-256-GCM) and v1_legacy vaul
         );
       }
       if (url.includes('/rest/v1/usage_logs')) {
+        // PostgREST must fail with 400 if caller mistakenly requests `details` instead of `detail`
+        if (url.includes('details')) {
+          return new Response(
+            JSON.stringify({ code: '42703', message: 'column usage_logs.details does not exist' }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        assert.equal(
+          url.includes('select=id,action,video_duration_sec,detail,created_at'),
+          true,
+          `Expected usage_logs query to select singular detail column, got: ${url}`
+        );
+        assert.equal(url.includes('limit=1000'), true);
         return new Response(
           JSON.stringify([
-            { id: 'log1', action: 'export_video', video_duration_sec: 40, details: 'MP4 9:16', created_at: '2026-12-15T11:00:00.000Z' },
-            { id: 'log2', action: 'export_video', video_duration_sec: 55, details: 'MP4 9:16', created_at: '2026-12-14T11:00:00.000Z' },
-            { id: 'log3', action: 'analyze_video', video_duration_sec: 40, details: 'Gemini', created_at: '2026-12-14T10:00:00.000Z' },
+            { id: 'log1', action: 'export_video', video_duration_sec: 40, detail: 'MP4 9:16', created_at: '2026-12-15T11:00:00.000Z' },
+            { id: 'log2', action: 'export_video', video_duration_sec: 55, detail: 'MP4 9:16', created_at: '2026-12-14T11:00:00.000Z' },
+            { id: 'log3', action: 'analyze_video', video_duration_sec: 40, detail: 'Gemini', created_at: '2026-12-14T10:00:00.000Z' },
           ]),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
@@ -344,4 +359,77 @@ test('handleAdminUserDetailsRequest redacts SUPABASE_SERVICE_ROLE_KEY and VAULT_
   const serialized = JSON.stringify(res.body);
   assert.equal(serialized.includes(SERVICE_KEY), false);
   assert.equal(serialized.includes(MASTER_SECRET), false);
+});
+
+test('handleAdminUserDetailsRequest falls back to minimal usage_logs select when PostgREST returns 42703/PGRST204 on detail column', async () => {
+  const seenUsageUrls: string[] = [];
+  const mockFetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.endsWith('/auth/v1/user')) {
+      return new Response(JSON.stringify({ id: ADMIN_UID, email: 'admin@studio.vn' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/rest/v1/profiles') && url.includes(ADMIN_UID)) {
+      return new Response(JSON.stringify([{ role: 'admin', status: 'active' }]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/rest/v1/profiles') && url.includes(TARGET_UID)) {
+      return new Response(
+        JSON.stringify([
+          {
+            id: TARGET_UID,
+            email: 'legacy@studio.vn',
+            full_name: 'Legacy User',
+            role: 'user',
+            plan: 'pro',
+            status: 'active',
+            expires_at: null,
+            created_at: '2026-12-01T00:00:00.000Z',
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/rest/v1/usage_logs')) {
+      seenUsageUrls.push(url);
+      if (url.includes(',detail,')) {
+        return new Response(
+          JSON.stringify({ code: 'PGRST204', message: "Could not find the 'detail' column" }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify([
+          { id: 'f1', action: 'export_video', video_duration_sec: 30, created_at: '2026-12-15T10:00:00.000Z' },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(JSON.stringify([]), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  const res = await handleAdminUserDetailsRequest({
+    headers: { authorization: 'Bearer admin-jwt' },
+    targetUserId: TARGET_UID,
+    env: BASE_ENV,
+    fetchImpl: mockFetch,
+    nowMs: NOW_MS,
+  });
+
+  assert.equal(res.status, 200);
+  assert.equal(seenUsageUrls.length, 2);
+  assert.equal(seenUsageUrls[0].includes('select=id,action,video_duration_sec,detail,created_at'), true);
+  assert.equal(seenUsageUrls[1].includes('select=id,action,video_duration_sec,created_at'), true);
+  assert.equal(res.body.ok, true);
+  if (res.body.ok) {
+    assert.equal(res.body.usage.exportVideoCount, 1);
+    assert.equal(res.body.usage.totalVideoDurationSec, 30);
+  }
 });

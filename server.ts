@@ -236,9 +236,21 @@ app.get('/api/health', (_req: Request, res: Response) => {
 });
 
 // 0-Config Trial Status (backend-authoritative count of free <=60s videos remaining)
-app.get('/api/zero-config-status', requireActiveAiUser, async (_req: Request, res: Response) => {
+app.get('/api/zero-config-status', async (req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
-  const auth = res.locals.activeAiUser as ActiveUserAuthSuccess;
+  const auth = await verifyActiveUserRequest(req.headers, process.env, {
+    enforceRateLimit: false,
+    allowExpired: true,
+  });
+  if (auth.ok === false) {
+    res.status(auth.status).json({
+      ok: false,
+      code: auth.code,
+      error: auth.error,
+      ...(auth.upstreamStatus ? { upstreamStatus: auth.upstreamStatus } : {}),
+    });
+    return;
+  }
   const status = await getZeroConfigTrialStatus(auth, process.env);
   res.json({
     ok: true,

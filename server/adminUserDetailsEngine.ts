@@ -123,6 +123,7 @@ export interface RawUsageLogRow {
   id?: unknown;
   action?: unknown;
   video_duration_sec?: unknown;
+  detail?: unknown;
   details?: unknown;
   created_at?: unknown;
 }
@@ -188,7 +189,12 @@ export function aggregateAdminUserUsageLogs(
         id: typeof row.id === 'string' && row.id.trim() ? row.id.trim() : `act-${i}`,
         action: action || 'unknown',
         videoDurationSec: durationSec,
-        details: typeof row.details === 'string' ? row.details : '',
+        details:
+          typeof row.detail === 'string'
+            ? row.detail
+            : typeof row.details === 'string'
+              ? row.details
+              : '',
         createdAt: typeof row.created_at === 'string' ? row.created_at : '',
       });
     }
@@ -505,11 +511,23 @@ export async function handleAdminUserDetailsRequest(params: {
 
   const fetchUsageRows = async (): Promise<RawUsageLogRow[]> => {
     try {
-      const res = await fetchWithTimeout(
-        `${baseUrl}/rest/v1/usage_logs?user_id=eq.${encodedUserId}&select=id,action,video_duration_sec,details,created_at&order=created_at.desc&limit=200`,
+      let res = await fetchWithTimeout(
+        `${baseUrl}/rest/v1/usage_logs?user_id=eq.${encodedUserId}&select=id,action,video_duration_sec,detail,created_at&order=created_at.desc&limit=1000`,
         { method: 'GET', headers: serviceHeaders },
         fetchImpl
       );
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        if (/42703|PGRST204|column|detail/i.test(errText)) {
+          res = await fetchWithTimeout(
+            `${baseUrl}/rest/v1/usage_logs?user_id=eq.${encodedUserId}&select=id,action,video_duration_sec,created_at&order=created_at.desc&limit=1000`,
+            { method: 'GET', headers: serviceHeaders },
+            fetchImpl
+          );
+        } else {
+          return [];
+        }
+      }
       if (!res.ok) return [];
       const data = await res.json().catch(() => []);
       return Array.isArray(data) ? (data as RawUsageLogRow[]) : [];
