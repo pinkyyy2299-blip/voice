@@ -71,7 +71,138 @@ update public.profiles
 set normalized_email = public.normalize_account_email(email)
 where normalized_email is null;
 
--- Auto-create profile row with 3-day Free Trial on new auth signup (blocks repeated Gmail alias trials)
+-- Pure helper: detects disposable/temporary email domains and reserved test domains
+create or replace function public.is_disposable_email(p_email text)
+returns boolean
+language plpgsql
+immutable
+set search_path = public, pg_catalog
+as $$
+declare
+  v_clean text;
+  v_at_pos integer;
+  v_domain text;
+  v_blocked text;
+  v_domains text[] := array[
+    'sharklasers.com',
+    'mailinator.com',
+    'mohmal.com',
+    'getnada.com',
+    'nada.email',
+    'maildrop.cc',
+    'dispostable.com',
+    'throwawaymail.com',
+    'fakeinbox.com',
+    'mailnesia.com',
+    'mintemail.com',
+    'mytemp.email',
+    'emailondeck.com',
+    'dropmail.me',
+    'moakt.com',
+    'moakt.cc',
+    'moakt.ws',
+    'mailcatch.com',
+    'mail-temp.com',
+    'tempr.email',
+    'discard.email',
+    'burnermail.io',
+    '33mail.com',
+    'anonaddy.com',
+    'simplelogin.co',
+    'inboxbear.com',
+    'crazymailing.com',
+    'tmail.ws',
+    'internxt.com',
+    'linshi-email.com',
+    'bccto.me',
+    'chacuo.net',
+    'mail.tm',
+    'mail.gw',
+    'guerrillamailblock.com',
+    'pokemail.net',
+    'spam4.me',
+    'grr.la',
+    'harakirimail.com',
+    'jetable.org',
+    'mailexpire.com',
+    'mailmoat.com',
+    'meltmail.com',
+    'mt2015.com',
+    'nobulk.com',
+    'nowmymail.com',
+    'owlpic.com',
+    'putthisinyourspamdatabase.com',
+    'quickinbox.com',
+    'rcpt.at',
+    'recode.me',
+    'rmqkr.net',
+    'safe-mail.net',
+    'selfdestructingmail.com',
+    'sendspamhere.com',
+    'skeefmail.com',
+    'slopsbox.com',
+    'spambox.us',
+    'spamcero.com',
+    'spamex.com',
+    'spamfree24.org',
+    'spamgourmet.com',
+    'spamherelots.com',
+    'spamhole.com',
+    'spaml.com',
+    'spammotel.com',
+    'spamtroll.net',
+    'tempinbox.com',
+    'temporaryemail.net',
+    'temporaryinbox.com',
+    'thankyou2010.com',
+    'thisisnotmyrealemail.com',
+    'trash2009.com',
+    'wegwerfmail.de',
+    'wh4f.org',
+    'zippymail.info',
+    'emailfake.com',
+    'generator.email',
+    'inboxkitten.com',
+    'luxusmail.org',
+    'mailsac.com',
+    'example.com',
+    'example.org',
+    'test.com',
+    'localhost'
+  ];
+begin
+  v_clean := lower(trim(coalesce(p_email, '')));
+  v_at_pos := position('@' in v_clean);
+  if v_at_pos <= 1 or v_at_pos = length(v_clean) then
+    return false;
+  end if;
+
+  v_domain := substring(v_clean from v_at_pos + 1);
+  if v_domain = '' then
+    return false;
+  end if;
+
+  -- Block reserved internal/invalid TLDs (*.local, *.invalid)
+  if right(v_domain, 6) = '.local' or right(v_domain, 8) = '.invalid' then
+    return true;
+  end if;
+
+  -- Block wildcard disposable families across TLDs and subdomains (e.g. yopmail.*, 10minutemail.*)
+  if v_domain ~ '^(?:[a-z0-9-]+\.)*(yopmail|10minutemail|tempmail|temp-mail|guerrillamail|trashmail|tmpmail)\.[a-z0-9.-]+$' then
+    return true;
+  end if;
+
+  foreach v_blocked in array v_domains loop
+    if v_domain = v_blocked or right(v_domain, length(v_blocked) + 1) = '.' || v_blocked then
+      return true;
+    end if;
+  end loop;
+
+  return false;
+end;
+$$;
+
+-- Auto-create profile row with 3-day Free Trial on new auth signup (blocks repeated Gmail alias & disposable-email trials)
 create or replace function public.handle_new_auth_user()
 returns trigger
 language plpgsql
@@ -91,7 +222,10 @@ begin
     split_part(coalesce(new.email, 'user'), '@', 1)
   );
 
-  if v_norm_email <> '' then
+  if v_email <> '' and public.is_disposable_email(v_email) then
+    -- Deny 3-day free trial and 3 free 0-Config videos even if attacker calls Supabase Auth REST directly
+    v_duplicate_trial := true;
+  elsif v_norm_email <> '' then
     select exists (
       select 1
       from public.profiles
@@ -1225,6 +1359,17 @@ from public, anon, authenticated;
 
 grant execute on function public.consume_zero_config_trial(uuid, text, integer, boolean, integer, integer)
 to service_role;
+
+-- ============================================================================
+-- SERVICE ROLE PRIVILEGES (Prevents 42501 permission denied for backend queries)
+-- ============================================================================
+grant usage on schema public to service_role;
+grant all privileges on all tables in schema public to service_role;
+grant all privileges on all sequences in schema public to service_role;
+grant execute on all functions in schema public to service_role;
+alter default privileges in schema public grant all privileges on tables to service_role;
+alter default privileges in schema public grant all privileges on sequences to service_role;
+alter default privileges in schema public grant execute on functions to service_role;
 
 -- Reload PostgREST schema cache so new columns & RPC signatures take effect immediately
 notify pgrst, 'reload schema';

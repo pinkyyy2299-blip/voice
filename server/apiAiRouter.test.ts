@@ -168,7 +168,11 @@ test('api/ai enforces x-session-token (401 SESSION_REPLACED) in Supabase Mode on
     const url = typeof input === 'string' ? input : input.toString();
     if (url.includes('/auth/v1/user')) {
       return new Response(
-        JSON.stringify({ id: 'supa-user-session-1', email: 'pro@studio.vn' }),
+        JSON.stringify({
+          id: 'supa-user-session-1',
+          email: 'pro@studio.vn',
+          email_confirmed_at: '2026-01-01T00:00:00.000Z',
+        }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }

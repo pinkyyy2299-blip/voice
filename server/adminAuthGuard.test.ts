@@ -104,10 +104,17 @@ test('verifyActiveUserRequest in Supabase Mode enforces 401 token, 403 locked/ex
         return new Response(JSON.stringify({ msg: 'Invalid JWT' }), { status: 401 });
       }
       if (token in mockProfiles) {
-        return new Response(JSON.stringify({ id: token, email: `${token}@example.com` }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
+        return new Response(
+          JSON.stringify({
+            id: token,
+            email: `${token}@example.com`,
+            email_confirmed_at: '2026-01-01T00:00:00.000Z',
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }
+        );
       }
       return new Response(JSON.stringify({ msg: 'Not found' }), { status: 401 });
     }
@@ -273,16 +280,30 @@ test('verifyAdminRequest and verifyActiveUserRequest omit Authorization header o
     if (url.endsWith('/auth/v1/user')) {
       const token = (headers.Authorization || '').replace(/^Bearer\s+/i, '');
       if (token === 'admin-jwt') {
-        return new Response(JSON.stringify({ id: 'admin-uid', email: 'admin@studio.vn' }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
+        return new Response(
+          JSON.stringify({
+            id: 'admin-uid',
+            email: 'admin@studio.vn',
+            email_confirmed_at: '2026-01-01T00:00:00.000Z',
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }
+        );
       }
       if (token === 'user-jwt') {
-        return new Response(JSON.stringify({ id: 'user-uid', email: 'user@studio.vn' }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
+        return new Response(
+          JSON.stringify({
+            id: 'user-uid',
+            email: 'user@studio.vn',
+            email_confirmed_at: '2026-01-01T00:00:00.000Z',
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }
+        );
       }
       return new Response(JSON.stringify({ msg: 'Invalid JWT' }), { status: 401 });
     }
@@ -580,10 +601,17 @@ test('verifyActiveUserRequest enforces Single Active Session (x-session-token) a
     if (url.endsWith('/auth/v1/user')) {
       const uid = (headers.Authorization || '').replace(/^Bearer\s+/i, '');
       if (uid in profiles) {
-        return new Response(JSON.stringify({ id: uid, email: `${uid}@studio.vn` }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
+        return new Response(
+          JSON.stringify({
+            id: uid,
+            email: `${uid}@studio.vn`,
+            email_confirmed_at: '2026-01-01T00:00:00.000Z',
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }
+        );
       }
       return new Response(JSON.stringify({ msg: 'Invalid' }), { status: 401 });
     }
@@ -738,10 +766,17 @@ test('verifyActiveUserRequest allows lifetime pro/agency accounts with expires_a
     if (url.endsWith('/auth/v1/user')) {
       const uid = (headers.Authorization || '').replace(/^Bearer\s+/i, '');
       if (uid in mockProfiles) {
-        return new Response(JSON.stringify({ id: uid, email: `${uid}@studio.vn` }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
+        return new Response(
+          JSON.stringify({
+            id: uid,
+            email: `${uid}@studio.vn`,
+            email_confirmed_at: '2026-01-01T00:00:00.000Z',
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }
+        );
       }
       return new Response(JSON.stringify({ msg: 'Invalid' }), { status: 401 });
     }
@@ -823,10 +858,17 @@ test('verifyActiveUserRequest with allowExpired: true allows expired users (for 
     if (url.endsWith('/auth/v1/user')) {
       const uid = (headers.Authorization || '').replace(/^Bearer\s+/i, '');
       if (uid in mockProfiles) {
-        return new Response(JSON.stringify({ id: uid, email: `${uid}@studio.vn` }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
+        return new Response(
+          JSON.stringify({
+            id: uid,
+            email: `${uid}@studio.vn`,
+            email_confirmed_at: '2026-01-01T00:00:00.000Z',
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }
+        );
       }
       return new Response(JSON.stringify({ msg: 'Invalid' }), { status: 401 });
     }
@@ -884,6 +926,96 @@ test('verifyActiveUserRequest with allowExpired: true allows expired users (for 
     if (!unauth.ok) {
       assert.equal(unauth.status, 401);
     }
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetVocalRemovalRateLimitForTesting();
+  }
+});
+
+test('verifyActiveUserRequest rejects unconfirmed non-admin users with 403 EMAIL_NOT_CONFIRMED while exempting active Admins', async () => {
+  resetVocalRemovalRateLimitForTesting();
+  const prevFetch = globalThis.fetch;
+
+  const users: Record<string, Record<string, unknown>> = {
+    'unconfirmed-null': {
+      id: 'unconfirmed-null',
+      email: 'new@gmail.com',
+      email_confirmed_at: null,
+      confirmed_at: null,
+    },
+    'unconfirmed-missing': {
+      id: 'unconfirmed-missing',
+      email: 'missing@gmail.com',
+    },
+    'confirmed-legacy': {
+      id: 'confirmed-legacy',
+      email: 'legacy@gmail.com',
+      confirmed_at: '2025-12-01T00:00:00.000Z',
+    },
+    'admin-unconfirmed': {
+      id: 'admin-unconfirmed',
+      email: 'boss@studio.vn',
+      email_confirmed_at: null,
+      confirmed_at: null,
+    },
+  };
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const headers = (init?.headers || {}) as Record<string, string>;
+    if (url.endsWith('/auth/v1/user')) {
+      const uid = (headers.Authorization || '').replace(/^Bearer\s+/i, '');
+      const u = users[uid];
+      return u
+        ? new Response(JSON.stringify(u), { status: 200, headers: { 'Content-Type': 'application/json' } })
+        : new Response(JSON.stringify({ msg: 'Invalid' }), { status: 401 });
+    }
+    if (url.includes('/rest/v1/profiles')) {
+      const isAdmin = url.includes('id=eq.admin-unconfirmed');
+      return new Response(
+        JSON.stringify([
+          {
+            role: isAdmin ? 'admin' : 'user',
+            status: 'active',
+            plan: isAdmin ? 'agency' : 'free',
+            expires_at: '2027-01-01T00:00:00.000Z',
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    for (const uid of ['unconfirmed-null', 'unconfirmed-missing']) {
+      const res = await verifyActiveUserRequest(
+        { authorization: `Bearer ${uid}` },
+        SUPA_ENV,
+        { nowMs: T_BASE, enforceRateLimit: false }
+      );
+      assert.equal(res.ok, false, `Expected ${uid} blocked`);
+      if (!res.ok) {
+        assert.equal(res.status, 403);
+        assert.equal(res.code, 'EMAIL_NOT_CONFIRMED');
+      }
+    }
+
+    // Legacy `confirmed_at` field alone counts as confirmed
+    const legacyOk = await verifyActiveUserRequest(
+      { authorization: 'Bearer confirmed-legacy' },
+      SUPA_ENV,
+      { nowMs: T_BASE, enforceRateLimit: false }
+    );
+    assert.equal(legacyOk.ok, true);
+
+    // Active Admin without confirmation timestamp is never locked out
+    const adminOk = await verifyActiveUserRequest(
+      { authorization: 'Bearer admin-unconfirmed' },
+      SUPA_ENV,
+      { nowMs: T_BASE, enforceRateLimit: false }
+    );
+    assert.equal(adminOk.ok, true);
   } finally {
     globalThis.fetch = prevFetch;
     resetVocalRemovalRateLimitForTesting();

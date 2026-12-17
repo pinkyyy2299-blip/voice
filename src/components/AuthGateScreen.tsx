@@ -10,12 +10,14 @@ import {
   Lock,
   Mail,
   Moon,
+  RefreshCw,
   Sun,
   X,
 } from 'lucide-react';
 import type { AuthBackendMode, ThemeMode, UserProfile } from '../types';
 import {
   requestPasswordReset,
+  resendSignupConfirmationEmail,
   signInAccount,
   signUpAccount,
   updateAccountPassword,
@@ -82,11 +84,33 @@ export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
     Partial<Record<'email' | 'password' | 'confirmPassword' | 'otp', string>>
   >({});
 
+  // Email verification confirmation banner & 60s resend cooldown
+  const [pendingConfirmation, setPendingConfirmation] = useState<{
+    email: string;
+    message: string;
+    tone: 'success' | 'warning';
+  } | null>(null);
+  const [isResendingConfirmation, setIsResendingConfirmation] = useState(false);
+  const [resendCooldownSec, setResendCooldownSec] = useState(0);
+  const [resendFeedback, setResendFeedback] = useState<{
+    tone: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
   useEffect(() => {
     setFormError(null);
     setFormSuccess(null);
     setFieldErrors({});
   }, [activeTab, isPasswordRecoveryMode]);
+
+  const isResendCoolingDown = resendCooldownSec > 0;
+  useEffect(() => {
+    if (!isResendCoolingDown) return;
+    const timer = window.setInterval(() => {
+      setResendCooldownSec((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isResendCoolingDown]);
 
   const switchTab = (next: AuthTab) => {
     setActiveTab(next);
@@ -94,10 +118,43 @@ export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
     setConfirmPassword('');
     setShowPassword(false);
     setShowConfirmPassword(false);
+    if (next !== 'login') {
+      setPendingConfirmation(null);
+      setResendFeedback(null);
+    }
     if (next === 'forgot') {
       setForgotStep('request');
       setOtpInput('');
       setSimulatedOtpCode(null);
+    }
+  };
+
+  const handleResendConfirmation = async () => {
+    const targetEmail = (pendingConfirmation?.email || email).trim().toLowerCase();
+    if (!targetEmail || isResendingConfirmation || resendCooldownSec > 0) return;
+    setIsResendingConfirmation(true);
+    setResendFeedback(null);
+    try {
+      const res = await resendSignupConfirmationEmail(targetEmail);
+      if (res.ok) {
+        setResendCooldownSec(60);
+        setResendFeedback({
+          tone: 'success',
+          text:
+            res.message ||
+            `Đã gửi lại liên kết xác minh tới ${targetEmail}. Vui lòng kiểm tra hộp thư.`,
+        });
+      } else {
+        if ((res.error || '').toLowerCase().includes('quá nhanh')) {
+          setResendCooldownSec(60);
+        }
+        setResendFeedback({
+          tone: 'error',
+          text: res.error || 'Không thể gửi lại email xác nhận. Vui lòng thử lại sau.',
+        });
+      }
+    } finally {
+      setIsResendingConfirmation(false);
     }
   };
 
@@ -106,14 +163,29 @@ export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
     setFormError(null);
     setFormSuccess(null);
     setFieldErrors({});
+    setResendFeedback(null);
     setIsSubmitting(true);
+    const trimmedEmail = email.trim().toLowerCase();
     try {
       const res = await signInAccount({ email, password, rememberMe });
       if (!res.ok || !res.data) {
+        if (res.requiresEmailConfirmation) {
+          setEmail(trimmedEmail || email);
+          setPendingConfirmation({
+            email: trimmedEmail || email.trim(),
+            message:
+              res.error ||
+              'Tài khoản chưa được xác minh email. Vui lòng mở hộp thư bấm link xác nhận hoặc bấm "Gửi lại email xác nhận" bên dưới.',
+            tone: 'warning',
+          });
+          return;
+        }
+        setPendingConfirmation(null);
         setFormError(res.error || 'Đăng nhập thất bại.');
         if (res.fieldErrors) setFieldErrors(res.fieldErrors);
         return;
       }
+      setPendingConfirmation(null);
       onAuthenticated(res.data);
     } finally {
       setIsSubmitting(false);
@@ -125,7 +197,9 @@ export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
     setFormError(null);
     setFormSuccess(null);
     setFieldErrors({});
+    setResendFeedback(null);
     setIsSubmitting(true);
+    const trimmedEmail = email.trim().toLowerCase();
     try {
       const res = await signUpAccount({
         email,
@@ -133,21 +207,28 @@ export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
         confirmPassword,
       });
       if (!res.ok) {
+        setPendingConfirmation(null);
         setFormError(res.error || 'Đăng ký tài khoản thất bại.');
         if (res.fieldErrors) setFieldErrors(res.fieldErrors);
         return;
       }
       if (res.requiresEmailConfirmation) {
-        setFormSuccess(
-          res.message ||
-            'Đăng ký thành công! Vui lòng kiểm tra hộp thư để xác nhận tài khoản trước khi đăng nhập.'
-        );
+        setEmail(trimmedEmail || email);
+        setPendingConfirmation({
+          email: trimmedEmail || email.trim(),
+          message:
+            res.message ||
+            'Đăng ký thành công! Chúng tôi đã gửi liên kết xác minh tới email của bạn. Vui lòng mở hộp thư (kiểm tra cả mục Spam/Quảng cáo) và bấm xác nhận trước khi đăng nhập.',
+          tone: 'success',
+        });
+        setResendCooldownSec(0);
         setActiveTab('login');
         setPassword('');
         setConfirmPassword('');
         return;
       }
       if (res.data) {
+        setPendingConfirmation(null);
         onAuthenticated(res.data);
       }
     } finally {
@@ -472,6 +553,79 @@ export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
                 </div>
               ) : null}
 
+              {pendingConfirmation && activeTab !== 'forgot' ? (
+                <div
+                  role={pendingConfirmation.tone === 'warning' ? 'alert' : 'status'}
+                  data-testid="auth-email-confirmation-box"
+                  className={`rounded-xl border px-3.5 py-3 text-xs space-y-2.5 ${
+                    pendingConfirmation.tone === 'warning'
+                      ? 'bg-amber-50 dark:bg-amber-500/10 border-amber-300 dark:border-amber-500/40 text-amber-950 dark:text-amber-100'
+                      : 'bg-cyan-50 dark:bg-cyan-500/10 border-cyan-300 dark:border-cyan-500/40 text-cyan-950 dark:text-cyan-100'
+                  }`}
+                >
+                  <div className="flex items-start gap-2">
+                    <Mail
+                      className={`w-4 h-4 shrink-0 mt-0.5 ${
+                        pendingConfirmation.tone === 'warning'
+                          ? 'text-amber-600 dark:text-amber-400'
+                          : 'text-cyan-600 dark:text-cyan-400'
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <div className="min-w-0 flex-1 space-y-1 leading-relaxed">
+                      <p className="font-semibold">
+                        Xác minh email:{' '}
+                        <span className="font-mono break-all underline decoration-dotted underline-offset-2">
+                          {pendingConfirmation.email}
+                        </span>
+                      </p>
+                      <p>{pendingConfirmation.message}</p>
+                    </div>
+                  </div>
+
+                  {resendFeedback ? (
+                    <p
+                      role={resendFeedback.tone === 'error' ? 'alert' : 'status'}
+                      data-testid="auth-resend-feedback"
+                      className={`text-[11px] font-medium pl-6 ${
+                        resendFeedback.tone === 'error'
+                          ? 'text-red-700 dark:text-red-300'
+                          : 'text-emerald-700 dark:text-emerald-300'
+                      }`}
+                    >
+                      {resendFeedback.text}
+                    </p>
+                  ) : null}
+
+                  <div className="pl-6">
+                    <button
+                      type="button"
+                      data-testid="auth-resend-confirmation"
+                      disabled={isResendingConfirmation || resendCooldownSec > 0}
+                      onClick={() => void handleResendConfirmation()}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[11px] font-semibold transition-colors disabled:opacity-60 disabled:cursor-not-allowed ${
+                        pendingConfirmation.tone === 'warning'
+                          ? 'border-amber-400/70 bg-white/80 hover:bg-white text-amber-900 dark:bg-amber-500/15 dark:hover:bg-amber-500/25 dark:text-amber-100'
+                          : 'border-cyan-400/70 bg-white/80 hover:bg-white text-cyan-900 dark:bg-cyan-500/15 dark:hover:bg-cyan-500/25 dark:text-cyan-100'
+                      }`}
+                    >
+                      {isResendingConfirmation ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                      )}
+                      <span>
+                        {isResendingConfirmation
+                          ? 'Đang gửi lại...'
+                          : resendCooldownSec > 0
+                            ? `Gửi lại sau ${resendCooldownSec}s...`
+                            : 'Gửi lại email xác nhận'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+
               {/* TAB 1: LOGIN */}
               {activeTab === 'login' ? (
                 <form onSubmit={handleLoginSubmit} noValidate className="space-y-4">
@@ -600,7 +754,11 @@ export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
                       />
                     </div>
                     {fieldErrors.email ? (
-                      <p role="alert" className="mt-1 text-xs text-red-600 dark:text-red-400">
+                      <p
+                        role="alert"
+                        data-testid="auth-register-email-error"
+                        className="mt-1 text-xs text-red-600 dark:text-red-400"
+                      >
                         {fieldErrors.email}
                       </p>
                     ) : null}

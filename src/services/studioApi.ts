@@ -299,6 +299,7 @@ function isNonRetryablePolicyError(err: StudioApiError): boolean {
     err.code === 'UNAUTHORIZED' ||
     err.code === 'SESSION_REPLACED' ||
     err.code === 'ACCOUNT_LOCKED' ||
+    err.code === 'EMAIL_NOT_CONFIRMED' ||
     err.code === 'PLAN_EXPIRED' ||
     err.code === 'AUTH_NOT_CONFIGURED'
   );
@@ -898,6 +899,7 @@ async function parseServerApiError(
     errorCode === 'UNAUTHORIZED' ||
     errorCode === 'SESSION_REPLACED' ||
     errorCode === 'ACCOUNT_LOCKED' ||
+    errorCode === 'EMAIL_NOT_CONFIRMED' ||
     errorCode === 'PLAN_EXPIRED' ||
     errorCode === 'AUTH_NOT_CONFIGURED';
   const isInvalidKey =

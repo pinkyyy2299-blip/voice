@@ -398,6 +398,7 @@ export interface ActiveUserAuthFailure {
     | 'UNAUTHORIZED'
     | 'SESSION_REPLACED'
     | 'ACCOUNT_LOCKED'
+    | 'EMAIL_NOT_CONFIRMED'
     | 'PLAN_EXPIRED'
     | 'FORBIDDEN'
     | 'RATE_LIMITED'
@@ -806,6 +807,7 @@ export async function verifyActiveUserRequest(
   // Step 1: Verify JWT authenticity via Supabase Auth `/auth/v1/user`
   let userId = '';
   let email = '';
+  let isEmailConfirmed = false;
   try {
     const userRes = await fetchJsonWithTimeout(`${baseUrl}/auth/v1/user`, {
       method: 'GET',
@@ -823,9 +825,19 @@ export async function verifyActiveUserRequest(
         error: 'Phiên đăng nhập không hợp lệ hoặc đã hết hạn.',
       };
     }
-    const userData = (await userRes.json()) as { id?: unknown; email?: unknown };
+    const userData = (await userRes.json()) as {
+      id?: unknown;
+      email?: unknown;
+      email_confirmed_at?: unknown;
+      confirmed_at?: unknown;
+    };
     userId = typeof userData?.id === 'string' ? userData.id.trim() : '';
     email = typeof userData?.email === 'string' ? userData.email.trim() : '';
+    const emailConfirmedAt =
+      typeof userData?.email_confirmed_at === 'string' ? userData.email_confirmed_at.trim() : '';
+    const confirmedAt =
+      typeof userData?.confirmed_at === 'string' ? userData.confirmed_at.trim() : '';
+    isEmailConfirmed = Boolean(emailConfirmedAt || confirmedAt);
     if (!userId) {
       return {
         ok: false,
@@ -922,6 +934,16 @@ export async function verifyActiveUserRequest(
       status: 403,
       code: 'ACCOUNT_LOCKED',
       error: 'Tài khoản đang bị tạm khóa. Vui lòng liên hệ Quản trị viên.',
+    };
+  }
+
+  // Step 3A: Reject unconfirmed non-admin accounts to block bypassing email verification
+  if (role !== 'admin' && !isEmailConfirmed) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'EMAIL_NOT_CONFIRMED',
+      error: 'Tài khoản chưa xác minh email. Vui lòng xác minh hộp thư trước khi sử dụng dịch vụ.',
     };
   }
 

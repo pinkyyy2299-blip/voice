@@ -1,3 +1,4 @@
+import type { SupabaseClient } from '@supabase/supabase-js';
 import type { AccountPlan, AccountRole, AccountStatus, AuthBackendMode, UserProfile } from '../types';
 import {
   generateRandomHex,
@@ -10,6 +11,7 @@ import {
   verifyPasswordSha256,
 } from '../utils/authCrypto';
 import { computeTrialExpiryIso } from '../utils/commercialPlan';
+import { validateRegistrationEmail } from '../utils/emailSecurity';
 import { getAuthBackendMode, getSupabaseClient } from './supabaseClient';
 
 export const LOCAL_ACCOUNTS_STORAGE_KEY = 'khmer_studio_local_accounts_v1';
@@ -91,6 +93,7 @@ export interface AuthStorageAdapters {
   local?: StorageLike | null;
   session?: StorageLike | null;
   forceMode?: AuthBackendMode;
+  supabaseClient?: SupabaseClient | null;
 }
 
 function getDefaultStorages(adapters?: AuthStorageAdapters): {
@@ -656,7 +659,7 @@ export async function signUpAccount(
 ): Promise<AuthActionResult<UserProfile>> {
   const fieldErrors: AuthActionResult['fieldErrors'] = {};
 
-  const emailCheck = validateEmailFormat(params.email);
+  const emailCheck = validateRegistrationEmail(params.email);
   if (!emailCheck.valid) fieldErrors.email = emailCheck.error;
 
   const passCheck = validatePasswordStrength(params.password);
@@ -682,7 +685,7 @@ export async function signUpAccount(
 
   const mode = resolveActiveAuthMode(adapters);
   if (mode === 'supabase') {
-    const supabase = getSupabaseClient();
+    const supabase = adapters?.supabaseClient ?? getSupabaseClient();
     if (!supabase) {
       return { ok: false, error: 'Chưa khởi tạo được kết nối Supabase.' };
     }
@@ -690,12 +693,9 @@ export async function signUpAccount(
       email: emailCheck.normalized,
       password: params.password,
       options: {
+        emailRedirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
         data: {
           full_name: derivedDisplayName,
-          role: 'user',
-          plan: 'free',
-          expires_at: defaultTrialExpiresAt,
-          status: 'active',
         },
       },
     });
@@ -705,13 +705,22 @@ export async function signUpAccount(
     if (!data.user) {
       return { ok: false, error: 'Không thể tạo tài khoản. Vui lòng thử lại.' };
     }
+    // Supabase anti-enumeration: existing email with Confirm Email enabled returns user.identities === []
+    if (Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+      const duplicateMessage =
+        'Email này đã được đăng ký. Vui lòng chuyển sang tab Đăng nhập hoặc dùng Quên mật khẩu.';
+      return {
+        ok: false,
+        error: duplicateMessage,
+        fieldErrors: { email: duplicateMessage },
+      };
+    }
     if (!data.session) {
-      const profile = await fetchSupabaseUserProfile(data.user);
       return {
         ok: true,
-        data: profile,
         requiresEmailConfirmation: true,
-        message: 'Đăng ký thành công! Vui lòng kiểm tra hộp thư để xác nhận email trước khi đăng nhập.',
+        message:
+          'Đăng ký thành công! Chúng tôi đã gửi liên kết xác minh tới email của bạn. Vui lòng mở hộp thư (kiểm tra cả mục Spam/Quảng cáo) và bấm xác nhận trước khi đăng nhập.',
       };
     }
     const sessionToken = generateSessionTokenUuid();
@@ -796,7 +805,7 @@ export async function signInAccount(
   const storages = getDefaultStorages(adapters);
 
   if (mode === 'supabase') {
-    const supabase = getSupabaseClient();
+    const supabase = adapters?.supabaseClient ?? getSupabaseClient();
     if (!supabase) {
       return { ok: false, error: 'Chưa khởi tạo được kết nối Supabase.' };
     }
@@ -805,9 +814,25 @@ export async function signInAccount(
       password: params.password,
     });
     if (error || !data.user) {
+      const rawMessage = error?.message || '';
+      const rawCode =
+        typeof (error as { code?: unknown } | null)?.code === 'string'
+          ? ((error as { code?: string }).code || '').toLowerCase()
+          : '';
+      if (
+        rawCode === 'email_not_confirmed' ||
+        rawMessage.toLowerCase().includes('email not confirmed')
+      ) {
+        return {
+          ok: false,
+          requiresEmailConfirmation: true,
+          error:
+            'Tài khoản chưa được xác minh email. Vui lòng mở hộp thư bấm link xác nhận hoặc bấm "Gửi lại email xác nhận" bên dưới.',
+        };
+      }
       return {
         ok: false,
-        error: mapSupabaseAuthError(error?.message || ''),
+        error: mapSupabaseAuthError(rawMessage),
       };
     }
     const sessionToken = generateSessionTokenUuid();
@@ -859,6 +884,71 @@ export async function signInAccount(
   return {
     ok: true,
     data: mapLocalAccountToProfile(updatedAccounts[matchedIdx]),
+  };
+}
+
+/**
+ * Resends the Supabase signup confirmation email with explicit rate-limit handling.
+ */
+export async function resendSignupConfirmationEmail(
+  email: string,
+  adapters?: AuthStorageAdapters
+): Promise<AuthActionResult<null>> {
+  const emailCheck = validateEmailFormat(email);
+  if (!emailCheck.valid) {
+    return {
+      ok: false,
+      error: emailCheck.error,
+      fieldErrors: { email: emailCheck.error },
+    };
+  }
+
+  const mode = resolveActiveAuthMode(adapters);
+  if (mode !== 'supabase') {
+    return {
+      ok: true,
+      data: null,
+      message: `Chế độ cục bộ không cần gửi email xác nhận cho ${emailCheck.normalized}. Bạn có thể đăng nhập trực tiếp.`,
+    };
+  }
+
+  const supabase = adapters?.supabaseClient ?? getSupabaseClient();
+  if (!supabase) {
+    return { ok: false, error: 'Chưa khởi tạo được kết nối Supabase.' };
+  }
+
+  const { error } = await supabase.auth.resend({
+    type: 'signup',
+    email: emailCheck.normalized,
+    options: {
+      emailRedirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
+    },
+  });
+
+  if (error) {
+    const lower = (error.message || '').toLowerCase();
+    if (
+      lower.includes('rate limit') ||
+      lower.includes('too many requests') ||
+      lower.includes('for security purposes') ||
+      lower.includes('only request this after')
+    ) {
+      return {
+        ok: false,
+        error:
+          'Bạn vừa gửi yêu cầu quá nhanh. Vui lòng chờ 60 giây rồi thử lại (nhớ kiểm tra cả mục Spam/Quảng cáo).',
+      };
+    }
+    return {
+      ok: false,
+      error: mapSupabaseAuthError(error.message),
+    };
+  }
+
+  return {
+    ok: true,
+    data: null,
+    message: `Đã gửi lại liên kết xác minh tới ${emailCheck.normalized}. Vui lòng mở hộp thư (kiểm tra cả mục Spam/Quảng cáo).`,
   };
 }
 

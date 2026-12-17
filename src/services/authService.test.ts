@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   clearCachedVerifiedProfiles,
   getCurrentUserProfile,
   LOCAL_ACCOUNTS_STORAGE_KEY,
   readCachedVerifiedProfile,
   requestPasswordReset,
+  resendSignupConfirmationEmail,
   shouldAcceptIncomingProfileUpdate,
   signInAccount,
   signOutAccount,
@@ -263,5 +265,138 @@ test('authService anti-downgrade guard: verified Admin/Agency/Pro profiles are c
   // Clearing cache on sign-out removes cached verified profile
   clearCachedVerifiedProfiles('uid-admin-1', storage);
   assert.equal(readCachedVerifiedProfile('uid-admin-1', storage), null);
+});
+
+test('authService email security: blocks disposable/reserved emails, detects empty identities duplicate, handles confirmation & resend rate limit', async () => {
+  const local = createMemoryStorage();
+  const session = createMemoryStorage();
+
+  // 1. Local Mode blocks disposable and reserved domains before storing anything
+  const localDisposable = await signUpAccount(
+    { email: 'spam@yopmail.com', password: 'Password123', confirmPassword: 'Password123' },
+    { local, session, forceMode: 'local' }
+  );
+  assert.equal(localDisposable.ok, false);
+  assert.match(localDisposable.fieldErrors?.email || '', /email tạm|email 10 phút/i);
+  assert.equal(local.getItem(LOCAL_ACCOUNTS_STORAGE_KEY), null);
+
+  const localReserved = await signUpAccount(
+    { email: 'demo@example.com', password: 'Password123', confirmPassword: 'Password123' },
+    { local, session, forceMode: 'local' }
+  );
+  assert.equal(localReserved.ok, false);
+  assert.ok(localReserved.fieldErrors?.email);
+
+  // 2. Supabase Mode mocks
+  let signUpCalls = 0;
+  let lastSignUpArgs: Record<string, unknown> | null = null;
+  let nextSignUpResult: unknown = {
+    data: { user: { id: 'u-1', email: 'real@gmail.com', identities: [{ id: 'id-1' }] }, session: null },
+    error: null,
+  };
+  let nextSignInResult: unknown = {
+    data: { user: null, session: null },
+    error: { message: 'Email not confirmed', code: 'email_not_confirmed' },
+  };
+  let lastResendArgs: Record<string, unknown> | null = null;
+  let nextResendResult: unknown = { data: {}, error: null };
+
+  const mockSupabase = {
+    auth: {
+      signUp: async (args: Record<string, unknown>) => {
+        signUpCalls += 1;
+        lastSignUpArgs = args;
+        return nextSignUpResult;
+      },
+      signInWithPassword: async () => nextSignInResult,
+      resend: async (args: Record<string, unknown>) => {
+        lastResendArgs = args;
+        return nextResendResult;
+      },
+    },
+  } as unknown as SupabaseClient;
+
+  const supaAdapters = { local, session, forceMode: 'supabase' as const, supabaseClient: mockSupabase };
+
+  // 2a. Disposable email rejected BEFORE calling supabase.auth.signUp
+  const supaBlocked = await signUpAccount(
+    { email: 'fake@sub.10minutemail.com', password: 'Password123', confirmPassword: 'Password123' },
+    supaAdapters
+  );
+  assert.equal(supaBlocked.ok, false);
+  assert.equal(signUpCalls, 0);
+  assert.ok(supaBlocked.fieldErrors?.email);
+
+  // 2b. Legitimate signup returning user + null session -> requiresEmailConfirmation: true
+  const prevWindow = (globalThis as Record<string, unknown>).window;
+  (globalThis as Record<string, unknown>).window = { location: { origin: 'https://studio.khmerai.vn' } };
+  try {
+    const confirmRes = await signUpAccount(
+      { email: 'RealUser@gmail.com', password: 'Password123', confirmPassword: 'Password123' },
+      supaAdapters
+    );
+    assert.equal(confirmRes.ok, true);
+    assert.equal(confirmRes.requiresEmailConfirmation, true);
+    assert.match(confirmRes.message || '', /liên kết xác minh/i);
+    assert.equal(signUpCalls, 1);
+    const opts = (lastSignUpArgs as { options?: { emailRedirectTo?: string; data?: Record<string, unknown> } } | null)?.options;
+    assert.equal(opts?.emailRedirectTo, 'https://studio.khmerai.vn');
+    assert.equal(opts?.data?.full_name, 'realuser');
+    assert.equal('role' in (opts?.data || {}), false);
+
+    // 2c. Anti-enumeration duplicate (identities: []) -> clear Vietnamese error
+    nextSignUpResult = {
+      data: { user: { id: 'u-dup', email: 'realuser@gmail.com', identities: [] }, session: null },
+      error: null,
+    };
+    const dupRes = await signUpAccount(
+      { email: 'realuser@gmail.com', password: 'Password123', confirmPassword: 'Password123' },
+      supaAdapters
+    );
+    assert.equal(dupRes.ok, false);
+    assert.match(dupRes.error || '', /đã được đăng ký/i);
+    assert.ok(dupRes.fieldErrors?.email);
+
+    // 2d. signInAccount with Email not confirmed -> requiresEmailConfirmation: true
+    const unconfirmedLogin = await signInAccount(
+      { email: 'realuser@gmail.com', password: 'Password123', rememberMe: true },
+      supaAdapters
+    );
+    assert.equal(unconfirmedLogin.ok, false);
+    assert.equal(unconfirmedLogin.requiresEmailConfirmation, true);
+    assert.match(unconfirmedLogin.error || '', /chưa được xác minh email/i);
+
+    // 2e. Existing @example.com account is NOT blocked on signInAccount (only registration is restricted)
+    const legacyLogin = await signInAccount(
+      { email: 'legacy@example.com', password: 'Password123', rememberMe: true },
+      supaAdapters
+    );
+    assert.equal(legacyLogin.ok, false);
+    assert.equal(legacyLogin.requiresEmailConfirmation, true);
+
+    // 2f. resendSignupConfirmationEmail succeeds and passes emailRedirectTo
+    const resendOk = await resendSignupConfirmationEmail('RealUser@gmail.com', supaAdapters);
+    assert.equal(resendOk.ok, true);
+    assert.equal((lastResendArgs as { type?: string } | null)?.type, 'signup');
+    assert.equal(
+      (lastResendArgs as { options?: { emailRedirectTo?: string } } | null)?.options?.emailRedirectTo,
+      'https://studio.khmerai.vn'
+    );
+
+    // 2g. resendSignupConfirmationEmail handles SMTP rate-limit cleanly
+    nextResendResult = {
+      data: {},
+      error: { message: 'For security purposes, you can only request this after 45 seconds.' },
+    };
+    const resendLimited = await resendSignupConfirmationEmail('realuser@gmail.com', supaAdapters);
+    assert.equal(resendLimited.ok, false);
+    assert.match(resendLimited.error || '', /quá nhanh|60 giây/i);
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as Record<string, unknown>).window;
+    } else {
+      (globalThis as Record<string, unknown>).window = prevWindow;
+    }
+  }
 });
 
