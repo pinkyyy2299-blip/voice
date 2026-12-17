@@ -8340,6 +8340,7 @@ export default function App() {
                   customBgmName={selectedCustomBgmName}
                   subtitleStyle={subtitleStyle}
                   onChangeSubtitleStyle={handleChangeSubtitleStyle}
+                  onSelectSubtitlePreset={handleSelectSubtitlePreset}
                   lineTimingMetrics={lineTimingMetrics}
                   exportAspectRatio={exportAspectRatio}
                   onChangeExportAspectRatio={handleChangeExportAspectRatio}
@@ -8601,6 +8602,8 @@ export default function App() {
             onExportVideo={() => void handleExportDubbedVideo()}
             onOpenUpgradeModal={() => setIsLicenseModalOpen(true)}
             subtitleStyle={subtitleStyle}
+            onChangeSubtitleStyle={handleChangeSubtitleStyle}
+            onSelectSubtitlePreset={handleSelectSubtitlePreset}
             exportAspectRatio={exportAspectRatio}
             videoFitMode={videoFitMode}
           />

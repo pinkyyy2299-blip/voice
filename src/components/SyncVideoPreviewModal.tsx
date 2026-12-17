@@ -11,6 +11,7 @@ import {
   RotateCcw,
   SkipBack,
   SkipForward,
+  Subtitles,
   Volume2,
   VolumeX,
   X,
@@ -32,8 +33,11 @@ import {
 } from '../utils/studioUiHelpers';
 import { sanitizeWavDownloadFilename } from '../utils/recordingHistoryHelpers';
 import {
+  QUICK_SUBTITLE_PRESETS,
+  SUBTITLE_PRESET_META,
   buildHardsubCues,
   findActiveHardsubCue,
+  type SubtitlePresetId,
   type SubtitleStyleConfig,
 } from '../utils/khmerSubtitleRenderer';
 import { SubtitlePreviewOverlay } from './SubtitlePreviewOverlay';
@@ -55,6 +59,8 @@ interface SyncVideoPreviewModalProps {
   onExportVideo?: () => void;
   onOpenUpgradeModal?: () => void;
   subtitleStyle?: SubtitleStyleConfig;
+  onChangeSubtitleStyle?: (patch: Partial<SubtitleStyleConfig>) => void;
+  onSelectSubtitlePreset?: (preset: SubtitlePresetId) => void;
   exportAspectRatio?: ExportAspectRatio;
   videoFitMode?: VideoFitMode;
 }
@@ -82,6 +88,8 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
   onExportVideo,
   onOpenUpgradeModal,
   subtitleStyle,
+  onChangeSubtitleStyle,
+  onSelectSubtitlePreset,
   exportAspectRatio = '9:16',
   videoFitMode = 'blur_pad',
 }) => {
@@ -157,6 +165,10 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
   };
 
   useEffect(() => {
+    setShowVietnameseSub(Boolean(subtitleStyle?.showVietnamese));
+  }, [subtitleStyle?.showVietnamese]);
+
+  useEffect(() => {
     if (!open) {
       videoRef.current?.pause();
       bgVideoRef.current?.pause();
@@ -182,7 +194,7 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
     return () => {
       window.removeEventListener('keydown', handleKey);
     };
-  }, [open, onClose, subtitleStyle?.showVietnamese]);
+  }, [open, onClose]);
 
   useEffect(() => {
     applyExclusiveAudio(audioSourceMode, volume);
@@ -493,8 +505,42 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
               </button>
             </div>
 
-            {/* Independent Subtitle Checkboxes */}
-            <div className="flex flex-wrap items-center gap-3 text-xs">
+            {/* Independent Subtitle Checkboxes & NLE Hardsub Quick Switch */}
+            <div className="flex flex-wrap items-center gap-2.5 text-xs">
+              {subtitleStyle && onChangeSubtitleStyle ? (
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={subtitleStyle.enabled}
+                  data-testid="nle-hardsub-toggle"
+                  onClick={() =>
+                    onChangeSubtitleStyle({ enabled: !subtitleStyle.enabled })
+                  }
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-bold transition-all whitespace-nowrap ${
+                    subtitleStyle.enabled
+                      ? 'bg-cyan-500/18 border-cyan-400/70 text-cyan-800 dark:text-[#22D3EE] shadow-[0_0_12px_rgba(34,211,238,0.18)]'
+                      : 'bg-white dark:bg-[#16213A] border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:border-cyan-400/50'
+                  }`}
+                >
+                  <Subtitles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>Gắn cứng phụ đề (Hardsub)</span>
+                  <span
+                    aria-hidden="true"
+                    className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full border transition-colors ${
+                      subtitleStyle.enabled
+                        ? 'bg-cyan-500 border-cyan-400'
+                        : 'bg-slate-300 dark:bg-slate-700 border-slate-300 dark:border-slate-600'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-2.5 w-2.5 rounded-full bg-white transition-transform ${
+                        subtitleStyle.enabled ? 'translate-x-3.5' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </span>
+                </button>
+              ) : null}
+
               <label className="inline-flex items-center gap-1.5 cursor-pointer select-none font-semibold text-slate-700 dark:text-slate-200">
                 <input
                   type="checkbox"
@@ -513,8 +559,13 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
               <label className="inline-flex items-center gap-1.5 cursor-pointer select-none font-semibold text-slate-700 dark:text-slate-200">
                 <input
                   type="checkbox"
+                  data-testid="nle-vietnamese-sub-checkbox"
                   checked={showVietnameseSub}
-                  onChange={(e) => setShowVietnameseSub(e.target.checked)}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setShowVietnameseSub(checked);
+                    onChangeSubtitleStyle?.({ showVietnamese: checked });
+                  }}
                   className="w-3.5 h-3.5 rounded accent-cyan-500"
                 />
                 <span>
@@ -532,6 +583,74 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
               </span>
             </div>
           </div>
+
+          {/* NLE Hardsub Quick Cover Preset Strip (visible when Hardsub is ON) */}
+          {subtitleStyle?.enabled && onChangeSubtitleStyle ? (
+            <div
+              data-testid="nle-hardsub-preset-bar"
+              className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/70 dark:border-white/10"
+            >
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-bold text-cyan-700 dark:text-[#22D3EE] mr-0.5">
+                  Mẫu che sub:
+                </span>
+                {QUICK_SUBTITLE_PRESETS.map((presetId) => {
+                  const meta = SUBTITLE_PRESET_META[presetId];
+                  const active = subtitleStyle.preset === presetId;
+                  return (
+                    <button
+                      key={presetId}
+                      type="button"
+                      data-testid={`nle-hardsub-preset-${presetId}`}
+                      aria-pressed={active}
+                      onClick={() =>
+                        onSelectSubtitlePreset
+                          ? onSelectSubtitlePreset(presetId)
+                          : onChangeSubtitleStyle({
+                              preset: presetId,
+                              bgOpacity: meta.defaultBgOpacity,
+                              showVietnamese: meta.defaultShowVietnamese,
+                            })
+                      }
+                      className={`px-2 py-1 rounded-md text-[11px] font-bold border transition-colors whitespace-nowrap ${
+                        active
+                          ? 'bg-cyan-600 dark:bg-[#22D3EE] text-white dark:text-slate-950 border-cyan-600 dark:border-[#22D3EE]'
+                          : 'bg-white dark:bg-[#16213A] text-slate-700 dark:text-slate-200 border-slate-200 dark:border-white/10 hover:border-cyan-400/60'
+                      }`}
+                    >
+                      {meta.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {SUBTITLE_PRESET_META[subtitleStyle.preset].usesBackgroundBox ? (
+                <div className="flex items-center gap-2 min-w-[165px]">
+                  <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                    Độ đục nền:
+                  </span>
+                  <input
+                    type="range"
+                    data-testid="nle-hardsub-opacity-slider"
+                    aria-label="Độ đục nền phụ đề trong NLE Studio"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={Math.round(subtitleStyle.bgOpacity * 100)}
+                    onChange={(e) =>
+                      onChangeSubtitleStyle({
+                        bgOpacity: Number(e.target.value) / 100,
+                      })
+                    }
+                    className="w-20 studio-slider"
+                  />
+                  <span className="text-[11px] font-mono font-bold text-cyan-700 dark:text-[#22D3EE] w-8 text-right">
+                    {Math.round(subtitleStyle.bgOpacity * 100)}%
+                  </span>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
         </div>
 
         {/* SCROLLABLE BODY (MIDDLE 2-COL + BOTTOM NLE TIMELINE) */}
@@ -566,77 +685,88 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
                       ? {
                           ...subtitleStyle,
                           showVietnamese: showVietnameseSub,
-                          showSafeZone: false,
                         }
                       : null;
-                  const modalActiveCue =
-                    findActiveHardsubCue(hardsubCues, currentTime) ??
+                  const exactActiveCue = findActiveHardsubCue(hardsubCues, currentTime);
+                  const fallbackModalCue =
+                    hardsubCues[0] ??
                     (activeLine
                       ? {
                           khmerText: activeLine.khmerText,
                           vietnameseText: activeLine.vietnameseMeaning,
                         }
-                      : null);
+                      : lines[0]
+                        ? {
+                            khmerText: lines[0].khmerText,
+                            vietnameseText: lines[0].vietnameseMeaning,
+                          }
+                        : null);
+                  const modalActiveCue = exactActiveCue ?? fallbackModalCue;
+                  const isModalPlaceholderCue = Boolean(!exactActiveCue && modalActiveCue);
 
                   return (
                     <div
                       ref={modalStageRef}
-                      className={`relative bg-black overflow-hidden rounded-lg ${frameClass}`}
+                      data-testid="nle-video-aspect-frame"
+                      data-aspect-ratio={exportAspectRatio}
+                      className={`relative bg-black rounded-lg ${frameClass}`}
                     >
-                      {useBlurBackdrop ? (
+                      <div className="absolute inset-0 overflow-hidden rounded-lg">
+                        {useBlurBackdrop ? (
+                          <video
+                            ref={bgVideoRef}
+                            src={videoUrl}
+                            muted
+                            playsInline
+                            preload="auto"
+                            aria-hidden="true"
+                            className="absolute inset-0 w-full h-full object-cover scale-110 blur-xl opacity-65 brightness-75 pointer-events-none"
+                          />
+                        ) : null}
                         <video
-                          ref={bgVideoRef}
+                          ref={videoRef}
                           src={videoUrl}
-                          muted
+                          muted={audioSourceMode === 'dub'}
                           playsInline
                           preload="auto"
-                          aria-hidden="true"
-                          className="absolute inset-0 w-full h-full object-cover scale-110 blur-xl opacity-65 brightness-75 pointer-events-none"
+                          onLoadedMetadata={(e) => {
+                            if (Number.isFinite(e.currentTarget.duration)) {
+                              setVideoDuration(e.currentTarget.duration);
+                            }
+                            if (
+                              e.currentTarget.videoWidth > 0 &&
+                              e.currentTarget.videoHeight > 0
+                            ) {
+                              setVideoNaturalDimensions({
+                                width: e.currentTarget.videoWidth,
+                                height: e.currentTarget.videoHeight,
+                              });
+                            }
+                            applyExclusiveAudio(audioSourceMode, volume);
+                          }}
+                          onTimeUpdate={() => syncDubAudioToVideo(false)}
+                          onPlaying={() => syncDubAudioToVideo(true)}
+                          onSeeked={() => syncDubAudioToVideo(false)}
+                          onWaiting={() => {
+                            bgVideoRef.current?.pause();
+                            audioRef.current?.pause();
+                          }}
+                          onEnded={() => {
+                            bgVideoRef.current?.pause();
+                            audioRef.current?.pause();
+                            setIsPlaying(false);
+                          }}
+                          onClick={() => void handleTogglePlay()}
+                          className={`relative z-10 w-full h-full cursor-pointer ${
+                            useCropCover ? 'object-cover' : 'object-contain'
+                          }`}
                         />
-                      ) : null}
-                      <video
-                        ref={videoRef}
-                        src={videoUrl}
-                        muted={audioSourceMode === 'dub'}
-                        playsInline
-                        preload="auto"
-                        onLoadedMetadata={(e) => {
-                          if (Number.isFinite(e.currentTarget.duration)) {
-                            setVideoDuration(e.currentTarget.duration);
-                          }
-                          if (
-                            e.currentTarget.videoWidth > 0 &&
-                            e.currentTarget.videoHeight > 0
-                          ) {
-                            setVideoNaturalDimensions({
-                              width: e.currentTarget.videoWidth,
-                              height: e.currentTarget.videoHeight,
-                            });
-                          }
-                          applyExclusiveAudio(audioSourceMode, volume);
-                        }}
-                        onTimeUpdate={() => syncDubAudioToVideo(false)}
-                        onPlaying={() => syncDubAudioToVideo(true)}
-                        onSeeked={() => syncDubAudioToVideo(false)}
-                        onWaiting={() => {
-                          bgVideoRef.current?.pause();
-                          audioRef.current?.pause();
-                        }}
-                        onEnded={() => {
-                          bgVideoRef.current?.pause();
-                          audioRef.current?.pause();
-                          setIsPlaying(false);
-                        }}
-                        onClick={() => void handleTogglePlay()}
-                        className={`relative z-10 w-full h-full cursor-pointer ${
-                          useCropCover ? 'object-cover' : 'object-contain'
-                        }`}
-                      />
+                      </div>
 
-                      {/* WYSIWYG Hardsub preview when enabled, otherwise clean floating subtitle */}
+                      {/* Interactive WYSIWYG Hardsub Overlay (drag + 2-axis resize right inside NLE Studio) */}
                       {effectiveModalStyle && (showKhmerSub || showVietnameseSub) && modalActiveCue ? (
                         <SubtitlePreviewOverlay
-                          readOnly
+                          readOnly={!onChangeSubtitleStyle}
                           stageRef={modalStageRef}
                           videoDimensions={videoNaturalDimensions}
                           cue={{
@@ -644,7 +774,9 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
                             vietnameseText: showVietnameseSub ? modalActiveCue.vietnameseText : '',
                           }}
                           styleConfig={effectiveModalStyle}
+                          onChangeStyle={onChangeSubtitleStyle}
                           exportAspectRatio={exportAspectRatio}
+                          isPreviewPlaceholder={isModalPlaceholderCue}
                         />
                       ) : activeLine && (showKhmerSub || showVietnameseSub) ? (
                         <div className="absolute bottom-3.5 left-4 right-4 z-20 pointer-events-none flex justify-center">

@@ -2,17 +2,21 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { ExportAspectRatio } from '../types';
 import {
   SUBTITLE_MAX_FONT_SIZE_PERCENT,
-  SUBTITLE_MAX_MAX_WIDTH_PERCENT,
   SUBTITLE_MIN_FONT_SIZE_PERCENT,
-  SUBTITLE_MIN_MAX_WIDTH_PERCENT,
   clampSubtitlePosition,
   computeContainedVideoRect,
-  drawSubtitleOnCanvas,
+  computeEdgeResizePatch,
+  computeSubtitleBoxRect,
   ensureKhmerFontsReady,
+  resolveSubtitleBoxBackgroundCss,
+  sanitizeSubtitleStyleConfig,
   snapSubtitlePosX,
+  wrapKhmerText,
   type HardsubCue,
-  type SubtitleRenderBox,
+  type SubtitleBoxLayoutMetrics,
+  type SubtitleResizeHandle,
   type SubtitleStyleConfig,
+  type TextMeasurer,
 } from '../utils/khmerSubtitleRenderer';
 
 interface SubtitlePreviewOverlayProps {
@@ -31,29 +35,42 @@ const SAMPLE_PREVIEW_CUE: Pick<HardsubCue, 'khmerText' | 'vietnameseText'> = {
   vietnameseText: 'Xin chào mọi người, hôm nay có khuyến mãi đặc biệt!',
 };
 
-type InteractionMode = 'drag' | 'resize-left' | 'resize-right' | 'resize-fontsize';
+type InteractionMode = 'drag' | SubtitleResizeHandle;
 
 function clampRange(val: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, val));
+}
+
+function createFallbackMeasurer(fontSizePx: number): TextMeasurer {
+  const avgCharWidth = Math.max(6, fontSizePx * 0.52);
+  return {
+    measureText(text: string) {
+      return { width: Array.from(text).length * avgCharWidth };
+    },
+  };
 }
 
 export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
   stageRef,
   videoDimensions,
   cue,
-  styleConfig,
+  styleConfig: rawStyleConfig,
   onChangeStyle,
   exportAspectRatio = '9:16',
   isPreviewPlaceholder = false,
   readOnly = false,
 }) => {
+  const styleConfig = useMemo(
+    () => sanitizeSubtitleStyleConfig(rawStyleConfig),
+    [rawStyleConfig]
+  );
+
   const overlayRef = useRef<HTMLDivElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const measureCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [stageSize, setStageSize] = useState<{ width: number; height: number }>({
     width: 0,
     height: 0,
   });
-  const [renderBox, setRenderBox] = useState<SubtitleRenderBox | null>(null);
   const [interactionMode, setInteractionMode] = useState<InteractionMode | null>(null);
   const [isHovered, setIsHovered] = useState(false);
   const [isSelected, setIsSelected] = useState(false);
@@ -69,14 +86,20 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
     startClientY: number;
     startPosX: number;
     startPosY: number;
-    startMaxWidthPercent: number;
+    startLeftNorm: number;
+    startRightNorm: number;
+    startTopNorm: number;
+    startBottomNorm: number;
     startFontSizePercent: number;
     frameWidth: number;
     frameHeight: number;
   } | null>(null);
 
   const displayCue = useMemo(() => {
-    if (cue && (cue.khmerText.trim() || (styleConfig.showVietnamese && cue.vietnameseText.trim()))) {
+    if (
+      cue &&
+      (cue.khmerText.trim() || (styleConfig.showVietnamese && cue.vietnameseText.trim()))
+    ) {
       return cue;
     }
     return SAMPLE_PREVIEW_CUE;
@@ -104,7 +127,7 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
     return () => ro.disconnect();
   }, [stageRef]);
 
-  // Re-render once selected Khmer Google Font finishes loading
+  // Re-measure once selected Khmer Google Font finishes loading
   useEffect(() => {
     let active = true;
     void ensureKhmerFontsReady(styleConfig.fontFamily).then(() => {
@@ -140,44 +163,115 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
     videoDimensions?.height,
   ]);
 
-  // Render exact WYSIWYG Khmer subtitle on high-DPI canvas
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas || videoRect.width < 2 || videoRect.height < 2) {
-      setRenderBox(null);
-      return;
+  // Compute exact 1:1 shared geometry & wrapped Khmer/Vietnamese lines matching Canvas export
+  const computed = useMemo<{
+    layout: SubtitleBoxLayoutMetrics;
+    primaryLines: string[];
+    secondaryLines: string[];
+    interactiveWidth: number;
+    interactiveLeft: number;
+  } | null>(() => {
+    // Depend on fontTick so we re-measure once Google Fonts finish loading
+    void fontTick;
+    if (videoRect.width < 10 || videoRect.height < 10) return null;
+
+    const primaryText = (
+      displayCue.khmerText ||
+      (styleConfig.showVietnamese ? displayCue.vietnameseText : '') ||
+      ''
+    ).trim();
+    const secondaryText =
+      styleConfig.showVietnamese && displayCue.khmerText && displayCue.vietnameseText
+        ? displayCue.vietnameseText.trim()
+        : '';
+    if (!primaryText) return null;
+
+    const prelim = computeSubtitleBoxRect({
+      canvasWidth: videoRect.width,
+      canvasHeight: videoRect.height,
+      style: styleConfig,
+      widestLineWidth: 0,
+      primaryLineCount: 1,
+      secondaryLineCount: 0,
+    });
+
+    const primaryFont = `700 ${prelim.fontSize}px "${styleConfig.fontFamily}", "Kantumruy Pro", "Noto Sans Khmer", sans-serif`;
+    const secondaryFont = `600 ${prelim.secondaryFontSize}px "Plus Jakarta Sans", "Noto Sans Khmer", sans-serif`;
+
+    if (!measureCanvasRef.current && typeof document !== 'undefined') {
+      measureCanvasRef.current = document.createElement('canvas');
+    }
+    const measureCtx = measureCanvasRef.current?.getContext('2d') ?? null;
+
+    const primaryMeasurer: TextMeasurer = measureCtx
+      ? ((measureCtx.font = primaryFont), measureCtx)
+      : createFallbackMeasurer(prelim.fontSize);
+
+    const primaryLines = wrapKhmerText(primaryMeasurer, primaryText, prelim.maxTextWidth);
+    if (primaryLines.length === 0) return null;
+
+    let widestLine = 0;
+    for (const line of primaryLines) {
+      widestLine = Math.max(widestLine, primaryMeasurer.measureText(line).width);
     }
 
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    const pixelW = Math.max(2, Math.round(videoRect.width * dpr));
-    const pixelH = Math.max(2, Math.round(videoRect.height * dpr));
-    if (canvas.width !== pixelW || canvas.height !== pixelH) {
-      canvas.width = pixelW;
-      canvas.height = pixelH;
+    let secondaryLines: string[] = [];
+    if (secondaryText) {
+      const secondaryMeasurer: TextMeasurer = measureCtx
+        ? ((measureCtx.font = secondaryFont), measureCtx)
+        : createFallbackMeasurer(prelim.secondaryFontSize);
+      secondaryLines = wrapKhmerText(secondaryMeasurer, secondaryText, prelim.maxTextWidth);
+      for (const line of secondaryLines) {
+        widestLine = Math.max(widestLine, secondaryMeasurer.measureText(line).width);
+      }
     }
 
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+    const layout = computeSubtitleBoxRect({
+      canvasWidth: videoRect.width,
+      canvasHeight: videoRect.height,
+      style: styleConfig,
+      widestLineWidth: widestLine,
+      primaryLineCount: primaryLines.length,
+      secondaryLineCount: secondaryLines.length,
+    });
 
-    ctx.save();
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, videoRect.width, videoRect.height);
-    const box = drawSubtitleOnCanvas(
-      ctx,
-      videoRect.width,
-      videoRect.height,
-      displayCue,
-      styleConfig
-    );
-    ctx.restore();
-    setRenderBox(box);
+    // For boxed presets & full_band, layout.width IS already exact maxWidthPercent% (or 100%).
+    // For transparent text-only presets (tiktok / ads_yellow), expose full maxWidthPercent%
+    // on the interactive box so horizontal drag handles reflect & control exact wrap width.
+    const interactiveWidth = layout.isFullBand
+      ? videoRect.width
+      : layout.isFixedWidthBox
+        ? layout.width
+        : Math.min(
+            videoRect.width,
+            Math.max(48, Math.round(videoRect.width * (styleConfig.maxWidthPercent / 100)))
+          );
+    const interactiveLeft = layout.isFullBand
+      ? 0
+      : layout.isFixedWidthBox
+        ? layout.x
+        : Math.max(
+            0,
+            Math.min(
+              videoRect.width - interactiveWidth,
+              Math.round(styleConfig.posX * videoRect.width - interactiveWidth / 2)
+            )
+          );
+
+    return {
+      layout,
+      primaryLines,
+      secondaryLines,
+      interactiveWidth,
+      interactiveLeft,
+    };
   }, [videoRect.width, videoRect.height, displayCue, styleConfig, fontTick]);
 
   const startInteraction = (
     mode: InteractionMode,
     e: React.PointerEvent<HTMLElement>
   ) => {
-    if (readOnly || !onChangeStyle) return;
+    if (readOnly || !onChangeStyle || !computed) return;
     const frameRect = overlayRef.current?.getBoundingClientRect();
     const frameWidth = frameRect && frameRect.width >= 10 ? frameRect.width : videoRect.width;
     const frameHeight = frameRect && frameRect.height >= 10 ? frameRect.height : videoRect.height;
@@ -186,6 +280,11 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
     e.preventDefault();
     e.stopPropagation();
 
+    const startLeftNorm = computed.interactiveLeft / frameWidth;
+    const startRightNorm = (computed.interactiveLeft + computed.interactiveWidth) / frameWidth;
+    const startTopNorm = computed.layout.y / frameHeight;
+    const startBottomNorm = (computed.layout.y + computed.layout.height) / frameHeight;
+
     interactionOriginRef.current = {
       mode,
       pointerId: e.pointerId,
@@ -193,7 +292,10 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
       startClientY: e.clientY,
       startPosX: styleConfig.posX,
       startPosY: styleConfig.posY,
-      startMaxWidthPercent: styleConfig.maxWidthPercent,
+      startLeftNorm,
+      startRightNorm,
+      startTopNorm,
+      startBottomNorm,
       startFontSizePercent: styleConfig.fontSizePercent,
       frameWidth,
       frameHeight,
@@ -217,13 +319,12 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
 
     const dxPx = e.clientX - origin.startClientX;
     const dyPx = e.clientY - origin.startClientY;
+    const deltaXNorm = dxPx / Math.max(1, origin.frameWidth);
+    const deltaYNorm = dyPx / Math.max(1, origin.frameHeight);
 
     if (origin.mode === 'drag') {
-      const dx = dxPx / Math.max(1, origin.frameWidth);
-      const dy = dyPx / Math.max(1, origin.frameHeight);
-      const rawX = origin.startPosX + dx;
-      const rawY = origin.startPosY + dy;
-
+      const rawX = origin.startPosX + deltaXNorm;
+      const rawY = origin.startPosY + deltaYNorm;
       const snappedX = snapSubtitlePosX(rawX);
       const clamped = clampSubtitlePosition(snappedX.posX, rawY);
 
@@ -235,29 +336,17 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
       return;
     }
 
-    if (origin.mode === 'resize-left' || origin.mode === 'resize-right') {
-      const dir = origin.mode === 'resize-right' ? 1 : -1;
-      // Symmetric resize around box center -> dragging 1 edge moves both sides equally
-      const deltaPercent = ((dxPx * dir) / Math.max(1, origin.frameWidth)) * 200;
-      const nextMaxWidth = clampRange(
-        Math.round(origin.startMaxWidthPercent + deltaPercent),
-        SUBTITLE_MIN_MAX_WIDTH_PERCENT,
-        SUBTITLE_MAX_MAX_WIDTH_PERCENT
-      );
-      onChangeStyle({ maxWidthPercent: nextMaxWidth });
-      return;
-    }
-
-    if (origin.mode === 'resize-fontsize') {
-      const normDelta =
-        (dxPx / Math.max(1, origin.frameWidth) + dyPx / Math.max(1, origin.frameHeight)) * 5.5;
-      const nextFontSize = clampRange(
-        Number((origin.startFontSizePercent + normDelta).toFixed(1)),
-        SUBTITLE_MIN_FONT_SIZE_PERCENT,
-        SUBTITLE_MAX_FONT_SIZE_PERCENT
-      );
-      onChangeStyle({ fontSizePercent: nextFontSize });
-    }
+    const patch = computeEdgeResizePatch({
+      handle: origin.mode,
+      deltaXNorm,
+      deltaYNorm,
+      startLeftNorm: origin.startLeftNorm,
+      startRightNorm: origin.startRightNorm,
+      startTopNorm: origin.startTopNorm,
+      startBottomNorm: origin.startBottomNorm,
+      startFontSizePercent: origin.startFontSizePercent,
+    });
+    onChangeStyle(patch);
   };
 
   const endInteraction = (e: React.PointerEvent<HTMLElement>) => {
@@ -275,10 +364,11 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
     }
   };
 
-  if (videoRect.width < 10 || videoRect.height < 10) {
+  if (videoRect.width < 10 || videoRect.height < 10 || !computed) {
     return null;
   }
 
+  const { layout, primaryLines, secondaryLines, interactiveWidth, interactiveLeft } = computed;
   const isInteracting = interactionMode !== null;
   const isDragging = interactionMode === 'drag';
   const showInteractiveChrome = !readOnly && (isInteracting || isHovered || isSelected);
@@ -291,11 +381,79 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
       : `X: ${Math.round(styleConfig.posX * 100)}%`;
   const coordBadgeText = `Y: ${Math.round(styleConfig.posY * 100)}% · ${centeredLabel}`;
 
-  const boxLeft = renderBox ? Math.max(0, renderBox.x - 4) : 0;
-  const boxTop = renderBox ? Math.max(0, renderBox.y - 4) : 0;
-  const boxWidth = renderBox ? Math.min(videoRect.width - boxLeft, renderBox.width + 8) : 0;
-  const boxHeight = renderBox ? Math.min(videoRect.height - boxTop, renderBox.height + 8) : 0;
-  const toolbarBelow = boxTop < 36;
+  const effectiveDisplayWidthPercent = layout.isFullBand
+    ? 100
+    : Math.round(styleConfig.maxWidthPercent);
+  const effectiveDisplayHeightPercent =
+    styleConfig.boxHeightPercent > 0
+      ? Math.round(styleConfig.boxHeightPercent)
+      : Math.round((layout.height / Math.max(1, videoRect.height)) * 100);
+
+  const toolbarBelow = layout.y < 40;
+  const bgStyle = resolveSubtitleBoxBackgroundCss(styleConfig);
+
+  // Typography styles matching drawSubtitleOnCanvas 1:1
+  const primaryTextStyle: React.CSSProperties = (() => {
+    const base: React.CSSProperties = {
+      fontFamily: `"${styleConfig.fontFamily}", "Kantumruy Pro", "Noto Sans Khmer", sans-serif`,
+      fontSize: `${layout.fontSize}px`,
+      lineHeight: `${layout.primaryLineHeight}px`,
+      fontWeight: 700,
+      textAlign: 'center',
+      wordBreak: 'keep-all',
+    };
+    if (styleConfig.preset === 'tiktok') {
+      return {
+        ...base,
+        color: '#FFFFFF',
+        WebkitTextStroke: `${Math.max(1.5, Math.round(layout.fontSize * 0.1))}px rgba(0, 0, 0, 0.96)`,
+        paintOrder: 'stroke fill',
+        textShadow: '0 2px 6px rgba(0, 0, 0, 0.88)',
+      };
+    }
+    if (styleConfig.preset === 'ads_yellow') {
+      return {
+        ...base,
+        color: '#FFE600',
+        WebkitTextStroke: `${Math.max(2, Math.round(layout.fontSize * 0.13))}px #09090B`,
+        paintOrder: 'stroke fill',
+        textShadow: '0 2px 6px rgba(0, 0, 0, 0.92)',
+      };
+    }
+    if (styleConfig.preset === 'solid_white') {
+      return {
+        ...base,
+        color: '#0F172A',
+        textShadow: 'none',
+      };
+    }
+    if (styleConfig.preset === 'blur_bar') {
+      return {
+        ...base,
+        color: '#FFFFFF',
+        WebkitTextStroke: `${Math.max(0.8, Number((layout.fontSize * 0.045).toFixed(1)))}px rgba(0, 0, 0, 0.85)`,
+        paintOrder: 'stroke fill',
+        textShadow: '0 1px 3px rgba(0, 0, 0, 0.72)',
+      };
+    }
+    return {
+      ...base,
+      color: '#FFFFFF',
+      textShadow: '0 1px 3px rgba(0, 0, 0, 0.55)',
+    };
+  })();
+
+  const secondaryTextStyle: React.CSSProperties = {
+    fontFamily: '"Plus Jakarta Sans", "Noto Sans Khmer", sans-serif',
+    fontSize: `${layout.secondaryFontSize}px`,
+    lineHeight: `${layout.secondaryLineHeight}px`,
+    fontWeight: 600,
+    textAlign: 'center',
+    marginTop: `${layout.sectionGap}px`,
+    color: styleConfig.preset === 'solid_white' ? '#334155' : '#BAE6FD',
+    textShadow:
+      styleConfig.preset === 'solid_white' ? 'none' : '0 1px 2px rgba(0, 0, 0, 0.75)',
+  };
 
   return (
     <div
@@ -316,7 +474,6 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
           aria-hidden="true"
           className="absolute inset-0 pointer-events-none overflow-hidden"
         >
-          {/* Top 12% status/header zone */}
           <div
             className={`absolute left-0 right-0 top-0 ${
               isPortraitSafeZone ? 'h-[12%]' : 'h-[10%]'
@@ -326,7 +483,6 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
               Đỉnh {isPortraitSafeZone ? '12%' : '10%'}
             </span>
           </div>
-          {/* Bottom 22% caption / audio bar zone */}
           <div
             className={`absolute left-0 right-0 bottom-0 ${
               isPortraitSafeZone ? 'h-[22%]' : 'h-[18%]'
@@ -336,7 +492,6 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
               Caption/Nhạc ({isPortraitSafeZone ? '22%' : '18%'})
             </span>
           </div>
-          {/* Right 16% Like / Comment / Share icons zone */}
           <div
             className={`absolute ${
               isPortraitSafeZone
@@ -360,216 +515,320 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
         />
       ) : null}
 
-      {/* WYSIWYG Canvas matching exported hardsub 1:1 */}
-      <canvas
-        ref={canvasRef}
-        data-testid="hardsub-preview-canvas"
-        className="w-full h-full block pointer-events-none"
-      />
-
-      {/* Interactive Drag + Resize Box directly over the rendered subtitle */}
-      {!readOnly && onChangeStyle && renderBox ? (
+      {/* WYSIWYG Subtitle Box + Interactive 2-Axis Resize Handles */}
+      <div
+        data-testid="hardsub-subtitle-box"
+        data-preset={styleConfig.preset}
+        data-box-width-pct={effectiveDisplayWidthPercent}
+        data-box-height-pct={effectiveDisplayHeightPercent}
+        onPointerEnter={() => setIsHovered(true)}
+        onPointerLeave={() => setIsHovered(false)}
+        className="absolute pointer-events-none"
+        style={{
+          left: `${interactiveLeft}px`,
+          top: `${layout.y}px`,
+          width: `${interactiveWidth}px`,
+          height: `${layout.height}px`,
+          minHeight:
+            styleConfig.boxHeightPercent > 0
+              ? `${styleConfig.boxHeightPercent}%`
+              : undefined,
+        }}
+      >
+        {/* Actual Subtitle Visual Background & Vertically/Horizontally Centered Text */}
         <div
-          onPointerEnter={() => setIsHovered(true)}
-          onPointerLeave={() => setIsHovered(false)}
-          className="absolute pointer-events-none"
+          className="w-full h-full flex flex-col items-center justify-center overflow-hidden pointer-events-none"
           style={{
-            left: `${boxLeft}px`,
-            top: `${boxTop}px`,
-            width: `${boxWidth}px`,
-            height: `${boxHeight}px`,
+            backgroundColor: layout.hasBox ? bgStyle.backgroundColor : 'transparent',
+            backdropFilter: layout.hasBox ? bgStyle.backdropFilter : undefined,
+            WebkitBackdropFilter: layout.hasBox ? bgStyle.backdropFilter : undefined,
+            borderRadius: `${layout.borderRadius}px`,
+            border:
+              layout.hasBox && bgStyle.borderColor
+                ? `1px solid ${bgStyle.borderColor}`
+                : undefined,
+            paddingLeft: `${layout.padX}px`,
+            paddingRight: `${layout.padX}px`,
+            paddingTop: `${Math.min(layout.padY, Math.max(0, (layout.height - layout.contentHeight) / 2))}px`,
+            paddingBottom: `${Math.min(layout.padY, Math.max(0, (layout.height - layout.contentHeight) / 2))}px`,
           }}
         >
-          {/* Floating Mini Toolbar above (or below) subtitle box */}
-          {showInteractiveChrome ? (
-            <div
-              data-testid="hardsub-mini-toolbar"
-              onClick={(e) => e.stopPropagation()}
-              onPointerDown={(e) => e.stopPropagation()}
-              className={`absolute left-1/2 -translate-x-1/2 ${
-                toolbarBelow ? 'top-full mt-1.5' : 'bottom-full mb-1.5'
-              } z-30 pointer-events-auto inline-flex items-center gap-1 px-1.5 py-1 rounded-lg bg-slate-950/92 border border-[#22D3EE]/55 shadow-lg whitespace-nowrap`}
-            >
-              <button
-                type="button"
-                data-testid="hardsub-fontsize-dec"
-                aria-label="Giảm cỡ chữ phụ đề"
-                onClick={() =>
-                  onChangeStyle({
-                    fontSizePercent: Number(
-                      clampRange(
-                        styleConfig.fontSizePercent - 0.3,
-                        SUBTITLE_MIN_FONT_SIZE_PERCENT,
-                        SUBTITLE_MAX_FONT_SIZE_PERCENT
-                      ).toFixed(1)
-                    ),
-                  })
-                }
-                className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-cyan-500/25 text-[10px] font-extrabold text-white transition-colors"
-              >
-                A-
-              </button>
-              <button
-                type="button"
-                data-testid="hardsub-fontsize-inc"
-                aria-label="Tăng cỡ chữ phụ đề"
-                onClick={() =>
-                  onChangeStyle({
-                    fontSizePercent: Number(
-                      clampRange(
-                        styleConfig.fontSizePercent + 0.3,
-                        SUBTITLE_MIN_FONT_SIZE_PERCENT,
-                        SUBTITLE_MAX_FONT_SIZE_PERCENT
-                      ).toFixed(1)
-                    ),
-                  })
-                }
-                className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-cyan-500/25 text-[10px] font-extrabold text-white transition-colors"
-              >
-                A+
-              </button>
-              <button
-                type="button"
-                data-testid="hardsub-mini-center"
-                aria-label="Căn giữa phụ đề theo chiều ngang"
-                onClick={() => onChangeStyle({ posX: 0.5 })}
-                className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-cyan-500/25 text-[10px] font-bold text-[#22D3EE] transition-colors"
-              >
-                Căn giữa
-              </button>
-              <span className="pl-1 border-l border-white/15 text-[9px] font-mono text-slate-200">
-                Cỡ {styleConfig.fontSizePercent.toFixed(1)}% · Rộng{' '}
-                {Math.round(styleConfig.maxWidthPercent)}%
-              </span>
+          <div style={primaryTextStyle} className="w-full">
+            {primaryLines.map((line, idx) => (
+              <div key={idx} className="whitespace-pre">
+                {line}
+              </div>
+            ))}
+          </div>
+          {secondaryLines.length > 0 ? (
+            <div style={secondaryTextStyle} className="w-full">
+              {secondaryLines.map((line, idx) => (
+                <div key={idx} className="whitespace-pre">
+                  {line}
+                </div>
+              ))}
             </div>
           ) : null}
-
-          {/* Main Draggable Area */}
-          <div
-            data-testid="hardsub-drag-handle"
-            role="slider"
-            aria-label="Kéo thả để thay đổi vị trí phụ đề Khmer"
-            aria-valuetext={coordBadgeText}
-            tabIndex={0}
-            onPointerDown={(e) => startInteraction('drag', e)}
-            onPointerMove={handlePointerMove}
-            onPointerUp={endInteraction}
-            onPointerCancel={endInteraction}
-            onFocus={() => setIsSelected(true)}
-            onBlur={() => setIsSelected(false)}
-            onClick={(e) => {
-              e.stopPropagation();
-              setIsSelected(true);
-            }}
-            onKeyDown={(e) => {
-              const step = e.shiftKey ? 0.05 : 0.01;
-              let nextX = styleConfig.posX;
-              let nextY = styleConfig.posY;
-              if (e.key === 'ArrowUp') nextY -= step;
-              else if (e.key === 'ArrowDown') nextY += step;
-              else if (e.key === 'ArrowLeft') nextX -= step;
-              else if (e.key === 'ArrowRight') nextX += step;
-              else return;
-              e.preventDefault();
-              const clamped = clampSubtitlePosition(nextX, nextY);
-              onChangeStyle({
-                posX: Number(clamped.posX.toFixed(4)),
-                posY: Number(clamped.posY.toFixed(4)),
-              });
-            }}
-            className={`absolute inset-0 pointer-events-auto touch-none select-none rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#22D3EE] ${
-              isDragging
-                ? 'cursor-grabbing border border-dashed border-[#22D3EE] bg-cyan-400/10 shadow-[0_0_14px_rgba(34,211,238,0.28)]'
-                : showInteractiveChrome
-                  ? 'cursor-grab active:cursor-grabbing border border-dashed border-[#22D3EE]/85 bg-cyan-400/5'
-                  : 'cursor-grab active:cursor-grabbing border border-transparent hover:border-[#22D3EE]/70'
-            }`}
-          />
-
-          {/* Subtle placeholder hint when paused at 00:00 before first cue */}
-          {isPreviewPlaceholder ? (
-            <span
-              data-testid="hardsub-placeholder-hint"
-              className="absolute -bottom-4 left-1/2 -translate-x-1/2 px-1.5 py-0.2 rounded bg-slate-950/75 text-[8px] font-semibold text-slate-300/90 whitespace-nowrap pointer-events-none"
-            >
-              Xem thử vị trí
-            </span>
-          ) : null}
-
-          {/* Left Width Resize Handle (cursor-ew-resize) */}
-          <div
-            data-testid="hardsub-resize-left"
-            role="slider"
-            aria-label="Kéo mép trái để đổi độ rộng khung phụ đề"
-            aria-valuetext={`${Math.round(styleConfig.maxWidthPercent)}%`}
-            tabIndex={0}
-            onPointerDown={(e) => startInteraction('resize-left', e)}
-            onPointerMove={handlePointerMove}
-            onPointerUp={endInteraction}
-            onPointerCancel={endInteraction}
-            onClick={(e) => e.stopPropagation()}
-            className={`absolute -left-1.5 top-1/2 -translate-y-1/2 w-3 h-7 rounded-full pointer-events-auto touch-none cursor-ew-resize flex items-center justify-center transition-opacity ${
-              showInteractiveChrome || interactionMode === 'resize-left'
-                ? 'opacity-100'
-                : 'opacity-0 hover:opacity-100'
-            }`}
-          >
-            <span className="w-1 h-5 rounded-full bg-[#22D3EE] shadow-[0_0_6px_rgba(34,211,238,0.85)]" />
-          </div>
-
-          {/* Right Width Resize Handle (cursor-ew-resize) */}
-          <div
-            data-testid="hardsub-resize-right"
-            role="slider"
-            aria-label="Kéo mép phải để đổi độ rộng khung phụ đề"
-            aria-valuetext={`${Math.round(styleConfig.maxWidthPercent)}%`}
-            tabIndex={0}
-            onPointerDown={(e) => startInteraction('resize-right', e)}
-            onPointerMove={handlePointerMove}
-            onPointerUp={endInteraction}
-            onPointerCancel={endInteraction}
-            onClick={(e) => e.stopPropagation()}
-            className={`absolute -right-1.5 top-1/2 -translate-y-1/2 w-3 h-7 rounded-full pointer-events-auto touch-none cursor-ew-resize flex items-center justify-center transition-opacity ${
-              showInteractiveChrome || interactionMode === 'resize-right'
-                ? 'opacity-100'
-                : 'opacity-0 hover:opacity-100'
-            }`}
-          >
-            <span className="w-1 h-5 rounded-full bg-[#22D3EE] shadow-[0_0_6px_rgba(34,211,238,0.85)]" />
-          </div>
-
-          {/* Bottom-Right Cyan Dot Font Size Resize Handle (cursor-nwse-resize) */}
-          <div
-            data-testid="hardsub-resize-fontsize"
-            role="slider"
-            aria-label="Kéo góc dưới-phải để phóng to thu nhỏ cỡ chữ phụ đề"
-            aria-valuetext={`${styleConfig.fontSizePercent.toFixed(1)}%`}
-            tabIndex={0}
-            onPointerDown={(e) => startInteraction('resize-fontsize', e)}
-            onPointerMove={handlePointerMove}
-            onPointerUp={endInteraction}
-            onPointerCancel={endInteraction}
-            onClick={(e) => e.stopPropagation()}
-            className={`absolute -right-2 -bottom-2 w-4 h-4 rounded-full pointer-events-auto touch-none cursor-nwse-resize bg-[#22D3EE] border-2 border-slate-950 shadow-[0_0_8px_rgba(34,211,238,0.9)] transition-opacity ${
-              showInteractiveChrome || interactionMode === 'resize-fontsize'
-                ? 'opacity-100'
-                : 'opacity-0 hover:opacity-100'
-            }`}
-          />
         </div>
-      ) : null}
 
-      {/* Compact Coordinate Indicator while interacting */}
+        {/* Interactive Drag & 5 Resize Handles (only when editable) */}
+        {!readOnly && onChangeStyle ? (
+          <>
+            {/* Floating Mini Toolbar above (or below if near top) subtitle box */}
+            {showInteractiveChrome ? (
+              <div
+                data-testid="hardsub-mini-toolbar"
+                onClick={(e) => e.stopPropagation()}
+                onPointerDown={(e) => e.stopPropagation()}
+                className={`absolute left-1/2 -translate-x-1/2 ${
+                  toolbarBelow ? 'top-full pt-1.5' : 'bottom-full pb-1.5'
+                } z-30 pointer-events-auto`}
+              >
+                <div className="inline-flex items-center gap-1 px-1.5 py-1 rounded-lg bg-slate-950/92 border border-[#22D3EE]/55 shadow-lg whitespace-nowrap">
+                  <button
+                    type="button"
+                    data-testid="hardsub-fontsize-dec"
+                    aria-label="Giảm cỡ chữ phụ đề"
+                    onClick={() =>
+                      onChangeStyle({
+                        fontSizePercent: Number(
+                          clampRange(
+                            styleConfig.fontSizePercent - 0.3,
+                            SUBTITLE_MIN_FONT_SIZE_PERCENT,
+                            SUBTITLE_MAX_FONT_SIZE_PERCENT
+                          ).toFixed(1)
+                        ),
+                      })
+                    }
+                    className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-cyan-500/25 text-[10px] font-extrabold text-white transition-colors"
+                  >
+                    A-
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="hardsub-fontsize-inc"
+                    aria-label="Tăng cỡ chữ phụ đề"
+                    onClick={() =>
+                      onChangeStyle({
+                        fontSizePercent: Number(
+                          clampRange(
+                            styleConfig.fontSizePercent + 0.3,
+                            SUBTITLE_MIN_FONT_SIZE_PERCENT,
+                            SUBTITLE_MAX_FONT_SIZE_PERCENT
+                          ).toFixed(1)
+                        ),
+                      })
+                    }
+                    className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-cyan-500/25 text-[10px] font-extrabold text-white transition-colors"
+                  >
+                    A+
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="hardsub-mini-center"
+                    aria-label="Căn giữa phụ đề theo chiều ngang"
+                    onClick={() => onChangeStyle({ posX: 0.5 })}
+                    className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-cyan-500/25 text-[10px] font-bold text-[#22D3EE] transition-colors"
+                  >
+                    Căn giữa
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="hardsub-mini-fit-height"
+                    aria-label="Đưa chiều cao khung về tự khít theo chữ"
+                    onClick={() => onChangeStyle({ boxHeightPercent: 0 })}
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold transition-colors ${
+                      styleConfig.boxHeightPercent === 0
+                        ? 'bg-cyan-500/25 text-[#22D3EE]'
+                        : 'bg-white/10 hover:bg-cyan-500/25 text-slate-200'
+                    }`}
+                  >
+                    Khít chữ
+                  </button>
+                  <span
+                    data-testid="hardsub-mini-metrics"
+                    className="pl-1 border-l border-white/15 text-[9px] font-mono text-slate-200"
+                  >
+                    Cỡ {styleConfig.fontSizePercent.toFixed(1)}% · Rộng{' '}
+                    {effectiveDisplayWidthPercent}% · Cao {effectiveDisplayHeightPercent}%
+                  </span>
+                </div>
+              </div>
+            ) : null}
+
+            {/* Main Draggable Area */}
+            <div
+              data-testid="hardsub-drag-handle"
+              role="slider"
+              aria-label="Kéo thả để thay đổi vị trí phụ đề Khmer"
+              aria-valuetext={coordBadgeText}
+              tabIndex={0}
+              onPointerDown={(e) => startInteraction('drag', e)}
+              onPointerMove={handlePointerMove}
+              onPointerUp={endInteraction}
+              onPointerCancel={endInteraction}
+              onFocus={() => setIsSelected(true)}
+              onBlur={() => setIsSelected(false)}
+              onClick={(e) => {
+                e.stopPropagation();
+                setIsSelected(true);
+              }}
+              onKeyDown={(e) => {
+                const step = e.shiftKey ? 0.05 : 0.01;
+                let nextX = styleConfig.posX;
+                let nextY = styleConfig.posY;
+                if (e.key === 'ArrowUp') nextY -= step;
+                else if (e.key === 'ArrowDown') nextY += step;
+                else if (e.key === 'ArrowLeft') nextX -= step;
+                else if (e.key === 'ArrowRight') nextX += step;
+                else return;
+                e.preventDefault();
+                const clamped = clampSubtitlePosition(nextX, nextY);
+                onChangeStyle({
+                  posX: Number(clamped.posX.toFixed(4)),
+                  posY: Number(clamped.posY.toFixed(4)),
+                });
+              }}
+              className={`absolute inset-0 pointer-events-auto touch-none select-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#22D3EE] ${
+                layout.isFullBand ? 'rounded-none' : 'rounded-lg'
+              } ${
+                isDragging
+                  ? 'cursor-grabbing border border-dashed border-[#22D3EE] bg-cyan-400/10 shadow-[0_0_14px_rgba(34,211,238,0.28)]'
+                  : showInteractiveChrome
+                    ? 'cursor-grab active:cursor-grabbing border border-dashed border-[#22D3EE]/85'
+                    : 'cursor-grab active:cursor-grabbing border border-transparent hover:border-[#22D3EE]/70'
+              }`}
+            />
+
+            {/* Subtle placeholder hint when paused at 00:00 before first cue */}
+            {isPreviewPlaceholder ? (
+              <span
+                data-testid="hardsub-placeholder-hint"
+                className="absolute -bottom-5 left-1/2 -translate-x-1/2 px-1.5 py-0.2 rounded bg-slate-950/75 text-[8px] font-semibold text-slate-300/90 whitespace-nowrap pointer-events-none"
+              >
+                Xem thử vị trí
+              </span>
+            ) : null}
+
+            {/* 1. Left Edge Width Resize Handle (cursor-ew-resize, fixes Right edge) */}
+            <div
+              data-testid="subtitle-resize-left"
+              role="slider"
+              aria-label="Kéo mép trái để đổi độ rộng khung phụ đề"
+              aria-valuetext={`${effectiveDisplayWidthPercent}%`}
+              tabIndex={0}
+              onPointerDown={(e) => startInteraction('resize-left', e)}
+              onPointerMove={handlePointerMove}
+              onPointerUp={endInteraction}
+              onPointerCancel={endInteraction}
+              onClick={(e) => e.stopPropagation()}
+              className={`absolute -left-2 top-1/2 -translate-y-1/2 w-4 h-8 rounded-full pointer-events-auto touch-none cursor-ew-resize flex items-center justify-center transition-opacity z-20 ${
+                showInteractiveChrome || interactionMode === 'resize-left'
+                  ? 'opacity-100'
+                  : 'opacity-0 hover:opacity-100 focus-visible:opacity-100'
+              }`}
+            >
+              <span className="w-1.5 h-6 rounded-full bg-[#22D3EE] border border-slate-950/70 shadow-[0_0_8px_rgba(34,211,238,0.9)]" />
+            </div>
+
+            {/* 2. Right Edge Width Resize Handle (cursor-ew-resize, fixes Left edge) */}
+            <div
+              data-testid="subtitle-resize-right"
+              role="slider"
+              aria-label="Kéo mép phải để đổi độ rộng khung phụ đề"
+              aria-valuetext={`${effectiveDisplayWidthPercent}%`}
+              tabIndex={0}
+              onPointerDown={(e) => startInteraction('resize-right', e)}
+              onPointerMove={handlePointerMove}
+              onPointerUp={endInteraction}
+              onPointerCancel={endInteraction}
+              onClick={(e) => e.stopPropagation()}
+              className={`absolute -right-2 top-1/2 -translate-y-1/2 w-4 h-8 rounded-full pointer-events-auto touch-none cursor-ew-resize flex items-center justify-center transition-opacity z-20 ${
+                showInteractiveChrome || interactionMode === 'resize-right'
+                  ? 'opacity-100'
+                  : 'opacity-0 hover:opacity-100 focus-visible:opacity-100'
+              }`}
+            >
+              <span className="w-1.5 h-6 rounded-full bg-[#22D3EE] border border-slate-950/70 shadow-[0_0_8px_rgba(34,211,238,0.9)]" />
+            </div>
+
+            {/* 3. Top Edge Height Resize Handle (cursor-ns-resize, fixes Bottom edge) */}
+            <div
+              data-testid="subtitle-resize-top"
+              role="slider"
+              aria-label="Kéo mép trên để đổi chiều cao khung phụ đề"
+              aria-valuetext={`${effectiveDisplayHeightPercent}%`}
+              tabIndex={0}
+              onPointerDown={(e) => startInteraction('resize-top', e)}
+              onPointerMove={handlePointerMove}
+              onPointerUp={endInteraction}
+              onPointerCancel={endInteraction}
+              onClick={(e) => e.stopPropagation()}
+              className={`absolute left-1/2 -translate-x-1/2 -top-2 h-4 w-10 rounded-full pointer-events-auto touch-none cursor-ns-resize flex items-center justify-center transition-opacity z-20 ${
+                showInteractiveChrome || interactionMode === 'resize-top'
+                  ? 'opacity-100'
+                  : 'opacity-0 hover:opacity-100 focus-visible:opacity-100'
+              }`}
+            >
+              <span className="h-1.5 w-7 rounded-full bg-[#22D3EE] border border-slate-950/70 shadow-[0_0_8px_rgba(34,211,238,0.9)]" />
+            </div>
+
+            {/* 4. Bottom Edge Height Resize Handle (cursor-ns-resize, fixes Top edge) */}
+            <div
+              data-testid="subtitle-resize-bottom"
+              role="slider"
+              aria-label="Kéo mép dưới để đổi chiều cao khung phụ đề"
+              aria-valuetext={`${effectiveDisplayHeightPercent}%`}
+              tabIndex={0}
+              onPointerDown={(e) => startInteraction('resize-bottom', e)}
+              onPointerMove={handlePointerMove}
+              onPointerUp={endInteraction}
+              onPointerCancel={endInteraction}
+              onClick={(e) => e.stopPropagation()}
+              className={`absolute left-1/2 -translate-x-1/2 -bottom-2 h-4 w-10 rounded-full pointer-events-auto touch-none cursor-ns-resize flex items-center justify-center transition-opacity z-20 ${
+                showInteractiveChrome || interactionMode === 'resize-bottom'
+                  ? 'opacity-100'
+                  : 'opacity-0 hover:opacity-100 focus-visible:opacity-100'
+              }`}
+            >
+              <span className="h-1.5 w-7 rounded-full bg-[#22D3EE] border border-slate-950/70 shadow-[0_0_8px_rgba(34,211,238,0.9)]" />
+            </div>
+
+            {/* 5. Bottom-Right Corner Cyan Dot Font Size Resize Handle (cursor-nwse-resize) */}
+            <div
+              data-testid="subtitle-resize-font"
+              role="slider"
+              aria-label="Kéo góc dưới-phải để phóng to thu nhỏ cỡ chữ phụ đề"
+              aria-valuetext={`${styleConfig.fontSizePercent.toFixed(1)}%`}
+              tabIndex={0}
+              onPointerDown={(e) => startInteraction('resize-font', e)}
+              onPointerMove={handlePointerMove}
+              onPointerUp={endInteraction}
+              onPointerCancel={endInteraction}
+              onClick={(e) => e.stopPropagation()}
+              className={`absolute -right-2 -bottom-2 w-4 h-4 rounded-full pointer-events-auto touch-none cursor-nwse-resize bg-[#22D3EE] border-2 border-slate-950 shadow-[0_0_8px_rgba(34,211,238,0.9)] transition-opacity z-30 ${
+                showInteractiveChrome || interactionMode === 'resize-font'
+                  ? 'opacity-100'
+                  : 'opacity-0 hover:opacity-100 focus-visible:opacity-100'
+              }`}
+            />
+          </>
+        ) : null}
+      </div>
+
+      {/* Compact Live Dimension / Coordinate Badge while interacting */}
       {!readOnly && isInteracting ? (
         <div
           data-testid="hardsub-coord-badge"
-          className="absolute top-2 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded-md bg-slate-950/90 border border-[#22D3EE]/60 text-[10px] font-mono font-bold text-[#22D3EE] shadow-md whitespace-nowrap pointer-events-none"
+          className="absolute top-2 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded-md bg-slate-950/90 border border-[#22D3EE]/60 text-[10px] font-mono font-bold text-[#22D3EE] shadow-md whitespace-nowrap pointer-events-none z-30"
         >
           {interactionMode === 'resize-left' || interactionMode === 'resize-right'
-            ? `Rộng: ${Math.round(styleConfig.maxWidthPercent)}%`
-            : interactionMode === 'resize-fontsize'
-              ? `Cỡ chữ: ${styleConfig.fontSizePercent.toFixed(1)}%`
-              : coordBadgeText}
+            ? `Rộng: ${effectiveDisplayWidthPercent}% · ${centeredLabel}`
+            : interactionMode === 'resize-top' || interactionMode === 'resize-bottom'
+              ? `Cao: ${effectiveDisplayHeightPercent}% · Y: ${Math.round(styleConfig.posY * 100)}%`
+              : interactionMode === 'resize-font'
+                ? `Cỡ chữ: ${styleConfig.fontSizePercent.toFixed(1)}%`
+                : coordBadgeText}
         </div>
       ) : null}
     </div>

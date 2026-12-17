@@ -1,7 +1,15 @@
 import type { DialogueLine, LineTimingMetrics } from '../types';
 import { resolveSubtitleCues } from './subtitleExporter';
 
-export type SubtitlePresetId = 'tiktok' | 'cover_box' | 'ads_yellow' | 'bilingual';
+export type SubtitlePresetId =
+  | 'solid_black'
+  | 'blur_bar'
+  | 'full_band'
+  | 'solid_white'
+  | 'tiktok'
+  | 'ads_yellow'
+  | 'cover_box'
+  | 'bilingual';
 
 export type KhmerSubtitleFontFamily =
   | 'Kantumruy Pro'
@@ -18,8 +26,10 @@ export interface SubtitleStyleConfig {
   posX: number;
   /** Vertical center normalized coordinate (0.08..0.92, default 0.80) */
   posY: number;
-  /** Max subtitle container width as percentage of video width (45 - 96) */
+  /** Subtitle box width as percentage of video width (30 - 100) */
   maxWidthPercent: number;
+  /** Minimum subtitle box height as percentage of video height (0 = auto-fit text, or 6..45) */
+  boxHeightPercent: number;
   /** Background box opacity (0..1) */
   bgOpacity: number;
   /** Whether to render Vietnamese subtitle line below Khmer (default false) */
@@ -44,6 +54,39 @@ export interface SubtitleRenderBox {
   height: number;
 }
 
+export interface SubtitleBoxLayoutMetrics extends SubtitleRenderBox {
+  fontSize: number;
+  secondaryFontSize: number;
+  primaryLineHeight: number;
+  secondaryLineHeight: number;
+  sectionGap: number;
+  padX: number;
+  padY: number;
+  contentHeight: number;
+  autoTextBoxHeight: number;
+  hasBox: boolean;
+  isFullBand: boolean;
+  isFixedWidthBox: boolean;
+  borderRadius: number;
+  maxTextWidth: number;
+}
+
+export interface ComputeSubtitleBoxRectParams {
+  canvasWidth: number;
+  canvasHeight: number;
+  style: SubtitleStyleConfig;
+  widestLineWidth: number;
+  primaryLineCount: number;
+  secondaryLineCount?: number;
+}
+
+export interface DrawSubtitleCanvasOptions {
+  /** True when ctx.canvas already contains the rendered video frame pixels (WebCodecs export). */
+  hasVideoBackground?: boolean;
+  /** Reusable offscreen canvas for `blur_bar` frosted-glass backdrop extraction. */
+  blurScratchCanvas?: HTMLCanvasElement | null;
+}
+
 export interface ContainedVideoRect {
   left: number;
   top: number;
@@ -55,12 +98,47 @@ export interface TextMeasurer {
   measureText(text: string): { width: number };
 }
 
+export type SubtitleResizeHandle =
+  | 'resize-left'
+  | 'resize-right'
+  | 'resize-top'
+  | 'resize-bottom'
+  | 'resize-font';
+
+export interface EdgeResizeParams {
+  handle: SubtitleResizeHandle;
+  /** Normalized horizontal pointer delta (dxPx / frameWidth) */
+  deltaXNorm: number;
+  /** Normalized vertical pointer delta (dyPx / frameHeight) */
+  deltaYNorm: number;
+  /** Initial box left edge normalized (0..1) */
+  startLeftNorm: number;
+  /** Initial box right edge normalized (0..1) */
+  startRightNorm: number;
+  /** Initial box top edge normalized (0..1) */
+  startTopNorm: number;
+  /** Initial box bottom edge normalized (0..1) */
+  startBottomNorm: number;
+  /** Initial font size percentage */
+  startFontSizePercent: number;
+}
+
 export const SUBTITLE_STYLE_STORAGE_KEY = 'khmer_voice_hardsub_style_v1';
 
 export const KHMER_SUBTITLE_FONTS: readonly KhmerSubtitleFontFamily[] = [
   'Kantumruy Pro',
   'Noto Sans Khmer',
   'Battambang',
+] as const;
+
+/** Ordered quick presets shown directly on Step 3 preview, NLE Studio, and Export tab */
+export const QUICK_SUBTITLE_PRESETS: readonly SubtitlePresetId[] = [
+  'solid_black',
+  'blur_bar',
+  'full_band',
+  'solid_white',
+  'tiktok',
+  'ads_yellow',
 ] as const;
 
 export const SUBTITLE_PRESET_META: Record<
@@ -74,10 +152,50 @@ export const SUBTITLE_PRESET_META: Record<
     defaultShowVietnamese: boolean;
   }
 > = {
+  solid_black: {
+    id: 'solid_black',
+    label: 'Che đen 100%',
+    shortDesc: 'Nền đen tuyền đặc 100%, chữ trắng đậm',
+    defaultBgOpacity: 1.0,
+    usesBackgroundBox: true,
+    defaultShowVietnamese: false,
+  },
+  blur_bar: {
+    id: 'blur_bar',
+    label: 'Che mờ kính',
+    shortDesc: 'Làm mờ chữ gốc tự nhiên + kính tối',
+    defaultBgOpacity: 0.55,
+    usesBackgroundBox: true,
+    defaultShowVietnamese: false,
+  },
+  full_band: {
+    id: 'full_band',
+    label: 'Băng đen tràn',
+    shortDesc: 'Dải đen đặc 100% tràn kín chiều ngang',
+    defaultBgOpacity: 1.0,
+    usesBackgroundBox: true,
+    defaultShowVietnamese: false,
+  },
+  solid_white: {
+    id: 'solid_white',
+    label: 'Hộp trắng',
+    shortDesc: 'Nền trắng đặc 100%, chữ đen sắc nét',
+    defaultBgOpacity: 1.0,
+    usesBackgroundBox: true,
+    defaultShowVietnamese: false,
+  },
   tiktok: {
     id: 'tiktok',
     label: 'TikTok',
-    shortDesc: 'Chữ trắng viền đen sắc nét',
+    shortDesc: 'Chữ trắng viền đen sắc nét, không nền',
+    defaultBgOpacity: 0,
+    usesBackgroundBox: false,
+    defaultShowVietnamese: false,
+  },
+  ads_yellow: {
+    id: 'ads_yellow',
+    label: 'Vàng Ads',
+    shortDesc: 'Chữ vàng đậm viền đen dày nổi bật',
     defaultBgOpacity: 0,
     usesBackgroundBox: false,
     defaultShowVietnamese: false,
@@ -88,14 +206,6 @@ export const SUBTITLE_PRESET_META: Record<
     shortDesc: 'Khung đen đậm che phụ đề cũ',
     defaultBgOpacity: 0.9,
     usesBackgroundBox: true,
-    defaultShowVietnamese: false,
-  },
-  ads_yellow: {
-    id: 'ads_yellow',
-    label: 'Nổi bật Ads',
-    shortDesc: 'Chữ vàng đậm viền đen dày',
-    defaultBgOpacity: 0,
-    usesBackgroundBox: false,
     defaultShowVietnamese: false,
   },
   bilingual: {
@@ -116,6 +226,7 @@ export const DEFAULT_SUBTITLE_STYLE_CONFIG: SubtitleStyleConfig = {
   posX: 0.5,
   posY: 0.8,
   maxWidthPercent: 86,
+  boxHeightPercent: 0,
   bgOpacity: 0,
   showVietnamese: false,
   showSafeZone: false,
@@ -125,8 +236,10 @@ export const SUBTITLE_MIN_POS = 0.08;
 export const SUBTITLE_MAX_POS = 0.92;
 export const SUBTITLE_MIN_FONT_SIZE_PERCENT = 2.2;
 export const SUBTITLE_MAX_FONT_SIZE_PERCENT = 8.5;
-export const SUBTITLE_MIN_MAX_WIDTH_PERCENT = 45;
-export const SUBTITLE_MAX_MAX_WIDTH_PERCENT = 96;
+export const SUBTITLE_MIN_MAX_WIDTH_PERCENT = 30;
+export const SUBTITLE_MAX_MAX_WIDTH_PERCENT = 100;
+export const SUBTITLE_MIN_BOX_HEIGHT_PERCENT = 6;
+export const SUBTITLE_MAX_BOX_HEIGHT_PERCENT = 45;
 
 const MIN_POS = SUBTITLE_MIN_POS;
 const MAX_POS = SUBTITLE_MAX_POS;
@@ -135,6 +248,27 @@ const CENTER_SNAP_TOLERANCE = 0.02;
 function clampNumber(value: number, min: number, max: number, fallback: number): number {
   if (!Number.isFinite(value)) return fallback;
   return Math.min(max, Math.max(min, value));
+}
+
+export function isFixedWidthCoverPreset(preset: SubtitlePresetId): boolean {
+  return (
+    preset === 'solid_black' ||
+    preset === 'blur_bar' ||
+    preset === 'solid_white' ||
+    preset === 'cover_box' ||
+    preset === 'bilingual'
+  );
+}
+
+export function sanitizeBoxHeightPercent(raw: number | undefined): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
+    return 0;
+  }
+  const clamped = Math.min(
+    SUBTITLE_MAX_BOX_HEIGHT_PERCENT,
+    Math.max(SUBTITLE_MIN_BOX_HEIGHT_PERCENT, raw)
+  );
+  return Number(clamped.toFixed(1));
 }
 
 export function clampSubtitlePosition(
@@ -204,6 +338,7 @@ export function sanitizeSubtitleStyleConfig(
       SUBTITLE_MAX_MAX_WIDTH_PERCENT,
       base.maxWidthPercent
     ),
+    boxHeightPercent: sanitizeBoxHeightPercent(raw.boxHeightPercent),
     bgOpacity: clampNumber(
       typeof raw.bgOpacity === 'number'
         ? raw.bgOpacity
@@ -261,6 +396,149 @@ export function saveSubtitleStyleConfig(config: SubtitleStyleConfig): void {
 }
 
 /**
+ * Pure 2-axis edge-anchored resize calculation used by SubtitlePreviewOverlay.
+ * Keeps the opposite edge strictly fixed while clamping safely inside frame bounds:
+ * - Left handle keeps Right edge fixed (`posX` shifts by `deltaX / 2`).
+ * - Right handle keeps Left edge fixed (`posX` shifts by `deltaX / 2`).
+ * - Top handle keeps Bottom edge fixed (`posY` shifts by `deltaY / 2`).
+ * - Bottom handle keeps Top edge fixed (`posY` shifts by `deltaY / 2`).
+ * - Bottom-right corner handle scales `fontSizePercent` (2.2..8.5).
+ */
+export function computeEdgeResizePatch(
+  params: EdgeResizeParams
+): Partial<SubtitleStyleConfig> {
+  const {
+    handle,
+    deltaXNorm,
+    deltaYNorm,
+    startLeftNorm,
+    startRightNorm,
+    startTopNorm,
+    startBottomNorm,
+    startFontSizePercent,
+  } = params;
+
+  const minW = SUBTITLE_MIN_MAX_WIDTH_PERCENT / 100;
+  const maxW = SUBTITLE_MAX_MAX_WIDTH_PERCENT / 100;
+  const minH = SUBTITLE_MIN_BOX_HEIGHT_PERCENT / 100;
+  const maxH = SUBTITLE_MAX_BOX_HEIGHT_PERCENT / 100;
+
+  if (handle === 'resize-right') {
+    const fixedLeft = clampNumber(startLeftNorm, 0, 1 - minW, 0.07);
+    const maxAllowedRight = Math.min(1, fixedLeft + maxW);
+    const minAllowedRight = Math.min(maxAllowedRight, fixedLeft + minW);
+    const nextRight = clampNumber(
+      startRightNorm + deltaXNorm,
+      minAllowedRight,
+      maxAllowedRight,
+      startRightNorm
+    );
+    const nextWidthNorm = nextRight - fixedLeft;
+    const nextCenterX = fixedLeft + nextWidthNorm / 2;
+    return {
+      maxWidthPercent: Number(
+        clampNumber(
+          nextWidthNorm * 100,
+          SUBTITLE_MIN_MAX_WIDTH_PERCENT,
+          SUBTITLE_MAX_MAX_WIDTH_PERCENT,
+          86
+        ).toFixed(1)
+      ),
+      posX: Number(
+        clampNumber(nextCenterX, SUBTITLE_MIN_POS, SUBTITLE_MAX_POS, 0.5).toFixed(4)
+      ),
+    };
+  }
+
+  if (handle === 'resize-left') {
+    const fixedRight = clampNumber(startRightNorm, minW, 1, 0.93);
+    const minAllowedLeft = Math.max(0, fixedRight - maxW);
+    const maxAllowedLeft = Math.max(minAllowedLeft, fixedRight - minW);
+    const nextLeft = clampNumber(
+      startLeftNorm + deltaXNorm,
+      minAllowedLeft,
+      maxAllowedLeft,
+      startLeftNorm
+    );
+    const nextWidthNorm = fixedRight - nextLeft;
+    const nextCenterX = fixedRight - nextWidthNorm / 2;
+    return {
+      maxWidthPercent: Number(
+        clampNumber(
+          nextWidthNorm * 100,
+          SUBTITLE_MIN_MAX_WIDTH_PERCENT,
+          SUBTITLE_MAX_MAX_WIDTH_PERCENT,
+          86
+        ).toFixed(1)
+      ),
+      posX: Number(
+        clampNumber(nextCenterX, SUBTITLE_MIN_POS, SUBTITLE_MAX_POS, 0.5).toFixed(4)
+      ),
+    };
+  }
+
+  if (handle === 'resize-bottom') {
+    const fixedTop = clampNumber(startTopNorm, 0, 1 - minH, 0.72);
+    const maxCenterBoundBottom = 2 * SUBTITLE_MAX_POS - fixedTop;
+    const minCenterBoundBottom = 2 * SUBTITLE_MIN_POS - fixedTop;
+    const maxAllowedBottom = Math.min(1, fixedTop + maxH, maxCenterBoundBottom);
+    const minAllowedBottom = Math.min(
+      maxAllowedBottom,
+      Math.max(fixedTop + minH, minCenterBoundBottom)
+    );
+    const nextBottom = clampNumber(
+      startBottomNorm + deltaYNorm,
+      minAllowedBottom,
+      maxAllowedBottom,
+      startBottomNorm
+    );
+    const nextHeightNorm = nextBottom - fixedTop;
+    const nextCenterY = fixedTop + nextHeightNorm / 2;
+    return {
+      boxHeightPercent: sanitizeBoxHeightPercent(nextHeightNorm * 100),
+      posY: Number(
+        clampNumber(nextCenterY, SUBTITLE_MIN_POS, SUBTITLE_MAX_POS, 0.8).toFixed(4)
+      ),
+    };
+  }
+
+  if (handle === 'resize-top') {
+    const fixedBottom = clampNumber(startBottomNorm, minH, 1, 0.88);
+    const minCenterBoundTop = 2 * SUBTITLE_MIN_POS - fixedBottom;
+    const maxCenterBoundTop = 2 * SUBTITLE_MAX_POS - fixedBottom;
+    const minAllowedTop = Math.max(0, fixedBottom - maxH, minCenterBoundTop);
+    const maxAllowedTop = Math.max(
+      minAllowedTop,
+      Math.min(fixedBottom - minH, maxCenterBoundTop)
+    );
+    const nextTop = clampNumber(
+      startTopNorm + deltaYNorm,
+      minAllowedTop,
+      maxAllowedTop,
+      startTopNorm
+    );
+    const nextHeightNorm = fixedBottom - nextTop;
+    const nextCenterY = fixedBottom - nextHeightNorm / 2;
+    return {
+      boxHeightPercent: sanitizeBoxHeightPercent(nextHeightNorm * 100),
+      posY: Number(
+        clampNumber(nextCenterY, SUBTITLE_MIN_POS, SUBTITLE_MAX_POS, 0.8).toFixed(4)
+      ),
+    };
+  }
+
+  // Bottom-right corner: font size scaling
+  const normDelta = (deltaXNorm + deltaYNorm) * 5.5;
+  const nextFontSize = clampNumber(
+    Number((startFontSizePercent + normDelta).toFixed(1)),
+    SUBTITLE_MIN_FONT_SIZE_PERCENT,
+    SUBTITLE_MAX_FONT_SIZE_PERCENT,
+    DEFAULT_SUBTITLE_STYLE_CONFIG.fontSizePercent
+  );
+  return { fontSizePercent: nextFontSize };
+}
+
+/**
  * Computes the exact rendered video rectangle inside a container styled with `object-contain`.
  */
 export function computeContainedVideoRect(
@@ -315,7 +593,6 @@ function segmentKhmerWords(paragraph: string): string[] {
   } catch {
     // Fallback below
   }
-  // Fallback: split keeping spaces attached so Latin/Vietnamese & Khmer degrade cleanly
   return paragraph.match(/\S+\s*|\s+/g) ?? [paragraph];
 }
 
@@ -413,6 +690,117 @@ export function wrapKhmerText(
 }
 
 /**
+ * Pure geometry calculator shared 1:1 between Preview (`SubtitlePreviewOverlay`)
+ * and MP4 Export (`drawSubtitleOnCanvas`).
+ *
+ * Guarantees:
+ * - For `full_band`, box width is ALWAYS 100% (`x = 0`, `width = canvasWidth`, `borderRadius = 0`).
+ * - For all boxed cover presets (`solid_black`, `blur_bar`, `solid_white`, `cover_box`, `bilingual`,
+ *   or any preset with `bgOpacity > 0.01`), box width is ALWAYS exactly `canvasWidth * (maxWidthPercent / 100)`
+ *   (NEVER shrinks down to fit short lines).
+ * - When `boxHeightPercent > 0`, height is `Math.max(autoTextBoxHeight, canvasHeight * boxHeightPercent / 100)`
+ *   and text is centered both horizontally and vertically inside the box.
+ */
+export function computeSubtitleBoxRect(
+  params: ComputeSubtitleBoxRectParams
+): SubtitleBoxLayoutMetrics {
+  const {
+    canvasWidth,
+    canvasHeight,
+    style: rawStyle,
+    widestLineWidth,
+    primaryLineCount,
+    secondaryLineCount = 0,
+  } = params;
+
+  const style = sanitizeSubtitleStyleConfig(rawStyle);
+  const safeW = Math.max(1, canvasWidth);
+  const safeH = Math.max(1, canvasHeight);
+
+  const fontSize = Math.max(12, Math.round(safeH * (style.fontSizePercent / 100)));
+  const secondaryFontSize = Math.max(10, Math.round(fontSize * 0.66));
+
+  const isFullBand = style.preset === 'full_band';
+  const isFixedWidthBox =
+    isFixedWidthCoverPreset(style.preset) || style.bgOpacity > 0.01;
+  const hasBox = isFullBand || isFixedWidthBox;
+
+  const padX = hasBox ? Math.round(fontSize * 0.55) : Math.round(fontSize * 0.25);
+  const padY = hasBox ? Math.round(fontSize * 0.38) : Math.round(fontSize * 0.16);
+
+  const requestedOuterWidth = isFullBand
+    ? safeW
+    : Math.min(safeW, Math.max(48, Math.round(safeW * (style.maxWidthPercent / 100))));
+  const maxTextWidth = Math.max(32, requestedOuterWidth - padX * 2);
+
+  // Khmer script has tall stacked subscripts (coeng) + vowel signs above/below -> generous 1.42 line-height
+  const primaryLineHeight = Math.round(fontSize * 1.42);
+  const secondaryLineHeight = Math.round(secondaryFontSize * 1.35);
+  const safePrimaryCount = Math.max(1, primaryLineCount);
+  const safeSecondaryCount = Math.max(0, secondaryLineCount);
+  const sectionGap = safeSecondaryCount > 0 ? Math.round(fontSize * 0.22) : 0;
+
+  const contentHeight =
+    safePrimaryCount * primaryLineHeight +
+    sectionGap +
+    safeSecondaryCount * secondaryLineHeight;
+
+  const autoTextBoxHeight = contentHeight + padY * 2;
+  const requestedBoxHeight =
+    style.boxHeightPercent > 0
+      ? Math.round(safeH * (style.boxHeightPercent / 100))
+      : 0;
+  const boxHeight = Math.min(safeH, Math.max(autoTextBoxHeight, requestedBoxHeight));
+
+  const boxWidth = isFullBand
+    ? safeW
+    : isFixedWidthBox
+      ? requestedOuterWidth
+      : Math.min(
+          requestedOuterWidth,
+          Math.max(Math.ceil(widestLineWidth) + padX * 2, Math.min(requestedOuterWidth, 80))
+        );
+
+  const targetCenterX = style.posX * safeW;
+  const targetCenterY = style.posY * safeH;
+
+  const x = isFullBand
+    ? 0
+    : Math.max(0, Math.min(safeW - boxWidth, Math.round(targetCenterX - boxWidth / 2)));
+  const y = Math.max(
+    0,
+    Math.min(safeH - boxHeight, Math.round(targetCenterY - boxHeight / 2))
+  );
+
+  const borderRadius = isFullBand
+    ? 0
+    : hasBox
+      ? Math.max(6, Math.round(fontSize * 0.28))
+      : 0;
+
+  return {
+    x,
+    y,
+    width: boxWidth,
+    height: boxHeight,
+    fontSize,
+    secondaryFontSize,
+    primaryLineHeight,
+    secondaryLineHeight,
+    sectionGap,
+    padX,
+    padY,
+    contentHeight,
+    autoTextBoxHeight,
+    hasBox,
+    isFullBand,
+    isFixedWidthBox,
+    borderRadius,
+    maxTextWidth,
+  };
+}
+
+/**
  * Resolves monotonic, non-overlapping Hardsub cues preserving both Khmer and Vietnamese text.
  */
 export function buildHardsubCues(params: {
@@ -498,8 +886,12 @@ function drawRoundedRectPath(
   h: number,
   radius: number
 ): void {
-  const r = Math.min(radius, w / 2, h / 2);
+  const r = Math.max(0, Math.min(radius, w / 2, h / 2));
   ctx.beginPath();
+  if (r <= 0.5) {
+    ctx.rect(x, y, w, h);
+    return;
+  }
   if (typeof ctx.roundRect === 'function') {
     ctx.roundRect(x, y, w, h, r);
   } else {
@@ -513,6 +905,49 @@ function drawRoundedRectPath(
 }
 
 /**
+ * Helper to resolve CSS background fill color matching Canvas rendering 1:1.
+ */
+export function resolveSubtitleBoxBackgroundCss(
+  style: SubtitleStyleConfig
+): {
+  backgroundColor: string;
+  backdropFilter?: string;
+  borderColor?: string;
+} {
+  const opacity = Number(clampNumber(style.bgOpacity, 0, 1, 0).toFixed(2));
+
+  if (style.preset === 'solid_white') {
+    return {
+      backgroundColor: `rgba(255, 255, 255, ${opacity})`,
+    };
+  }
+  if (style.preset === 'blur_bar') {
+    return {
+      backgroundColor: `rgba(10, 15, 28, ${opacity})`,
+      backdropFilter: 'blur(18px)',
+      borderColor: 'rgba(255, 255, 255, 0.16)',
+    };
+  }
+  if (style.preset === 'solid_black' || style.preset === 'full_band' || style.preset === 'cover_box') {
+    return {
+      backgroundColor: `rgba(0, 0, 0, ${opacity})`,
+    };
+  }
+  if (style.preset === 'bilingual') {
+    return {
+      backgroundColor: `rgba(8, 13, 25, ${opacity})`,
+      borderColor: 'rgba(255, 255, 255, 0.14)',
+    };
+  }
+  if (opacity > 0.01) {
+    return {
+      backgroundColor: `rgba(0, 0, 0, ${opacity})`,
+    };
+  }
+  return { backgroundColor: 'transparent' };
+}
+
+/**
  * Draws a single Khmer (or Bilingual) subtitle cue onto a 2D Canvas using the selected
  * preset, font, sizing, and normalized coordinates. Strictly clamps the rendered box
  * inside canvas bounds and NEVER draws Preview Safe Zone guides.
@@ -522,7 +957,8 @@ export function drawSubtitleOnCanvas(
   width: number,
   height: number,
   cue: Pick<HardsubCue, 'khmerText' | 'vietnameseText'> | null,
-  rawStyle: SubtitleStyleConfig
+  rawStyle: SubtitleStyleConfig,
+  options?: DrawSubtitleCanvasOptions
 ): SubtitleRenderBox | null {
   if (!cue || width <= 0 || height <= 0) return null;
   const style = sanitizeSubtitleStyleConfig(rawStyle);
@@ -539,38 +975,25 @@ export function drawSubtitleOnCanvas(
 
   if (!primaryText) return null;
 
-  const fontSize = Math.max(
-    12,
-    Math.round(height * (style.fontSizePercent / 100))
-  );
-  const secondaryFontSize = Math.max(10, Math.round(fontSize * 0.66));
+  // Preliminary metrics to know exact font sizes & max text wrapping width
+  const prelim = computeSubtitleBoxRect({
+    canvasWidth: width,
+    canvasHeight: height,
+    style,
+    widestLineWidth: 0,
+    primaryLineCount: 1,
+    secondaryLineCount: 0,
+  });
 
-  const primaryFont = `700 ${fontSize}px "${style.fontFamily}", "Kantumruy Pro", "Noto Sans Khmer", sans-serif`;
-  const secondaryFont = `600 ${secondaryFontSize}px "Plus Jakarta Sans", "Noto Sans Khmer", sans-serif`;
-
-  const marginX = Math.max(8, Math.round(width * 0.025));
-  const marginY = Math.max(8, Math.round(height * 0.025));
-
-  const hasBox =
-    style.preset === 'cover_box' ||
-    style.preset === 'bilingual' ||
-    style.bgOpacity > 0.01;
-
-  const padX = hasBox ? Math.round(fontSize * 0.55) : Math.round(fontSize * 0.25);
-  const padY = hasBox ? Math.round(fontSize * 0.38) : Math.round(fontSize * 0.16);
-
-  const maxOuterWidth = Math.max(
-    80,
-    Math.min(width - marginX * 2, Math.round(width * (style.maxWidthPercent / 100)))
-  );
-  const maxTextWidth = Math.max(48, maxOuterWidth - padX * 2);
+  const primaryFont = `700 ${prelim.fontSize}px "${style.fontFamily}", "Kantumruy Pro", "Noto Sans Khmer", sans-serif`;
+  const secondaryFont = `600 ${prelim.secondaryFontSize}px "Plus Jakarta Sans", "Noto Sans Khmer", sans-serif`;
 
   ctx.save();
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
 
   ctx.font = primaryFont;
-  const primaryLines = wrapKhmerText(ctx, primaryText, maxTextWidth);
+  const primaryLines = wrapKhmerText(ctx, primaryText, prelim.maxTextWidth);
   if (primaryLines.length === 0) {
     ctx.restore();
     return null;
@@ -584,68 +1007,125 @@ export function drawSubtitleOnCanvas(
   let secondaryLines: string[] = [];
   if (secondaryText) {
     ctx.font = secondaryFont;
-    secondaryLines = wrapKhmerText(ctx, secondaryText, maxTextWidth);
+    secondaryLines = wrapKhmerText(ctx, secondaryText, prelim.maxTextWidth);
     for (const line of secondaryLines) {
       widestLine = Math.max(widestLine, ctx.measureText(line).width);
     }
   }
 
-  // Khmer script has tall stacked subscripts (coeng) + vowel signs above/below -> generous 1.42 line-height
-  const primaryLineHeight = Math.round(fontSize * 1.42);
-  const secondaryLineHeight = Math.round(secondaryFontSize * 1.35);
-  const sectionGap = secondaryLines.length > 0 ? Math.round(fontSize * 0.22) : 0;
+  const layout = computeSubtitleBoxRect({
+    canvasWidth: width,
+    canvasHeight: height,
+    style,
+    widestLineWidth: widestLine,
+    primaryLineCount: primaryLines.length,
+    secondaryLineCount: secondaryLines.length,
+  });
 
-  const contentHeight =
-    primaryLines.length * primaryLineHeight +
-    sectionGap +
-    secondaryLines.length * secondaryLineHeight;
-
-  const boxWidth = Math.min(maxOuterWidth, Math.ceil(widestLine) + padX * 2);
-  const boxHeight = Math.min(height - marginY * 2, contentHeight + padY * 2);
-
-  const targetCenterX = style.posX * width;
-  const targetCenterY = style.posY * height;
-
-  const clampedX = Math.max(
-    marginX,
-    Math.min(width - marginX - boxWidth, Math.round(targetCenterX - boxWidth / 2))
-  );
-  const clampedY = Math.max(
-    marginY,
-    Math.min(height - marginY - boxHeight, Math.round(targetCenterY - boxHeight / 2))
-  );
+  const {
+    x: clampedX,
+    y: clampedY,
+    width: boxWidth,
+    height: boxHeight,
+    fontSize,
+    primaryLineHeight,
+    secondaryLineHeight,
+    sectionGap,
+    contentHeight,
+    hasBox,
+    borderRadius,
+  } = layout;
   const centerX = clampedX + boxWidth / 2;
 
-  // Draw optional background box
+  // Draw background box matching Preview 1:1
   if (hasBox) {
-    const effectiveOpacity =
-      style.bgOpacity > 0.01
-        ? style.bgOpacity
-        : SUBTITLE_PRESET_META[style.preset].defaultBgOpacity;
-    const radius = Math.max(6, Math.round(fontSize * 0.3));
-    drawRoundedRectPath(ctx, clampedX, clampedY, boxWidth, boxHeight, radius);
-    if (style.preset === 'cover_box') {
-      ctx.fillStyle = `rgba(0, 0, 0, ${effectiveOpacity.toFixed(2)})`;
-    } else if (style.preset === 'bilingual') {
-      ctx.fillStyle = `rgba(8, 13, 25, ${effectiveOpacity.toFixed(2)})`;
-    } else {
-      ctx.fillStyle = `rgba(0, 0, 0, ${effectiveOpacity.toFixed(2)})`;
-    }
-    ctx.fill();
+    const effectiveOpacity = clampNumber(style.bgOpacity, 0, 1, 0);
 
-    if (style.preset === 'bilingual') {
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
-      ctx.lineWidth = Math.max(1, Math.round(fontSize * 0.04));
+    if (style.preset === 'blur_bar') {
+      const canBackdropBlur = Boolean(
+        options?.hasVideoBackground &&
+          ctx.canvas &&
+          typeof document !== 'undefined' &&
+          typeof ctx.clip === 'function' &&
+          typeof ctx.drawImage === 'function'
+      );
+
+      if (canBackdropBlur && ctx.canvas) {
+        // Extract video pixels under the box (with 24px bleed margin so blur edges stay opaque)
+        const bleed = 24;
+        const sx = Math.max(0, clampedX - bleed);
+        const sy = Math.max(0, clampedY - bleed);
+        const sx2 = Math.min(width, clampedX + boxWidth + bleed);
+        const sy2 = Math.min(height, clampedY + boxHeight + bleed);
+        const sw = Math.max(1, sx2 - sx);
+        const sh = Math.max(1, sy2 - sy);
+
+        const scratch =
+          options?.blurScratchCanvas ?? document.createElement('canvas');
+        if (scratch.width !== sw || scratch.height !== sh) {
+          scratch.width = sw;
+          scratch.height = sh;
+        }
+        const sctx = scratch.getContext('2d');
+        if (sctx) {
+          sctx.clearRect(0, 0, sw, sh);
+          sctx.drawImage(ctx.canvas, sx, sy, sw, sh, 0, 0, sw, sh);
+
+          ctx.save();
+          drawRoundedRectPath(ctx, clampedX, clampedY, boxWidth, boxHeight, borderRadius);
+          ctx.clip();
+          try {
+            ctx.filter = 'blur(18px)';
+          } catch {
+            // Ignore if browser lacks Canvas CSS filter
+          }
+          ctx.drawImage(scratch, 0, 0, sw, sh, sx, sy, sw, sh);
+          ctx.restore();
+        }
+
+        // Frosted dark glass tint on top of blurred video backdrop
+        drawRoundedRectPath(ctx, clampedX, clampedY, boxWidth, boxHeight, borderRadius);
+        ctx.fillStyle = `rgba(10, 15, 28, ${effectiveOpacity.toFixed(2)})`;
+        ctx.fill();
+      } else {
+        // Transparent PNG fallback (FFmpeg overlay has no underlying pixels -> opaque dark cover)
+        drawRoundedRectPath(ctx, clampedX, clampedY, boxWidth, boxHeight, borderRadius);
+        ctx.fillStyle = 'rgba(10, 15, 28, 0.96)';
+        ctx.fill();
+      }
+
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+      ctx.lineWidth = Math.max(1, Math.round(fontSize * 0.035));
       ctx.stroke();
+    } else {
+      drawRoundedRectPath(ctx, clampedX, clampedY, boxWidth, boxHeight, borderRadius);
+      if (style.preset === 'solid_white') {
+        ctx.fillStyle = `rgba(255, 255, 255, ${effectiveOpacity.toFixed(2)})`;
+      } else if (style.preset === 'bilingual') {
+        ctx.fillStyle = `rgba(8, 13, 25, ${effectiveOpacity.toFixed(2)})`;
+      } else {
+        // solid_black, full_band, cover_box, or custom bgOpacity
+        ctx.fillStyle = `rgba(0, 0, 0, ${effectiveOpacity.toFixed(2)})`;
+      }
+      ctx.fill();
+
+      if (style.preset === 'bilingual') {
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+        ctx.lineWidth = Math.max(1, Math.round(fontSize * 0.04));
+        ctx.stroke();
+      }
     }
   }
+
+  // Center text block vertically & horizontally inside box
+  const contentTopY = clampedY + (boxHeight - contentHeight) / 2;
 
   // Draw Primary Khmer lines
   ctx.font = primaryFont;
   ctx.lineJoin = 'round';
   ctx.miterLimit = 2;
 
-  let cursorY = clampedY + padY + primaryLineHeight / 2;
+  let cursorY = contentTopY + primaryLineHeight / 2;
 
   for (const line of primaryLines) {
     if (style.preset === 'tiktok') {
@@ -672,10 +1152,30 @@ export function drawSubtitleOnCanvas(
       ctx.shadowOffsetY = 0;
       ctx.fillStyle = '#FFE600';
       ctx.fillText(line, centerX, cursorY);
+    } else if (style.preset === 'solid_white') {
+      ctx.shadowColor = 'transparent';
+      ctx.shadowBlur = 0;
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = 0;
+      ctx.fillStyle = '#0F172A';
+      ctx.fillText(line, centerX, cursorY);
+    } else if (style.preset === 'blur_bar') {
+      // White Khmer text with thin dark outline for crisp legibility over frosted video
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.72)';
+      ctx.shadowBlur = Math.max(2, Math.round(fontSize * 0.12));
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = 1;
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)';
+      ctx.lineWidth = Math.max(1.5, Math.round(fontSize * 0.08));
+      ctx.strokeText(line, centerX, cursorY);
+      ctx.shadowBlur = 0;
+      ctx.shadowOffsetY = 0;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillText(line, centerX, cursorY);
     } else {
-      // cover_box or bilingual
-      ctx.shadowColor = 'rgba(0, 0, 0, 0.7)';
-      ctx.shadowBlur = Math.max(2, Math.round(fontSize * 0.1));
+      // solid_black, full_band, cover_box, bilingual
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
+      ctx.shadowBlur = Math.max(2, Math.round(fontSize * 0.08));
       ctx.shadowOffsetX = 0;
       ctx.shadowOffsetY = 1;
       ctx.fillStyle = '#FFFFFF';
@@ -684,22 +1184,29 @@ export function drawSubtitleOnCanvas(
     cursorY += primaryLineHeight;
   }
 
-  // Draw Secondary Vietnamese lines (Bilingual preset)
+  // Draw Secondary Vietnamese lines when enabled
   if (secondaryLines.length > 0) {
     ctx.font = secondaryFont;
     cursorY =
-      clampedY +
-      padY +
+      contentTopY +
       primaryLines.length * primaryLineHeight +
       sectionGap +
       secondaryLineHeight / 2;
 
     for (const line of secondaryLines) {
-      ctx.shadowColor = 'rgba(0, 0, 0, 0.75)';
-      ctx.shadowBlur = 2;
-      ctx.shadowOffsetX = 0;
-      ctx.shadowOffsetY = 1;
-      ctx.fillStyle = '#BAE6FD';
+      if (style.preset === 'solid_white') {
+        ctx.shadowColor = 'transparent';
+        ctx.shadowBlur = 0;
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 0;
+        ctx.fillStyle = '#334155';
+      } else {
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.75)';
+        ctx.shadowBlur = 2;
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 1;
+        ctx.fillStyle = '#BAE6FD';
+      }
       ctx.fillText(line, centerX, cursorY);
       cursorY += secondaryLineHeight;
     }

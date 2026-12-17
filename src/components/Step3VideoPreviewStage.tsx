@@ -13,6 +13,7 @@ import {
   Play,
   SlidersHorizontal,
   Sparkles,
+  Subtitles,
   Upload,
   Volume2,
   VolumeX,
@@ -34,8 +35,11 @@ import {
   findActiveLineIdAtTime,
 } from '../utils/studioUiHelpers';
 import {
+  QUICK_SUBTITLE_PRESETS,
+  SUBTITLE_PRESET_META,
   buildHardsubCues,
   findActiveHardsubCue,
+  type SubtitlePresetId,
   type SubtitleStyleConfig,
 } from '../utils/khmerSubtitleRenderer';
 import { SubtitlePreviewOverlay } from './SubtitlePreviewOverlay';
@@ -74,9 +78,10 @@ interface Step3VideoPreviewStageProps {
   mixerDrawerContent?: React.ReactNode;
   /** When true, hides duplicate mixer drawer & render/export CTAs (owned by Step3StudioControlPanel) */
   compactStageOnly?: boolean;
-  /** Optional Hardsub configuration + updater for interactive preview drag & drop */
+  /** Optional Hardsub configuration + updaters for interactive preview drag & drop */
   subtitleStyle?: SubtitleStyleConfig;
   onChangeSubtitleStyle?: (patch: Partial<SubtitleStyleConfig>) => void;
+  onSelectSubtitlePreset?: (preset: SubtitlePresetId) => void;
   lineTimingMetrics?: Record<string, LineTimingMetrics>;
   /** Target aspect ratio & fit mode (defaults to 9:16 Reels/TikTok + blur_pad) */
   exportAspectRatio?: ExportAspectRatio;
@@ -126,6 +131,7 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
   compactStageOnly = false,
   subtitleStyle,
   onChangeSubtitleStyle,
+  onSelectSubtitlePreset,
   lineTimingMetrics,
   exportAspectRatio = '9:16',
   onChangeExportAspectRatio,
@@ -558,96 +564,98 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
               data-testid="step3-preview-aspect-frame"
               data-aspect-ratio={exportAspectRatio}
               data-fit-mode={videoFitMode}
-              className={`relative bg-black overflow-hidden rounded-xl border border-white/10 shadow-[0_8px_28px_rgba(0,0,0,0.55)] group ${stageFrameClass}`}
+              className={`relative bg-black rounded-xl border border-white/10 shadow-[0_8px_28px_rgba(0,0,0,0.55)] group ${stageFrameClass}`}
             >
-              {hasVideoSource && videoUrl ? (
-                <>
-                  {useBlurBackdrop ? (
+              <div className="absolute inset-0 overflow-hidden rounded-xl">
+                {hasVideoSource && videoUrl ? (
+                  <>
+                    {useBlurBackdrop ? (
+                      <video
+                        ref={bgVideoRef}
+                        src={videoUrl}
+                        muted
+                        playsInline
+                        preload="metadata"
+                        aria-hidden="true"
+                        className="absolute inset-0 w-full h-full object-cover scale-110 blur-xl opacity-65 brightness-75 pointer-events-none"
+                      />
+                    ) : null}
                     <video
-                      ref={bgVideoRef}
+                      ref={videoRef}
                       src={videoUrl}
-                      muted
                       playsInline
+                      muted={effectiveAudioSource === 'dub'}
                       preload="metadata"
-                      aria-hidden="true"
-                      className="absolute inset-0 w-full h-full object-cover scale-110 blur-xl opacity-65 brightness-75 pointer-events-none"
+                      onLoadedMetadata={(e) => {
+                        const dur = e.currentTarget.duration;
+                        if (Number.isFinite(dur) && dur > 0) setDuration(dur);
+                        if (e.currentTarget.videoWidth > 0 && e.currentTarget.videoHeight > 0) {
+                          setVideoNaturalDimensions({
+                            width: e.currentTarget.videoWidth,
+                            height: e.currentTarget.videoHeight,
+                          });
+                        }
+                        applyExclusiveAudioRouting(effectiveAudioSource, volume);
+                      }}
+                      onTimeUpdate={() => syncDubAudioToVideo(false)}
+                      onPlaying={() => syncDubAudioToVideo(true)}
+                      onSeeked={() => syncDubAudioToVideo(false)}
+                      onWaiting={() => {
+                        bgVideoRef.current?.pause();
+                        dubAudioRef.current?.pause();
+                      }}
+                      onEnded={() => {
+                        setIsPlaying(false);
+                        bgVideoRef.current?.pause();
+                        dubAudioRef.current?.pause();
+                      }}
+                      onClick={() => void handleTogglePlay()}
+                      className={`relative z-10 w-full h-full cursor-pointer ${
+                        useCropCover ? 'object-cover' : 'object-contain'
+                      }`}
                     />
-                  ) : null}
-                  <video
-                    ref={videoRef}
-                    src={videoUrl}
-                    playsInline
-                    muted={effectiveAudioSource === 'dub'}
-                    preload="metadata"
-                    onLoadedMetadata={(e) => {
-                      const dur = e.currentTarget.duration;
-                      if (Number.isFinite(dur) && dur > 0) setDuration(dur);
-                      if (e.currentTarget.videoWidth > 0 && e.currentTarget.videoHeight > 0) {
-                        setVideoNaturalDimensions({
-                          width: e.currentTarget.videoWidth,
-                          height: e.currentTarget.videoHeight,
-                        });
-                      }
-                      applyExclusiveAudioRouting(effectiveAudioSource, volume);
-                    }}
-                    onTimeUpdate={() => syncDubAudioToVideo(false)}
-                    onPlaying={() => syncDubAudioToVideo(true)}
-                    onSeeked={() => syncDubAudioToVideo(false)}
-                    onWaiting={() => {
-                      bgVideoRef.current?.pause();
-                      dubAudioRef.current?.pause();
-                    }}
-                    onEnded={() => {
-                      setIsPlaying(false);
-                      bgVideoRef.current?.pause();
-                      dubAudioRef.current?.pause();
-                    }}
-                    onClick={() => void handleTogglePlay()}
-                    className={`relative z-10 w-full h-full cursor-pointer ${
-                      useCropCover ? 'object-cover' : 'object-contain'
-                    }`}
-                  />
-                </>
-              ) : subtitleStyle?.enabled ? (
-                /* Clean Dark Target-Aspect Preview Backdrop so WYSIWYG Hardsub pops clearly */
-                <div className="w-full h-full relative bg-gradient-to-br from-[#070B14] via-[#0E1729] to-[#081222]">
-                  <div
-                    className="absolute inset-0 opacity-20 pointer-events-none"
-                    style={{
-                      backgroundImage:
-                        'radial-gradient(circle at 1px 1px, rgba(148,163,184,0.35) 1px, transparent 0)',
-                      backgroundSize: '20px 20px',
-                    }}
-                  />
-                </div>
-              ) : (
-                /* Clean Text-Only Studio Stage */
-                <div className="w-full h-full flex flex-col items-center justify-center p-5 text-center bg-gradient-to-br from-[#0B1120] via-[#111A2E] to-[#0E1E36]">
-                  <div className="w-11 h-11 rounded-2xl bg-cyan-500/15 border border-cyan-400/35 text-cyan-300 flex items-center justify-center mb-3 shadow-[0_0_24px_rgba(34,211,238,0.2)]">
-                    <AudioWaveform className="w-5 h-5" aria-hidden="true" />
+                  </>
+                ) : subtitleStyle?.enabled ? (
+                  /* Clean Dark Target-Aspect Preview Backdrop so WYSIWYG Hardsub pops clearly */
+                  <div className="w-full h-full relative bg-gradient-to-br from-[#070B14] via-[#0E1729] to-[#081222]">
+                    <div
+                      className="absolute inset-0 opacity-20 pointer-events-none"
+                      style={{
+                        backgroundImage:
+                          'radial-gradient(circle at 1px 1px, rgba(148,163,184,0.35) 1px, transparent 0)',
+                        backgroundSize: '20px 20px',
+                      }}
+                    />
                   </div>
-                  <p className="text-xs sm:text-sm font-bold text-white">
-                    {activeTake
-                      ? 'Phòng thu Audio (Chưa có Video gốc)'
-                      : 'Chưa tải Video gốc'}
-                  </p>
-                  <p className="text-[11px] text-slate-400 mt-1 max-w-[220px]">
-                    {activeTake
-                      ? 'Phát bản thu Khmer bên dưới hoặc tải video ở Bước 1 để ghép MP4.'
-                      : 'Tải Video ở Bước 1 hoặc bấm Tạo lồng tiếng để xuất WAV.'}
-                  </p>
-                  {onGoToStep1 ? (
-                    <button
-                      type="button"
-                      onClick={onGoToStep1}
-                      className="mt-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/40 text-xs font-bold text-cyan-200 transition-colors"
-                    >
-                      <Upload className="w-3.5 h-3.5" aria-hidden="true" />
-                      Tải Video
-                    </button>
-                  ) : null}
-                </div>
-              )}
+                ) : (
+                  /* Clean Text-Only Studio Stage */
+                  <div className="w-full h-full flex flex-col items-center justify-center p-5 text-center bg-gradient-to-br from-[#0B1120] via-[#111A2E] to-[#0E1E36]">
+                    <div className="w-11 h-11 rounded-2xl bg-cyan-500/15 border border-cyan-400/35 text-cyan-300 flex items-center justify-center mb-3 shadow-[0_0_24px_rgba(34,211,238,0.2)]">
+                      <AudioWaveform className="w-5 h-5" aria-hidden="true" />
+                    </div>
+                    <p className="text-xs sm:text-sm font-bold text-white">
+                      {activeTake
+                        ? 'Phòng thu Audio (Chưa có Video gốc)'
+                        : 'Chưa tải Video gốc'}
+                    </p>
+                    <p className="text-[11px] text-slate-400 mt-1 max-w-[220px]">
+                      {activeTake
+                        ? 'Phát bản thu Khmer bên dưới hoặc tải video ở Bước 1 để ghép MP4.'
+                        : 'Tải Video ở Bước 1 hoặc bấm Tạo lồng tiếng để xuất WAV.'}
+                    </p>
+                    {onGoToStep1 ? (
+                      <button
+                        type="button"
+                        onClick={onGoToStep1}
+                        className="mt-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/40 text-xs font-bold text-cyan-200 transition-colors"
+                      >
+                        <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                        Tải Video
+                      </button>
+                    ) : null}
+                  </div>
+                )}
+              </div>
 
               {/* Interactive WYSIWYG Hardsub Drag & Resize Overlay */}
               {subtitleStyle?.enabled && onChangeSubtitleStyle ? (
@@ -879,6 +887,169 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
             </span>
           </button>
         </div>
+
+        {/* 2b. INSTANT HARDSUB TOGGLE & QUICK PRESET STRIP RIGHT UNDER PREVIEW */}
+        {subtitleStyle && onChangeSubtitleStyle ? (
+          <div
+            data-testid="preview-hardsub-card"
+            className={`rounded-xl border transition-colors p-2.5 space-y-2 ${
+              subtitleStyle.enabled
+                ? 'bg-cyan-50/60 dark:bg-cyan-500/10 border-cyan-400/70 dark:border-cyan-400/45 shadow-[0_0_16px_rgba(34,211,238,0.1)]'
+                : 'bg-slate-50 dark:bg-[#16213A]/70 border-slate-200 dark:border-white/10'
+            }`}
+          >
+            <button
+              type="button"
+              role="switch"
+              aria-checked={subtitleStyle.enabled}
+              data-testid="preview-hardsub-toggle"
+              onClick={() =>
+                onChangeSubtitleStyle({ enabled: !subtitleStyle.enabled })
+              }
+              className="w-full flex items-center justify-between gap-2 text-left"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Subtitles
+                  className={`w-4 h-4 shrink-0 ${
+                    subtitleStyle.enabled
+                      ? 'text-cyan-600 dark:text-[#22D3EE]'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                  aria-hidden="true"
+                />
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                      Phụ đề cứng (Hardsub)
+                    </span>
+                    {subtitleStyle.enabled ? (
+                      <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 text-[9px] font-extrabold text-cyan-800 dark:text-[#22D3EE] whitespace-nowrap">
+                        {SUBTITLE_PRESET_META[subtitleStyle.preset].label}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div
+                    className={`text-[10px] font-semibold mt-0.5 truncate ${
+                      subtitleStyle.enabled
+                        ? 'text-cyan-700 dark:text-cyan-300'
+                        : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    {subtitleStyle.enabled
+                      ? '• Đang bật — kéo trực tiếp khung chữ & 4 mép trên video'
+                      : '• Đang tắt — bật nhanh để chọn mẫu che sub gốc'}
+                  </div>
+                </div>
+              </div>
+              <span
+                aria-hidden="true"
+                className={`relative inline-flex h-4.5 w-8 shrink-0 items-center rounded-full border transition-colors ${
+                  subtitleStyle.enabled
+                    ? 'bg-cyan-500 border-cyan-400'
+                    : 'bg-slate-300 dark:bg-slate-700 border-slate-300 dark:border-slate-600'
+                }`}
+              >
+                <span
+                  className={`inline-block h-3 w-3 rounded-full bg-white transition-transform ${
+                    subtitleStyle.enabled ? 'translate-x-4' : 'translate-x-0.5'
+                  }`}
+                />
+              </span>
+            </button>
+
+            {subtitleStyle.enabled ? (
+              <div
+                data-testid="preview-hardsub-quick-strip"
+                className="pt-2 border-t border-cyan-200/70 dark:border-white/10 space-y-2"
+              >
+                {/* 6 Quick Subtitle Presets */}
+                <div className="flex flex-wrap items-center gap-1">
+                  {QUICK_SUBTITLE_PRESETS.map((presetId) => {
+                    const meta = SUBTITLE_PRESET_META[presetId];
+                    const active = subtitleStyle.preset === presetId;
+                    return (
+                      <button
+                        key={presetId}
+                        type="button"
+                        data-testid={`preview-hardsub-preset-${presetId}`}
+                        aria-pressed={active}
+                        onClick={() =>
+                          onSelectSubtitlePreset
+                            ? onSelectSubtitlePreset(presetId)
+                            : onChangeSubtitleStyle({
+                                preset: presetId,
+                                bgOpacity: meta.defaultBgOpacity,
+                                showVietnamese: meta.defaultShowVietnamese,
+                              })
+                        }
+                        className={`px-2 py-1 rounded-md text-[10px] font-bold border transition-colors whitespace-nowrap ${
+                          active
+                            ? 'bg-cyan-600 dark:bg-[#22D3EE] text-white dark:text-slate-950 border-cyan-600 dark:border-[#22D3EE]'
+                            : 'bg-white dark:bg-[#0D1629] text-slate-700 dark:text-slate-200 border-slate-200 dark:border-white/10 hover:border-cyan-400/60'
+                        }`}
+                      >
+                        {meta.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Compact Background Opacity Slider (when preset uses box) + Compact Vietnamese Toggle */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  {SUBTITLE_PRESET_META[subtitleStyle.preset].usesBackgroundBox ? (
+                    <div className="flex items-center gap-1.5 flex-1 min-w-[155px]">
+                      <span className="text-[10px] font-semibold text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                        Độ đục nền
+                      </span>
+                      <input
+                        type="range"
+                        data-testid="preview-hardsub-opacity-slider"
+                        aria-label="Độ đục nền phụ đề"
+                        min={0}
+                        max={100}
+                        step={5}
+                        value={Math.round(subtitleStyle.bgOpacity * 100)}
+                        onChange={(e) =>
+                          onChangeSubtitleStyle({
+                            bgOpacity: Number(e.target.value) / 100,
+                          })
+                        }
+                        className="flex-1 studio-slider min-w-[60px]"
+                      />
+                      <span className="text-[10px] font-mono font-bold text-cyan-700 dark:text-[#22D3EE] w-8 text-right shrink-0">
+                        {Math.round(subtitleStyle.bgOpacity * 100)}%
+                      </span>
+                    </div>
+                  ) : (
+                    <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                      Chữ viền nổi (không nền)
+                    </span>
+                  )}
+
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={subtitleStyle.showVietnamese}
+                    data-testid="preview-hardsub-vietnamese-toggle"
+                    onClick={() =>
+                      onChangeSubtitleStyle({
+                        showVietnamese: !subtitleStyle.showVietnamese,
+                      })
+                    }
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold border transition-colors whitespace-nowrap shrink-0 ${
+                      subtitleStyle.showVietnamese
+                        ? 'bg-cyan-500/18 border-cyan-400/70 text-cyan-800 dark:text-[#22D3EE]'
+                        : 'bg-white dark:bg-[#0D1629] border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:border-cyan-400/50'
+                    }`}
+                  >
+                    <span>Tiếng Việt:</span>
+                    <strong>{subtitleStyle.showVietnamese ? 'Bật' : 'Tắt'}</strong>
+                  </button>
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
         {/* 3. COMPACT 1-LINE MIXER SUMMARY + COLLAPSIBLE MIXER DRAWER */}
         {!compactStageOnly ? (

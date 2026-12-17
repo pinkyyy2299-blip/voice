@@ -856,6 +856,8 @@ async function exportHardsubViaWebCodecs(
 
   const totalFrames = Math.max(1, Math.ceil(durationSec * fps));
   const frameDurationUs = Math.round(1_000_000 / fps);
+  const blurScratchCanvas =
+    subtitleStyle.preset === 'blur_bar' ? document.createElement('canvas') : null;
 
   try {
     onProgress?.(
@@ -888,7 +890,10 @@ async function exportHardsubViaWebCodecs(
 
       const activeCue = findActiveHardsubCue(cues, tSec);
       if (activeCue) {
-        drawSubtitleOnCanvas(ctx, width, height, activeCue, subtitleStyle);
+        drawSubtitleOnCanvas(ctx, width, height, activeCue, subtitleStyle, {
+          hasVideoBackground: true,
+          blurScratchCanvas,
+        });
       }
 
       const timestampUs = Math.round((frameIdx * 1_000_000) / fps);

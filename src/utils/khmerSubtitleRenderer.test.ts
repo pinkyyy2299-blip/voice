@@ -2,13 +2,17 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_SUBTITLE_STYLE_CONFIG,
+  QUICK_SUBTITLE_PRESETS,
   SUBTITLE_PRESET_META,
   applySubtitlePreset,
   buildHardsubCues,
   clampSubtitlePosition,
   computeContainedVideoRect,
+  computeEdgeResizePatch,
+  computeSubtitleBoxRect,
   drawSubtitleOnCanvas,
   findActiveHardsubCue,
+  sanitizeBoxHeightPercent,
   sanitizeSubtitleStyleConfig,
   snapSubtitlePosX,
   wrapKhmerText,
@@ -25,9 +29,10 @@ function createMonospaceMeasurer(charWidthPx = 10): TextMeasurer {
 }
 
 function createMockCanvasContext() {
-  const filledTexts: string[] = [];
-  const strokedTexts: string[] = [];
-  const ctx = {
+  const filledTexts: Array<{ text: string; x: number; y: number; fillStyle: string }> = [];
+  const strokedTexts: Array<{ text: string; x: number; y: number }> = [];
+  const filledBoxes: string[] = [];
+  const rawCtx = {
     font: '',
     fillStyle: '',
     strokeStyle: '',
@@ -38,40 +43,343 @@ function createMockCanvasContext() {
     textBaseline: 'middle',
     shadowColor: '',
     shadowBlur: 0,
+    shadowOffsetX: 0,
     shadowOffsetY: 0,
     save() {},
     restore() {},
     beginPath() {},
     closePath() {},
+    rect() {},
     moveTo() {},
     lineTo() {},
     arcTo() {},
     quadraticCurveTo() {},
-    fill() {},
+    fill() {
+      filledBoxes.push(String(rawCtx.fillStyle));
+    },
     stroke() {},
     measureText(text: string) {
       return { width: Array.from(text).length * 10 };
     },
-    fillText(text: string) {
-      filledTexts.push(text);
+    fillText(text: string, x: number, y: number) {
+      filledTexts.push({ text, x, y, fillStyle: String(rawCtx.fillStyle) });
     },
-    strokeText(text: string) {
-      strokedTexts.push(text);
+    strokeText(text: string, x: number, y: number) {
+      strokedTexts.push({ text, x, y });
     },
-  } as unknown as CanvasRenderingContext2D;
+  };
+  const ctx = rawCtx as unknown as CanvasRenderingContext2D;
 
-  return { ctx, filledTexts, strokedTexts };
+  return { ctx, filledTexts, strokedTexts, filledBoxes };
 }
 
 describe('khmerSubtitleRenderer', () => {
-  it('defaults Hardsub to OFF with showVietnamese OFF and Kantumruy Pro at bottom-center (0.5, 0.80)', () => {
+  it('defaults Hardsub to OFF with showVietnamese OFF, boxHeightPercent 0, and Kantumruy Pro at bottom-center (0.5, 0.80)', () => {
     assert.equal(DEFAULT_SUBTITLE_STYLE_CONFIG.enabled, false);
     assert.equal(DEFAULT_SUBTITLE_STYLE_CONFIG.showVietnamese, false);
     assert.equal(DEFAULT_SUBTITLE_STYLE_CONFIG.preset, 'tiktok');
     assert.equal(DEFAULT_SUBTITLE_STYLE_CONFIG.fontFamily, 'Kantumruy Pro');
     assert.equal(DEFAULT_SUBTITLE_STYLE_CONFIG.posX, 0.5);
     assert.equal(DEFAULT_SUBTITLE_STYLE_CONFIG.posY, 0.8);
+    assert.equal(DEFAULT_SUBTITLE_STYLE_CONFIG.boxHeightPercent, 0);
     assert.equal(DEFAULT_SUBTITLE_STYLE_CONFIG.showSafeZone, false);
+  });
+
+  it('configures 4 dedicated cover presets (solid_black, blur_bar, full_band, solid_white) with showVietnamese OFF and exact default opacities', () => {
+    assert.deepEqual(QUICK_SUBTITLE_PRESETS, [
+      'solid_black',
+      'blur_bar',
+      'full_band',
+      'solid_white',
+      'tiktok',
+      'ads_yellow',
+    ]);
+
+    const solidBlack = applySubtitlePreset(
+      { ...DEFAULT_SUBTITLE_STYLE_CONFIG, showVietnamese: true },
+      'solid_black'
+    );
+    assert.equal(solidBlack.preset, 'solid_black');
+    assert.equal(solidBlack.bgOpacity, 1.0);
+    assert.equal(solidBlack.showVietnamese, false);
+    assert.equal(SUBTITLE_PRESET_META.solid_black.usesBackgroundBox, true);
+
+    const blurBar = applySubtitlePreset(
+      { ...DEFAULT_SUBTITLE_STYLE_CONFIG, showVietnamese: true },
+      'blur_bar'
+    );
+    assert.equal(blurBar.preset, 'blur_bar');
+    assert.equal(blurBar.bgOpacity, 0.55);
+    assert.equal(blurBar.showVietnamese, false);
+    assert.equal(SUBTITLE_PRESET_META.blur_bar.usesBackgroundBox, true);
+
+    const fullBand = applySubtitlePreset(
+      { ...DEFAULT_SUBTITLE_STYLE_CONFIG, showVietnamese: true },
+      'full_band'
+    );
+    assert.equal(fullBand.preset, 'full_band');
+    assert.equal(fullBand.bgOpacity, 1.0);
+    assert.equal(fullBand.showVietnamese, false);
+    assert.equal(SUBTITLE_PRESET_META.full_band.usesBackgroundBox, true);
+
+    const solidWhite = applySubtitlePreset(
+      { ...DEFAULT_SUBTITLE_STYLE_CONFIG, showVietnamese: true },
+      'solid_white'
+    );
+    assert.equal(solidWhite.preset, 'solid_white');
+    assert.equal(solidWhite.bgOpacity, 1.0);
+    assert.equal(solidWhite.showVietnamese, false);
+    assert.equal(SUBTITLE_PRESET_META.solid_white.usesBackgroundBox, true);
+  });
+
+  it('computeSubtitleBoxRect enforces exact maxWidthPercent for cover boxes (no shrink on short text), 100% width for full_band, and independent boxHeightPercent', () => {
+    const canvasW = 1080;
+    const canvasH = 1920;
+
+    // 1. Short text (widestLineWidth = 40px) must NOT shrink solid_black / blur_bar / solid_white / cover_box
+    for (const preset of ['solid_black', 'blur_bar', 'solid_white', 'cover_box'] as const) {
+      const style = applySubtitlePreset(
+        { ...DEFAULT_SUBTITLE_STYLE_CONFIG, maxWidthPercent: 80, boxHeightPercent: 0 },
+        preset
+      );
+      const rect = computeSubtitleBoxRect({
+        canvasWidth: canvasW,
+        canvasHeight: canvasH,
+        style,
+        widestLineWidth: 40,
+        primaryLineCount: 1,
+      });
+      assert.equal(
+        rect.width,
+        Math.round(canvasW * 0.8),
+        `Preset ${preset} must have exact width 80% (${Math.round(canvasW * 0.8)}), got ${rect.width}`
+      );
+      assert.equal(rect.height, rect.autoTextBoxHeight);
+    }
+
+    // 2. full_band is ALWAYS 100% width flush at x = 0 with 0 borderRadius regardless of maxWidthPercent / posX
+    const fullBandStyle = applySubtitlePreset(
+      { ...DEFAULT_SUBTITLE_STYLE_CONFIG, maxWidthPercent: 40, posX: 0.25 },
+      'full_band'
+    );
+    const fullBandRect = computeSubtitleBoxRect({
+      canvasWidth: canvasW,
+      canvasHeight: canvasH,
+      style: fullBandStyle,
+      widestLineWidth: 30,
+      primaryLineCount: 1,
+    });
+    assert.equal(fullBandRect.x, 0);
+    assert.equal(fullBandRect.width, canvasW);
+    assert.equal(fullBandRect.borderRadius, 0);
+
+    // 3. boxHeightPercent expands box height independently of fontSizePercent
+    const tallStyle = applySubtitlePreset(
+      {
+        ...DEFAULT_SUBTITLE_STYLE_CONFIG,
+        fontSizePercent: 3.0,
+        maxWidthPercent: 86,
+        boxHeightPercent: 25,
+      },
+      'solid_black'
+    );
+    const tallRect = computeSubtitleBoxRect({
+      canvasWidth: canvasW,
+      canvasHeight: canvasH,
+      style: tallStyle,
+      widestLineWidth: 120,
+      primaryLineCount: 1,
+    });
+    assert.equal(tallRect.height, Math.round(canvasH * 0.25));
+    assert.ok(
+      tallRect.height > tallRect.autoTextBoxHeight,
+      'Expected manual boxHeightPercent to exceed auto text height'
+    );
+
+    // 4. When auto text height exceeds boxHeightPercent, box expands safely so text never clips
+    const multiLineStyle = applySubtitlePreset(
+      {
+        ...DEFAULT_SUBTITLE_STYLE_CONFIG,
+        fontSizePercent: 6.0,
+        boxHeightPercent: 6,
+      },
+      'solid_black'
+    );
+    const multiLineRect = computeSubtitleBoxRect({
+      canvasWidth: canvasW,
+      canvasHeight: canvasH,
+      style: multiLineStyle,
+      widestLineWidth: 600,
+      primaryLineCount: 4,
+    });
+    assert.equal(multiLineRect.height, multiLineRect.autoTextBoxHeight);
+    assert.ok(multiLineRect.height > Math.round(canvasH * 0.06));
+  });
+
+  it('centers Khmer text vertically inside expanded boxHeightPercent and uses dark fallback for blur_bar without video pixels', () => {
+    const cue = { khmerText: 'សួស្តី', vietnameseText: '' };
+
+    // Expanded solid_white box -> dark ink #0F172A centered vertically
+    const whiteRun = createMockCanvasContext();
+    const whiteStyle = applySubtitlePreset(
+      {
+        ...DEFAULT_SUBTITLE_STYLE_CONFIG,
+        enabled: true,
+        posX: 0.5,
+        posY: 0.5,
+        maxWidthPercent: 75,
+        boxHeightPercent: 24,
+      },
+      'solid_white'
+    );
+    const whiteBox = drawSubtitleOnCanvas(whiteRun.ctx, 1080, 1920, cue, whiteStyle);
+    assert.ok(whiteBox);
+    assert.equal(whiteBox.width, Math.round(1080 * 0.75));
+    assert.equal(whiteBox.height, Math.round(1920 * 0.24));
+    assert.equal(whiteRun.filledBoxes[0], 'rgba(255, 255, 255, 1.00)');
+    assert.equal(whiteRun.filledTexts[0].fillStyle, '#0F172A');
+    // Text vertical center matches box vertical center
+    const boxCenterY = whiteBox.y + whiteBox.height / 2;
+    assert.ok(Math.abs(whiteRun.filledTexts[0].y - boxCenterY) <= 1);
+
+    // blur_bar without video background (FFmpeg transparent PNG fallback) -> opaque rgba(10, 15, 28, 0.96)
+    const blurFallbackRun = createMockCanvasContext();
+    const blurStyle = applySubtitlePreset(
+      { ...DEFAULT_SUBTITLE_STYLE_CONFIG, enabled: true, maxWidthPercent: 80 },
+      'blur_bar'
+    );
+    const blurBox = drawSubtitleOnCanvas(blurFallbackRun.ctx, 1080, 1920, cue, blurStyle);
+    assert.ok(blurBox);
+    assert.equal(blurBox.width, Math.round(1080 * 0.8));
+    assert.equal(blurFallbackRun.filledBoxes[0], 'rgba(10, 15, 28, 0.96)');
+  });
+
+  it('computeEdgeResizePatch keeps opposite edges fixed across Left, Right, Top, Bottom handles and clamps inside safe bounds', () => {
+    // Initial box: center (0.5, 0.75), width 0.60 -> [0.20, 0.80], height 0.14 -> [0.68, 0.82]
+    const base = {
+      startLeftNorm: 0.2,
+      startRightNorm: 0.8,
+      startTopNorm: 0.68,
+      startBottomNorm: 0.82,
+      startFontSizePercent: 4.5,
+    };
+
+    // 1. Drag Right edge right by +0.10 -> Left edge MUST stay 0.20, width becomes 0.70, posX = 0.55
+    const rightPatch = computeEdgeResizePatch({
+      ...base,
+      handle: 'resize-right',
+      deltaXNorm: 0.1,
+      deltaYNorm: 0,
+    });
+    assert.equal(rightPatch.maxWidthPercent, 70);
+    assert.equal(rightPatch.posX, 0.55);
+    assert.ok(
+      Math.abs((rightPatch.posX! - rightPatch.maxWidthPercent! / 200) - base.startLeftNorm) < 0.001,
+      'Left edge must stay fixed when dragging right handle'
+    );
+
+    // 2. Drag Left edge left by -0.10 -> Right edge MUST stay 0.80, width becomes 0.70, posX = 0.45
+    const leftPatch = computeEdgeResizePatch({
+      ...base,
+      handle: 'resize-left',
+      deltaXNorm: -0.1,
+      deltaYNorm: 0,
+    });
+    assert.equal(leftPatch.maxWidthPercent, 70);
+    assert.equal(leftPatch.posX, 0.45);
+    assert.ok(
+      Math.abs((leftPatch.posX! + leftPatch.maxWidthPercent! / 200) - base.startRightNorm) < 0.001,
+      'Right edge must stay fixed when dragging left handle'
+    );
+
+    // 3. Drag Bottom edge down by +0.08 -> Top edge MUST stay 0.68, height becomes 22%, posY = 0.79
+    const bottomPatch = computeEdgeResizePatch({
+      ...base,
+      handle: 'resize-bottom',
+      deltaXNorm: 0,
+      deltaYNorm: 0.08,
+    });
+    assert.equal(bottomPatch.boxHeightPercent, 22);
+    assert.equal(bottomPatch.posY, 0.79);
+    assert.ok(
+      Math.abs((bottomPatch.posY! - bottomPatch.boxHeightPercent! / 200) - base.startTopNorm) < 0.001,
+      'Top edge must stay fixed when dragging bottom handle'
+    );
+
+    // 4. Drag Top edge up by -0.08 -> Bottom edge MUST stay 0.82, height becomes 22%, posY = 0.71
+    const topPatch = computeEdgeResizePatch({
+      ...base,
+      handle: 'resize-top',
+      deltaXNorm: 0,
+      deltaYNorm: -0.08,
+    });
+    assert.equal(topPatch.boxHeightPercent, 22);
+    assert.equal(topPatch.posY, 0.71);
+    assert.ok(
+      Math.abs((topPatch.posY! + topPatch.boxHeightPercent! / 200) - base.startBottomNorm) < 0.001,
+      'Bottom edge must stay fixed when dragging top handle'
+    );
+
+    // 5. Extreme drags clamp safely to min/max bounds (width 30..100, height 6..45, edges inside 0..1)
+    const minWidthPatch = computeEdgeResizePatch({
+      ...base,
+      handle: 'resize-right',
+      deltaXNorm: -0.9,
+      deltaYNorm: 0,
+    });
+    assert.equal(minWidthPatch.maxWidthPercent, 30);
+    assert.equal(minWidthPatch.posX, 0.35);
+
+    const maxRightClampPatch = computeEdgeResizePatch({
+      ...base,
+      handle: 'resize-right',
+      deltaXNorm: 0.9,
+      deltaYNorm: 0,
+    });
+    assert.equal(maxRightClampPatch.maxWidthPercent, 80); // 1.0 - 0.2 = 0.80
+    assert.equal(maxRightClampPatch.posX, 0.6);
+
+    const maxHeightPatch = computeEdgeResizePatch({
+      ...base,
+      handle: 'resize-top',
+      deltaXNorm: 0,
+      deltaYNorm: -0.8,
+    });
+    assert.equal(maxHeightPatch.boxHeightPercent, 45);
+    assert.ok(maxHeightPatch.posY! >= 0.08 && maxHeightPatch.posY! <= 0.92);
+
+    const minHeightPatch = computeEdgeResizePatch({
+      ...base,
+      handle: 'resize-bottom',
+      deltaXNorm: 0,
+      deltaYNorm: -0.5,
+    });
+    assert.equal(minHeightPatch.boxHeightPercent, 6);
+
+    // 6. Font corner handle scales cleanly within 2.2..8.5
+    const fontGrow = computeEdgeResizePatch({
+      ...base,
+      handle: 'resize-font',
+      deltaXNorm: 0.2,
+      deltaYNorm: 0.2,
+    });
+    assert.ok(fontGrow.fontSizePercent! > 4.5 && fontGrow.fontSizePercent! <= 8.5);
+    const fontMin = computeEdgeResizePatch({
+      ...base,
+      handle: 'resize-font',
+      deltaXNorm: -2,
+      deltaYNorm: -2,
+    });
+    assert.equal(fontMin.fontSizePercent, 2.2);
+  });
+
+  it('sanitizes boxHeightPercent cleanly (0 or 6..45)', () => {
+    assert.equal(sanitizeBoxHeightPercent(0), 0);
+    assert.equal(sanitizeBoxHeightPercent(-5), 0);
+    assert.equal(sanitizeBoxHeightPercent(undefined), 0);
+    assert.equal(sanitizeBoxHeightPercent(2), 6);
+    assert.equal(sanitizeBoxHeightPercent(18.4), 18.4);
+    assert.equal(sanitizeBoxHeightPercent(99), 45);
   });
 
   it('wraps long spaceless Khmer sentences cleanly without losing text or infinite looping', () => {
@@ -162,6 +470,7 @@ describe('khmerSubtitleRenderer', () => {
       fontFamily: 'Unknown Font' as never,
       fontSizePercent: 99,
       maxWidthPercent: 10,
+      boxHeightPercent: 90,
       posX: 2,
       posY: -1,
       bgOpacity: 5,
@@ -170,7 +479,8 @@ describe('khmerSubtitleRenderer', () => {
     assert.equal(sanitized.preset, 'tiktok');
     assert.equal(sanitized.fontFamily, 'Kantumruy Pro');
     assert.equal(sanitized.fontSizePercent, 8.5);
-    assert.equal(sanitized.maxWidthPercent, 45);
+    assert.equal(sanitized.maxWidthPercent, 30);
+    assert.equal(sanitized.boxHeightPercent, 45);
     assert.equal(sanitized.posX, 0.92);
     assert.equal(sanitized.posY, 0.08);
     assert.equal(sanitized.bgOpacity, 1);
@@ -192,11 +502,11 @@ describe('khmerSubtitleRenderer', () => {
       { ...DEFAULT_SUBTITLE_STYLE_CONFIG, enabled: true, preset: 'bilingual', showVietnamese: false }
     );
     assert.ok(
-      khmerOnlyRun.filledTexts.some((t) => t.includes('សួស្តី')),
+      khmerOnlyRun.filledTexts.some((t) => t.text.includes('សួស្តី')),
       'Expected Khmer text to be drawn'
     );
     assert.equal(
-      khmerOnlyRun.filledTexts.some((t) => t.includes('Xin chào')),
+      khmerOnlyRun.filledTexts.some((t) => t.text.includes('Xin chào')),
       false,
       'Vietnamese text must NOT be drawn when showVietnamese is false'
     );
@@ -210,11 +520,11 @@ describe('khmerSubtitleRenderer', () => {
       { ...DEFAULT_SUBTITLE_STYLE_CONFIG, enabled: true, preset: 'tiktok', showVietnamese: true }
     );
     assert.ok(
-      bilingualRun.filledTexts.some((t) => t.includes('សួស្តី')),
+      bilingualRun.filledTexts.some((t) => t.text.includes('សួស្តី')),
       'Expected Khmer text to be drawn'
     );
     assert.ok(
-      bilingualRun.filledTexts.some((t) => t.includes('Xin chào')),
+      bilingualRun.filledTexts.some((t) => t.text.includes('Xin chào')),
       'Expected Vietnamese text to be drawn when showVietnamese is true'
     );
   });

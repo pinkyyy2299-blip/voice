@@ -49,9 +49,13 @@ import { VideoExportSection } from './VideoExportSection';
 import type { RenderPanelVideoExportProps } from './RenderAndHistoryPanel';
 import {
   KHMER_SUBTITLE_FONTS,
+  QUICK_SUBTITLE_PRESETS,
+  SUBTITLE_MAX_BOX_HEIGHT_PERCENT,
+  SUBTITLE_MAX_MAX_WIDTH_PERCENT,
+  SUBTITLE_MIN_BOX_HEIGHT_PERCENT,
+  SUBTITLE_MIN_MAX_WIDTH_PERCENT,
   SUBTITLE_PRESET_META,
   type KhmerSubtitleFontFamily,
-  type SubtitlePresetId,
   type SubtitleStyleConfig,
 } from '../utils/khmerSubtitleRenderer';
 
@@ -101,7 +105,7 @@ interface Step3StudioControlPanelProps {
   // Hardsub configuration (defaults OFF to keep ultra-fast -c:v copy exports)
   subtitleStyle?: SubtitleStyleConfig;
   onChangeSubtitleStyle?: (patch: Partial<SubtitleStyleConfig>) => void;
-  onSelectSubtitlePreset?: (preset: SubtitlePresetId) => void;
+  onSelectSubtitlePreset?: (preset: SubtitleStyleConfig['preset']) => void;
   // Target Export Aspect Ratio & Fit Mode (defaults to 9:16 Reels/TikTok + blur_pad)
   exportAspectRatio?: ExportAspectRatio;
   onChangeExportAspectRatio?: (ratio: ExportAspectRatio) => void;
@@ -846,15 +850,13 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                     data-testid="hardsub-controls-body"
                     className="space-y-3 pt-2.5 border-t border-cyan-200/70 dark:border-white/10"
                   >
-                    {/* 1. 4 One-Tap Presets */}
+                    {/* 1. 6 One-Tap Cover & Highlight Presets */}
                     <div className="space-y-1.5">
                       <span className="text-[11px] font-bold text-slate-700 dark:text-slate-200">
-                        Mẫu hiển thị nhanh
+                        Mẫu hiển thị &amp; che sub gốc
                       </span>
                       <div className="grid grid-cols-2 gap-1.5">
-                        {(
-                          ['tiktok', 'cover_box', 'ads_yellow', 'bilingual'] as SubtitlePresetId[]
-                        ).map((presetId) => {
+                        {QUICK_SUBTITLE_PRESETS.map((presetId) => {
                           const meta = SUBTITLE_PRESET_META[presetId];
                           const isActive = subtitleStyle.preset === presetId;
                           return (
@@ -868,6 +870,7 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                                   : onChangeSubtitleStyle({
                                       preset: presetId,
                                       bgOpacity: meta.defaultBgOpacity,
+                                      showVietnamese: meta.defaultShowVietnamese,
                                     })
                               }
                               className={`text-left px-2.5 py-1.5 rounded-lg border transition-all ${
@@ -1087,22 +1090,81 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                               Độ rộng khung
                             </span>
                             <span className="font-mono tabular-nums text-cyan-700 dark:text-[#22D3EE] font-bold">
-                              {Math.round(subtitleStyle.maxWidthPercent)}%
+                              {subtitleStyle.preset === 'full_band'
+                                ? '100% (Tràn)'
+                                : `${Math.round(subtitleStyle.maxWidthPercent)}%`}
                             </span>
                           </div>
                           <input
                             type="range"
                             data-testid="hardsub-max-width-slider"
                             aria-label="Độ rộng khung phụ đề"
-                            min={45}
-                            max={96}
+                            min={SUBTITLE_MIN_MAX_WIDTH_PERCENT}
+                            max={SUBTITLE_MAX_MAX_WIDTH_PERCENT}
                             step={1}
-                            value={Math.round(subtitleStyle.maxWidthPercent)}
+                            disabled={subtitleStyle.preset === 'full_band'}
+                            value={
+                              subtitleStyle.preset === 'full_band'
+                                ? 100
+                                : Math.round(subtitleStyle.maxWidthPercent)
+                            }
                             onChange={(e) =>
                               onChangeSubtitleStyle({
                                 maxWidthPercent: Number(e.target.value),
                               })
                             }
+                            className="w-full studio-slider disabled:opacity-45"
+                          />
+                        </div>
+
+                        <div className="space-y-0.5">
+                          <div className="flex items-center justify-between text-[11px] gap-2">
+                            <span className="font-semibold text-slate-700 dark:text-slate-200">
+                              Chiều cao khung
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              {subtitleStyle.boxHeightPercent > 0 ? (
+                                <button
+                                  type="button"
+                                  data-testid="hardsub-box-height-reset"
+                                  onClick={() =>
+                                    onChangeSubtitleStyle({ boxHeightPercent: 0 })
+                                  }
+                                  className="px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-white/10 hover:bg-cyan-500/20 text-[9px] font-bold text-slate-700 dark:text-cyan-200 transition-colors"
+                                >
+                                  Khít chữ
+                                </button>
+                              ) : null}
+                              <span className="font-mono tabular-nums text-cyan-700 dark:text-[#22D3EE] font-bold">
+                                {subtitleStyle.boxHeightPercent > 0
+                                  ? `${Math.round(subtitleStyle.boxHeightPercent)}%`
+                                  : 'Khít chữ'}
+                              </span>
+                            </div>
+                          </div>
+                          <input
+                            type="range"
+                            data-testid="hardsub-box-height-slider"
+                            aria-label="Chiều cao khung phụ đề"
+                            min={0}
+                            max={SUBTITLE_MAX_BOX_HEIGHT_PERCENT}
+                            step={1}
+                            value={Math.round(subtitleStyle.boxHeightPercent)}
+                            onChange={(e) => {
+                              const raw = Number(e.target.value);
+                              if (raw <= 0) {
+                                onChangeSubtitleStyle({ boxHeightPercent: 0 });
+                              } else if (raw < SUBTITLE_MIN_BOX_HEIGHT_PERCENT) {
+                                onChangeSubtitleStyle({
+                                  boxHeightPercent:
+                                    subtitleStyle.boxHeightPercent === 0
+                                      ? SUBTITLE_MIN_BOX_HEIGHT_PERCENT
+                                      : 0,
+                                });
+                              } else {
+                                onChangeSubtitleStyle({ boxHeightPercent: raw });
+                              }
+                            }}
                             className="w-full studio-slider"
                           />
                         </div>
@@ -1111,7 +1173,7 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                           <div className="space-y-0.5">
                             <div className="flex items-center justify-between text-[11px]">
                               <span className="font-semibold text-slate-700 dark:text-slate-200">
-                                Độ mờ nền khung chữ
+                                Độ đục nền
                               </span>
                               <span className="font-mono tabular-nums text-cyan-700 dark:text-[#22D3EE] font-bold">
                                 {Math.round(subtitleStyle.bgOpacity * 100)}%
@@ -1120,7 +1182,7 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                             <input
                               type="range"
                               data-testid="hardsub-bg-opacity-slider"
-                              aria-label="Độ mờ nền khung phụ đề"
+                              aria-label="Độ đục nền khung phụ đề"
                               min={0}
                               max={100}
                               step={5}
