@@ -290,7 +290,13 @@ export interface PipelineTimingSummary {
   cacheHits?: number;
   totalLines?: number;
   concurrencyUsed?: number;
-  muxMode?: 'stream_copy' | 'ultrafast_transcode' | 'browser_recorder';
+  muxMode?:
+    | 'stream_copy'
+    | 'ultrafast_transcode'
+    | 'browser_recorder'
+    | 'webcodecs_1pass'
+    | 'webcodecs_ffmpeg_mux'
+    | 'ffmpeg_hardsub';
   isAutoPilot?: boolean;
   apiCallsUsed?: number;
   apiCallsSaved?: number;

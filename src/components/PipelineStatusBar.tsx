@@ -297,13 +297,13 @@ export const PipelineStatusBar: React.FC<PipelineStatusBarProps> = ({
                 {progress.currentStep ?? 0}/{progress.totalSteps}
               </span>
             ) : null}
-            {progress.stage === 'translating' && onCancelAnalysis ? (
+            {isBusy && onCancelAnalysis ? (
               <button
                 type="button"
                 data-testid="cancel-analysis-button"
                 onClick={onCancelAnalysis}
                 className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100 hover:bg-red-50 dark:bg-slate-800 dark:hover:bg-red-500/20 border border-slate-200 hover:border-red-300 dark:border-white/10 dark:hover:border-red-500/40 text-slate-700 hover:text-red-700 dark:text-slate-200 dark:hover:text-red-300 text-[11px] font-semibold transition-colors"
-                title="Hủy quá trình phân tích video hiện tại"
+                title="Hủy tác vụ đang chạy"
               >
                 <X className="w-3 h-3" aria-hidden="true" />
                 Hủy
@@ -337,6 +337,18 @@ export const PipelineStatusBar: React.FC<PipelineStatusBarProps> = ({
             {progress.timingSummary.muxMode === 'stream_copy' ? (
               <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 font-mono">
                 -c:v copy
+              </span>
+            ) : progress.timingSummary.muxMode === 'webcodecs_1pass' ? (
+              <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 font-mono">
+                Hardsub GPU 1-Pass
+              </span>
+            ) : progress.timingSummary.muxMode === 'webcodecs_ffmpeg_mux' ? (
+              <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 font-mono">
+                Hardsub GPU
+              </span>
+            ) : progress.timingSummary.muxMode === 'ffmpeg_hardsub' ? (
+              <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 font-mono">
+                Hardsub FFmpeg
               </span>
             ) : null}
             {progress.timingSummary.isAutoPilot ? (

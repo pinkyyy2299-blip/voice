@@ -228,6 +228,8 @@ async function enforceZeroConfigForVercel(
     customApiKey: string | null;
     consumeSlot: boolean;
     videoDurationSec?: number;
+    payloadBytes?: number;
+    isMediaRoute?: boolean;
   }
 ): Promise<boolean> {
   const headerDuration = Number(readHeader(req, 'x-media-duration-sec') || '0');
@@ -240,12 +242,24 @@ async function enforceZeroConfigForVercel(
         ? headerDuration
         : undefined;
 
+  const headerContentLength = Number(readHeader(req, 'content-length') || '0');
+  const resolvedPayloadBytes =
+    typeof options.payloadBytes === 'number' &&
+    Number.isFinite(options.payloadBytes) &&
+    options.payloadBytes > 0
+      ? options.payloadBytes
+      : Number.isFinite(headerContentLength) && headerContentLength > 0
+        ? headerContentLength
+        : undefined;
+
   const access = await enforceZeroConfigTrialAccess({
     auth,
     customApiKey: options.customApiKey,
     consumeSlot: options.consumeSlot,
     jobId: readHeader(req, 'x-zero-config-job-id') || undefined,
     videoDurationSec: resolvedDuration,
+    payloadBytes: resolvedPayloadBytes,
+    isMediaRoute: options.isMediaRoute,
     env: process.env,
   });
 
@@ -437,11 +451,25 @@ export default async function handler(
             ? mediaDurationSec
             : undefined;
 
+        const approxPayloadBytes =
+          typeof mediaBase64 === 'string' && mediaBase64.length > 0
+            ? Math.max(
+                Math.floor((mediaBase64.length * 3) / 4),
+                typeof originalFileSizeBytes === 'number' && Number.isFinite(originalFileSizeBytes)
+                  ? originalFileSizeBytes
+                  : 0
+              )
+            : typeof originalFileSizeBytes === 'number' && Number.isFinite(originalFileSizeBytes)
+              ? originalFileSizeBytes
+              : undefined;
+
         if (
           !(await enforceZeroConfigForVercel(req, res, auth, {
             customApiKey,
             consumeSlot: true,
             videoDurationSec: safeMediaDurationSec,
+            payloadBytes: approxPayloadBytes,
+            isMediaRoute: true,
           }))
         ) {
           return;
@@ -499,6 +527,11 @@ export default async function handler(
           mediaDurationSec?: number;
         };
 
+        const approxTranscribeBytes =
+          typeof mediaBase64 === 'string' && mediaBase64.length > 0
+            ? Math.floor((mediaBase64.length * 3) / 4)
+            : undefined;
+
         if (
           !(await enforceZeroConfigForVercel(req, res, auth, {
             customApiKey,
@@ -507,6 +540,8 @@ export default async function handler(
               typeof mediaDurationSec === 'number' && Number.isFinite(mediaDurationSec)
                 ? mediaDurationSec
                 : undefined,
+            payloadBytes: approxTranscribeBytes,
+            isMediaRoute: true,
           }))
         ) {
           return;

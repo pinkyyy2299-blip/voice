@@ -640,5 +640,81 @@ test('trimDemucsMp3PrimingDelay trims leading MP3 priming silence without ever c
   assert.equal(trimDemucsMp3PrimingDelay(matching, 2.0), matching);
 });
 
+test('extractInstrumentalTrack automatically polls GET /api/remove-vocals?id=<predictionId> when POST returns 202 processing', async () => {
+  clearInstrumentalTrackCache();
+  resetVocalApiSessionState();
+  const prevFetch = globalThis.fetch;
+
+  const returnedSamples = new Float32Array(8000).fill(0.31);
+  const wavBuf = encodeWav16BitPcm([returnedSamples, returnedSamples], 16000);
+  const requests: Array<{ method: string; url: string }> = [];
+  let getPollCount = 0;
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || 'GET').toUpperCase();
+    requests.push({ method, url });
+
+    if (method === 'POST' && url === '/api/remove-vocals') {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          status: 'processing',
+          predictionId: 'pred_long_12345',
+        }),
+        { status: 202, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (method === 'GET' && url === '/api/remove-vocals?id=pred_long_12345') {
+      getPollCount += 1;
+      if (getPollCount === 1) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            status: 'processing',
+            predictionId: 'pred_long_12345',
+          }),
+          { status: 202, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(wavBuf, {
+        status: 200,
+        headers: {
+          'Content-Type': 'audio/wav',
+          'X-Vocal-Removal-Engine': 'demucs',
+        },
+      });
+    }
+
+    throw new Error(`Unexpected fetch: ${method} ${url}`);
+  }) as typeof fetch;
+
+  try {
+    const fakeFile = { name: 'long_async_demucs.mp4', size: 4096 } as unknown as File;
+    const origBuf = makeAudioBuffer(16000, 0.5, () => 0.4, 2);
+    const result = await extractInstrumentalTrack(fakeFile, origBuf, {
+      preferAiDemucs: true,
+      hasVocalRemovalApi: true,
+      pollIntervalMs: 15,
+      maxAsyncPollMs: 5_000,
+    });
+
+    assert.equal(result.mode, 'demucs');
+    assert.equal(result.fallbackReason, undefined);
+    assert.ok(Math.abs(result.buffer.getChannelData(0)[100] - 0.31) < 0.01);
+    assert.deepEqual(requests, [
+      { method: 'POST', url: '/api/remove-vocals' },
+      { method: 'GET', url: '/api/remove-vocals?id=pred_long_12345' },
+      { method: 'GET', url: '/api/remove-vocals?id=pred_long_12345' },
+    ]);
+  } finally {
+    globalThis.fetch = prevFetch;
+    clearInstrumentalTrackCache();
+    resetVocalApiSessionState();
+  }
+});
+
+
 
 

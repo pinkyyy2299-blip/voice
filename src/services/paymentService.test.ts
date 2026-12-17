@@ -51,7 +51,7 @@ function makeAdapters(): AuthStorageAdapters {
   };
 }
 
-test('paymentService: auto-migrates old local pricing seed to official 5-plan v2 table (including Lifetime)', async () => {
+test('paymentService: auto-migrates old local pricing seed to official 5-plan Plan A table (including Lifetime)', async () => {
   const adapters = makeAdapters();
   // Seed legacy outdated format
   adapters.local?.setItem(
@@ -62,7 +62,9 @@ test('paymentService: auto-migrates old local pricing seed to official 5-plan v2
   const plans = await fetchPricingPlans({ includeInactive: true }, adapters);
   assert.equal(plans.length, 5);
   assert.equal(plans[0].id, 'pro_30');
-  assert.equal(plans[0].priceVnd, 59_000);
+  assert.equal(plans[0].priceVnd, 69_000);
+  assert.equal(plans[1].id, 'pro_90');
+  assert.equal(plans[1].priceVnd, 179_000);
   assert.equal(plans[4].id, 'pro_lifetime');
   assert.equal(plans[4].durationDays, LIFETIME_DURATION_DAYS);
   assert.equal(plans[4].priceVnd, 1_499_000);
@@ -191,8 +193,8 @@ test('paymentService: Local Demo Mode works out of the box, supports Pro 6 Thán
   const revenue = computeRevenueSummary(adminOrdersRes.data!);
   assert.equal(revenue.paidOrdersCount, 2);
   assert.equal(revenue.pendingOrdersCount, 1);
-  assert.equal(revenue.totalRevenueVnd, 1_499_000 + 159_000);
-  assert.equal(revenue.monthRevenueVnd, 1_499_000 + 159_000);
+  assert.equal(revenue.totalRevenueVnd, 1_499_000 + 179_000);
+  assert.equal(revenue.monthRevenueVnd, 1_499_000 + 179_000);
 
   // 10. Customer order history shows all 3 orders
   const userOrders = await fetchUserPaymentOrders(customer, adapters);

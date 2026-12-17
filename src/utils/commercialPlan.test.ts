@@ -94,20 +94,20 @@ test('commercialPlan: Lifetime expiry (>50 years / 36500 days) displays PRO Vĩn
   assert.equal(matchesAdminAccountFilter(lifetimeUser, 'paid_active', nowMs), true);
 });
 
-test('commercialPlan: Official 5 pricing plans match exact business schedule', () => {
+test('commercialPlan: Official 5 pricing plans match exact Plan A business schedule', () => {
   assert.equal(OFFICIAL_PRICING_PLANS.length, 5);
   assert.deepEqual(
-    OFFICIAL_PRICING_PLANS.map((p) => [p.id, p.durationDays, p.priceVnd]),
+    OFFICIAL_PRICING_PLANS.map((p) => [p.id, p.durationDays, p.priceVnd, p.badge]),
     [
-      ['pro_30', 30, 59_000],
-      ['pro_90', 90, 159_000],
-      ['pro_180', 180, 299_000],
-      ['pro_365', 365, 499_000],
-      ['pro_lifetime', 36_500, 1_499_000],
+      ['pro_30', 30, 69_000, ''],
+      ['pro_90', 90, 179_000, 'Tiết kiệm 13%'],
+      ['pro_180', 180, 299_000, 'Bán chạy · -28%'],
+      ['pro_365', 365, 499_000, 'Tiết kiệm 40%'],
+      ['pro_lifetime', 36_500, 1_499_000, 'Mua 1 lần'],
     ]
   );
   assert.equal(formatVnd(1_499_000), '1.499.000đ');
-  assert.equal(formatVnd(59_000), '59.000đ');
+  assert.equal(formatVnd(69_000), '69.000đ');
   assert.equal(formatDurationLabel(36_500), 'Vĩnh viễn');
 });
 

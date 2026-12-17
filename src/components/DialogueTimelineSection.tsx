@@ -245,7 +245,7 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = R
       {/* Sticky Header Action Toolbar */}
       <div
         data-testid="dialogue-sticky-toolbar"
-        className="sticky top-14 z-20 rounded-t-2xl px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-2.5 border-b border-slate-200/80 dark:border-white/10 bg-slate-50/95 dark:bg-[#16213A]/95 backdrop-blur-md"
+        className="lg:sticky lg:top-14 z-20 rounded-t-2xl px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-2.5 border-b border-slate-200/80 dark:border-white/10 bg-slate-50/95 dark:bg-[#16213A]/95 backdrop-blur-md"
       >
         <div className="flex items-center gap-2.5 min-w-0">
           <span className="w-7 h-7 rounded-lg bg-cyan-500/15 text-cyan-700 dark:text-[#22D3EE] border border-cyan-500/35 flex items-center justify-center text-xs font-bold shrink-0">

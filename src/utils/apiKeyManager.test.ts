@@ -20,6 +20,7 @@ import {
   parseApiKeysBackupJson,
   parseBulkApiKeys,
   parseRetryAfterSeconds,
+  partitionProblemCustomKeyIds,
   resolvePoolStatus,
   resolveSystemKeyDisplayStatus,
   runConcurrentKeyTests,
@@ -431,4 +432,25 @@ test('system key reports unconfigured when hasSystemEnvKey=false and never infla
     false
   );
 });
+
+test('partitionProblemCustomKeyIds separates invalid (400/403) keys from 429 cooldown keys so bulk delete never removes healthy cooldown keys', () => {
+  const partitioned = partitionProblemCustomKeyIds(SAMPLE_STATE.keys, BASE_NOW);
+  assert.deepEqual(partitioned.invalidKeyIds, ['k2']);
+  assert.deepEqual(partitioned.cooldownKeyIds, ['k3']);
+  assert.deepEqual(partitioned.allProblemKeyIds, ['k2', 'k3']);
+
+  // Once k3's cooldown expires (+70s), k3 recovers to ready and is excluded from both lists
+  const afterRecovery = partitionProblemCustomKeyIds(SAMPLE_STATE.keys, BASE_NOW + 70_000);
+  assert.deepEqual(afterRecovery.invalidKeyIds, ['k2']);
+  assert.deepEqual(afterRecovery.cooldownKeyIds, []);
+  assert.deepEqual(afterRecovery.allProblemKeyIds, ['k2']);
+
+  // Vault counts expose customInvalidCount separately from customCooldownCount
+  const counts = summarizeApiKeyVaultCounts(SAMPLE_STATE, false, BASE_NOW);
+  assert.equal(counts.customInvalidCount, 1);
+  assert.equal(counts.customCooldownCount, 1);
+  assert.equal(counts.customErrorCount, 2);
+  assert.equal(counts.totalCount, SAMPLE_STATE.keys.length);
+});
+
 

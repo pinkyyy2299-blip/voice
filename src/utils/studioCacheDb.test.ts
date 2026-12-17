@@ -70,3 +70,24 @@ test('buildAnalysisCacheKey preserves legacy hash when glossaryFingerprint is om
   assert.notEqual(withGlossaryB, legacyHash);
   assert.notEqual(withGlossaryA, withGlossaryB);
 });
+
+test('buildAnalysisCacheKey keeps legacy hash for fast/default mode and isolates pro 2-tier translation cache', async () => {
+  const bytes = new Uint8Array([9, 8, 7, 6, 5, 4, 3, 2]);
+  const omittedHash = await buildAnalysisCacheKey(bytes, {
+    context: 'daily_family',
+    forcedSpeakerMode: 'auto',
+  });
+  const fastHash = await buildAnalysisCacheKey(bytes, {
+    context: 'daily_family',
+    forcedSpeakerMode: 'auto',
+    translationQuality: 'fast',
+  });
+  const proHash = await buildAnalysisCacheKey(bytes, {
+    context: 'daily_family',
+    forcedSpeakerMode: 'auto',
+    translationQuality: 'pro',
+  });
+
+  assert.equal(fastHash, omittedHash);
+  assert.notEqual(proHash, fastHash);
+});

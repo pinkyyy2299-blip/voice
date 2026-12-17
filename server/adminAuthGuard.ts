@@ -457,6 +457,55 @@ export async function consumeUserVocalRemovalQuota(
   options?: { audioDurationSec?: number }
 ): Promise<VocalRemovalQuotaResult> {
   if (auth.role === 'admin') {
+    if (auth.mode === 'supabase') {
+      const { supabaseUrl, supabaseAnonKey } = resolveSupabasePublicEnv(
+        env as Record<string, unknown>
+      );
+      const supaConfig = validateSupabaseConfig(supabaseUrl, supabaseAnonKey);
+      const serviceRoleKey = cleanEnvString(env.SUPABASE_SERVICE_ROLE_KEY);
+      if (supaConfig.valid && serviceRoleKey) {
+        const baseUrl = supaConfig.url.replace(/\/+$/, '');
+        const safeAdminDurationSec =
+          typeof options?.audioDurationSec === 'number' &&
+          Number.isFinite(options.audioDurationSec) &&
+          options.audioDurationSec > 0 &&
+          options.audioDurationSec <= 86400
+            ? Math.round(options.audioDurationSec * 10) / 10
+            : undefined;
+        try {
+          const rpcBody: Record<string, unknown> = {
+            p_user_id: auth.userId,
+            p_role: 'admin',
+            p_plan: auth.plan ?? 'pro',
+          };
+          if (safeAdminDurationSec !== undefined) {
+            rpcBody.p_audio_duration_sec = safeAdminDurationSec;
+          }
+          const rpcRes = await fetchJsonWithTimeout(
+            `${baseUrl}/rest/v1/rpc/check_and_record_vocal_removal`,
+            {
+              method: 'POST',
+              headers: buildSupabaseServiceHeaders(serviceRoleKey, {
+                'Content-Type': 'application/json',
+              }),
+              body: JSON.stringify(rpcBody),
+            }
+          );
+          if (rpcRes.ok) {
+            const rpcData = (await rpcRes.json().catch(() => null)) as {
+              usage_id?: unknown;
+            } | null;
+            const usageId =
+              typeof rpcData?.usage_id === 'string' && rpcData.usage_id.trim()
+                ? rpcData.usage_id.trim()
+                : undefined;
+            return { ok: true, usageId };
+          }
+        } catch {
+          // Best-effort telemetry only — never block Admin on network/RPC failures
+        }
+      }
+    }
     return { ok: true };
   }
 

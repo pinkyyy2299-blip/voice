@@ -92,6 +92,8 @@ interface ScriptTranslatorSectionProps {
   onToggleAutoPilot?: (enabled: boolean) => void;
   smartVocalRemovalEnabled?: boolean;
   onToggleSmartVocalRemoval?: (enabled: boolean) => void;
+  translationQuality?: 'fast' | 'pro';
+  onTranslationQualityChange?: (quality: 'fast' | 'pro') => void;
   onRunAutoPilot?: () => void;
   isRunningAutoPilot?: boolean;
   onSelectMediaFile: (file: File) => void;
@@ -191,6 +193,8 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
   onToggleAutoPilot,
   smartVocalRemovalEnabled = true,
   onToggleSmartVocalRemoval,
+  translationQuality = 'fast',
+  onTranslationQualityChange,
   onRunAutoPilot,
   isRunningAutoPilot = false,
   onSelectMediaFile,
@@ -669,6 +673,46 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                 })}
               </div>
             </div>
+
+            {onTranslationQualityChange ? (
+              <div className="space-y-1.5 pt-3 border-t border-slate-200/70 dark:border-white/10">
+                <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 block">
+                  Chất lượng dịch Khmer
+                </span>
+                <div
+                  role="radiogroup"
+                  aria-label="Chọn chất lượng dịch hàng loạt"
+                  className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-[#0B1120] border border-slate-200/80 dark:border-white/10"
+                >
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={translationQuality === 'fast'}
+                    onClick={() => onTranslationQualityChange('fast')}
+                    className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-colors whitespace-nowrap ${
+                      translationQuality === 'fast'
+                        ? 'bg-white dark:bg-[#16213A] text-cyan-700 dark:text-[#22D3EE] shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    Nhanh
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={translationQuality === 'pro'}
+                    onClick={() => onTranslationQualityChange('pro')}
+                    className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-colors whitespace-nowrap ${
+                      translationQuality === 'pro'
+                        ? 'bg-white dark:bg-[#16213A] text-amber-700 dark:text-amber-300 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    Khẩu ngữ Pro
+                  </button>
+                </div>
+              </div>
+            ) : null}
 
             {onToggleSmartVocalRemoval ? (
               <div className="flex items-center justify-between gap-3 pt-3 border-t border-slate-200/70 dark:border-white/10">
@@ -1479,6 +1523,58 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
               })}
             </div>
           </div>
+
+          {/* Core Choice 3: Translation Quality (Nhanh 1-pass vs Khẩu ngữ Pro 2-tier) */}
+          {onTranslationQualityChange ? (
+            <div className="space-y-2 pt-4 border-t border-slate-200/70 dark:border-white/10">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  Chất lượng dịch
+                </span>
+                <span className="text-[11px] text-slate-400 truncate">
+                  {translationQuality === 'pro'
+                    ? '2 tầng · Tự nhiên nhất'
+                    : '1 lượt · Tốc độ tối đa'}
+                </span>
+              </div>
+              <div
+                role="radiogroup"
+                aria-label="Chọn chế độ chất lượng dịch"
+                className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-[#0B1120] border border-slate-200/80 dark:border-white/10"
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={translationQuality === 'fast'}
+                  data-testid="translation-quality-fast"
+                  onClick={() => onTranslationQualityChange('fast')}
+                  className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-bold transition-colors whitespace-nowrap ${
+                    translationQuality === 'fast'
+                      ? 'bg-white dark:bg-[#16213A] text-cyan-700 dark:text-[#22D3EE] shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <Zap className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>Nhanh</span>
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={translationQuality === 'pro'}
+                  data-testid="translation-quality-pro"
+                  onClick={() => onTranslationQualityChange('pro')}
+                  className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-bold transition-colors whitespace-nowrap ${
+                    translationQuality === 'pro'
+                      ? 'bg-white dark:bg-[#16213A] text-amber-700 dark:text-amber-300 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>Khẩu ngữ Pro</span>
+                </button>
+              </div>
+            </div>
+          ) : null}
 
           {/* Auto-analyze on drop compact switch (Media tab) */}
           {activeTab === 'media' ? (

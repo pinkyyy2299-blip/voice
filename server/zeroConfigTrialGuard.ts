@@ -23,6 +23,7 @@ export const ZERO_CONFIG_MAX_VIDEOS = 3;
 export const ZERO_CONFIG_MAX_DURATION_SEC = 60;
 export const ZERO_CONFIG_GRACE_MINUTES = 30;
 export const ZERO_CONFIG_MAX_FOLLOWUP_CALLS = 60;
+export const ZERO_CONFIG_MAX_MISSING_DURATION_PAYLOAD_BYTES = Math.round(4.5 * 1024 * 1024);
 
 export interface ZeroConfigTrialStatus {
   enabled: boolean;
@@ -63,6 +64,10 @@ export interface EnforceZeroConfigParams {
   consumeSlot: boolean;
   jobId?: string | null;
   videoDurationSec?: number | null;
+  /** Raw media payload size in bytes (used as fallback ceiling when media duration is missing/invalid). */
+  payloadBytes?: number | null;
+  /** True for media-consuming routes (`analyze-media`, `transcribe-media`). */
+  isMediaRoute?: boolean;
   env?: Record<string, string | undefined>;
   nowMs?: number;
   fetchImpl?: typeof fetch;
@@ -317,6 +322,8 @@ export async function enforceZeroConfigTrialAccess(
     customApiKey,
     consumeSlot,
     videoDurationSec,
+    payloadBytes,
+    isMediaRoute,
     env = process.env,
     nowMs = Date.now(),
     fetchImpl = fetch,
@@ -349,19 +356,40 @@ export async function enforceZeroConfigTrialAccess(
     };
   }
 
-  // 3. Enforce <= 60s duration ceiling BEFORE burning any trial slot
-  if (
-    consumeSlot &&
+  // 3. Enforce <= 60s duration ceiling (or <= 4.5 MB payload fallback on media routes when duration is missing/invalid) BEFORE burning any trial slot
+  const hasValidDuration =
     typeof videoDurationSec === 'number' &&
     Number.isFinite(videoDurationSec) &&
-    videoDurationSec > ZERO_CONFIG_MAX_DURATION_SEC
-  ) {
+    videoDurationSec > 0;
+
+  if (consumeSlot && hasValidDuration && videoDurationSec > ZERO_CONFIG_MAX_DURATION_SEC) {
     const statusNow = await getZeroConfigTrialStatus(auth, env, fetchImpl);
     return {
       allowed: false,
       status: 403,
       code: 'ZERO_CONFIG_DURATION_EXCEEDED',
       error: `Chế độ dùng thử miễn phí (0-Config) chỉ hỗ trợ video tối đa ${ZERO_CONFIG_MAX_DURATION_SEC} giây (video này dài ${Math.round(videoDurationSec)} giây). Hãy thêm Gemini API Key cá nhân miễn phí trong 60 giây để chạy video dài không giới hạn.`,
+      trialUsed: statusNow.used,
+      trialLimit: ZERO_CONFIG_MAX_VIDEOS,
+      maxDurationSec: ZERO_CONFIG_MAX_DURATION_SEC,
+    };
+  }
+
+  if (
+    consumeSlot &&
+    isMediaRoute &&
+    !hasValidDuration &&
+    typeof payloadBytes === 'number' &&
+    Number.isFinite(payloadBytes) &&
+    payloadBytes > ZERO_CONFIG_MAX_MISSING_DURATION_PAYLOAD_BYTES
+  ) {
+    const statusNow = await getZeroConfigTrialStatus(auth, env, fetchImpl);
+    const sizeMb = (payloadBytes / (1024 * 1024)).toFixed(1);
+    return {
+      allowed: false,
+      status: 403,
+      code: 'ZERO_CONFIG_DURATION_EXCEEDED',
+      error: `Chế độ dùng thử miễn phí (0-Config) chỉ hỗ trợ tệp ngắn tối đa ${ZERO_CONFIG_MAX_DURATION_SEC} giây (tệp ${sizeMb} MB vượt ngưỡng an toàn 4.5 MB khi thiếu thông tin thời lượng). Hãy thêm Gemini API Key cá nhân miễn phí trong 60 giây để chạy không giới hạn.`,
       trialUsed: statusNow.used,
       trialLimit: ZERO_CONFIG_MAX_VIDEOS,
       maxDurationSec: ZERO_CONFIG_MAX_DURATION_SEC,

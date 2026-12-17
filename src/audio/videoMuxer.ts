@@ -10,7 +10,13 @@ import {
 } from './ffmpegCommandBuilder';
 
 export type VideoMuxEngine = 'ffmpeg' | 'browser_fallback';
-export type VideoMuxMode = 'stream_copy' | 'ultrafast_transcode' | 'browser_recorder';
+export type VideoMuxMode =
+  | 'stream_copy'
+  | 'ultrafast_transcode'
+  | 'browser_recorder'
+  | 'webcodecs_1pass'
+  | 'webcodecs_ffmpeg_mux'
+  | 'ffmpeg_hardsub';
 
 export interface MuxVideoOptions {
   videoUrl: string;
@@ -44,7 +50,7 @@ let cachedCoreBlobUrl: string | null = null;
 let cachedWasmBlobUrl: string | null = null;
 let runCounter = 0;
 
-function resetCachedFfmpegInstance(): void {
+export function resetCachedFfmpegInstance(): void {
   const inst = cachedFfmpeg;
   cachedFfmpeg = null;
   cachedFfmpegLoadPromise = null;
@@ -57,7 +63,7 @@ function resetCachedFfmpegInstance(): void {
   }
 }
 
-async function getSingleThreadedFfmpeg(
+export async function getSingleThreadedFfmpeg(
   signal: AbortSignal | undefined,
   onProgress?: (percent: number, label: string) => void
 ): Promise<FFmpeg> {

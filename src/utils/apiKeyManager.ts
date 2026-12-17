@@ -867,8 +867,44 @@ export interface ApiKeyVaultCounts {
   customTotalCount: number;
   customReadyCount: number;
   customErrorCount: number;
+  customCooldownCount: number;
+  customInvalidCount: number;
   systemConfigured: boolean;
   systemStatus: SystemKeyDisplayStatus;
+}
+
+export interface PartitionedProblemCustomKeyIds {
+  invalidKeyIds: string[];
+  cooldownKeyIds: string[];
+  allProblemKeyIds: string[];
+}
+
+/**
+ * Separates personal BYOK keys that are permanently broken ('invalid' 400/403)
+ * from healthy keys temporarily resting on 429 rate-limit cooldown.
+ * Bulk deletion MUST only ever target `invalidKeyIds`, preserving `cooldownKeyIds`.
+ */
+export function partitionProblemCustomKeyIds(
+  keys: readonly StoredApiKey[],
+  nowMs: number = Date.now()
+): PartitionedProblemCustomKeyIds {
+  const invalidKeyIds: string[] = [];
+  const cooldownKeyIds: string[] = [];
+
+  for (const item of keys) {
+    const eff = resolvePoolStatus(item.status, item.cooldownUntil, nowMs);
+    if (eff === 'invalid') {
+      invalidKeyIds.push(item.id);
+    } else if (eff === 'cooldown') {
+      cooldownKeyIds.push(item.id);
+    }
+  }
+
+  return {
+    invalidKeyIds,
+    cooldownKeyIds,
+    allProblemKeyIds: [...invalidKeyIds, ...cooldownKeyIds],
+  };
 }
 
 /**
@@ -917,6 +953,8 @@ export function summarizeApiKeyVaultCounts(
     customTotalCount: state.keys.length,
     customReadyCount,
     customErrorCount,
+    customCooldownCount,
+    customInvalidCount,
     systemConfigured: hasSystemEnvKey,
     systemStatus,
   };

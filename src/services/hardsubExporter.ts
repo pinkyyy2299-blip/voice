@@ -1,0 +1,1138 @@
+import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
+import {
+  getSingleThreadedFfmpeg,
+  muxVideoWithDubbedAudio,
+  resetCachedFfmpegInstance,
+  type MuxVideoResult,
+} from '../audio/videoMuxer';
+import {
+  clampOriginalVolumeRatio,
+  inferVideoInputExtension,
+} from '../audio/ffmpegCommandBuilder';
+import {
+  drawSubtitleOnCanvas,
+  ensureKhmerFontsReady,
+  findActiveHardsubCue,
+  type HardsubCue,
+  type SubtitleStyleConfig,
+} from '../utils/khmerSubtitleRenderer';
+
+export interface HardsubExportOptions {
+  videoUrl: string;
+  videoFile?: File | null;
+  videoFileName?: string;
+  videoDurationSec?: number;
+  audioBlob: Blob;
+  originalVolume?: number;
+  dubbedVolume?: number;
+  cues: HardsubCue[];
+  subtitleStyle: SubtitleStyleConfig;
+  signal?: AbortSignal;
+  onProgress?: (percent: number, label: string) => void;
+  onFallbackMode?: (reason: string) => void;
+}
+
+export interface SafeDimensions {
+  width: number;
+  height: number;
+}
+
+/**
+ * Safely scales video dimensions to max 1080p (short edge <= maxShortEdge, long edge <= maxLongEdge)
+ * while preserving aspect ratio and guaranteeing even dimensions required by H.264 YUV420p.
+ */
+export function computeSafeHardsubDimensions(
+  srcWidth: number,
+  srcHeight: number,
+  maxShortEdge = 1080,
+  maxLongEdge = 1920
+): SafeDimensions {
+  const rawW = Number.isFinite(srcWidth) && srcWidth >= 2 ? Math.round(srcWidth) : 1280;
+  const rawH = Number.isFinite(srcHeight) && srcHeight >= 2 ? Math.round(srcHeight) : 720;
+
+  const isPortrait = rawH > rawW;
+  const shortEdge = isPortrait ? rawW : rawH;
+  const longEdge = isPortrait ? rawH : rawW;
+
+  const scaleShort = shortEdge > maxShortEdge ? maxShortEdge / shortEdge : 1;
+  const scaleLong = longEdge > maxLongEdge ? maxLongEdge / longEdge : 1;
+  const scale = Math.min(1, scaleShort, scaleLong);
+
+  const toEven = (v: number): number => Math.max(2, Math.floor(v / 2) * 2);
+  return {
+    width: toEven(Math.round(rawW * scale)),
+    height: toEven(Math.round(rawH * scale)),
+  };
+}
+
+/**
+ * Selects a balanced H.264 bitrate (bps) based on resolution and frame rate.
+ */
+export function pickHardsubEncoderBitrate(
+  width: number,
+  height: number,
+  fps: number
+): number {
+  const pixels = Math.max(1, width * height);
+  const safeFps = Math.max(15, Math.min(60, fps));
+  const raw = Math.round(pixels * safeFps * 0.11);
+  return Math.max(1_800_000, Math.min(10_000_000, raw));
+}
+
+export function isWebCodecsHardsubSupported(): boolean {
+  return (
+    typeof VideoEncoder !== 'undefined' &&
+    typeof VideoFrame !== 'undefined' &&
+    typeof EncodedVideoChunk !== 'undefined'
+  );
+}
+
+/**
+ * Pure gate deciding whether Hardsub can run in ultra-fast 1-Pass WebCodecs mode
+ * (VideoEncoder H.264 + AudioEncoder AAC -> mp4-muxer, zero FFmpeg.wasm overhead).
+ * Requires browser AAC AudioEncoder support and originalVolume <= 0.001 (mixed/dubbed
+ * WAV already contains all desired audio).
+ */
+export function canUseOnePassWebCodecsMux(params: {
+  hasAudioEncoder: boolean;
+  audioConfigSupported: boolean;
+  originalVolume: number;
+}): boolean {
+  return (
+    Boolean(params.hasAudioEncoder) &&
+    Boolean(params.audioConfigSupported) &&
+    clampOriginalVolumeRatio(params.originalVolume) <= 0.001
+  );
+}
+
+/**
+ * Pure FFmpeg argument builder for transparent PNG subtitle overlay fallback.
+ */
+export function buildFfmpegSubtitleOverlayArgs(params: {
+  videoInputPath: string;
+  audioInputPath: string;
+  overlayFiles: Array<{ path: string; startSec: number; endSec: number }>;
+  outputPath: string;
+  width: number;
+  height: number;
+  originalVolume: number;
+  dubbedVolume: number;
+  hasOriginalAudio: boolean;
+}): string[] {
+  const {
+    videoInputPath,
+    audioInputPath,
+    overlayFiles,
+    outputPath,
+    width,
+    height,
+    originalVolume,
+    dubbedVolume,
+    hasOriginalAudio,
+  } = params;
+
+  const args: string[] = ['-fflags', '+genpts', '-i', videoInputPath, '-i', audioInputPath];
+  for (const item of overlayFiles) {
+    args.push('-i', item.path);
+  }
+
+  const filterParts: string[] = [
+    `[0:v]scale=${width}:${height}:flags=lanczos,format=rgba[vbase]`,
+  ];
+
+  let prevLabel = 'vbase';
+  for (let i = 0; i < overlayFiles.length; i += 1) {
+    const inputIdx = i + 2;
+    const nextLabel = i === overlayFiles.length - 1 ? 'vout_rgba' : `vov${i}`;
+    const start = Math.max(0, overlayFiles[i].startSec).toFixed(3);
+    const end = Math.max(overlayFiles[i].startSec + 0.05, overlayFiles[i].endSec).toFixed(3);
+    filterParts.push(
+      `[${prevLabel}][${inputIdx}:v]overlay=0:0:enable='between(t,${start},${end})'[${nextLabel}]`
+    );
+    prevLabel = nextLabel;
+  }
+
+  const finalVideoLabel = overlayFiles.length > 0 ? 'vout' : 'vbase_yuv';
+  filterParts.push(`[${prevLabel}]format=yuv420p[${finalVideoLabel}]`);
+
+  const clampedOrig = clampOriginalVolumeRatio(originalVolume);
+  const safeDub = Number.isFinite(dubbedVolume) ? Math.max(0, Math.min(2, dubbedVolume)) : 1;
+  const mixAudio = hasOriginalAudio && clampedOrig > 0.001;
+
+  if (mixAudio) {
+    filterParts.push(
+      `[0:a:0]asetpts=PTS-STARTPTS,volume=${clampedOrig.toFixed(2)}[orig]`,
+      `[1:a:0]asetpts=PTS-STARTPTS,volume=${safeDub.toFixed(2)}[dub]`,
+      `[orig][dub]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0,aresample=async=1:first_pts=0[aout]`
+    );
+  } else {
+    filterParts.push(
+      `[1:a:0]asetpts=PTS-STARTPTS,volume=${safeDub.toFixed(2)},aresample=async=1:first_pts=0[aout]`
+    );
+  }
+
+  args.push(
+    '-filter_complex',
+    filterParts.join(';'),
+    '-map',
+    `[${finalVideoLabel}]`,
+    '-map',
+    '[aout]',
+    '-c:v',
+    'libx264',
+    '-preset',
+    'ultrafast',
+    '-crf',
+    '23',
+    '-pix_fmt',
+    'yuv420p',
+    '-c:a',
+    'aac',
+    '-b:a',
+    '192k',
+    '-ar',
+    '44100',
+    '-ac',
+    '2',
+    '-movflags',
+    '+faststart',
+    '-shortest',
+    outputPath
+  );
+
+  return args;
+}
+
+let hardsubRunCounter = 0;
+
+function checkAbort(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new DOMException('Đã hủy quá trình xuất video phụ đề cứng.', 'AbortError');
+  }
+}
+
+async function loadVideoElement(
+  videoUrl: string,
+  signal?: AbortSignal
+): Promise<HTMLVideoElement> {
+  checkAbort(signal);
+  const video = document.createElement('video');
+  video.src = videoUrl;
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = 'auto';
+  video.crossOrigin = 'anonymous';
+
+  await new Promise<void>((resolve, reject) => {
+    const onLoaded = () => {
+      cleanup();
+      resolve();
+    };
+    const onError = () => {
+      cleanup();
+      reject(new Error('Không thể đọc siêu dữ liệu video gốc để gắn phụ đề cứng.'));
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(new DOMException('Đã hủy quá trình xuất video phụ đề cứng.', 'AbortError'));
+    };
+    const cleanup = () => {
+      video.removeEventListener('loadeddata', onLoaded);
+      video.removeEventListener('error', onError);
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    video.addEventListener('loadeddata', onLoaded, { once: true });
+    video.addEventListener('error', onError, { once: true });
+    signal?.addEventListener('abort', onAbort, { once: true });
+    video.load();
+  });
+
+  return video;
+}
+
+async function seekVideoToTime(
+  video: HTMLVideoElement,
+  targetSec: number,
+  signal?: AbortSignal
+): Promise<void> {
+  checkAbort(signal);
+  if (Math.abs(video.currentTime - targetSec) < 0.0005 && video.readyState >= 2) {
+    return;
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      video.removeEventListener('seeked', done);
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      video.removeEventListener('seeked', done);
+      reject(new DOMException('Đã hủy quá trình xuất video phụ đề cứng.', 'AbortError'));
+    };
+    const timer = window.setTimeout(done, 1500);
+    video.addEventListener('seeked', done, { once: true });
+    signal?.addEventListener('abort', onAbort, { once: true });
+    video.currentTime = Math.max(0, targetSec);
+  });
+}
+
+async function resolveSupportedH264EncoderConfig(
+  width: number,
+  height: number,
+  fps: number
+): Promise<VideoEncoderConfig | null> {
+  if (!isWebCodecsHardsubSupported()) return null;
+
+  const bitrate = pickHardsubEncoderBitrate(width, height, fps);
+  const codecs = ['avc1.640028', 'avc1.4d0028', 'avc1.42001f'];
+  const accelModes: HardwareAcceleration[] = ['prefer-hardware', 'no-preference'];
+
+  for (const hardwareAcceleration of accelModes) {
+    for (const codec of codecs) {
+      const candidate: VideoEncoderConfig = {
+        codec,
+        width,
+        height,
+        bitrate,
+        framerate: fps,
+        hardwareAcceleration,
+        avc: { format: 'avc' },
+      };
+      try {
+        const support = await VideoEncoder.isConfigSupported(candidate);
+        if (support.supported && support.config) {
+          return support.config;
+        }
+      } catch {
+        // Try next codec / acceleration mode
+      }
+    }
+  }
+  return null;
+}
+
+async function resolveSupportedAacAudioEncoderConfig(): Promise<AudioEncoderConfig | null> {
+  if (typeof AudioEncoder === 'undefined' || typeof AudioData === 'undefined') {
+    return null;
+  }
+  const candidate: AudioEncoderConfig = {
+    codec: 'mp4a.40.2',
+    sampleRate: 44100,
+    numberOfChannels: 2,
+    bitrate: 192_000,
+  };
+  try {
+    const support = await AudioEncoder.isConfigSupported(candidate);
+    if (support.supported && support.config) {
+      return support.config;
+    }
+  } catch {
+    // Fallback to FFmpeg audio muxing
+  }
+  return null;
+}
+
+async function decodeAudioBlobToStereo44100Planar(
+  audioBlob: Blob,
+  dubbedVolume: number,
+  signal?: AbortSignal
+): Promise<{ left: Float32Array; right: Float32Array; sampleRate: number; length: number }> {
+  checkAbort(signal);
+  const AudioCtxCtor =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtxCtor) {
+    throw new Error('WEB_AUDIO_UNAVAILABLE');
+  }
+
+  const rawBytes = await audioBlob.arrayBuffer();
+  checkAbort(signal);
+
+  const decodeCtx = new AudioCtxCtor();
+  let decoded: AudioBuffer;
+  try {
+    decoded = await decodeCtx.decodeAudioData(rawBytes.slice(0));
+  } finally {
+    await decodeCtx.close().catch(() => undefined);
+  }
+
+  checkAbort(signal);
+  const targetSampleRate = 44100;
+  const totalSamples = Math.max(1024, Math.ceil(decoded.duration * targetSampleRate));
+  const safeDub = Number.isFinite(dubbedVolume) ? Math.max(0, Math.min(2, dubbedVolume)) : 1;
+
+  if (
+    decoded.sampleRate === targetSampleRate &&
+    decoded.numberOfChannels >= 1 &&
+    Math.abs(safeDub - 1) < 0.001
+  ) {
+    const leftSrc = decoded.getChannelData(0);
+    const rightSrc = decoded.numberOfChannels > 1 ? decoded.getChannelData(1) : leftSrc;
+    return {
+      left: new Float32Array(leftSrc),
+      right: new Float32Array(rightSrc),
+      sampleRate: targetSampleRate,
+      length: leftSrc.length,
+    };
+  }
+
+  const offlineCtx = new OfflineAudioContext(2, totalSamples, targetSampleRate);
+  const src = offlineCtx.createBufferSource();
+  src.buffer = decoded;
+  const gain = offlineCtx.createGain();
+  gain.gain.value = safeDub;
+  src.connect(gain);
+  gain.connect(offlineCtx.destination);
+  src.start(0);
+
+  const rendered = await offlineCtx.startRendering();
+  checkAbort(signal);
+
+  const left = new Float32Array(rendered.getChannelData(0));
+  const right = new Float32Array(
+    rendered.numberOfChannels > 1 ? rendered.getChannelData(1) : rendered.getChannelData(0)
+  );
+  // Soft-clamp to [-1, 1] when dubbedVolume > 1
+  if (safeDub > 1) {
+    for (let i = 0; i < left.length; i += 1) {
+      if (left[i] > 1) left[i] = 1;
+      else if (left[i] < -1) left[i] = -1;
+      if (right[i] > 1) right[i] = 1;
+      else if (right[i] < -1) right[i] = -1;
+    }
+  }
+  return {
+    left,
+    right,
+    sampleRate: targetSampleRate,
+    length: left.length,
+  };
+}
+
+async function waitForEncoderBackpressure(
+  encoder: VideoEncoder,
+  signal?: AbortSignal
+): Promise<void> {
+  while (encoder.encodeQueueSize > 10) {
+    checkAbort(signal);
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 10));
+  }
+}
+
+async function waitForAudioEncoderBackpressure(
+  encoder: AudioEncoder,
+  signal?: AbortSignal
+): Promise<void> {
+  while (encoder.encodeQueueSize > 24) {
+    checkAbort(signal);
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 8));
+  }
+}
+
+async function muxHardsubVideoWithAudioAndOriginal(params: {
+  hardsubVideoBlob: Blob;
+  originalVideoFile?: File | null;
+  originalVideoUrl: string;
+  originalVideoFileName?: string;
+  audioBlob: Blob;
+  originalVolume: number;
+  dubbedVolume: number;
+  durationSec: number;
+  width: number;
+  height: number;
+  signal?: AbortSignal;
+  onProgress?: (percent: number, label: string) => void;
+}): Promise<MuxVideoResult> {
+  const {
+    hardsubVideoBlob,
+    originalVideoFile,
+    originalVideoUrl,
+    originalVideoFileName,
+    audioBlob,
+    originalVolume,
+    dubbedVolume,
+    durationSec,
+    width,
+    height,
+    signal,
+    onProgress,
+  } = params;
+
+  const clampedOrig = clampOriginalVolumeRatio(originalVolume);
+
+  // Fast path: dubbed/mixed WAV already contains everything (originalVolume == 0) -> pure -c:v copy (<1s)
+  if (clampedOrig <= 0.001) {
+    const hardsubUrl = URL.createObjectURL(hardsubVideoBlob);
+    try {
+      const hardsubFile = new File([hardsubVideoBlob], 'hardsub_video.mp4', {
+        type: 'video/mp4',
+      });
+      const muxed = await muxVideoWithDubbedAudio({
+        videoUrl: hardsubUrl,
+        videoFile: hardsubFile,
+        videoFileName: 'hardsub_video.mp4',
+        videoDurationSec: durationSec,
+        audioBlob,
+        originalVolume: 0,
+        dubbedVolume,
+        forceCfrSync: false,
+        signal,
+        onProgress: (pct, label) => {
+          const mapped = 85 + Math.round((pct / 100) * 15);
+          onProgress?.(Math.min(100, mapped), label);
+        },
+      });
+      return {
+        ...muxed,
+        width: muxed.width || width,
+        height: muxed.height || height,
+        durationSec: muxed.durationSec || durationSec,
+      };
+    } finally {
+      URL.revokeObjectURL(hardsubUrl);
+    }
+  }
+
+  // Blend path: keep hardsubbed video (-c:v copy) + mix original video's audio + dubbed audio
+  const ffmpeg = await getSingleThreadedFfmpeg(signal, onProgress);
+  const runId = ++hardsubRunCounter;
+  const origExt = inferVideoInputExtension(
+    originalVideoFileName || originalVideoFile?.name,
+    originalVideoFile?.type
+  );
+  const hardsubPath = `hs_vid_${runId}.mp4`;
+  const origPath = `hs_orig_${runId}.${origExt}`;
+  const audioPath = `hs_dub_${runId}.wav`;
+  const outputPath = `hs_out_${runId}.mp4`;
+
+  const origBytes = originalVideoFile
+    ? new Uint8Array(await originalVideoFile.arrayBuffer())
+    : new Uint8Array(await (await fetch(originalVideoUrl, { signal })).arrayBuffer());
+  const hardsubBytes = new Uint8Array(await hardsubVideoBlob.arrayBuffer());
+  const audioBytes = new Uint8Array(await audioBlob.arrayBuffer());
+
+  const safeDub = Number.isFinite(dubbedVolume) ? Math.max(0, Math.min(2, dubbedVolume)) : 1;
+
+  try {
+    onProgress?.(88, 'Đang ghép luồng phụ đề GPU với âm thanh lồng tiếng...');
+    await ffmpeg.writeFile(hardsubPath, hardsubBytes);
+    await ffmpeg.writeFile(origPath, origBytes);
+    await ffmpeg.writeFile(audioPath, audioBytes);
+
+    let exitCode = await ffmpeg.exec([
+      '-i',
+      hardsubPath,
+      '-i',
+      origPath,
+      '-i',
+      audioPath,
+      '-filter_complex',
+      `[1:a:0]asetpts=PTS-STARTPTS,volume=${clampedOrig.toFixed(2)}[orig];[2:a:0]asetpts=PTS-STARTPTS,volume=${safeDub.toFixed(2)}[dub];[orig][dub]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0,aresample=async=1:first_pts=0[aout]`,
+      '-map',
+      '0:v:0',
+      '-map',
+      '[aout]',
+      '-c:v',
+      'copy',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '192k',
+      '-ar',
+      '44100',
+      '-ac',
+      '2',
+      '-movflags',
+      '+faststart',
+      '-shortest',
+      outputPath,
+    ]);
+
+    if (exitCode !== 0) {
+      // Original video likely had no audio track -> fallback cleanly to dubbed audio only
+      exitCode = await ffmpeg.exec([
+        '-i',
+        hardsubPath,
+        '-i',
+        audioPath,
+        '-map',
+        '0:v:0',
+        '-map',
+        '1:a:0',
+        '-c:v',
+        'copy',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '192k',
+        '-ar',
+        '44100',
+        '-ac',
+        '2',
+        '-af',
+        'asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0',
+        '-movflags',
+        '+faststart',
+        '-shortest',
+        outputPath,
+      ]);
+    }
+
+    if (exitCode !== 0) {
+      throw new Error(`FFmpeg không thể ghép âm thanh vào video phụ đề (mã lỗi ${exitCode}).`);
+    }
+
+    const rawOut = await ffmpeg.readFile(outputPath);
+    const outBytes =
+      rawOut instanceof Uint8Array
+        ? new Uint8Array(rawOut)
+        : new TextEncoder().encode(String(rawOut));
+    const finalBlob = new Blob([outBytes], { type: 'video/mp4' });
+    onProgress?.(100, 'Hoàn tất xuất video MP4 kèm phụ đề Khmer!');
+    return {
+      blob: finalBlob,
+      mimeType: 'video/mp4',
+      extension: 'mp4',
+      engine: 'ffmpeg',
+      muxMode: 'stream_copy',
+      durationSec,
+      width,
+      height,
+      sizeBytes: finalBlob.size,
+    };
+  } finally {
+    await Promise.allSettled([
+      ffmpeg.deleteFile(hardsubPath),
+      ffmpeg.deleteFile(origPath),
+      ffmpeg.deleteFile(audioPath),
+      ffmpeg.deleteFile(outputPath),
+    ]);
+  }
+}
+
+async function exportHardsubViaWebCodecs(
+  options: HardsubExportOptions
+): Promise<MuxVideoResult> {
+  const {
+    videoUrl,
+    videoFile,
+    videoFileName,
+    videoDurationSec,
+    audioBlob,
+    originalVolume = 0,
+    dubbedVolume = 1,
+    cues,
+    subtitleStyle,
+    signal,
+    onProgress,
+  } = options;
+
+  checkAbort(signal);
+  onProgress?.(3, 'Đang nạp font Khmer & chuẩn bị bộ mã hóa GPU...');
+  await ensureKhmerFontsReady(subtitleStyle.fontFamily);
+
+  const video = await loadVideoElement(videoUrl, signal);
+  const srcWidth = video.videoWidth || 1280;
+  const srcHeight = video.videoHeight || 720;
+  const durationSec =
+    Number.isFinite(video.duration) && video.duration > 0
+      ? video.duration
+      : videoDurationSec && videoDurationSec > 0
+        ? videoDurationSec
+        : 5;
+
+  const { width, height } = computeSafeHardsubDimensions(srcWidth, srcHeight);
+  const fps = durationSec > 180 ? 25 : 30;
+  const encoderConfig = await resolveSupportedH264EncoderConfig(width, height, fps);
+
+  if (!encoderConfig) {
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+    throw new Error('WEBCODECS_H264_UNSUPPORTED');
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d', { alpha: false });
+  if (!ctx) {
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+    throw new Error('Không thể khởi tạo Canvas 2D để vẽ phụ đề.');
+  }
+
+  const aacConfig = await resolveSupportedAacAudioEncoderConfig();
+  let useOnePass = canUseOnePassWebCodecsMux({
+    hasAudioEncoder: typeof AudioEncoder !== 'undefined' && typeof AudioData !== 'undefined',
+    audioConfigSupported: Boolean(aacConfig),
+    originalVolume,
+  });
+
+  let decodedPlanarAudio: {
+    left: Float32Array;
+    right: Float32Array;
+    sampleRate: number;
+    length: number;
+  } | null = null;
+
+  if (useOnePass && aacConfig) {
+    try {
+      onProgress?.(4, 'Đang giải mã âm thanh 44.1kHz Stereo cho chế độ GPU 1-Pass...');
+      decodedPlanarAudio = await decodeAudioBlobToStereo44100Planar(
+        audioBlob,
+        dubbedVolume,
+        signal
+      );
+    } catch (audioDecodeErr) {
+      if (audioDecodeErr instanceof DOMException && audioDecodeErr.name === 'AbortError') {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+        throw audioDecodeErr;
+      }
+      // Gracefully fall back to 2-pass WebCodecs video + FFmpeg audio muxing
+      useOnePass = false;
+      decodedPlanarAudio = null;
+    }
+  }
+
+  const target = new ArrayBufferTarget();
+  const muxer = new Muxer({
+    target,
+    video: {
+      codec: 'avc',
+      width,
+      height,
+    },
+    ...(useOnePass && decodedPlanarAudio
+      ? {
+          audio: {
+            codec: 'aac' as const,
+            numberOfChannels: 2,
+            sampleRate: 44100,
+          },
+        }
+      : {}),
+    fastStart: 'in-memory',
+    firstTimestampBehavior: 'offset',
+  });
+
+  let encodeError: Error | null = null;
+  const encoder = new VideoEncoder({
+    output: (chunk, meta) => {
+      muxer.addVideoChunk(chunk, meta);
+    },
+    error: (err) => {
+      encodeError = err instanceof Error ? err : new Error(String(err));
+    },
+  });
+
+  let audioEncoder: AudioEncoder | null = null;
+  if (useOnePass && aacConfig && decodedPlanarAudio) {
+    audioEncoder = new AudioEncoder({
+      output: (chunk, meta) => {
+        muxer.addAudioChunk(chunk, meta);
+      },
+      error: (err) => {
+        if (!encodeError) {
+          encodeError = err instanceof Error ? err : new Error(String(err));
+        }
+      },
+    });
+    audioEncoder.configure(aacConfig);
+  }
+
+  encoder.configure(encoderConfig);
+
+  const totalFrames = Math.max(1, Math.ceil(durationSec * fps));
+  const frameDurationUs = Math.round(1_000_000 / fps);
+
+  try {
+    onProgress?.(
+      6,
+      audioEncoder
+        ? `Đang ghi phụ đề GPU 1-Pass (${width}×${height} @ ${fps}fps)...`
+        : `Đang ghi phụ đề Khmer GPU (${width}×${height} @ ${fps}fps)...`
+    );
+
+    for (let frameIdx = 0; frameIdx < totalFrames; frameIdx += 1) {
+      checkAbort(signal);
+      if (encodeError) {
+        throw encodeError;
+      }
+
+      await waitForEncoderBackpressure(encoder, signal);
+
+      const tSec = Math.min(Math.max(0, durationSec - 0.002), frameIdx / fps);
+      await seekVideoToTime(video, tSec, signal);
+
+      ctx.drawImage(video, 0, 0, width, height);
+
+      const activeCue = findActiveHardsubCue(cues, tSec);
+      if (activeCue) {
+        drawSubtitleOnCanvas(ctx, width, height, activeCue, subtitleStyle);
+      }
+
+      const timestampUs = Math.round((frameIdx * 1_000_000) / fps);
+      const frame = new VideoFrame(canvas, {
+        timestamp: timestampUs,
+        duration: frameDurationUs,
+      });
+
+      try {
+        encoder.encode(frame, { keyFrame: frameIdx % (fps * 2) === 0 });
+      } finally {
+        // Strict GPU/RAM memory hygiene: release every VideoFrame immediately
+        frame.close();
+      }
+
+      if (frameIdx % 4 === 0 || frameIdx === totalFrames - 1) {
+        const pct = 6 + Math.round(((frameIdx + 1) / totalFrames) * (audioEncoder ? 76 : 78));
+        onProgress?.(
+          Math.min(audioEncoder ? 82 : 84, pct),
+          audioEncoder
+            ? `Đang ghi phụ đề GPU 1-Pass (${frameIdx + 1}/${totalFrames} khung hình)...`
+            : `Đang ghi phụ đề GPU (${frameIdx + 1}/${totalFrames} khung hình)...`
+        );
+      }
+    }
+
+    if (audioEncoder && decodedPlanarAudio) {
+      onProgress?.(84, 'Đang mã hóa âm thanh AAC 44.1kHz trực tiếp (không qua FFmpeg)...');
+      const { left, right, sampleRate, length } = decodedPlanarAudio;
+      const maxSamples = Math.min(length, Math.ceil((durationSec + 0.25) * sampleRate));
+      const chunkSize = 1024;
+
+      for (let offset = 0; offset < maxSamples; offset += chunkSize) {
+        checkAbort(signal);
+        if (encodeError) {
+          throw encodeError;
+        }
+        await waitForAudioEncoderBackpressure(audioEncoder, signal);
+
+        const frames = Math.min(chunkSize, maxSamples - offset);
+        const planarBuffer = new Float32Array(frames * 2);
+        planarBuffer.set(left.subarray(offset, offset + frames), 0);
+        planarBuffer.set(right.subarray(offset, offset + frames), frames);
+
+        const audioData = new AudioData({
+          format: 'f32-planar',
+          sampleRate,
+          numberOfFrames: frames,
+          numberOfChannels: 2,
+          timestamp: Math.round((offset * 1_000_000) / sampleRate),
+          data: planarBuffer,
+        });
+
+        try {
+          audioEncoder.encode(audioData);
+        } finally {
+          // Strict RAM hygiene: release every AudioData buffer immediately
+          audioData.close();
+        }
+
+        if (offset % (chunkSize * 64) === 0) {
+          const audioPct = 84 + Math.round(((offset + frames) / Math.max(1, maxSamples)) * 12);
+          onProgress?.(Math.min(96, audioPct), 'Đang đóng gói âm thanh AAC vào MP4 GPU...');
+        }
+      }
+
+      onProgress?.(97, 'Đang hoàn tất tệp MP4 1-Pass WebCodecs...');
+      await Promise.all([encoder.flush(), audioEncoder.flush()]);
+      if (encodeError) {
+        throw encodeError;
+      }
+      muxer.finalize();
+
+      const finalBlob = new Blob([target.buffer], { type: 'video/mp4' });
+      onProgress?.(100, 'Hoàn tất xuất video MP4 kèm phụ đề Khmer (GPU 1-Pass)!');
+      return {
+        blob: finalBlob,
+        mimeType: 'video/mp4',
+        extension: 'mp4',
+        engine: 'ffmpeg',
+        muxMode: 'webcodecs_1pass',
+        durationSec,
+        width,
+        height,
+        sizeBytes: finalBlob.size,
+      };
+    }
+
+    onProgress?.(85, 'Đang hoàn tất nén luồng hình H.264...');
+    await encoder.flush();
+    if (encodeError) {
+      throw encodeError;
+    }
+    muxer.finalize();
+
+    const hardsubVideoBlob = new Blob([target.buffer], { type: 'video/mp4' });
+    const muxed = await muxHardsubVideoWithAudioAndOriginal({
+      hardsubVideoBlob,
+      originalVideoFile: videoFile,
+      originalVideoUrl: videoUrl,
+      originalVideoFileName: videoFileName,
+      audioBlob,
+      originalVolume,
+      dubbedVolume,
+      durationSec,
+      width,
+      height,
+      signal,
+      onProgress,
+    });
+    return {
+      ...muxed,
+      muxMode: 'webcodecs_ffmpeg_mux',
+    };
+  } finally {
+    try {
+      if (audioEncoder && audioEncoder.state !== 'closed') {
+        audioEncoder.close();
+      }
+    } catch {
+      // Ignore close error
+    }
+    try {
+      if (encoder.state !== 'closed') {
+        encoder.close();
+      }
+    } catch {
+      // Ignore close error
+    }
+    try {
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+    } catch {
+      // Ignore cleanup error
+    }
+  }
+}
+
+async function canvasToPngUint8Array(canvas: HTMLCanvasElement): Promise<Uint8Array> {
+  const blob = await new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob((b) => {
+      if (b) resolve(b);
+      else reject(new Error('Không thể xuất ảnh PNG phụ đề từ Canvas.'));
+    }, 'image/png');
+  });
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
+async function exportHardsubViaFfmpegPngFallback(
+  options: HardsubExportOptions
+): Promise<MuxVideoResult> {
+  const {
+    videoUrl,
+    videoFile,
+    videoFileName,
+    videoDurationSec,
+    audioBlob,
+    originalVolume = 0,
+    dubbedVolume = 1,
+    cues,
+    subtitleStyle,
+    signal,
+    onProgress,
+    onFallbackMode,
+  } = options;
+
+  checkAbort(signal);
+  onFallbackMode?.(
+    'Trình duyệt không hỗ trợ WebCodecs H.264 GPU — đang chuyển sang chế độ tương thích FFmpeg PNG Overlay.'
+  );
+  onProgress?.(5, 'Đang chạy chế độ tương thích (FFmpeg PNG Overlay)...');
+  await ensureKhmerFontsReady(subtitleStyle.fontFamily);
+
+  const video = await loadVideoElement(videoUrl, signal);
+  const srcWidth = video.videoWidth || 1280;
+  const srcHeight = video.videoHeight || 720;
+  const durationSec =
+    Number.isFinite(video.duration) && video.duration > 0
+      ? video.duration
+      : videoDurationSec && videoDurationSec > 0
+        ? videoDurationSec
+        : 5;
+
+  video.pause();
+  video.removeAttribute('src');
+  video.load();
+
+  // Cap fallback WASM overlay resolution cleanly at 720p for fast browser performance
+  const { width, height } = computeSafeHardsubDimensions(srcWidth, srcHeight, 720, 1280);
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Không thể khởi tạo Canvas 2D cho chế độ phụ đề tương thích.');
+  }
+
+  const ffmpeg = await getSingleThreadedFfmpeg(signal, onProgress);
+  const runId = ++hardsubRunCounter;
+  const videoExt = inferVideoInputExtension(
+    videoFileName || videoFile?.name,
+    videoFile?.type
+  );
+  const videoPath = `hs_fb_in_${runId}.${videoExt}`;
+  const audioPath = `hs_fb_aud_${runId}.wav`;
+  const outputPath = `hs_fb_out_${runId}.mp4`;
+  const tempFiles: string[] = [videoPath, audioPath, outputPath];
+
+  const onFfmpegProgress = ({ progress }: { progress: number }) => {
+    const safeP = Number.isFinite(progress) ? Math.max(0, Math.min(1, progress)) : 0;
+    const mapped = 30 + Math.round(safeP * 67);
+    onProgress?.(
+      Math.min(97, mapped),
+      `Đang ghép phụ đề tương thích FFmpeg (${Math.round(safeP * 100)}%)...`
+    );
+  };
+
+  try {
+    const videoBytes = videoFile
+      ? new Uint8Array(await videoFile.arrayBuffer())
+      : new Uint8Array(await (await fetch(videoUrl, { signal })).arrayBuffer());
+    const audioBytes = new Uint8Array(await audioBlob.arrayBuffer());
+
+    await ffmpeg.writeFile(videoPath, videoBytes);
+    await ffmpeg.writeFile(audioPath, audioBytes);
+
+    // Cap maximum PNG overlay layers in a single FFmpeg filtergraph to avoid WASM RAM spikes
+    const activeCues = cues.slice(0, 60);
+    const overlayFiles: Array<{ path: string; startSec: number; endSec: number }> = [];
+
+    for (let i = 0; i < activeCues.length; i += 1) {
+      checkAbort(signal);
+      const cue = activeCues[i];
+      ctx.clearRect(0, 0, width, height);
+      const drawn = drawSubtitleOnCanvas(ctx, width, height, cue, subtitleStyle);
+      if (!drawn) continue;
+
+      const pngBytes = await canvasToPngUint8Array(canvas);
+      const pngPath = `hs_fb_sub_${runId}_${i}.png`;
+      await ffmpeg.writeFile(pngPath, pngBytes);
+      tempFiles.push(pngPath);
+      overlayFiles.push({
+        path: pngPath,
+        startSec: cue.startSec,
+        endSec: cue.endSec,
+      });
+
+      const prepPct = 10 + Math.round(((i + 1) / Math.max(1, activeCues.length)) * 18);
+      onProgress?.(prepPct, `Đang tạo lớp chữ Khmer (${i + 1}/${activeCues.length})...`);
+    }
+
+    ffmpeg.on('progress', onFfmpegProgress);
+    const args = buildFfmpegSubtitleOverlayArgs({
+      videoInputPath: videoPath,
+      audioInputPath: audioPath,
+      overlayFiles,
+      outputPath,
+      width,
+      height,
+      originalVolume,
+      dubbedVolume,
+      hasOriginalAudio: clampOriginalVolumeRatio(originalVolume) > 0.001,
+    });
+
+    let exitCode = await ffmpeg.exec(args);
+    if (exitCode !== 0 && clampOriginalVolumeRatio(originalVolume) > 0.001) {
+      // Retry without original video audio stream in case source video is silent
+      const retryArgs = buildFfmpegSubtitleOverlayArgs({
+        videoInputPath: videoPath,
+        audioInputPath: audioPath,
+        overlayFiles,
+        outputPath,
+        width,
+        height,
+        originalVolume: 0,
+        dubbedVolume,
+        hasOriginalAudio: false,
+      });
+      exitCode = await ffmpeg.exec(retryArgs);
+    }
+
+    if (exitCode !== 0) {
+      resetCachedFfmpegInstance();
+      throw new Error(`FFmpeg PNG Overlay gặp lỗi (mã lỗi ${exitCode}).`);
+    }
+
+    const rawOut = await ffmpeg.readFile(outputPath);
+    const outBytes =
+      rawOut instanceof Uint8Array
+        ? new Uint8Array(rawOut)
+        : new TextEncoder().encode(String(rawOut));
+    const finalBlob = new Blob([outBytes], { type: 'video/mp4' });
+    onProgress?.(100, 'Hoàn tất xuất video phụ đề Khmer (chế độ tương thích)!');
+
+    return {
+      blob: finalBlob,
+      mimeType: 'video/mp4',
+      extension: 'mp4',
+      engine: 'ffmpeg',
+      muxMode: 'ffmpeg_hardsub',
+      durationSec,
+      width,
+      height,
+      sizeBytes: finalBlob.size,
+    };
+  } finally {
+    ffmpeg.off('progress', onFfmpegProgress);
+    await Promise.allSettled(tempFiles.map((f) => ffmpeg.deleteFile(f)));
+  }
+}
+
+/**
+ * Exports a video with hardcoded Khmer subtitles:
+ * - Primary: GPU-accelerated WebCodecs (`VideoEncoder` H.264) + HTML5 Canvas + `mp4-muxer`,
+ *   followed by ultra-fast FFmpeg `-c:v copy` audio muxing for 100% A/V sync.
+ * - Fallback: Transparent Canvas PNG overlays composited via FFmpeg.wasm if WebCodecs is unavailable.
+ */
+export async function exportHardsubbedVideo(
+  options: HardsubExportOptions
+): Promise<MuxVideoResult> {
+  checkAbort(options.signal);
+
+  if (!options.cues || options.cues.length === 0) {
+    return muxVideoWithDubbedAudio({
+      videoUrl: options.videoUrl,
+      videoFile: options.videoFile,
+      videoFileName: options.videoFileName,
+      videoDurationSec: options.videoDurationSec,
+      audioBlob: options.audioBlob,
+      originalVolume: options.originalVolume,
+      dubbedVolume: options.dubbedVolume,
+      signal: options.signal,
+      onProgress: options.onProgress,
+    });
+  }
+
+  if (isWebCodecsHardsubSupported()) {
+    try {
+      return await exportHardsubViaWebCodecs(options);
+    } catch (err) {
+      if (
+        options.signal?.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError')
+      ) {
+        throw new DOMException('Đã hủy quá trình xuất video phụ đề cứng.', 'AbortError');
+      }
+      // Automatically fall back to FFmpeg PNG Overlay on any WebCodecs codec/encoder incompatibility
+      return exportHardsubViaFfmpegPngFallback(options);
+    }
+  }
+
+  return exportHardsubViaFfmpegPngFallback(options);
+}

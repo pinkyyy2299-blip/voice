@@ -127,7 +127,7 @@ export const AdminVietQrTab: React.FC<AdminVietQrTabProps> = ({
       accountName: normalizeBankAccountName(
         debouncedPreviewInput.accountName || 'KHMER AI STUDIO'
       ),
-      amountVnd: 59_000,
+      amountVnd: 69_000,
       orderCode: 'KVSDEMO234',
     });
   }, [debouncedPreviewInput]);
@@ -431,7 +431,7 @@ export const AdminVietQrTab: React.FC<AdminVietQrTabProps> = ({
           {/* Live Sample VietQR Preview */}
           <div className="lg:col-span-4 rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-slate-900/60 p-3.5 flex flex-col items-center text-center space-y-2">
             <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-              Xem trước mã VietQR mẫu (59.000đ)
+              Xem trước mã VietQR mẫu (69.000đ)
             </span>
             <div className="w-36 h-36 rounded-lg bg-white border border-slate-200 p-1.5 flex items-center justify-center overflow-hidden">
               {sampleQrUrl && !sampleQrFailed ? (

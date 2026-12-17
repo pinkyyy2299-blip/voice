@@ -229,10 +229,10 @@ create table if not exists public.pricing_plans (
 -- Seed / synchronize official 5 plans (including Lifetime Key)
 insert into public.pricing_plans (id, name, plan, duration_days, price_vnd, badge, description, is_active, sort_order)
 values
-  ('pro_30', 'Pro 1 Tháng', 'pro', 30, 59000, '', 'Mở khóa toàn bộ tính năng, không giới hạn thời lượng video, xuất MP4 & đồng bộ API Key', true, 1),
-  ('pro_90', 'Pro 3 Tháng', 'pro', 90, 159000, 'Tiết kiệm 10%', 'Tối ưu cho người sản xuất nội dung đều đặn mỗi tuần, đầy đủ xuất MP4 & đồng bộ API Key', true, 2),
-  ('pro_180', 'Pro 6 Tháng', 'pro', 180, 299000, 'Phổ biến', 'Lựa chọn được ưa chuộng nhất: 6 tháng ổn định, không giới hạn video & tự động lưu thư mục', true, 3),
-  ('pro_365', 'Pro 1 Năm', 'pro', 365, 499000, 'Tiết kiệm 30%', 'Chi phí tối ưu cho cả năm làm việc liên tục, mở khóa trọn bộ công cụ lồng tiếng & ghép MP4', true, 4),
+  ('pro_30', 'Pro 1 Tháng', 'pro', 30, 69000, '', 'Mở khóa toàn bộ tính năng, không giới hạn thời lượng video, xuất MP4 & đồng bộ API Key', true, 1),
+  ('pro_90', 'Pro 3 Tháng', 'pro', 90, 179000, 'Tiết kiệm 13%', 'Tối ưu cho người sản xuất nội dung đều đặn mỗi tuần, đầy đủ xuất MP4 & đồng bộ API Key', true, 2),
+  ('pro_180', 'Pro 6 Tháng', 'pro', 180, 299000, 'Bán chạy · -28%', 'Lựa chọn được ưa chuộng nhất: 6 tháng ổn định, không giới hạn video & tự động lưu thư mục', true, 3),
+  ('pro_365', 'Pro 1 Năm', 'pro', 365, 499000, 'Tiết kiệm 40%', 'Chi phí tối ưu cho cả năm làm việc liên tục, mở khóa trọn bộ công cụ lồng tiếng & ghép MP4', true, 4),
   ('pro_lifetime', 'Key Vĩnh Viễn', 'pro', 36500, 1499000, 'Mua 1 lần', 'Thanh toán 1 lần duy nhất, sử dụng trọn đời không cần gia hạn — mở khóa toàn bộ tính năng Pro', true, 5)
 on conflict (id) do nothing;
 

@@ -20,6 +20,7 @@ import {
 import type {
   CharacterProfile,
   DialogueLine,
+  LineTimingMetrics,
   MixerSettings,
   RecordingTake,
   VoiceMode,
@@ -30,6 +31,12 @@ import {
   buildNleTimelineBlocks,
   findActiveLineIdAtTime,
 } from '../utils/studioUiHelpers';
+import {
+  buildHardsubCues,
+  findActiveHardsubCue,
+  type SubtitleStyleConfig,
+} from '../utils/khmerSubtitleRenderer';
+import { SubtitlePreviewOverlay } from './SubtitlePreviewOverlay';
 
 interface Step3VideoPreviewStageProps {
   videoUrl: string | null;
@@ -65,6 +72,10 @@ interface Step3VideoPreviewStageProps {
   mixerDrawerContent?: React.ReactNode;
   /** When true, hides duplicate mixer drawer & render/export CTAs (owned by Step3StudioControlPanel) */
   compactStageOnly?: boolean;
+  /** Optional Hardsub configuration + updater for interactive preview drag & drop */
+  subtitleStyle?: SubtitleStyleConfig;
+  onChangeSubtitleStyle?: (patch: Partial<SubtitleStyleConfig>) => void;
+  lineTimingMetrics?: Record<string, LineTimingMetrics>;
 }
 
 const DEFAULT_TRACK1_BARS = [
@@ -106,7 +117,11 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
   customBgmName = null,
   mixerDrawerContent,
   compactStageOnly = false,
+  subtitleStyle,
+  onChangeSubtitleStyle,
+  lineTimingMetrics,
 }) => {
+  const stageBoxRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const dubAudioRef = useRef<HTMLAudioElement | null>(null);
 
@@ -121,6 +136,10 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
   const [volume, setVolume] = useState(95);
   const [isMixerOpen, setIsMixerOpen] = useState(false);
   const [dubAudioUrl, setDubAudioUrl] = useState<string | null>(null);
+  const [videoNaturalDimensions, setVideoNaturalDimensions] = useState<{
+    width: number;
+    height: number;
+  } | null>(null);
 
   useEffect(() => {
     if (activeTake?.mixedWavUrl) {
@@ -191,12 +210,23 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
   useEffect(() => {
     setIsPlaying(false);
     setCurrentTime(0);
+    setVideoNaturalDimensions(null);
     if (mediaDurationSec && mediaDurationSec > 0) {
       setDuration(mediaDurationSec);
     } else if (activeTake?.durationSec && activeTake.durationSec > 0) {
       setDuration(activeTake.durationSec);
     }
   }, [videoUrl, mediaDurationSec, activeTake?.durationSec]);
+
+  const hardsubCues = useMemo(
+    () =>
+      buildHardsubCues({
+        lines,
+        lineTimingMetrics,
+        defaultPauseSec: mixerSettings.linePauseSec,
+      }),
+    [lines, lineTimingMetrics, mixerSettings.linePauseSec]
+  );
 
   // Compute NLE blocks for real-time subtitle + active line highlight
   const effectiveDuration = Math.max(
@@ -386,8 +416,13 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
 
       {/* 1. LIVE 16:9 VIDEO PREVIEW STAGE (or Studio Audio Stage when Text-only) */}
       <div
+        ref={stageBoxRef}
         className={`relative bg-[#060A14] overflow-hidden border-b border-slate-200 dark:border-white/10 group ${
-          compactStageOnly ? 'h-[196px] sm:h-[212px]' : 'aspect-video'
+          compactStageOnly
+            ? subtitleStyle?.enabled
+              ? 'h-[224px] sm:h-[244px]'
+              : 'h-[196px] sm:h-[212px]'
+            : 'aspect-video'
         }`}
       >
         {hasVideoSource && videoUrl ? (
@@ -400,6 +435,12 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
             onLoadedMetadata={(e) => {
               const dur = e.currentTarget.duration;
               if (Number.isFinite(dur) && dur > 0) setDuration(dur);
+              if (e.currentTarget.videoWidth > 0 && e.currentTarget.videoHeight > 0) {
+                setVideoNaturalDimensions({
+                  width: e.currentTarget.videoWidth,
+                  height: e.currentTarget.videoHeight,
+                });
+              }
               applyExclusiveAudioRouting(effectiveAudioSource, volume);
             }}
             onTimeUpdate={() => syncDubAudioToVideo(false)}
@@ -415,6 +456,18 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
             onClick={() => void handleTogglePlay()}
             className="w-full h-full object-contain cursor-pointer"
           />
+        ) : subtitleStyle?.enabled ? (
+          /* Clean Dark 16:9 Preview Canvas Backdrop so WYSIWYG Hardsub pops clearly */
+          <div className="w-full h-full relative bg-gradient-to-br from-[#070B14] via-[#0E1729] to-[#081222]">
+            <div
+              className="absolute inset-0 opacity-20 pointer-events-none"
+              style={{
+                backgroundImage:
+                  'radial-gradient(circle at 1px 1px, rgba(148,163,184,0.35) 1px, transparent 0)',
+                backgroundSize: '20px 20px',
+              }}
+            />
+          </div>
         ) : (
           /* Clean Text-Only Studio Stage */
           <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center bg-gradient-to-br from-[#0B1120] via-[#111A2E] to-[#0E1E36]">
@@ -444,8 +497,29 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
           </div>
         )}
 
+        {/* Interactive WYSIWYG Hardsub Drag & Drop Overlay (only when Hardsub is enabled) */}
+        {subtitleStyle?.enabled && onChangeSubtitleStyle ? (
+          <SubtitlePreviewOverlay
+            stageRef={stageBoxRef}
+            videoDimensions={hasVideoSource ? videoNaturalDimensions : null}
+            cue={
+              findActiveHardsubCue(hardsubCues, currentTime) ??
+              (isPlaying
+                ? null
+                : activeLine
+                  ? {
+                      khmerText: activeLine.khmerText,
+                      vietnameseText: activeLine.vietnameseMeaning,
+                    }
+                  : hardsubCues[0] ?? null)
+            }
+            styleConfig={subtitleStyle}
+            onChangeStyle={onChangeSubtitleStyle}
+          />
+        ) : null}
+
         {/* Top-Left Video Filename Pill & Top-Right Fullscreen NLE Button */}
-        <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2 pointer-events-none">
+        <div className="absolute top-2.5 left-2.5 right-2.5 z-20 flex items-center justify-between gap-2 pointer-events-none">
           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950/75 backdrop-blur-md border border-white/10 text-[11px] font-semibold text-slate-100 max-w-[70%] truncate">
             <Film className="w-3 h-3 text-cyan-400 shrink-0" aria-hidden="true" />
             <span className="truncate">
@@ -467,8 +541,8 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
           ) : null}
         </div>
 
-        {/* Synced Floating Dual-Line Subtitle Overlay (Khmer + Vietnamese) */}
-        {activeLine && hasVideoSource ? (
+        {/* Synced Floating Dual-Line Subtitle Overlay (hidden when WYSIWYG Hardsub is active) */}
+        {activeLine && hasVideoSource && !subtitleStyle?.enabled ? (
           <div className="absolute bottom-3 left-3 right-3 pointer-events-none flex justify-center">
             <div className="max-w-[94%] rounded-xl bg-slate-950/80 backdrop-blur-sm border border-white/10 px-3.5 py-2 text-center shadow-lg">
               <p className="font-khmer text-xs sm:text-sm font-bold text-white leading-snug line-clamp-2">
@@ -698,68 +772,70 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
           </div>
         ) : null}
 
-        {/* 4. VISUAL 2-TRACK WAVEFORM BOX */}
-        <div className="rounded-xl bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-white/10 p-3 space-y-2.5">
-          {/* Track 1: Original Audio & BGM */}
-          <div className="space-y-1">
-            <div className="flex items-center justify-between text-[10px] font-semibold">
-              <span className="text-slate-600 dark:text-slate-300">
-                Track 1: Nhạc nền &amp; Tiếng gốc
-              </span>
-              <span className="font-mono text-slate-400 dark:text-slate-500">
-                {mixerSettings.keepOriginalVideoAudio
-                  ? `${Math.round(mixerSettings.originalAudioVolume)}% / ${Math.round(mixerSettings.originalSpeechDuckLevel)}%`
-                  : 'Đã tắt gốc'}
-              </span>
+        {/* 4. VISUAL 2-TRACK WAVEFORM BOX (collapsed in compact Hardsub mode to keep preview + controls visible together) */}
+        {!(compactStageOnly && subtitleStyle?.enabled) ? (
+          <div className="rounded-xl bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-white/10 p-3 space-y-2.5">
+            {/* Track 1: Original Audio & BGM */}
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[10px] font-semibold">
+                <span className="text-slate-600 dark:text-slate-300">
+                  Track 1: Nhạc nền &amp; Tiếng gốc
+                </span>
+                <span className="font-mono text-slate-400 dark:text-slate-500">
+                  {mixerSettings.keepOriginalVideoAudio
+                    ? `${Math.round(mixerSettings.originalAudioVolume)}% / ${Math.round(mixerSettings.originalSpeechDuckLevel)}%`
+                    : 'Đã tắt gốc'}
+                </span>
+              </div>
+              <div className="flex items-end gap-0.5 h-6 px-1 rounded-lg bg-slate-200/60 dark:bg-[#16213A]/80 py-1">
+                {DEFAULT_TRACK1_BARS.map((h, i) => {
+                  const passed = i / DEFAULT_TRACK1_BARS.length <= progressRatio;
+                  return (
+                    <span
+                      key={i}
+                      style={{ height: `${h}%` }}
+                      className={`flex-1 rounded-full transition-colors ${
+                        passed
+                          ? 'bg-indigo-500 dark:bg-sky-400/80'
+                          : 'bg-slate-400/70 dark:bg-slate-600/80'
+                      }`}
+                    />
+                  );
+                })}
+              </div>
             </div>
-            <div className="flex items-end gap-0.5 h-6 px-1 rounded-lg bg-slate-200/60 dark:bg-[#16213A]/80 py-1">
-              {DEFAULT_TRACK1_BARS.map((h, i) => {
-                const passed = i / DEFAULT_TRACK1_BARS.length <= progressRatio;
-                return (
-                  <span
-                    key={i}
-                    style={{ height: `${h}%` }}
-                    className={`flex-1 rounded-full transition-colors ${
-                      passed
-                        ? 'bg-indigo-500 dark:bg-sky-400/80'
-                        : 'bg-slate-400/70 dark:bg-slate-600/80'
-                    }`}
-                  />
-                );
-              })}
-            </div>
-          </div>
 
-          {/* Track 2: Khmer AI Voice Over */}
-          <div className="space-y-1">
-            <div className="flex items-center justify-between text-[10px] font-semibold">
-              <span className="text-cyan-700 dark:text-cyan-300">
-                Track 2: Lồng tiếng Khmer ({lines.length} câu)
-              </span>
-              <span className="font-mono text-cyan-600 dark:text-cyan-400">
-                {activeTake ? activeTake.duration : 'Chờ tạo giọng'}
-              </span>
-            </div>
-            <div className="flex items-end gap-0.5 h-7 px-1 rounded-lg bg-cyan-500/8 dark:bg-cyan-500/10 border border-cyan-500/20 py-1">
-              {track2Bars.map((h, i) => {
-                const passed = i / track2Bars.length <= progressRatio;
-                return (
-                  <span
-                    key={i}
-                    style={{ height: `${h}%` }}
-                    className={`flex-1 rounded-full transition-colors ${
-                      activeTake
-                        ? passed
-                          ? 'bg-cyan-500 dark:bg-cyan-300'
-                          : 'bg-cyan-600/55 dark:bg-cyan-500/60'
-                        : 'bg-cyan-500/25 dark:bg-cyan-500/20'
-                    }`}
-                  />
-                );
-              })}
+            {/* Track 2: Khmer AI Voice Over */}
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[10px] font-semibold">
+                <span className="text-cyan-700 dark:text-cyan-300">
+                  Track 2: Lồng tiếng Khmer ({lines.length} câu)
+                </span>
+                <span className="font-mono text-cyan-600 dark:text-cyan-400">
+                  {activeTake ? activeTake.duration : 'Chờ tạo giọng'}
+                </span>
+              </div>
+              <div className="flex items-end gap-0.5 h-7 px-1 rounded-lg bg-cyan-500/8 dark:bg-cyan-500/10 border border-cyan-500/20 py-1">
+                {track2Bars.map((h, i) => {
+                  const passed = i / track2Bars.length <= progressRatio;
+                  return (
+                    <span
+                      key={i}
+                      style={{ height: `${h}%` }}
+                      className={`flex-1 rounded-full transition-colors ${
+                        activeTake
+                          ? passed
+                            ? 'bg-cyan-500 dark:bg-cyan-300'
+                            : 'bg-cyan-600/55 dark:bg-cyan-500/60'
+                          : 'bg-cyan-500/25 dark:bg-cyan-500/20'
+                      }`}
+                    />
+                  );
+                })}
+              </div>
             </div>
           </div>
-        </div>
+        ) : null}
 
         {/* 5. TWO SIDE-BY-SIDE PRIMARY ACTION BUTTONS */}
         {!compactStageOnly ? (

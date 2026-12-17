@@ -8,8 +8,10 @@ import {
   MAX_DIRECT_BINARY_RESPONSE_BYTES,
   MAX_VOCAL_REMOVAL_BYTES,
   parseVocalRemovalInput,
+  pollDemucsPredictionById,
   runDemucsVocalRemoval,
   wantsBinaryAudioResponse,
+  type VocalRemovalResult,
 } from '../server/vocalRemovalEngine.ts';
 
 export const config = {
@@ -21,6 +23,7 @@ export const config = {
 
 interface VercelLikeRequest extends IncomingMessage {
   body?: unknown;
+  query?: Record<string, string | string[] | undefined>;
 }
 
 interface VercelLikeResponse extends ServerResponse {
@@ -74,12 +77,88 @@ async function readRawRequestBody(req: IncomingMessage, maxBytes: number): Promi
   });
 }
 
+function extractQueryId(req: VercelLikeRequest): string {
+  const qId = req.query?.id;
+  if (Array.isArray(qId)) return (qId[0] || '').trim();
+  if (typeof qId === 'string' && qId.trim()) return qId.trim();
+  if (typeof req.url === 'string') {
+    try {
+      const parsed = new URL(req.url, 'http://localhost');
+      return (parsed.searchParams.get('id') || '').trim();
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+function sendVocalRemovalSuccessOrPending(
+  res: VercelLikeResponse,
+  result: Extract<VocalRemovalResult, { ok: true }>,
+  wantsBinary: boolean
+): void {
+  if ('pending' in result && result.pending === true) {
+    sendJson(res, 202, {
+      ok: true,
+      status: 'processing',
+      predictionId: result.predictionId,
+    });
+    return;
+  }
+
+  if (wantsBinary) {
+    if (
+      result.audioBuffer &&
+      result.audioBuffer.length > 0 &&
+      result.audioBuffer.length <= MAX_DIRECT_BINARY_RESPONSE_BYTES
+    ) {
+      res.statusCode = 200;
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', result.mimeType || 'audio/mpeg');
+      res.setHeader('Content-Length', String(result.audioBuffer.length));
+      res.setHeader('X-Vocal-Removal-Engine', result.engine);
+      res.end(result.audioBuffer);
+      return;
+    }
+
+    // Long videos (> ~6 min) exceed Vercel's 4.5 MB response cap: return Replicate HTTPS URL for direct download
+    if (result.noVocalsUrl) {
+      sendJson(res, 200, {
+        ok: true,
+        audioUrl: result.noVocalsUrl,
+        mimeType: result.mimeType || 'audio/mpeg',
+        engine: result.engine,
+      });
+      return;
+    }
+  }
+
+  const audioBase64 =
+    result.audioBase64 || (result.audioBuffer ? result.audioBuffer.toString('base64') : '');
+  if (!audioBase64 && result.noVocalsUrl) {
+    sendJson(res, 200, {
+      ok: true,
+      audioUrl: result.noVocalsUrl,
+      mimeType: result.mimeType || 'audio/mpeg',
+      engine: result.engine,
+    });
+    return;
+  }
+
+  sendJson(res, 200, {
+    ok: true,
+    audioBase64,
+    mimeType: result.mimeType,
+    engine: result.engine,
+  });
+}
+
 export default async function handler(
   req: VercelLikeRequest,
   res: VercelLikeResponse
 ): Promise<void> {
-  if (req.method !== 'POST') {
-    res.setHeader('Allow', 'POST');
+  if (req.method !== 'POST' && req.method !== 'GET') {
+    res.setHeader('Allow', 'GET, POST');
     sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
     return;
   }
@@ -99,6 +178,26 @@ export default async function handler(
       error: auth.error,
       ...(auth.upstreamStatus ? { upstreamStatus: auth.upstreamStatus } : {}),
     });
+    return;
+  }
+
+  // Async Poll Branch: GET /api/remove-vocals?id=<predictionId> (does NOT burn extra quota)
+  if (req.method === 'GET') {
+    const predictionId = extractQueryId(req);
+    const wantsBinary = wantsBinaryAudioResponse(req.headers.accept);
+    const pollResult = await pollDemucsPredictionById(predictionId, process.env, {
+      includeBase64: !wantsBinary,
+      maxDirectBinaryBytes: wantsBinary ? MAX_DIRECT_BINARY_RESPONSE_BYTES : undefined,
+    });
+    if (pollResult.ok === false) {
+      sendJson(res, pollResult.status, {
+        ok: false,
+        code: pollResult.code,
+        error: pollResult.error,
+      });
+      return;
+    }
+    sendVocalRemovalSuccessOrPending(res, pollResult, wantsBinary);
     return;
   }
 
@@ -192,7 +291,7 @@ export default async function handler(
 
   const wantsBinary = wantsBinaryAudioResponse(req.headers.accept);
   const result = await runDemucsVocalRemoval(parsed.data, process.env, {
-    maxPollMs: 52_000,
+    maxPollMs: 45_000,
     includeBase64: !wantsBinary,
     maxDirectBinaryBytes: wantsBinary ? MAX_DIRECT_BINARY_RESPONSE_BYTES : undefined,
   });
@@ -209,50 +308,5 @@ export default async function handler(
     return;
   }
 
-  if (wantsBinary) {
-    if (
-      result.audioBuffer &&
-      result.audioBuffer.length > 0 &&
-      result.audioBuffer.length <= MAX_DIRECT_BINARY_RESPONSE_BYTES
-    ) {
-      res.statusCode = 200;
-      res.setHeader('Cache-Control', 'no-store');
-      res.setHeader('Content-Type', result.mimeType || 'audio/mpeg');
-      res.setHeader('Content-Length', String(result.audioBuffer.length));
-      res.setHeader('X-Vocal-Removal-Engine', result.engine);
-      res.end(result.audioBuffer);
-      return;
-    }
-
-    // Long videos (> ~6 min) exceed Vercel's 4.5 MB response cap: return Replicate HTTPS URL for direct download
-    if (result.noVocalsUrl) {
-      sendJson(res, 200, {
-        ok: true,
-        audioUrl: result.noVocalsUrl,
-        mimeType: result.mimeType || 'audio/mpeg',
-        engine: result.engine,
-      });
-      return;
-    }
-  }
-
-  // Non-binary JSON callers (strip internal Buffer so JSON stays compact)
-  const audioBase64 =
-    result.audioBase64 || (result.audioBuffer ? result.audioBuffer.toString('base64') : '');
-  if (!audioBase64 && result.noVocalsUrl) {
-    sendJson(res, 200, {
-      ok: true,
-      audioUrl: result.noVocalsUrl,
-      mimeType: result.mimeType || 'audio/mpeg',
-      engine: result.engine,
-    });
-    return;
-  }
-
-  sendJson(res, 200, {
-    ok: true,
-    audioBase64,
-    mimeType: result.mimeType,
-    engine: result.engine,
-  });
+  sendVocalRemovalSuccessOrPending(res, result, wantsBinary);
 }

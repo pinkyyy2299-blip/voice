@@ -4,6 +4,7 @@ import {
   clearDemucsVersionCache,
   DEMUCS_DEFAULT_GPU_RATE_USD_PER_SEC,
   fetchReplicateUsageSummary,
+  pollDemucsPredictionById,
   resolveReplicateHardwareRate,
   runDemucsVocalRemoval,
   wantsBinaryAudioResponse,
@@ -101,7 +102,7 @@ test('runDemucsVocalRemoval uploads via Replicate Files API, caches latest_versi
       { maxPollMs: 52_000 }
     );
     assert.equal(res1.ok, true);
-    if (res1.ok) {
+    if (res1.ok && !res1.pending) {
       assert.equal(res1.engine, 'demucs');
       assert.equal(res1.mimeType, 'audio/mpeg');
       assert.equal(res1.audioBase64, fakeMp3Bytes.toString('base64'));
@@ -544,7 +545,7 @@ test('runDemucsVocalRemoval supports includeBase64: false, returns audioBuffer &
       { maxPollMs: 52_000, includeBase64: false, maxDirectBinaryBytes: 4_100_000 }
     );
     assert.equal(smallRes.ok, true);
-    if (smallRes.ok) {
+    if (smallRes.ok && !smallRes.pending) {
       assert.equal(smallRes.audioBase64, '');
       assert.ok(smallRes.audioBuffer);
       assert.deepEqual(smallRes.audioBuffer, smallAudio);
@@ -564,7 +565,7 @@ test('runDemucsVocalRemoval supports includeBase64: false, returns audioBuffer &
       { maxPollMs: 52_000, includeBase64: false, maxDirectBinaryBytes: 4_100_000 }
     );
     assert.equal(largeRes.ok, true);
-    if (largeRes.ok) {
+    if (largeRes.ok && !largeRes.pending) {
       assert.equal(largeRes.audioBase64, '');
       assert.equal(largeRes.audioBuffer, undefined);
       assert.equal(largeRes.noVocalsUrl, deliveryUrl);
@@ -605,6 +606,115 @@ test('runDemucsVocalRemoval sets failedBeforeGpu: true when Replicate fails befo
     clearDemucsVersionCache();
   }
 });
+
+test('runDemucsVocalRemoval returns pending predictionId on maxPollMs budget exhaustion and pollDemucsPredictionById validates ID & completes cleanly', async () => {
+  clearDemucsVersionCache();
+  const prevFetch = globalThis.fetch;
+  const fakeMp3 = Buffer.from('ID3_ASYNC_DEMUCS_DONE');
+  const deliveryUrl = 'https://replicate.delivery/pbxt/async_no_vocals.mp3';
+  let pollAttempt = 0;
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method || 'GET').toUpperCase();
+
+    if (url.endsWith('/v1/files') && method === 'POST') {
+      return new Response(
+        JSON.stringify({ urls: { get: 'https://api.replicate.com/v1/files/f_async' } }),
+        { status: 201, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/v1/models/cjwbw/demucs')) {
+      return new Response(
+        JSON.stringify({ latest_version: { id: 'ver_async_1' } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.endsWith('/v1/predictions') && method === 'POST') {
+      return new Response(
+        JSON.stringify({
+          id: 'pred_async_9876',
+          status: 'processing',
+          urls: { get: 'https://api.replicate.com/v1/predictions/pred_async_9876' },
+        }),
+        { status: 201, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url === 'https://api.replicate.com/v1/predictions/pred_async_9876' && method === 'GET') {
+      pollAttempt += 1;
+      if (pollAttempt === 1) {
+        return new Response(
+          JSON.stringify({ id: 'pred_async_9876', status: 'processing' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          id: 'pred_async_9876',
+          status: 'succeeded',
+          output: { no_vocals: deliveryUrl },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url === deliveryUrl && method === 'GET') {
+      return new Response(fakeMp3, {
+        status: 200,
+        headers: { 'Content-Type': 'audio/mpeg' },
+      });
+    }
+    throw new Error(`Unexpected fetch: ${method} ${url}`);
+  }) as typeof fetch;
+
+  try {
+    // 1. Short maxPollMs (1_000ms) returns pending: true with predictionId instead of 504 timeout
+    const startRes = await runDemucsVocalRemoval(
+      { audioBuffer: Buffer.from('RIFF_ASYNC_TEST'), mimeType: 'audio/wav' },
+      { REPLICATE_API_TOKEN: 'r8_async_token' },
+      { maxPollMs: 1_000, includeBase64: false }
+    );
+    assert.equal(startRes.ok, true);
+    assert.equal('pending' in startRes && startRes.pending, true);
+    if (startRes.ok && startRes.pending) {
+      assert.equal(startRes.predictionId, 'pred_async_9876');
+    }
+
+    // 2. Reject invalid / path-traversal predictionId strictly before making any outbound fetch
+    const badIdRes = await pollDemucsPredictionById(
+      '../account',
+      { REPLICATE_API_TOKEN: 'r8_async_token' }
+    );
+    assert.equal(badIdRes.ok, false);
+    if (!badIdRes.ok) {
+      assert.equal(badIdRes.status, 400);
+    }
+
+    // 3. First explicit poll returns pending: true while still processing
+    const poll1 = await pollDemucsPredictionById(
+      'pred_async_9876',
+      { REPLICATE_API_TOKEN: 'r8_async_token' },
+      { includeBase64: false }
+    );
+    assert.equal(poll1.ok, true);
+    assert.equal('pending' in poll1 && poll1.pending, true);
+
+    // 4. Second poll returns succeeded with audioBuffer + noVocalsUrl
+    const poll2 = await pollDemucsPredictionById(
+      'pred_async_9876',
+      { REPLICATE_API_TOKEN: 'r8_async_token' },
+      { includeBase64: false }
+    );
+    assert.equal(poll2.ok, true);
+    if (poll2.ok && !poll2.pending) {
+      assert.deepEqual(poll2.audioBuffer, fakeMp3);
+      assert.equal(poll2.noVocalsUrl, deliveryUrl);
+    }
+  } finally {
+    globalThis.fetch = prevFetch;
+    clearDemucsVersionCache();
+  }
+});
+
 
 
 

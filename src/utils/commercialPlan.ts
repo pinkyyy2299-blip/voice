@@ -17,7 +17,7 @@ export const EXPIRING_SOON_DAYS = 3;
 
 export const LIFETIME_DURATION_DAYS = 36_500;
 export const LIFETIME_THRESHOLD_YEARS = 50;
-export const PRICING_SEED_VERSION = 2;
+export const PRICING_SEED_VERSION = 3;
 export const PAYMENT_ORDER_TTL_MS = 15 * 60 * 1000; // 15 minutes
 
 export const AUTHOR_SUPPORT_NAME = 'Hà Mạnh Tùng';
@@ -62,7 +62,7 @@ export const OFFICIAL_PRICING_PLANS: readonly PricingPlanRecord[] = [
     name: 'Pro 1 Tháng',
     plan: 'pro',
     durationDays: 30,
-    priceVnd: 59_000,
+    priceVnd: 69_000,
     badge: '',
     description:
       'Mở khóa toàn bộ tính năng, không giới hạn thời lượng video, xuất MP4 & đồng bộ API Key',
@@ -74,8 +74,8 @@ export const OFFICIAL_PRICING_PLANS: readonly PricingPlanRecord[] = [
     name: 'Pro 3 Tháng',
     plan: 'pro',
     durationDays: 90,
-    priceVnd: 159_000,
-    badge: 'Tiết kiệm 10%',
+    priceVnd: 179_000,
+    badge: 'Tiết kiệm 13%',
     description:
       'Tối ưu cho người sản xuất nội dung đều đặn mỗi tuần, đầy đủ xuất MP4 & đồng bộ API Key',
     isActive: true,
@@ -87,7 +87,7 @@ export const OFFICIAL_PRICING_PLANS: readonly PricingPlanRecord[] = [
     plan: 'pro',
     durationDays: 180,
     priceVnd: 299_000,
-    badge: 'Phổ biến',
+    badge: 'Bán chạy · -28%',
     description:
       'Lựa chọn được ưa chuộng nhất: 6 tháng ổn định, không giới hạn video & tự động lưu thư mục',
     isActive: true,
@@ -99,7 +99,7 @@ export const OFFICIAL_PRICING_PLANS: readonly PricingPlanRecord[] = [
     plan: 'pro',
     durationDays: 365,
     priceVnd: 499_000,
-    badge: 'Tiết kiệm 30%',
+    badge: 'Tiết kiệm 40%',
     description:
       'Chi phí tối ưu cho cả năm làm việc liên tục, mở khóa trọn bộ công cụ lồng tiếng & ghép MP4',
     isActive: true,

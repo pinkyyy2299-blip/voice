@@ -110,6 +110,7 @@ export async function computeSha256Hex(input: Uint8Array | ArrayBuffer | string)
 
 export const ANALYSIS_PROMPT_VERSION = 'v4';
 export const ANALYSIS_CACHE_FLOW_ID = 'unified_v1';
+export type TranslationQualityMode = 'fast' | 'pro';
 
 /**
  * Computes the Step 1 IndexedDB cache key: SHA-256 of the audio/media payload + prompt version + unified flow + context.
@@ -122,6 +123,7 @@ export async function buildAnalysisCacheKey(
     analysisModel?: string;
     promptVersion?: string;
     glossaryFingerprint?: string;
+    translationQuality?: TranslationQualityMode;
   }
 ): Promise<string> {
   const rawBytes =
@@ -135,9 +137,11 @@ export async function buildAnalysisCacheKey(
   const baseMetaSuffix = `${meta.promptVersion || ANALYSIS_PROMPT_VERSION}|${ANALYSIS_CACHE_FLOW_ID}|${meta.context}|${meta.forcedSpeakerMode || 'auto'}|${meta.analysisModel || 'auto'}`;
   const trimmedGlossary =
     typeof meta.glossaryFingerprint === 'string' ? meta.glossaryFingerprint.trim() : '';
-  const metaSuffix = trimmedGlossary
+  const withGlossary = trimmedGlossary
     ? `${baseMetaSuffix}|glossary=${trimmedGlossary}`
     : baseMetaSuffix;
+  const metaSuffix =
+    meta.translationQuality === 'pro' ? `${withGlossary}|quality=pro` : withGlossary;
   const metaHash = await computeSha256Hex(metaSuffix);
   return `an_${contentHash}_${metaHash.slice(0, 12)}`;
 }

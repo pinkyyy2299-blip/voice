@@ -48,6 +48,7 @@ import {
   MAX_CONCURRENT_KEY_TESTS,
   parseApiKeysBackupJson,
   parseBulkApiKeys,
+  partitionProblemCustomKeyIds,
   resolvePoolStatus,
   runConcurrentKeyTests,
   shouldShowSystemKeyInFilter,
@@ -299,14 +300,13 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     [hasSystemEnvKey, apiKeyState.systemKeyMeta, statusFilter, searchQuery, nowMs]
   );
 
-  const errorCustomKeyIds = useMemo(() => {
-    return apiKeyState.keys
-      .filter((k) => {
-        const eff = resolvePoolStatus(k.status, k.cooldownUntil, nowMs);
-        return eff === 'invalid' || eff === 'cooldown';
-      })
-      .map((k) => k.id);
-  }, [apiKeyState.keys, nowMs]);
+  const {
+    invalidKeyIds: invalidCustomKeyIds,
+    cooldownKeyIds: cooldownCustomKeyIds,
+  } = useMemo(
+    () => partitionProblemCustomKeyIds(apiKeyState.keys, nowMs),
+    [apiKeyState.keys, nowMs]
+  );
 
   const testableKeyCount = apiKeyState.keys.length + (hasSystemEnvKey ? 1 : 0);
 
@@ -347,7 +347,10 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   if (!open) return null;
 
   const visibleRowCount = filteredCustomKeys.length + (showSystemRow ? 1 : 0);
-  const totalPoolRows = apiKeyState.keys.length + 1;
+  const totalPoolRows = vaultCounts.totalCount;
+  const footerVisibleCount = hasSystemEnvKey
+    ? visibleRowCount
+    : filteredCustomKeys.length;
 
   const toggleStatusFilter = (target: ApiKeyStatusFilter) => {
     setConfirmDeleteErrors(false);
@@ -699,26 +702,26 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   };
 
   const handleConfirmDeleteErrorKeys = () => {
-    if (errorCustomKeyIds.length === 0) {
+    if (invalidCustomKeyIds.length === 0) {
       setConfirmDeleteErrors(false);
       return;
     }
-    const count = errorCustomKeyIds.length;
+    const count = invalidCustomKeyIds.length;
     if (onDeleteKeys) {
-      onDeleteKeys(errorCustomKeyIds);
+      onDeleteKeys(invalidCustomKeyIds);
     } else {
-      for (const id of errorCustomKeyIds) {
+      for (const id of invalidCustomKeyIds) {
         onDeleteKey(id);
       }
     }
     setConfirmDeleteErrors(false);
-    if (statusFilter === 'error') {
+    if (statusFilter === 'error' && cooldownCustomKeyIds.length === 0) {
       setStatusFilter('all');
     }
     onNotify(
       'info',
-      `Đã xóa ${count} Key lỗi khỏi kho`,
-      'Chỉ giữ lại các Key đang sẵn sàng hoạt động.'
+      `Đã xóa ${count} Key hỏng (400/403) khỏi kho`,
+      'Đã giữ nguyên toàn bộ Key sẵn sàng và Key đang tạm nghỉ 429.'
     );
   };
 
@@ -1239,7 +1242,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                       <span>Kiểm tra lại Key lỗi</span>
                     </button>
 
-                    {vaultCounts.customErrorCount > 0 ? (
+                    {invalidCustomKeyIds.length > 0 ? (
                       <button
                         type="button"
                         data-testid="api-key-delete-errors"
@@ -1248,7 +1251,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                         className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/40 text-[11px] font-semibold text-rose-700 dark:text-rose-300 disabled:opacity-50 transition-colors whitespace-nowrap"
                       >
                         <Trash2 className="w-3 h-3" aria-hidden="true" />
-                        <span>Xóa tất cả Key lỗi ({vaultCounts.customErrorCount})</span>
+                        <span>Xóa Key hỏng ({invalidCustomKeyIds.length})</span>
                       </button>
                     ) : null}
                   </>
@@ -1296,18 +1299,18 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
               </div>
             </div>
 
-            {/* Inline Confirmation Bar for Deleting All Error Keys */}
-            {confirmDeleteErrors && errorCustomKeyIds.length > 0 ? (
+            {/* Inline Confirmation Bar for Deleting Invalid (400/403) Keys Only */}
+            {confirmDeleteErrors && invalidCustomKeyIds.length > 0 ? (
               <div
                 data-testid="api-key-delete-errors-confirm"
                 role="alertdialog"
-                aria-label="Xác nhận xóa tất cả Key lỗi"
+                aria-label="Xác nhận xóa Key hỏng"
                 className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-rose-500/12 border border-rose-500/40 px-3 py-2 text-xs text-rose-800 dark:text-rose-200"
               >
                 <div className="flex items-center gap-2 min-w-0">
                   <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" aria-hidden="true" />
                   <span className="font-semibold">
-                    Xác nhận xóa vĩnh viễn {errorCustomKeyIds.length} Key đang lỗi / 429 khỏi kho?
+                    Xóa vĩnh viễn {invalidCustomKeyIds.length} Key hỏng? Chỉ xóa các Key hỏng (400/403), giữ nguyên toàn bộ Key đang tạm nghỉ 429.
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
@@ -1325,7 +1328,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                     onClick={handleConfirmDeleteErrorKeys}
                     className="px-2.5 py-1 rounded-md bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold"
                   >
-                    Xác nhận xóa ({errorCustomKeyIds.length})
+                    Xác nhận xóa ({invalidCustomKeyIds.length})
                   </button>
                 </div>
               </div>
@@ -1723,7 +1726,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
               data-testid="api-key-footer-count"
               className="font-mono tabular-nums font-bold text-slate-800 dark:text-slate-100"
             >
-              Hiển thị {visibleRowCount} / {totalPoolRows} Key
+              Hiển thị {footerVisibleCount} / {totalPoolRows} Key
             </span>
 
             <span

@@ -32,6 +32,7 @@ import {
   fetchReplicateUsageSummary,
   hasConfiguredVocalRemovalApi,
   parseVocalRemovalInput,
+  pollDemucsPredictionById,
   runDemucsVocalRemoval,
   wantsBinaryAudioResponse,
 } from './server/vocalRemovalEngine.ts';
@@ -163,6 +164,8 @@ async function enforceZeroConfigRouteAccess(
     customApiKey: string | null;
     consumeSlot: boolean;
     videoDurationSec?: number;
+    payloadBytes?: number;
+    isMediaRoute?: boolean;
   }
 ): Promise<boolean> {
   const auth = res.locals.activeAiUser as ActiveUserAuthSuccess | undefined;
@@ -177,12 +180,24 @@ async function enforceZeroConfigRouteAccess(
         ? headerDuration
         : undefined;
 
+  const headerContentLength = Number(req.header('content-length') || '0');
+  const resolvedPayloadBytes =
+    typeof options.payloadBytes === 'number' &&
+    Number.isFinite(options.payloadBytes) &&
+    options.payloadBytes > 0
+      ? options.payloadBytes
+      : Number.isFinite(headerContentLength) && headerContentLength > 0
+        ? headerContentLength
+        : undefined;
+
   const access = await enforceZeroConfigTrialAccess({
     auth,
     customApiKey: options.customApiKey,
     consumeSlot: options.consumeSlot,
     jobId: req.header('x-zero-config-job-id') || undefined,
     videoDurationSec: resolvedDuration,
+    payloadBytes: resolvedPayloadBytes,
+    isMediaRoute: options.isMediaRoute,
     env: process.env,
   });
 
@@ -317,6 +332,15 @@ app.post(
       return;
     }
 
+    if ('pending' in result && result.pending === true) {
+      res.status(202).json({
+        ok: true,
+        status: 'processing',
+        predictionId: result.predictionId,
+      });
+      return;
+    }
+
     if (wantsBinary) {
       if (
         result.audioBuffer &&
@@ -350,6 +374,85 @@ app.post(
     });
   }
 );
+
+// 0C-2. Async Poll Endpoint for Long Demucs Jobs (authenticated, never burns extra quota)
+app.get('/api/remove-vocals', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const auth = await verifyActiveUserRequest(req.headers, process.env, {
+    requireSessionToken: true,
+    enforceRateLimit: false,
+  });
+  if (auth.ok === false) {
+    if (auth.retryAfterSec) {
+      res.setHeader('Retry-After', String(auth.retryAfterSec));
+    }
+    res.status(auth.status).json({
+      ok: false,
+      code: auth.code,
+      error: auth.error,
+      ...(auth.upstreamStatus ? { upstreamStatus: auth.upstreamStatus } : {}),
+    });
+    return;
+  }
+
+  const rawId = typeof req.query.id === 'string' ? req.query.id : '';
+  const wantsBinary = wantsBinaryAudioResponse(req.headers.accept);
+  const pollResult = await pollDemucsPredictionById(rawId, process.env, {
+    includeBase64: !wantsBinary,
+    maxDirectBinaryBytes: wantsBinary ? MAX_DIRECT_BINARY_RESPONSE_BYTES : undefined,
+  });
+
+  if (pollResult.ok === false) {
+    res.status(pollResult.status).json({
+      ok: false,
+      code: pollResult.code,
+      error: pollResult.error,
+    });
+    return;
+  }
+
+  if ('pending' in pollResult && pollResult.pending === true) {
+    res.status(202).json({
+      ok: true,
+      status: 'processing',
+      predictionId: pollResult.predictionId,
+    });
+    return;
+  }
+
+  if (wantsBinary) {
+    if (
+      pollResult.audioBuffer &&
+      pollResult.audioBuffer.length > 0 &&
+      pollResult.audioBuffer.length <= MAX_DIRECT_BINARY_RESPONSE_BYTES
+    ) {
+      res.setHeader('Content-Type', pollResult.mimeType || 'audio/mpeg');
+      res.setHeader('Content-Length', String(pollResult.audioBuffer.length));
+      res.setHeader('X-Vocal-Removal-Engine', pollResult.engine);
+      res.status(200).send(pollResult.audioBuffer);
+      return;
+    }
+    if (pollResult.noVocalsUrl) {
+      res.status(200).json({
+        ok: true,
+        audioUrl: pollResult.noVocalsUrl,
+        mimeType: pollResult.mimeType || 'audio/mpeg',
+        engine: pollResult.engine,
+      });
+      return;
+    }
+  }
+
+  const audioBase64 =
+    pollResult.audioBase64 ||
+    (pollResult.audioBuffer ? pollResult.audioBuffer.toString('base64') : '');
+  res.json({
+    ok: true,
+    audioBase64,
+    mimeType: pollResult.mimeType,
+    engine: pollResult.engine,
+  });
+});
 
 // 0D. Admin-only Replicate Credit & Usage Summary Endpoint (never exposes REPLICATE_API_TOKEN)
 app.get('/api/replicate-usage', async (req: Request, res: Response) => {
@@ -553,11 +656,25 @@ app.post(
         ? mediaDurationSec
         : undefined;
 
+    const approxPayloadBytes =
+      typeof mediaBase64 === 'string' && mediaBase64.length > 0
+        ? Math.max(
+            Math.floor((mediaBase64.length * 3) / 4),
+            typeof originalFileSizeBytes === 'number' && Number.isFinite(originalFileSizeBytes)
+              ? originalFileSizeBytes
+              : 0
+          )
+        : typeof originalFileSizeBytes === 'number' && Number.isFinite(originalFileSizeBytes)
+          ? originalFileSizeBytes
+          : undefined;
+
     if (
       !(await enforceZeroConfigRouteAccess(req, res, {
         customApiKey,
         consumeSlot: true,
         videoDurationSec: safeMediaDurationSec,
+        payloadBytes: approxPayloadBytes,
+        isMediaRoute: true,
       }))
     ) {
       return;
@@ -619,6 +736,11 @@ app.post(
       mediaDurationSec?: number;
     };
 
+    const approxTranscribeBytes =
+      typeof mediaBase64 === 'string' && mediaBase64.length > 0
+        ? Math.floor((mediaBase64.length * 3) / 4)
+        : undefined;
+
     if (
       !(await enforceZeroConfigRouteAccess(req, res, {
         customApiKey,
@@ -627,6 +749,8 @@ app.post(
           typeof mediaDurationSec === 'number' && Number.isFinite(mediaDurationSec)
             ? mediaDurationSec
             : undefined,
+        payloadBytes: approxTranscribeBytes,
+        isMediaRoute: true,
       }))
     ) {
       return;

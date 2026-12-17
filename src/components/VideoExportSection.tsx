@@ -511,13 +511,19 @@ export const VideoExportSection: React.FC<VideoExportSectionProps> = ({
               <p className="text-[10px] font-mono text-slate-500 dark:text-slate-400 mt-0.5">
                 {formatVideoFileSize(exportedVideo.sizeBytes)}
                 {isAdmin
-                  ? exportedVideo.engine === 'ffmpeg'
-                    ? exportedVideo.muxMode === 'ultrafast_transcode'
-                      ? ' · FFmpeg (libx264 ultrafast)'
-                      : ' · FFmpeg (-c:v copy)'
-                    : exportedVideo.engine === 'browser_fallback'
-                      ? ' · Trình duyệt gốc'
-                      : ''
+                  ? exportedVideo.muxMode === 'webcodecs_1pass'
+                    ? ' · Hardsub GPU (WebCodecs 1-Pass)'
+                    : exportedVideo.muxMode === 'webcodecs_ffmpeg_mux'
+                      ? ' · Hardsub GPU (WebCodecs)'
+                      : exportedVideo.muxMode === 'ffmpeg_hardsub'
+                        ? ' · Hardsub FFmpeg'
+                        : exportedVideo.engine === 'ffmpeg'
+                          ? exportedVideo.muxMode === 'ultrafast_transcode'
+                            ? ' · FFmpeg (libx264 ultrafast)'
+                            : ' · FFmpeg (-c:v copy)'
+                          : exportedVideo.engine === 'browser_fallback'
+                            ? ' · Trình duyệt gốc'
+                            : ''
                   : ''}
               </p>
             </div>

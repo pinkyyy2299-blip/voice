@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   ZERO_CONFIG_MAX_DURATION_SEC,
   ZERO_CONFIG_MAX_FOLLOWUP_CALLS,
+  ZERO_CONFIG_MAX_MISSING_DURATION_PAYLOAD_BYTES,
   ZERO_CONFIG_MAX_VIDEOS,
   enforceZeroConfigTrialAccess,
   getZeroConfigTrialStatus,
@@ -315,4 +316,36 @@ describe('zeroConfigTrialGuard', () => {
       assert.equal(blocked61.code, 'ZERO_CONFIG_TRIAL_EXHAUSTED');
     }
   });
+
+  it('rejects oversized (> 4.5 MB) media payloads on 0-Config when videoDurationSec is missing without burning a slot', async () => {
+    const env = { GEMINI_API_KEY: 'server-key' };
+    const blocked = await enforceZeroConfigTrialAccess({
+      auth: LOCAL_USER,
+      customApiKey: null,
+      consumeSlot: true,
+      isMediaRoute: true,
+      videoDurationSec: undefined,
+      payloadBytes: ZERO_CONFIG_MAX_MISSING_DURATION_PAYLOAD_BYTES + 1024,
+      env,
+    });
+    assert.equal(blocked.allowed, false);
+    if (blocked.allowed === false) {
+      assert.equal(blocked.status, 403);
+      assert.equal(blocked.code, 'ZERO_CONFIG_DURATION_EXCEEDED');
+      assert.equal(blocked.trialUsed, 0);
+    }
+
+    // Small payload <= 4.5 MB without duration is still allowed cleanly
+    const smallAllowed = await enforceZeroConfigTrialAccess({
+      auth: LOCAL_USER,
+      customApiKey: null,
+      consumeSlot: true,
+      isMediaRoute: true,
+      videoDurationSec: undefined,
+      payloadBytes: 2 * 1024 * 1024,
+      env,
+    });
+    assert.equal(smallAllowed.allowed, true);
+  });
 });
+

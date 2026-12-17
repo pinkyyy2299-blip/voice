@@ -64,9 +64,15 @@ export interface ExtractInstrumentalOptions {
   hasVocalRemovalApi?: boolean;
   signal?: AbortSignal;
   apiEndpoint?: string;
+  /** Interval between async Demucs poll requests when server returns HTTP 202. Default: 2500ms. */
+  pollIntervalMs?: number;
+  /** Maximum total wait time for async Demucs polling. Default: 120000ms. */
+  maxAsyncPollMs?: number;
 }
 
 export const MAX_VERCEL_BINARY_UPLOAD_BYTES = 4 * 1024 * 1024; // Strict <= 4.0 MB ceiling for Vercel 4.5 MB limit
+export const DEMUCS_ASYNC_POLL_INTERVAL_MS = 2_500;
+export const DEMUCS_ASYNC_POLL_MAX_MS = 120_000;
 export const SPEECH_ONLY_BG_RMS_THRESHOLD = 0.015;
 const STEREO_DIFF_RMS_THRESHOLD = 0.008;
 const CROSSOVER_FREQ_HZ = 160;
@@ -987,17 +993,33 @@ export async function extractInstrumentalTrack(
           requestHeaders['x-local-demo-user'] = '1';
         }
 
-        const res = await fetch(endpoint, {
-          method: 'POST',
-          headers: requestHeaders,
-          body: wavArrayBuffer,
-          signal: options.signal,
-        });
+        const waitWithAbort = (ms: number, signal?: AbortSignal): Promise<void> =>
+          new Promise((resolve, reject) => {
+            if (signal?.aborted) {
+              reject(new DOMException('Aborted', 'AbortError'));
+              return;
+            }
+            const timer = setTimeout(() => {
+              signal?.removeEventListener('abort', onAbort);
+              resolve();
+            }, ms);
+            const onAbort = () => {
+              clearTimeout(timer);
+              reject(new DOMException('Aborted', 'AbortError'));
+            };
+            signal?.addEventListener('abort', onAbort, { once: true });
+          });
 
-        if (res.ok) {
-          const resContentType = (res.headers.get('content-type') || '').toLowerCase();
-          if (resContentType.startsWith('audio/')) {
-            const binaryArrayBuf = await res.arrayBuffer();
+        const decodeDemucsHttpResponse = async (
+          httpRes: Response
+        ): Promise<
+          | { kind: 'done'; result: InstrumentalExtractionResult }
+          | { kind: 'pending'; predictionId: string }
+          | { kind: 'error'; reason: string }
+        > => {
+          const resContentType = (httpRes.headers.get('content-type') || '').toLowerCase();
+          if (httpRes.status !== 202 && resContentType.startsWith('audio/')) {
+            const binaryArrayBuf = await httpRes.arrayBuffer();
             if (binaryArrayBuf.byteLength > 0) {
               const rawNoVocalsBuffer = await decodeReturnedInstrumentalBytes(
                 new Uint8Array(binaryArrayBuf),
@@ -1007,81 +1029,171 @@ export async function extractInstrumentalTrack(
                 rawNoVocalsBuffer,
                 originalBuffer.duration
               );
-              const result: InstrumentalExtractionResult = {
-                buffer: noVocalsBuffer,
-                mode: 'demucs',
+              return {
+                kind: 'done',
+                result: {
+                  buffer: noVocalsBuffer,
+                  mode: 'demucs',
+                },
               };
-              setCachedInstrumentalTrack(file, effectiveMode, result);
-              return result;
             }
-            fallbackReason = 'Phản hồi âm thanh nhị phân Demucs rỗng.';
-          } else {
-            const payload = (await res.json()) as {
-              ok?: boolean;
-              audioBase64?: string;
-              audioUrl?: string;
-              mimeType?: string;
-              error?: string;
-            };
-            if (payload?.ok && typeof payload.audioUrl === 'string' && payload.audioUrl.trim()) {
-              const directUrl = payload.audioUrl.trim();
-              if (!isTrustedDemucsDeliveryUrl(directUrl)) {
-                fallbackReason = 'Đường dẫn tải tệp nhạc nền Demucs không thuộc tên miền Replicate hợp lệ.';
-              } else {
-                const directRes = await fetch(directUrl, {
-                  method: 'GET',
-                  signal: options.signal,
-                });
-                if (directRes.ok) {
-                  const directBuf = await directRes.arrayBuffer();
-                  if (directBuf.byteLength > 0) {
-                    const directMime =
-                      payload.mimeType ||
-                      (directRes.headers.get('content-type') || '').split(';')[0].trim() ||
-                      'audio/mpeg';
-                    const rawNoVocalsBuffer = await decodeReturnedInstrumentalBytes(
-                      new Uint8Array(directBuf),
-                      directMime
-                    );
-                    const noVocalsBuffer = trimDemucsMp3PrimingDelay(
-                      rawNoVocalsBuffer,
-                      originalBuffer.duration
-                    );
-                    const result: InstrumentalExtractionResult = {
-                      buffer: noVocalsBuffer,
-                      mode: 'demucs',
-                    };
-                    setCachedInstrumentalTrack(file, effectiveMode, result);
-                    return result;
-                  }
-                  fallbackReason = 'Tệp nhạc nền tải từ Replicate Delivery rỗng.';
-                } else {
-                  fallbackReason = `Không thể tải tệp nhạc nền Demucs trực tiếp (HTTP ${directRes.status}).`;
-                }
-              }
-            } else if (payload?.ok && typeof payload.audioBase64 === 'string' && payload.audioBase64) {
-              const bytes = base64ToUint8Array(payload.audioBase64);
-              const rawNoVocalsBuffer = await decodeReturnedInstrumentalBytes(
-                bytes,
-                payload.mimeType || 'audio/mpeg'
-              );
-              const noVocalsBuffer = trimDemucsMp3PrimingDelay(
-                rawNoVocalsBuffer,
-                originalBuffer.duration
-              );
-              const result: InstrumentalExtractionResult = {
+            return { kind: 'error', reason: 'Phản hồi âm thanh nhị phân Demucs rỗng.' };
+          }
+
+          const payload = (await httpRes.json()) as {
+            ok?: boolean;
+            status?: string;
+            predictionId?: string;
+            audioBase64?: string;
+            audioUrl?: string;
+            mimeType?: string;
+            error?: string;
+          };
+
+          if (
+            (httpRes.status === 202 || payload?.status === 'processing') &&
+            typeof payload?.predictionId === 'string' &&
+            payload.predictionId.trim()
+          ) {
+            return { kind: 'pending', predictionId: payload.predictionId.trim() };
+          }
+
+          if (payload?.ok && typeof payload.audioUrl === 'string' && payload.audioUrl.trim()) {
+            const directUrl = payload.audioUrl.trim();
+            if (!isTrustedDemucsDeliveryUrl(directUrl)) {
+              return {
+                kind: 'error',
+                reason:
+                  'Đường dẫn tải tệp nhạc nền Demucs không thuộc tên miền Replicate hợp lệ.',
+              };
+            }
+            const directRes = await fetch(directUrl, {
+              method: 'GET',
+              signal: options.signal,
+            });
+            if (!directRes.ok) {
+              return {
+                kind: 'error',
+                reason: `Không thể tải tệp nhạc nền Demucs trực tiếp (HTTP ${directRes.status}).`,
+              };
+            }
+            const directBuf = await directRes.arrayBuffer();
+            if (directBuf.byteLength === 0) {
+              return { kind: 'error', reason: 'Tệp nhạc nền tải từ Replicate Delivery rỗng.' };
+            }
+            const directMime =
+              payload.mimeType ||
+              (directRes.headers.get('content-type') || '').split(';')[0].trim() ||
+              'audio/mpeg';
+            const rawNoVocalsBuffer = await decodeReturnedInstrumentalBytes(
+              new Uint8Array(directBuf),
+              directMime
+            );
+            const noVocalsBuffer = trimDemucsMp3PrimingDelay(
+              rawNoVocalsBuffer,
+              originalBuffer.duration
+            );
+            return {
+              kind: 'done',
+              result: {
                 buffer: noVocalsBuffer,
                 mode: 'demucs',
-              };
-              setCachedInstrumentalTrack(file, effectiveMode, result);
-              return result;
-            } else {
-              fallbackReason =
-                typeof payload?.error === 'string' && payload.error.trim()
-                  ? payload.error.trim()
-                  : 'Phản hồi Demucs thiếu dữ liệu âm thanh no_vocals.';
+              },
+            };
+          }
+
+          if (payload?.ok && typeof payload.audioBase64 === 'string' && payload.audioBase64) {
+            const bytes = base64ToUint8Array(payload.audioBase64);
+            const rawNoVocalsBuffer = await decodeReturnedInstrumentalBytes(
+              bytes,
+              payload.mimeType || 'audio/mpeg'
+            );
+            const noVocalsBuffer = trimDemucsMp3PrimingDelay(
+              rawNoVocalsBuffer,
+              originalBuffer.duration
+            );
+            return {
+              kind: 'done',
+              result: {
+                buffer: noVocalsBuffer,
+                mode: 'demucs',
+              },
+            };
+          }
+
+          return {
+            kind: 'error',
+            reason:
+              typeof payload?.error === 'string' && payload.error.trim()
+                ? payload.error.trim()
+                : 'Phản hồi Demucs thiếu dữ liệu âm thanh no_vocals.',
+          };
+        };
+
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: requestHeaders,
+          body: wavArrayBuffer,
+          signal: options.signal,
+        });
+
+        if (res.ok || res.status === 202) {
+          let outcome = await decodeDemucsHttpResponse(res);
+
+          if (outcome.kind === 'pending') {
+            const pollIntervalMs = Math.max(
+              10,
+              options.pollIntervalMs ?? DEMUCS_ASYNC_POLL_INTERVAL_MS
+            );
+            const maxAsyncPollMs = Math.max(
+              pollIntervalMs,
+              options.maxAsyncPollMs ?? DEMUCS_ASYNC_POLL_MAX_MS
+            );
+            const pollStartedAt = Date.now();
+            const pollHeaders: Record<string, string> = {
+              Accept: 'audio/mpeg, application/json',
+            };
+            if (requestHeaders['Authorization']) {
+              pollHeaders['Authorization'] = requestHeaders['Authorization'];
+            }
+            if (requestHeaders['x-session-token']) {
+              pollHeaders['x-session-token'] = requestHeaders['x-session-token'];
+            }
+            if (requestHeaders['x-local-demo-user']) {
+              pollHeaders['x-local-demo-user'] = requestHeaders['x-local-demo-user'];
+            }
+
+            const pollSeparator = endpoint.includes('?') ? '&' : '?';
+            const pollUrl = `${endpoint}${pollSeparator}id=${encodeURIComponent(outcome.predictionId)}`;
+
+            while (outcome.kind === 'pending') {
+              if (Date.now() - pollStartedAt >= maxAsyncPollMs) {
+                outcome = {
+                  kind: 'error',
+                  reason: `Tách giọng AI Demucs vượt quá thời gian chờ (${Math.round(maxAsyncPollMs / 1000)} giây).`,
+                };
+                break;
+              }
+              await waitWithAbort(pollIntervalMs, options.signal);
+              const pollRes = await fetch(pollUrl, {
+                method: 'GET',
+                headers: pollHeaders,
+                signal: options.signal,
+              });
+              if (!pollRes.ok && pollRes.status !== 202) {
+                const detail = await readServerErrorDetail(pollRes);
+                outcome = { kind: 'error', reason: detail };
+                break;
+              }
+              outcome = await decodeDemucsHttpResponse(pollRes);
             }
           }
+
+          if (outcome.kind === 'done') {
+            setCachedInstrumentalTrack(file, effectiveMode, outcome.result);
+            return outcome.result;
+          }
+          fallbackReason = outcome.reason;
         } else {
           const detail = await readServerErrorDetail(res);
           fallbackReason = detail;

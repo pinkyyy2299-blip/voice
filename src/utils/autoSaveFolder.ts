@@ -37,7 +37,13 @@ export interface ExportedVideoAsset {
   mimeType: string;
   extension: 'mp4' | 'webm';
   engine?: 'ffmpeg' | 'browser_fallback';
-  muxMode?: 'stream_copy' | 'ultrafast_transcode' | 'browser_recorder';
+  muxMode?:
+    | 'stream_copy'
+    | 'ultrafast_transcode'
+    | 'browser_recorder'
+    | 'webcodecs_1pass'
+    | 'webcodecs_ffmpeg_mux'
+    | 'ffmpeg_hardsub';
   durationSec: number;
   sizeBytes: number;
   savedMode: 'folder' | 'downloads' | 'unsaved';

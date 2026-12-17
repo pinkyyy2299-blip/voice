@@ -60,12 +60,22 @@ export interface VocalRemovalRunOptions {
   maxDirectBinaryBytes?: number;
 }
 
+export const DEMUCS_PREDICTION_ID_REGEX = /^[a-zA-Z0-9_-]{4,80}$/;
+
 export interface VocalRemovalSuccess {
   ok: true;
+  pending?: false;
   audioBase64: string;
   audioBuffer?: Buffer;
   noVocalsUrl?: string;
   mimeType: string;
+  engine: 'demucs';
+}
+
+export interface VocalRemovalPending {
+  ok: true;
+  pending: true;
+  predictionId: string;
   engine: 'demucs';
 }
 
@@ -83,7 +93,10 @@ export interface VocalRemovalFailure {
   failedBeforeGpu?: boolean;
 }
 
-export type VocalRemovalResult = VocalRemovalSuccess | VocalRemovalFailure;
+export type VocalRemovalResult =
+  | VocalRemovalSuccess
+  | VocalRemovalPending
+  | VocalRemovalFailure;
 
 class ReplicateApiError extends Error {
   public readonly status: number;
@@ -548,8 +561,224 @@ export function parseVocalRemovalInput(params: {
   };
 }
 
+async function finalizeSucceededDemucsPrediction(
+  prediction: ReplicatePredictionPayload,
+  options: {
+    includeBase64: boolean;
+    maxDirectBinaryBytes?: number;
+    remainingDownloadMs: number;
+  }
+): Promise<VocalRemovalSuccess | VocalRemovalFailure> {
+  const noVocalsUrl = extractNoVocalsUrlFromOutput(prediction.output);
+  if (!noVocalsUrl || !isAllowedReplicateUrl(noVocalsUrl)) {
+    return {
+      ok: false,
+      status: 502,
+      code: 'DEMUCS_FAILED',
+      error: 'Demucs không trả về đường dẫn track no_vocals hợp lệ.',
+    };
+  }
+
+  const downloadRes = await fetchWithTimeout(
+    noVocalsUrl,
+    { method: 'GET' },
+    Math.max(4_000, Math.min(30_000, options.remainingDownloadMs))
+  );
+  if (!downloadRes.ok) {
+    const detail = await readTrimmedErrorText(downloadRes);
+    return {
+      ok: false,
+      status: downloadRes.status,
+      code: 'DEMUCS_FAILED',
+      error: detail,
+    };
+  }
+
+  const outMime = guessMimeFromUrlOrHeader(noVocalsUrl, downloadRes.headers.get('content-type'));
+  const contentLength = Number(downloadRes.headers.get('content-length') || '0');
+  if (Number.isFinite(contentLength) && contentLength > MAX_DOWNLOADED_STEM_BYTES) {
+    return {
+      ok: false,
+      status: 502,
+      code: 'DEMUCS_FAILED',
+      error: 'File nhạc nền trả về từ Demucs vượt kích thước tối đa cho phép.',
+    };
+  }
+
+  // If caller can consume a direct Replicate URL and file exceeds Vercel's binary response cap,
+  // skip buffering the whole file in serverless RAM and return `noVocalsUrl` immediately.
+  if (
+    !options.includeBase64 &&
+    options.maxDirectBinaryBytes &&
+    Number.isFinite(contentLength) &&
+    contentLength > options.maxDirectBinaryBytes
+  ) {
+    try {
+      await downloadRes.body?.cancel();
+    } catch {
+      // Ignore stream cancellation errors
+    }
+    return {
+      ok: true,
+      audioBase64: '',
+      noVocalsUrl,
+      mimeType: outMime,
+      engine: 'demucs',
+    };
+  }
+
+  const arrayBuf = await downloadRes.arrayBuffer();
+  if (arrayBuf.byteLength === 0 || arrayBuf.byteLength > MAX_DOWNLOADED_STEM_BYTES) {
+    return {
+      ok: false,
+      status: 502,
+      code: 'DEMUCS_FAILED',
+      error: 'Dữ liệu file no_vocals trả về từ Demucs không hợp lệ.',
+    };
+  }
+
+  const outBuffer = Buffer.from(arrayBuf);
+
+  return {
+    ok: true,
+    audioBase64: options.includeBase64 ? outBuffer.toString('base64') : '',
+    audioBuffer: outBuffer,
+    noVocalsUrl,
+    mimeType: outMime,
+    engine: 'demucs',
+  };
+}
+
+function buildPendingOrTimeoutResult(
+  prediction: ReplicatePredictionPayload,
+  maxPollMs: number
+): VocalRemovalPending | VocalRemovalFailure {
+  const status = typeof prediction.status === 'string' ? prediction.status.toLowerCase() : '';
+  const predId = typeof prediction.id === 'string' ? prediction.id.trim() : '';
+  if (
+    (status === 'starting' || status === 'processing') &&
+    DEMUCS_PREDICTION_ID_REGEX.test(predId)
+  ) {
+    return {
+      ok: true,
+      pending: true,
+      predictionId: predId,
+      engine: 'demucs',
+    };
+  }
+  return {
+    ok: false,
+    status: 504,
+    code: 'DEMUCS_TIMEOUT',
+    error: `Tác vụ tách giọng AI Demucs vượt quá thời gian chờ (${Math.round(maxPollMs / 1000)} giây).`,
+  };
+}
+
 /**
- * Runs 2-stem AI Demucs vocal separation on Replicate and returns the `no_vocals` MP3 track as Base64.
+ * Polls an existing Replicate Demucs prediction by ID (for async 202 polling without Vercel 60s timeout).
+ * Strictly validates `predictionId` against `/^[a-zA-Z0-9_-]{4,80}$/` to prevent path injection / SSRF.
+ */
+export async function pollDemucsPredictionById(
+  predictionId: string,
+  env: Record<string, string | undefined> = process.env,
+  options: VocalRemovalRunOptions = {}
+): Promise<VocalRemovalResult> {
+  const token = env.REPLICATE_API_TOKEN?.trim();
+  if (!token) {
+    return {
+      ok: false,
+      status: 501,
+      code: 'VOCAL_API_NOT_CONFIGURED',
+      error: 'REPLICATE_API_TOKEN chưa được cấu hình trên máy chủ.',
+    };
+  }
+
+  const cleanId = typeof predictionId === 'string' ? predictionId.trim() : '';
+  if (!DEMUCS_PREDICTION_ID_REGEX.test(cleanId)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_AUDIO_PAYLOAD',
+      error: 'Mã tiến trình Demucs (predictionId) không hợp lệ.',
+    };
+  }
+
+  const includeBase64 = options.includeBase64 !== false;
+  const maxDirectBinaryBytes =
+    typeof options.maxDirectBinaryBytes === 'number' &&
+    Number.isFinite(options.maxDirectBinaryBytes) &&
+    options.maxDirectBinaryBytes > 0
+      ? options.maxDirectBinaryBytes
+      : undefined;
+
+  try {
+    const pollUrl = `https://api.replicate.com/v1/predictions/${cleanId}`;
+    const pollRes = await fetchWithTimeout(
+      pollUrl,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      },
+      SINGLE_FETCH_TIMEOUT_MS
+    );
+
+    if (!pollRes.ok) {
+      const detail = await readTrimmedErrorText(pollRes);
+      if (pollRes.status === 402) {
+        await notifyReplicateOutOfCredit({ source: 'demucs', detail }, env);
+      }
+      return {
+        ok: false,
+        status: pollRes.status,
+        code: 'DEMUCS_FAILED',
+        error: detail,
+      };
+    }
+
+    const prediction = (await pollRes.json()) as ReplicatePredictionPayload;
+    const status = typeof prediction.status === 'string' ? prediction.status.toLowerCase() : '';
+
+    if (status === 'starting' || status === 'processing') {
+      return {
+        ok: true,
+        pending: true,
+        predictionId: cleanId,
+        engine: 'demucs',
+      };
+    }
+
+    if (status !== 'succeeded') {
+      return {
+        ok: false,
+        status: 502,
+        code: 'DEMUCS_FAILED',
+        error:
+          typeof prediction.error === 'string' && prediction.error.trim()
+            ? sanitizeAndTrimReplicateError(prediction.error, 502)
+            : `Tác vụ Demucs kết thúc với trạng thái: ${prediction.status || 'failed'}.`,
+      };
+    }
+
+    return await finalizeSucceededDemucsPrediction(prediction, {
+      includeBase64,
+      maxDirectBinaryBytes,
+      remainingDownloadMs: 25_000,
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      status: 502,
+      code: 'DEMUCS_FAILED',
+      error: err instanceof Error ? err.message : 'Lỗi kiểm tra trạng thái tách giọng AI Demucs.',
+    };
+  }
+}
+
+/**
+ * Runs 2-stem AI Demucs vocal separation on Replicate and returns the `no_vocals` MP3 track
+ * (or `{ ok: true, pending: true, predictionId }` if still processing at `maxPollMs` so client can poll).
  */
 export async function runDemucsVocalRemoval(
   input: VocalRemovalRequest,
@@ -584,7 +813,7 @@ export async function runDemucsVocalRemoval(
   }
 
   const maxPollMs = Math.max(
-    5_000,
+    1_000,
     typeof options.maxPollMs === 'number' && Number.isFinite(options.maxPollMs)
       ? options.maxPollMs
       : DEFAULT_MAX_POLL_DURATION_MS
@@ -614,12 +843,7 @@ export async function runDemucsVocalRemoval(
     ) {
       const remainingBeforeDelayMs = maxPollMs - (Date.now() - startedAt);
       if (remainingBeforeDelayMs <= 0) {
-        return {
-          ok: false,
-          status: 504,
-          code: 'DEMUCS_TIMEOUT',
-          error: `Tác vụ tách giọng AI Demucs vượt quá thời gian chờ (${Math.round(maxPollMs / 1000)} giây).`,
-        };
+        return buildPendingOrTimeoutResult(prediction, maxPollMs);
       }
 
       const pollUrl =
@@ -639,12 +863,7 @@ export async function runDemucsVocalRemoval(
       await delay(Math.min(POLL_INTERVAL_MS, Math.max(100, remainingBeforeDelayMs)));
       const remainingPollMs = maxPollMs - (Date.now() - startedAt);
       if (remainingPollMs <= 0) {
-        return {
-          ok: false,
-          status: 504,
-          code: 'DEMUCS_TIMEOUT',
-          error: `Tác vụ tách giọng AI Demucs vượt quá thời gian chờ (${Math.round(maxPollMs / 1000)} giây).`,
-        };
+        return buildPendingOrTimeoutResult(prediction, maxPollMs);
       }
 
       const pollTimeoutMs = Math.max(4_000, Math.min(SINGLE_FETCH_TIMEOUT_MS, remainingPollMs));
@@ -685,81 +904,11 @@ export async function runDemucsVocalRemoval(
       };
     }
 
-    const noVocalsUrl = extractNoVocalsUrlFromOutput(prediction.output);
-    if (!noVocalsUrl || !isAllowedReplicateUrl(noVocalsUrl)) {
-      return {
-        ok: false,
-        status: 502,
-        code: 'DEMUCS_FAILED',
-        error: 'Demucs không trả về đường dẫn track no_vocals hợp lệ.',
-      };
-    }
-
-    const remainingDownloadMs = Math.max(4_000, Math.min(30_000, maxPollMs - (Date.now() - startedAt)));
-    const downloadRes = await fetchWithTimeout(noVocalsUrl, { method: 'GET' }, remainingDownloadMs);
-    if (!downloadRes.ok) {
-      const detail = await readTrimmedErrorText(downloadRes);
-      return {
-        ok: false,
-        status: downloadRes.status,
-        code: 'DEMUCS_FAILED',
-        error: detail,
-      };
-    }
-
-    const outMime = guessMimeFromUrlOrHeader(noVocalsUrl, downloadRes.headers.get('content-type'));
-    const contentLength = Number(downloadRes.headers.get('content-length') || '0');
-    if (Number.isFinite(contentLength) && contentLength > MAX_DOWNLOADED_STEM_BYTES) {
-      return {
-        ok: false,
-        status: 502,
-        code: 'DEMUCS_FAILED',
-        error: 'File nhạc nền trả về từ Demucs vượt kích thước tối đa cho phép.',
-      };
-    }
-
-    // If caller can consume a direct Replicate URL and file exceeds Vercel's binary response cap,
-    // skip buffering the whole file in serverless RAM and return `noVocalsUrl` immediately.
-    if (
-      !includeBase64 &&
-      maxDirectBinaryBytes &&
-      Number.isFinite(contentLength) &&
-      contentLength > maxDirectBinaryBytes
-    ) {
-      try {
-        await downloadRes.body?.cancel();
-      } catch {
-        // Ignore stream cancellation errors
-      }
-      return {
-        ok: true,
-        audioBase64: '',
-        noVocalsUrl,
-        mimeType: outMime,
-        engine: 'demucs',
-      };
-    }
-
-    const arrayBuf = await downloadRes.arrayBuffer();
-    if (arrayBuf.byteLength === 0 || arrayBuf.byteLength > MAX_DOWNLOADED_STEM_BYTES) {
-      return {
-        ok: false,
-        status: 502,
-        code: 'DEMUCS_FAILED',
-        error: 'Dữ liệu file no_vocals trả về từ Demucs không hợp lệ.',
-      };
-    }
-
-    const outBuffer = Buffer.from(arrayBuf);
-
-    return {
-      ok: true,
-      audioBase64: includeBase64 ? outBuffer.toString('base64') : '',
-      audioBuffer: outBuffer,
-      noVocalsUrl,
-      mimeType: outMime,
-      engine: 'demucs',
-    };
+    return await finalizeSucceededDemucsPrediction(prediction, {
+      includeBase64,
+      maxDirectBinaryBytes,
+      remainingDownloadMs: Math.max(4_000, Math.min(30_000, maxPollMs - (Date.now() - startedAt))),
+    });
   } catch (err) {
     if (err instanceof ReplicateApiError) {
       if (err.status === 402) {

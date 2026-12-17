@@ -12,8 +12,11 @@ import {
   History,
   Loader2,
   Mic,
+  Move,
+  Shield,
   SlidersHorizontal,
   Sparkles,
+  Subtitles,
   Volume2,
   X,
 } from 'lucide-react';
@@ -42,6 +45,13 @@ import {
 } from './WaveformPlayerCard';
 import { VideoExportSection } from './VideoExportSection';
 import type { RenderPanelVideoExportProps } from './RenderAndHistoryPanel';
+import {
+  KHMER_SUBTITLE_FONTS,
+  SUBTITLE_PRESET_META,
+  type KhmerSubtitleFontFamily,
+  type SubtitlePresetId,
+  type SubtitleStyleConfig,
+} from '../utils/khmerSubtitleRenderer';
 
 export type Step3ControlTab = 'voice_mix' | 'export';
 
@@ -86,6 +96,10 @@ interface Step3StudioControlPanelProps {
   onOpenUpgradeModal?: () => void;
   isAdmin?: boolean;
   onNotify?: (tone: ToastTone, title: string, description?: string) => void;
+  // Hardsub configuration (defaults OFF to keep ultra-fast -c:v copy exports)
+  subtitleStyle?: SubtitleStyleConfig;
+  onChangeSubtitleStyle?: (patch: Partial<SubtitleStyleConfig>) => void;
+  onSelectSubtitlePreset?: (preset: SubtitlePresetId) => void;
 }
 
 export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = ({
@@ -125,6 +139,9 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
   onOpenUpgradeModal,
   isAdmin = false,
   onNotify,
+  subtitleStyle,
+  onChangeSubtitleStyle,
+  onSelectSubtitlePreset,
 }) => {
   const [activeTab, setActiveTab] = useState<Step3ControlTab>('voice_mix');
   const [isVoiceAdvancedOpen, setIsVoiceAdvancedOpen] = useState(false);
@@ -646,6 +663,331 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
               </div>
             ) : null}
 
+            {/* HARDSUB KHMER CONTROL CARD (Default OFF -> keeps -c:v copy instant export) */}
+            {subtitleStyle && onChangeSubtitleStyle ? (
+              <div
+                data-testid="hardsub-control-card"
+                className={`rounded-xl border transition-colors p-3 space-y-3 ${
+                  subtitleStyle.enabled
+                    ? 'bg-cyan-50/50 dark:bg-cyan-500/8 border-cyan-300/80 dark:border-cyan-400/35'
+                    : 'bg-slate-50/70 dark:bg-[#0D1629] border-slate-200 dark:border-white/10'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2.5">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Subtitles
+                      className={`w-4 h-4 shrink-0 ${
+                        subtitleStyle.enabled
+                          ? 'text-cyan-600 dark:text-[#22D3EE]'
+                          : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                          Gắn cứng phụ đề vào video (Hardsub)
+                        </span>
+                        {subtitleStyle.enabled ? (
+                          <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 text-[9px] font-extrabold text-cyan-800 dark:text-[#22D3EE] uppercase tracking-wider shrink-0">
+                            GPU
+                          </span>
+                        ) : null}
+                      </div>
+                      <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                        {subtitleStyle.enabled
+                          ? 'Áp dụng cho cả Xuất lẻ & Batch 10 video'
+                          : 'Đang tắt — giữ tốc độ xuất MP4 siêu nhanh (-c:v copy)'}
+                      </p>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={subtitleStyle.enabled}
+                    aria-label="Bật tắt gắn cứng phụ đề Khmer vào video"
+                    data-testid="hardsub-toggle"
+                    onClick={() =>
+                      onChangeSubtitleStyle({ enabled: !subtitleStyle.enabled })
+                    }
+                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                      subtitleStyle.enabled
+                        ? 'bg-[#06B6D4] border-cyan-400'
+                        : 'bg-slate-300 dark:bg-slate-700 border-slate-300 dark:border-slate-600'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
+                        subtitleStyle.enabled ? 'translate-x-4' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                {subtitleStyle.enabled ? (
+                  <div
+                    data-testid="hardsub-controls-body"
+                    className="space-y-3 pt-2.5 border-t border-cyan-200/70 dark:border-white/10"
+                  >
+                    {/* 1. 4 One-Tap Presets */}
+                    <div className="space-y-1.5">
+                      <span className="text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                        Mẫu hiển thị nhanh
+                      </span>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {(
+                          ['tiktok', 'cover_box', 'ads_yellow', 'bilingual'] as SubtitlePresetId[]
+                        ).map((presetId) => {
+                          const meta = SUBTITLE_PRESET_META[presetId];
+                          const isActive = subtitleStyle.preset === presetId;
+                          return (
+                            <button
+                              key={presetId}
+                              type="button"
+                              data-testid={`hardsub-preset-${presetId}`}
+                              onClick={() =>
+                                onSelectSubtitlePreset
+                                  ? onSelectSubtitlePreset(presetId)
+                                  : onChangeSubtitleStyle({
+                                      preset: presetId,
+                                      bgOpacity: meta.defaultBgOpacity,
+                                    })
+                              }
+                              className={`text-left px-2.5 py-1.5 rounded-lg border transition-all ${
+                                isActive
+                                  ? 'bg-cyan-500/15 border-cyan-500 dark:border-[#22D3EE] text-cyan-900 dark:text-white shadow-xs'
+                                  : 'bg-white/80 dark:bg-[#111A2E] border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-300 hover:border-cyan-400/60'
+                              }`}
+                            >
+                              <div className="text-[11px] font-bold leading-tight">
+                                {meta.label}
+                              </div>
+                              <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                                {meta.shortDesc}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* 2. Quick Position Row + Safe Zone Toggle */}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                          Vị trí nhanh
+                        </span>
+                        <span className="text-[10px] font-mono text-cyan-700 dark:text-[#22D3EE]">
+                          Y: {Math.round(subtitleStyle.posY * 100)}% ·{' '}
+                          {Math.abs(subtitleStyle.posX - 0.5) < 0.005
+                            ? 'Giữa'
+                            : `X: ${Math.round(subtitleStyle.posX * 100)}%`}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {[
+                          { label: 'Trên', posY: 0.15, testId: 'hardsub-pos-top' },
+                          { label: 'Giữa', posY: 0.5, testId: 'hardsub-pos-middle' },
+                          { label: 'Dưới', posY: 0.8, testId: 'hardsub-pos-bottom' },
+                        ].map((btn) => {
+                          const active = Math.abs(subtitleStyle.posY - btn.posY) < 0.02;
+                          return (
+                            <button
+                              key={btn.testId}
+                              type="button"
+                              data-testid={btn.testId}
+                              onClick={() => onChangeSubtitleStyle({ posY: btn.posY })}
+                              className={`px-2 py-1 rounded-md text-[11px] font-bold border transition-colors ${
+                                active
+                                  ? 'bg-cyan-600 dark:bg-[#22D3EE] text-white dark:text-slate-950 border-cyan-600 dark:border-[#22D3EE]'
+                                  : 'bg-white dark:bg-[#111A2E] text-slate-700 dark:text-slate-200 border-slate-200 dark:border-white/10 hover:border-cyan-400/60'
+                              }`}
+                            >
+                              {btn.label}
+                            </button>
+                          );
+                        })}
+
+                        <button
+                          type="button"
+                          data-testid="hardsub-pos-center-x"
+                          onClick={() => onChangeSubtitleStyle({ posX: 0.5 })}
+                          className="px-2 py-1 rounded-md text-[11px] font-semibold bg-white dark:bg-[#111A2E] text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-white/10 hover:border-cyan-400/60 transition-colors"
+                        >
+                          Căn giữa
+                        </button>
+
+                        <button
+                          type="button"
+                          data-testid="hardsub-safe-zone-toggle"
+                          aria-pressed={subtitleStyle.showSafeZone}
+                          onClick={() =>
+                            onChangeSubtitleStyle({
+                              showSafeZone: !subtitleStyle.showSafeZone,
+                            })
+                          }
+                          className={`ml-auto inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10px] font-bold border transition-colors ${
+                            subtitleStyle.showSafeZone
+                              ? 'bg-rose-500/15 border-rose-400/70 text-rose-700 dark:text-rose-300'
+                              : 'bg-white dark:bg-[#111A2E] border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:border-rose-400/50'
+                          }`}
+                        >
+                          <Shield className="w-3 h-3 shrink-0" aria-hidden="true" />
+                          <span>Safe Zone</span>
+                        </button>
+                      </div>
+
+                      <p className="flex items-center gap-1 text-[10px] text-slate-500 dark:text-slate-400">
+                        <Move className="w-3 h-3 text-cyan-600 dark:text-[#22D3EE] shrink-0" aria-hidden="true" />
+                        <span>
+                          Mẹo: Kéo thả trực tiếp khung chữ trên video để đặt vị trí bất kỳ
+                        </span>
+                      </p>
+                    </div>
+
+                    {/* 3. Font Selector + 3 Compact Sliders */}
+                    <div className="space-y-2.5 pt-2 border-t border-cyan-200/60 dark:border-white/10">
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="hardsub-font-select"
+                          className="text-[11px] font-semibold text-slate-700 dark:text-slate-200"
+                        >
+                          Font chữ Khmer
+                        </label>
+                        <select
+                          id="hardsub-font-select"
+                          data-testid="hardsub-font-select"
+                          value={subtitleStyle.fontFamily}
+                          onChange={(e) =>
+                            onChangeSubtitleStyle({
+                              fontFamily: e.target.value as KhmerSubtitleFontFamily,
+                            })
+                          }
+                          className="px-2 py-1 rounded-lg bg-white dark:bg-[#111A2E] border border-slate-200 dark:border-white/15 text-[11px] font-semibold text-slate-800 dark:text-slate-100"
+                        >
+                          {KHMER_SUBTITLE_FONTS.map((font) => (
+                            <option key={font} value={font}>
+                              {font}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-2">
+                        <div className="space-y-0.5">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className="font-semibold text-slate-700 dark:text-slate-200">
+                              Cỡ chữ
+                            </span>
+                            <span className="font-mono tabular-nums text-cyan-700 dark:text-[#22D3EE] font-bold">
+                              {subtitleStyle.fontSizePercent.toFixed(1)}%
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            data-testid="hardsub-font-size-slider"
+                            aria-label="Cỡ chữ phụ đề Khmer"
+                            min={2.5}
+                            max={8.0}
+                            step={0.1}
+                            value={subtitleStyle.fontSizePercent}
+                            onChange={(e) =>
+                              onChangeSubtitleStyle({
+                                fontSizePercent: Number(e.target.value),
+                              })
+                            }
+                            className="w-full studio-slider"
+                          />
+                        </div>
+
+                        <div className="space-y-0.5">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className="font-semibold text-slate-700 dark:text-slate-200">
+                              Vị trí dọc (Y%)
+                            </span>
+                            <span className="font-mono tabular-nums text-cyan-700 dark:text-[#22D3EE] font-bold">
+                              {Math.round(subtitleStyle.posY * 100)}%
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            data-testid="hardsub-pos-y-slider"
+                            aria-label="Vị trí dọc phụ đề"
+                            min={6}
+                            max={94}
+                            step={1}
+                            value={Math.round(subtitleStyle.posY * 100)}
+                            onChange={(e) =>
+                              onChangeSubtitleStyle({
+                                posY: Number(e.target.value) / 100,
+                              })
+                            }
+                            className="w-full studio-slider"
+                          />
+                        </div>
+
+                        <div className="space-y-0.5">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className="font-semibold text-slate-700 dark:text-slate-200">
+                              Độ rộng khung
+                            </span>
+                            <span className="font-mono tabular-nums text-cyan-700 dark:text-[#22D3EE] font-bold">
+                              {Math.round(subtitleStyle.maxWidthPercent)}%
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            data-testid="hardsub-max-width-slider"
+                            aria-label="Độ rộng khung phụ đề"
+                            min={50}
+                            max={96}
+                            step={2}
+                            value={Math.round(subtitleStyle.maxWidthPercent)}
+                            onChange={(e) =>
+                              onChangeSubtitleStyle({
+                                maxWidthPercent: Number(e.target.value),
+                              })
+                            }
+                            className="w-full studio-slider"
+                          />
+                        </div>
+
+                        {SUBTITLE_PRESET_META[subtitleStyle.preset].usesBackgroundBox ? (
+                          <div className="space-y-0.5">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="font-semibold text-slate-700 dark:text-slate-200">
+                                Độ mờ nền khung chữ
+                              </span>
+                              <span className="font-mono tabular-nums text-cyan-700 dark:text-[#22D3EE] font-bold">
+                                {Math.round(subtitleStyle.bgOpacity * 100)}%
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              data-testid="hardsub-bg-opacity-slider"
+                              aria-label="Độ mờ nền khung phụ đề"
+                              min={0}
+                              max={100}
+                              step={5}
+                              value={Math.round(subtitleStyle.bgOpacity * 100)}
+                              onChange={(e) =>
+                                onChangeSubtitleStyle({
+                                  bgOpacity: Number(e.target.value) / 100,
+                                })
+                              }
+                              className="w-full studio-slider"
+                            />
+                          </div>
+                        ) : null}
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
             {/* COLLAPSIBLE ADVANCED EXPORT (Subtitles .SRT/.VTT, Auto-Save Folder, CFR Sync Lock) */}
             <div className="pt-2 border-t border-slate-200 dark:border-white/10">
               <button
@@ -833,6 +1175,13 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
               {videoExport.exportProgressLabel || 'Đang đóng gói video MP4...'}
             </p>
           </div>
+        ) : subtitleStyle?.enabled ? (
+          <p
+            data-testid="hardsub-gpu-export-note"
+            className="text-[11px] text-cyan-700 dark:text-[#22D3EE] text-center"
+          >
+            Đang bật Hardsub GPU — xuất video sẽ mất thêm vài giây để ghi chữ vào khung hình.
+          </p>
         ) : !hasVideoSource ? (
           <p className="text-[11px] text-slate-500 dark:text-slate-400 text-center">
             Tải video ở Bước 1 để bật xuất MP4 (vẫn có thể tải file âm thanh .WAV).
