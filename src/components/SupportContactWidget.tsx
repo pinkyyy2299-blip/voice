@@ -22,12 +22,7 @@ type SupportPanelMode = 'collapsed' | 'compact' | 'expanded';
 export const SupportContactWidget: React.FC<SupportContactWidgetProps> = ({
   userEmail,
 }) => {
-  const [panelMode, setPanelMode] = useState<SupportPanelMode>(() => {
-    if (typeof window !== 'undefined' && window.innerWidth >= 1024) {
-      return 'compact';
-    }
-    return 'collapsed';
-  });
+  const [panelMode, setPanelMode] = useState<SupportPanelMode>('collapsed');
   const [copiedEmail, setCopiedEmail] = useState(false);
 
   // Close floating panel when pressing Escape

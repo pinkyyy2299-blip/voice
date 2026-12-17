@@ -14,11 +14,13 @@ import {
   Loader2,
   Lock,
   LogOut,
+  Moon,
   RefreshCw,
+  Sun,
   Terminal,
   X,
 } from 'lucide-react';
-import type { AccountPlan, AccountSyncState, UserProfile } from '../types';
+import type { AccountPlan, AccountSyncState, ThemeMode, UserProfile } from '../types';
 import { getUserAvatarInitials } from '../utils/authCrypto';
 import { evaluateCommercialAccess } from '../utils/commercialPlan';
 import { updateAccountPassword } from '../services/authService';
@@ -31,6 +33,8 @@ interface AccountMenuHeaderProps {
   onOpenLicenseModal: () => void;
   onOpenClearCache?: () => void;
   onOpenDiagnosticsModal?: () => void;
+  theme?: ThemeMode;
+  onToggleTheme?: () => void;
   isAdmin?: boolean;
   onSignOut: () => Promise<void>;
   onNotify: (
@@ -63,6 +67,8 @@ export const AccountMenuHeader: React.FC<AccountMenuHeaderProps> = ({
   onOpenLicenseModal,
   onOpenClearCache,
   onOpenDiagnosticsModal,
+  theme = 'dark',
+  onToggleTheme,
   isAdmin = false,
   onSignOut,
   onNotify,
@@ -325,6 +331,32 @@ export const AccountMenuHeader: React.FC<AccountMenuHeaderProps> = ({
                 />
                 <span>Đồng bộ Key ngay</span>
               </button>
+
+              {onToggleTheme ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="menu-toggle-theme"
+                  onClick={() => {
+                    onToggleTheme();
+                  }}
+                  className="w-full flex items-center justify-between gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                >
+                  <span className="inline-flex items-center gap-2.5">
+                    {theme === 'dark' ? (
+                      <Sun className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
+                    ) : (
+                      <Moon className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
+                    )}
+                    <span>
+                      {theme === 'dark' ? 'Giao diện Sáng' : 'Giao diện Tối'}
+                    </span>
+                  </span>
+                  <span className="text-[10px] text-slate-400">
+                    {theme === 'dark' ? 'Đang tối' : 'Đang sáng'}
+                  </span>
+                </button>
+              ) : null}
 
               {onOpenClearCache ? (
                 <button

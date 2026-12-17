@@ -51,27 +51,27 @@ export const StudioStepperBar: React.FC<StudioStepperBarProps> = ({
   }> = [
     {
       num: 1,
-      fullTitle: 'Bước 1: Nhập / Tách thoại',
-      mediumTitle: 'Bước 1: Tách thoại',
-      shortTitle: 'B1: Tách thoại',
+      fullTitle: '1. Nhập Video',
+      mediumTitle: '1. Nhập Video',
+      shortTitle: '1. Nhập',
       done: hasStep1Done,
       testId: 'stepper-step-1',
       Icon: Film,
     },
     {
       num: 2,
-      fullTitle: 'Bước 2: Chọn giọng & Nhân vật',
-      mediumTitle: 'Bước 2: Chọn giọng',
-      shortTitle: 'B2: Chọn giọng',
+      fullTitle: '2. Kịch bản & Giọng',
+      mediumTitle: '2. Kịch bản & Giọng',
+      shortTitle: '2. Giọng',
       done: hasStep2Done,
       testId: 'stepper-step-2',
       Icon: Users,
     },
     {
       num: 3,
-      fullTitle: 'Bước 3: Chỉnh thoại & Xuất MP4',
-      mediumTitle: 'Bước 3: Xuất MP4',
-      shortTitle: 'B3: Xuất MP4',
+      fullTitle: '3. Mix & Xuất',
+      mediumTitle: '3. Mix & Xuất',
+      shortTitle: '3. Xuất',
       done: hasStep3Done,
       testId: 'stepper-step-3',
       Icon: SlidersHorizontal,
@@ -82,12 +82,12 @@ export const StudioStepperBar: React.FC<StudioStepperBarProps> = ({
 
   return (
     <nav
-      aria-label="Thanh chuyển đổi 3 bước phòng thu"
+      aria-label="Tiến trình 3 bước Studio AI"
       data-testid={isHeader ? 'studio-stepper-bar' : 'studio-stepper-bar-mobile'}
       className={
         isHeader
-          ? 'inline-flex items-center gap-0.5 p-1 rounded-xl bg-slate-100/90 dark:bg-[#0B1120] border border-slate-200 dark:border-white/10 max-w-full'
-          : 'flex items-center gap-1.5 px-2.5 py-2 bg-white/95 dark:bg-[#0D1629]/95 border-b border-slate-200 dark:border-white/10'
+          ? 'inline-flex items-center gap-1 p-1 rounded-xl bg-slate-100/90 dark:bg-[#0B1120] border border-slate-200/80 dark:border-white/10 max-w-full'
+          : 'flex items-center gap-1 px-2.5 py-1.5 bg-white/95 dark:bg-[#0D1629]/95 border-b border-slate-200 dark:border-white/10'
       }
     >
       <div className={`flex items-center gap-1 ${isHeader ? '' : 'w-full'}`}>
@@ -104,18 +104,18 @@ export const StudioStepperBar: React.FC<StudioStepperBarProps> = ({
                 title={step.fullTitle}
                 className={`group inline-flex items-center gap-1.5 rounded-lg transition-all whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${
                   isHeader
-                    ? 'px-2 2xl:px-2.5 py-1.5 text-[11px] 2xl:text-xs shrink-0'
-                    : 'px-2 py-1.5 text-[11px] flex-1 min-w-0 justify-center'
+                    ? 'px-2.5 py-1.5 text-xs shrink-0'
+                    : 'px-2 py-1 text-[11px] flex-1 min-w-0 justify-center'
                 } ${
                   isActive
-                    ? 'bg-cyan-500/15 dark:bg-cyan-500/15 text-cyan-800 dark:text-cyan-200 border border-cyan-500/45 dark:border-cyan-400/45 font-bold shadow-[0_0_18px_rgba(34,211,238,0.18)]'
+                    ? 'bg-cyan-500/15 dark:bg-[#22D3EE]/15 text-cyan-800 dark:text-[#22D3EE] border border-cyan-500/40 dark:border-[#22D3EE]/40 font-bold'
                     : 'border border-transparent text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-white/5 font-semibold'
                 }`}
               >
                 <span
                   className={`w-4 h-4 rounded-full flex items-center justify-center text-[10px] font-bold shrink-0 transition-colors ${
                     isActive
-                      ? 'bg-cyan-600 dark:bg-cyan-400 text-white dark:text-slate-950'
+                      ? 'bg-cyan-600 dark:bg-[#22D3EE] text-white dark:text-slate-950'
                       : step.done
                         ? 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border border-emerald-500/40'
                         : 'bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
@@ -131,7 +131,7 @@ export const StudioStepperBar: React.FC<StudioStepperBarProps> = ({
                 <Icon
                   className={`w-3.5 h-3.5 hidden 2xl:inline shrink-0 ${
                     isActive
-                      ? 'text-cyan-700 dark:text-cyan-300'
+                      ? 'text-cyan-700 dark:text-[#22D3EE]'
                       : 'text-slate-400 dark:text-slate-500'
                   }`}
                   aria-hidden={true}
@@ -139,8 +139,7 @@ export const StudioStepperBar: React.FC<StudioStepperBarProps> = ({
 
                 {isHeader ? (
                   <>
-                    <span className="hidden 2xl:inline">{step.fullTitle}</span>
-                    <span className="hidden xl:inline 2xl:hidden">{step.mediumTitle}</span>
+                    <span className="hidden xl:inline">{step.fullTitle}</span>
                     <span className="xl:hidden">{step.shortTitle}</span>
                   </>
                 ) : (
@@ -152,14 +151,9 @@ export const StudioStepperBar: React.FC<StudioStepperBarProps> = ({
 
                 {step.num === 2 ? (
                   <span
-                    className={`hidden sm:inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-bold border shrink-0 ${
-                      isActive
-                        ? 'bg-emerald-500/20 border-emerald-400/45 text-emerald-800 dark:text-emerald-300'
-                        : 'bg-emerald-500/12 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
-                    }`}
+                    className="hidden 2xl:inline text-[10px] font-semibold text-slate-500 dark:text-slate-400 shrink-0"
                   >
-                    <span className="hidden 2xl:inline">{speakerBadgeFull}</span>
-                    <span className="2xl:hidden">{speakerBadgeCompact}</span>
+                    · {speakerBadgeCompact}
                   </span>
                 ) : null}
               </button>
@@ -167,8 +161,10 @@ export const StudioStepperBar: React.FC<StudioStepperBarProps> = ({
               {idx < steps.length - 1 ? (
                 <span
                   aria-hidden="true"
-                  className="hidden xl:block w-2 h-px bg-slate-300 dark:bg-white/15 shrink-0"
-                />
+                  className="hidden sm:block text-slate-300 dark:text-slate-600 text-[10px] select-none shrink-0"
+                >
+                  →
+                </span>
               ) : null}
             </React.Fragment>
           );

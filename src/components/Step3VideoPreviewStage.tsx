@@ -63,6 +63,8 @@ interface Step3VideoPreviewStageProps {
   customBgmName?: string | null;
   /** Collapsible AudioMixerPanel rendered inside the Mixer drawer */
   mixerDrawerContent?: React.ReactNode;
+  /** When true, hides duplicate mixer drawer & render/export CTAs (owned by Step3StudioControlPanel) */
+  compactStageOnly?: boolean;
 }
 
 const DEFAULT_TRACK1_BARS = [
@@ -103,6 +105,7 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
   isAdmin = false,
   customBgmName = null,
   mixerDrawerContent,
+  compactStageOnly = false,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const dubAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -382,7 +385,11 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
       ) : null}
 
       {/* 1. LIVE 16:9 VIDEO PREVIEW STAGE (or Studio Audio Stage when Text-only) */}
-      <div className="relative aspect-video bg-[#060A14] overflow-hidden border-b border-slate-200 dark:border-white/10 group">
+      <div
+        className={`relative bg-[#060A14] overflow-hidden border-b border-slate-200 dark:border-white/10 group ${
+          compactStageOnly ? 'h-[196px] sm:h-[212px]' : 'aspect-video'
+        }`}
+      >
         {hasVideoSource && videoUrl ? (
           <video
             ref={videoRef}
@@ -530,7 +537,7 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
       </div>
 
       {/* Body Controls */}
-      <div className="p-4 space-y-3.5">
+      <div className={compactStageOnly ? 'p-3 space-y-2.5' : 'p-4 space-y-3.5'}>
         {/* 2. TWO PARALLEL MUTUALLY EXCLUSIVE AUDIO SOURCE TOGGLES */}
         <div
           role="radiogroup"
@@ -635,59 +642,61 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
         </div>
 
         {/* 3. COMPACT 1-LINE MIXER SUMMARY + COLLAPSIBLE MIXER DRAWER */}
-        <div className="rounded-xl bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-white/10 overflow-hidden">
-          <div className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-slate-600 dark:text-slate-300 min-w-0">
-              <span className="font-bold text-slate-800 dark:text-slate-100">
-                Cài đặt âm lượng:
-              </span>
-              <span>
-                Âm lượng gốc (
-                <strong className="font-mono text-emerald-700 dark:text-emerald-300">
-                  {Math.round(mixerSettings.originalAudioVolume)}%
-                </strong>
-                )
-              </span>
-              <span className="text-slate-400">|</span>
-              <span>
-                Giảm âm khi lồng tiếng (
-                <strong className="font-mono text-cyan-700 dark:text-cyan-300">
-                  {Math.round(mixerSettings.originalSpeechDuckLevel)}%
-                </strong>
-                )
-              </span>
-              <span className="text-slate-400">|</span>
-              <span>
-                Nhạc nền BGM:{' '}
-                <strong className="text-slate-800 dark:text-white">{bgmLabel}</strong>
-              </span>
+        {!compactStageOnly ? (
+          <div className="rounded-xl bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-white/10 overflow-hidden">
+            <div className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-slate-600 dark:text-slate-300 min-w-0">
+                <span className="font-bold text-slate-800 dark:text-slate-100">
+                  Cài đặt âm lượng:
+                </span>
+                <span>
+                  Âm lượng gốc (
+                  <strong className="font-mono text-emerald-700 dark:text-emerald-300">
+                    {Math.round(mixerSettings.originalAudioVolume)}%
+                  </strong>
+                  )
+                </span>
+                <span className="text-slate-400">|</span>
+                <span>
+                  Giảm âm khi lồng tiếng (
+                  <strong className="font-mono text-cyan-700 dark:text-cyan-300">
+                    {Math.round(mixerSettings.originalSpeechDuckLevel)}%
+                  </strong>
+                  )
+                </span>
+                <span className="text-slate-400">|</span>
+                <span>
+                  Nhạc nền BGM:{' '}
+                  <strong className="text-slate-800 dark:text-white">{bgmLabel}</strong>
+                </span>
+              </div>
+
+              {mixerDrawerContent ? (
+                <button
+                  type="button"
+                  data-testid="toggle-step3-mixer-drawer"
+                  onClick={() => setIsMixerOpen((v) => !v)}
+                  aria-expanded={isMixerOpen}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-[#16213A] hover:bg-slate-100 dark:hover:bg-[#1d2c4d] border border-slate-200 dark:border-white/15 text-[11px] font-bold text-cyan-700 dark:text-cyan-300 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <SlidersHorizontal className="w-3 h-3" aria-hidden="true" />
+                  <span>Tùy chỉnh Mixer</span>
+                  {isMixerOpen ? (
+                    <ChevronUp className="w-3 h-3" aria-hidden="true" />
+                  ) : (
+                    <ChevronDown className="w-3 h-3" aria-hidden="true" />
+                  )}
+                </button>
+              ) : null}
             </div>
 
-            {mixerDrawerContent ? (
-              <button
-                type="button"
-                data-testid="toggle-step3-mixer-drawer"
-                onClick={() => setIsMixerOpen((v) => !v)}
-                aria-expanded={isMixerOpen}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-[#16213A] hover:bg-slate-100 dark:hover:bg-[#1d2c4d] border border-slate-200 dark:border-white/15 text-[11px] font-bold text-cyan-700 dark:text-cyan-300 transition-colors whitespace-nowrap shrink-0"
-              >
-                <SlidersHorizontal className="w-3 h-3" aria-hidden="true" />
-                <span>Tùy chỉnh Mixer</span>
-                {isMixerOpen ? (
-                  <ChevronUp className="w-3 h-3" aria-hidden="true" />
-                ) : (
-                  <ChevronDown className="w-3 h-3" aria-hidden="true" />
-                )}
-              </button>
+            {isMixerOpen && mixerDrawerContent ? (
+              <div className="border-t border-slate-200 dark:border-white/10 p-3 bg-white dark:bg-[#111A2E]">
+                {mixerDrawerContent}
+              </div>
             ) : null}
           </div>
-
-          {isMixerOpen && mixerDrawerContent ? (
-            <div className="border-t border-slate-200 dark:border-white/10 p-3 bg-white dark:bg-[#111A2E]">
-              {mixerDrawerContent}
-            </div>
-          ) : null}
-        </div>
+        ) : null}
 
         {/* 4. VISUAL 2-TRACK WAVEFORM BOX */}
         <div className="rounded-xl bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-white/10 p-3 space-y-2.5">
@@ -753,69 +762,71 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
         </div>
 
         {/* 5. TWO SIDE-BY-SIDE PRIMARY ACTION BUTTONS */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-0.5">
-          {/* Left CTA: Render Mix (Cyan -> Emerald) */}
-          <button
-            type="button"
-            data-testid="step3-render-mix-button"
-            onClick={onRenderMix}
-            disabled={isRendering || !canRender || isCreationLocked}
-            className="flex flex-col items-center justify-center gap-0.5 px-4 py-3 rounded-xl bg-gradient-to-r from-cyan-500 to-emerald-500 hover:from-cyan-400 hover:to-emerald-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-extrabold shadow-lg shadow-cyan-500/20 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
-          >
-            <span className="inline-flex items-center gap-1.5 text-xs sm:text-sm">
-              {isRendering ? (
-                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-              ) : (
-                <Mic className="w-4 h-4" aria-hidden="true" />
-              )}
-              <span>{isRendering ? 'Đang tạo lồng tiếng...' : 'Tạo lồng tiếng & Mix'}</span>
-            </span>
-            <span className="text-[10px] font-bold text-slate-950/75 truncate max-w-full">
-              {isRendering
-                ? renderStatusMessage || 'Đang xử lý...'
-                : activeTake
-                  ? 'Đã có bản thu • Bấm tạo lại'
-                  : 'Sẵn sàng'}
-            </span>
-          </button>
-
-          {/* Right CTA: Export MP4 (Amber -> Orange #F59E0B -> #EA580C) */}
-          <button
-            type="button"
-            data-testid="step3-export-mp4-button"
-            onClick={() => {
-              if (!canExportMp4 && onOpenUpgradeModal) {
-                onOpenUpgradeModal();
-                return;
-              }
-              onExportVideo();
-            }}
-            disabled={!canClickExport && canExportMp4}
-            className="flex flex-col items-center justify-center gap-0.5 px-4 py-3 rounded-xl bg-gradient-to-r from-[#F59E0B] to-[#EA580C] hover:from-amber-400 hover:to-orange-500 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-extrabold shadow-lg shadow-orange-500/25 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
-          >
-            <span className="inline-flex items-center gap-1.5 text-xs sm:text-sm">
-              {isExportingVideo ? (
-                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-              ) : (
-                <Download className="w-4 h-4" aria-hidden="true" />
-              )}
-              <span>
-                {isExportingVideo
-                  ? `Đang xuất MP4 (${exportProgressPercent}%)`
-                  : 'Ghép & Xuất Video (.MP4)'}
+        {!compactStageOnly ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-0.5">
+            {/* Left CTA: Render Mix (Cyan -> Emerald) */}
+            <button
+              type="button"
+              data-testid="step3-render-mix-button"
+              onClick={onRenderMix}
+              disabled={isRendering || !canRender || isCreationLocked}
+              className="flex flex-col items-center justify-center gap-0.5 px-4 py-3 rounded-xl bg-gradient-to-r from-cyan-500 to-emerald-500 hover:from-cyan-400 hover:to-emerald-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-extrabold shadow-lg shadow-cyan-500/20 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+            >
+              <span className="inline-flex items-center gap-1.5 text-xs sm:text-sm">
+                {isRendering ? (
+                  <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Mic className="w-4 h-4" aria-hidden="true" />
+                )}
+                <span>{isRendering ? 'Đang tạo lồng tiếng...' : 'Tạo lồng tiếng & Mix'}</span>
               </span>
-            </span>
-            <span className="text-[10px] font-bold text-slate-950/75 truncate max-w-full">
-              {isExportingVideo
-                ? exportProgressLabel || 'Đang đóng gói...'
-                : !hasVideoSource
-                  ? 'Cần tải Video ở Bước 1'
-                  : !activeTake
-                    ? 'Tạo lồng tiếng trước'
-                    : 'Sẵn sàng xuất'}
-            </span>
-          </button>
-        </div>
+              <span className="text-[10px] font-bold text-slate-950/75 truncate max-w-full">
+                {isRendering
+                  ? renderStatusMessage || 'Đang xử lý...'
+                  : activeTake
+                    ? 'Đã có bản thu • Bấm tạo lại'
+                    : 'Sẵn sàng'}
+              </span>
+            </button>
+
+            {/* Right CTA: Export MP4 (Amber -> Orange #F59E0B -> #EA580C) */}
+            <button
+              type="button"
+              data-testid="step3-export-mp4-button"
+              onClick={() => {
+                if (!canExportMp4 && onOpenUpgradeModal) {
+                  onOpenUpgradeModal();
+                  return;
+                }
+                onExportVideo();
+              }}
+              disabled={!canClickExport && canExportMp4}
+              className="flex flex-col items-center justify-center gap-0.5 px-4 py-3 rounded-xl bg-gradient-to-r from-[#F59E0B] to-[#EA580C] hover:from-amber-400 hover:to-orange-500 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-extrabold shadow-lg shadow-orange-500/25 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+            >
+              <span className="inline-flex items-center gap-1.5 text-xs sm:text-sm">
+                {isExportingVideo ? (
+                  <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Download className="w-4 h-4" aria-hidden="true" />
+                )}
+                <span>
+                  {isExportingVideo
+                    ? `Đang xuất MP4 (${exportProgressPercent}%)`
+                    : 'Ghép & Xuất Video (.MP4)'}
+                </span>
+              </span>
+              <span className="text-[10px] font-bold text-slate-950/75 truncate max-w-full">
+                {isExportingVideo
+                  ? exportProgressLabel || 'Đang đóng gói...'
+                  : !hasVideoSource
+                    ? 'Cần tải Video ở Bước 1'
+                    : !activeTake
+                      ? 'Tạo lồng tiếng trước'
+                      : 'Sẵn sàng xuất'}
+              </span>
+            </button>
+          </div>
+        ) : null}
 
         {/* Emerald Status Line */}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px]">

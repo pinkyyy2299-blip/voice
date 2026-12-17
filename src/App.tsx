@@ -2,16 +2,13 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import {
   AlertTriangle,
   AudioLines,
-  BookMarked,
   Crown,
-  Eraser,
-  KeyRound,
+  History,
   Loader2,
-  Moon,
-  QrCode,
+  Menu,
   Shield,
-  Sun,
   Terminal,
+  Zap,
 } from 'lucide-react';
 import type {
   AccountSyncState,
@@ -299,7 +296,6 @@ import { ScriptTranslatorSection } from './components/ScriptTranslatorSection';
 import { CharacterCastSection } from './components/CharacterCastSection';
 import { DialogueTimelineSection } from './components/DialogueTimelineSection';
 import { PipelineStatusBar } from './components/PipelineStatusBar';
-import { AudioMixerPanel } from './components/AudioMixerPanel';
 import { RenderAndHistoryPanel } from './components/RenderAndHistoryPanel';
 import type { WaveformPlaySignal } from './components/WaveformPlayerCard';
 import type { ApiKeyModalTab } from './components/ApiKeyManagerModal';
@@ -312,7 +308,12 @@ import {
   StudioStepperBar,
   type StudioStepNumber,
 } from './components/StudioStepperBar';
+import {
+  StudioSidebar,
+  type SidebarWorkspaceView,
+} from './components/StudioSidebar';
 import { Step3VideoPreviewStage } from './components/Step3VideoPreviewStage';
+import { Step3StudioControlPanel } from './components/Step3StudioControlPanel';
 import { SupportContactWidget } from './components/SupportContactWidget';
 
 const ApiKeyManagerModal = lazy(() =>
@@ -530,7 +531,9 @@ export default function App() {
   // Toast Notifications
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  // Step 1: Active Workspace Step, Voice Mode, Tabs (Media vs Text) & Script Translator
+  // Step 1: Active Workspace View, Step, Voice Mode, Tabs (Media vs Text) & Script Translator
+  const [workspaceView, setWorkspaceView] = useState<SidebarWorkspaceView>('studio');
+  const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [activeStep, setActiveStep] = useState<StudioStepNumber>(1);
   const [activeVideoLineId, setActiveVideoLineId] = useState<string | null>(null);
   const [voiceMode, setVoiceMode] = useState<VoiceMode>('dual');
@@ -4928,6 +4931,7 @@ export default function App() {
   };
 
   const handleSelectStudioStep = (step: StudioStepNumber) => {
+    setWorkspaceView('studio');
     if (step === 1 && isStep1Collapsed) {
       setIsStep1Collapsed(false);
     }
@@ -6904,6 +6908,7 @@ export default function App() {
       `Khôi phục ${snapshot.lines.length} thẻ thoại Khmer và cấu hình nhân vật để chỉnh sửa & xuất lại.`
     );
 
+    setWorkspaceView('studio');
     setActiveStep(3);
     window.setTimeout(() => {
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -7125,520 +7130,419 @@ export default function App() {
   const selectedCustomBgmName =
     customBgmList.find((b) => b.id === mixerSettings.bgmSelection)?.name ?? null;
 
-  const headerPlanSubBadge = commercialAccess.isAdmin
-    ? 'QUẢN TRỊ VIÊN • TOÀN QUYỀN STUDIO PRO'
-    : commercialAccess.isTrialActive
-      ? 'GÓI DÙNG THỬ FREE (3 NGÀY) — ĐẦY ĐỦ TÍNH NĂNG'
-      : commercialAccess.isExpired
-        ? 'GÓI ĐÃ HẾT HẠN — CẦN GIA HẠN'
-        : `${commercialAccess.planDisplayLabel.toUpperCase()} — ĐẦY ĐỦ TÍNH NĂNG`;
+  const videoExportPanelProps = {
+    videoFileName: mediaFile?.name,
+    autoSaveEnabled: autoSaveVideoEnabled,
+    onToggleAutoSave: setAutoSaveVideoEnabled,
+    folderName: autoSaveFolderName,
+    folderPermission,
+    canPickFolderInEnv: pickerEnv.canPickFolder,
+    isIframeEnv: pickerEnv.inIframe,
+    iframeBlockedHintVisible,
+    onPickFolder: handlePickAutoSaveFolder,
+    onClearFolder: handleClearAutoSaveFolder,
+    onRegrantFolderPermission: handleRegrantFolderPermission,
+    exportTrackMode,
+    onChangeExportTrackMode: setExportTrackMode,
+    originalAudioPercent,
+    onChangeOriginalAudioPercent: setOriginalAudioPercent,
+    forceCfrSync,
+    onToggleForceCfrSync: setForceCfrSync,
+    isExportingVideo,
+    exportProgressPercent,
+    exportProgressLabel,
+    exportError,
+    onExportVideo: () => void handleExportDubbedVideo(),
+    onCancelExport: handleCancelExportVideo,
+    exportedVideo,
+    isSavingCopy: isSavingVideoCopy,
+    onSaveExportedVideoAgain: handleSaveExportedVideoAgain,
+    onClearExportedVideo: handleClearExportedVideo,
+  };
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-slate-100 flex flex-col transition-colors">
-      {/* Pro Dark Navy Integrated Studio Header */}
-      <header className="sticky top-0 z-30 bg-white/95 dark:bg-[#0D1629]/95 backdrop-blur-md border-b border-slate-200 dark:border-white/10">
-        <div className="max-w-[1440px] mx-auto px-3 sm:px-5 h-16 flex items-center justify-between gap-2 sm:gap-3">
-          {/* LEFT: Glowing Cyan-Violet Logo + Brand Title with Gold Crown + Plan Sub-Badge */}
-          <button
-            type="button"
-            onClick={() => handleSelectStudioStep(1)}
-            aria-label="Khmer AI Voice Studio Pro"
-            className="inline-flex items-center gap-2.5 text-left min-w-0 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 rounded-xl"
-          >
-            <span className="w-9 h-9 rounded-xl bg-gradient-to-br from-cyan-400 via-sky-500 to-violet-500 flex items-center justify-center text-slate-950 shrink-0 shadow-[0_0_20px_rgba(34,211,238,0.35)]">
-              <AudioLines className="w-5 h-5" aria-hidden="true" />
-            </span>
-            <div className="hidden sm:flex flex-col min-w-0 max-w-[160px] xl:max-w-[185px] 2xl:max-w-[225px]">
-              <div className="inline-flex items-center gap-1 min-w-0">
-                <span className="text-[13px] font-extrabold tracking-tight text-slate-900 dark:text-white truncate">
-                  Khmer AI Voice Studio Pro
-                </span>
-                <Crown
-                  className="w-3.5 h-3.5 text-amber-500 dark:text-amber-400 shrink-0"
-                  aria-hidden="true"
-                />
-              </div>
-              <span
-                title={headerPlanSubBadge}
-                className="block px-1.5 py-0.5 mt-0.5 rounded bg-amber-500/12 border border-amber-500/30 text-[9px] font-bold tracking-wide text-amber-800 dark:text-amber-300 truncate max-w-full"
-              >
-                {headerPlanSubBadge}
-              </span>
-            </div>
-          </button>
-
-          {/* CENTER (Desktop lg+): Embedded 3-Step Workspace Switcher */}
-          <div className="hidden lg:flex items-center justify-center shrink-0">
-            <StudioStepperBar
-              variant="header"
-              activeStep={activeStep}
-              onSelectStep={handleSelectStudioStep}
-              hasStep1Done={step1Done}
-              hasStep2Done={step2Done}
-              hasStep3Done={step3Done}
-              voiceMode={voiceMode}
-              lineCount={lines.length}
-              hasMediaFile={Boolean(mediaFile)}
-            />
-          </div>
-
-          {/* RIGHT: Admin / VietQR Upgrade + API Key Vault + Clear Cache + Account + Theme */}
-          <div className="flex items-center gap-1.5 min-w-0 shrink-0">
-            {commercialAccess.isAdmin ? (
-              <button
-                type="button"
-                data-testid="open-admin-dashboard-button"
-                onClick={() => setIsAdminModalOpen(true)}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-800 dark:text-amber-300 text-xs font-bold transition-colors whitespace-nowrap shrink-0"
-              >
-                <Shield className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span className="hidden 2xl:inline">Quản trị (Admin)</span>
-                <span className="2xl:hidden">Admin</span>
-              </button>
-            ) : commercialAccess.isExpired ? (
-              <button
-                type="button"
-                data-testid="header-renew-button"
-                onClick={() => setIsLicenseModalOpen(true)}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-red-500/15 hover:bg-red-500/25 border border-red-500/40 text-red-700 dark:text-red-300 text-xs font-bold transition-colors whitespace-nowrap shrink-0"
-              >
-                <QrCode className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>Gia hạn</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                data-testid={
-                  commercialAccess.isTrialActive
-                    ? 'header-upgrade-pro-button'
-                    : 'header-plan-status-button'
-                }
-                onClick={() => setIsLicenseModalOpen(true)}
-                title="Xem gói sử dụng, thanh toán VietQR hoặc nhập mã kích hoạt"
-                className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/45 text-amber-800 dark:text-amber-300 text-[11px] font-bold transition-colors whitespace-nowrap shrink-0"
-              >
-                <QrCode className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span className="hidden 2xl:inline">Nâng cấp / Gia hạn (VietQR)</span>
-                <span className="hidden xl:inline 2xl:hidden">Nâng cấp</span>
-                <span className="xl:hidden">VietQR</span>
-              </button>
-            )}
-
-            {/* Compact API Key Vault Button */}
-            <button
-              type="button"
-              data-testid="open-api-key-modal-button"
-              onClick={() => openApiKeyModal('single')}
-              aria-label={`Quản lý Kho API Key (đang dùng: ${activeKeyCandidate.label}, sẵn sàng ${poolHealth.ready}/${poolHealth.total})`}
-              title="Kho API Key & Tự động xoay vòng khi gặp lỗi 429"
-              className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-[#16213A] dark:hover:bg-[#1e2d4f] border border-slate-200 dark:border-white/10 text-[11px] font-semibold text-slate-700 dark:text-slate-200 transition-colors shrink-0"
-            >
-              <KeyRound className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400 shrink-0" aria-hidden="true" />
-              <span className="hidden 2xl:inline whitespace-nowrap">Kho API Key</span>
-              <span className="hidden sm:inline 2xl:hidden whitespace-nowrap">API Key</span>
-              {poolHealth.total > 1 ? (
-                <span className="text-[10px] font-mono tabular-nums px-1 py-0.5 rounded bg-slate-200/80 dark:bg-[#0B1120] text-slate-600 dark:text-slate-300 shrink-0">
-                  {poolHealth.ready}/{poolHealth.total}
-                </span>
-              ) : null}
-              <span
-                className={`w-2 h-2 rounded-full shrink-0 ${
-                  activeKeyEffectiveStatus === 'cooldown'
-                    ? 'bg-orange-500'
-                    : activeKeyEffectiveStatus === 'invalid'
-                      ? 'bg-slate-400'
-                      : 'bg-emerald-500'
-                }`}
-                aria-hidden="true"
-              />
-            </button>
-
-            {/* Custom Glossary Button */}
-            <button
-              type="button"
-              data-testid="open-glossary-modal-button"
-              onClick={() => setIsGlossaryModalOpen(true)}
-              aria-label={`Từ điển thuật ngữ & Thương hiệu riêng (đang bật ${activeGlossaryCount} mục)`}
-              title="Từ điển thuật ngữ & Thương hiệu riêng (Custom Glossary)"
-              className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-[#16213A] dark:hover:bg-[#1e2d4f] border border-slate-200 dark:border-white/10 text-[11px] font-semibold text-slate-700 dark:text-slate-200 transition-colors shrink-0"
-            >
-              <BookMarked className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" aria-hidden="true" />
-              <span className="hidden sm:inline whitespace-nowrap">Từ điển</span>
-              {activeGlossaryCount > 0 ? (
-                <span
-                  data-testid="header-glossary-badge"
-                  className="text-[10px] font-mono tabular-nums px-1 py-0.5 rounded bg-amber-500/20 text-amber-800 dark:text-amber-300 shrink-0"
-                >
-                  {activeGlossaryCount}
-                </span>
-              ) : null}
-            </button>
-
-            {/* Quick Clear Cache Utility Button (Preserves data-testid="open-clear-cache-button") */}
-            <button
-              type="button"
-              data-testid="open-clear-cache-button"
-              onClick={() => setIsClearCacheModalOpen(true)}
-              disabled={isClearingCache}
-              aria-label="Xóa bộ nhớ đệm"
-              title="Xóa bộ nhớ đệm (Cache giọng đọc, phân tích & tách nền)"
-              className="p-2 rounded-xl bg-slate-100 hover:bg-rose-500/15 dark:bg-[#16213A] dark:hover:bg-rose-500/20 border border-slate-200 dark:border-white/10 hover:border-rose-500/40 text-slate-600 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-300 transition-colors shrink-0 disabled:opacity-50"
-            >
-              {isClearingCache ? (
-                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-              ) : (
-                <Eraser className="w-4 h-4" aria-hidden="true" />
-              )}
-            </button>
-
-            {/* Authenticated User Profile & Sync Menu */}
-            <AccountMenuHeader
-              profile={currentUser}
-              isAdmin={commercialAccess.isAdmin}
-              syncState={accountSyncState}
-              lastSyncedAtIso={lastSyncedAtIso}
-              onSyncNow={handleManualSyncKeysNow}
-              onOpenLicenseModal={() => setIsLicenseModalOpen(true)}
-              onOpenClearCache={() => setIsClearCacheModalOpen(true)}
-              onOpenDiagnosticsModal={() => setIsDiagnosticsModalOpen(true)}
-              onSignOut={handleSignOut}
-              onNotify={(tone, title, desc) => pushToast(tone, title, desc)}
-            />
-
-            {/* Light / Dark Mode Toggle */}
-            <button
-              type="button"
-              onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
-              aria-label={
-                theme === 'dark'
-                  ? 'Chuyển sang giao diện Sáng'
-                  : 'Chuyển sang giao diện Tối'
-              }
-              title={
-                theme === 'dark'
-                  ? 'Chuyển sang giao diện Sáng (Light Mode)'
-                  : 'Chuyển sang giao diện Tối (Dark Mode)'
-              }
-              className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-[#16213A] dark:hover:bg-[#1e2d4f] border border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200 transition-colors shrink-0"
-            >
-              {theme === 'dark' ? (
-                <Sun className="w-4 h-4 text-amber-400" aria-hidden="true" />
-              ) : (
-                <Moon className="w-4 h-4 text-slate-700" aria-hidden="true" />
-              )}
-            </button>
-          </div>
-        </div>
-
-        {/* Mobile / Tablet Compact 3-Step Switcher Row (< lg) */}
-        <div className="lg:hidden">
-          <StudioStepperBar
-            variant="mobile-bar"
-            activeStep={activeStep}
-            onSelectStep={handleSelectStudioStep}
-            hasStep1Done={step1Done}
-            hasStep2Done={step2Done}
-            hasStep3Done={step3Done}
-            voiceMode={voiceMode}
-            lineCount={lines.length}
-            hasMediaFile={Boolean(mediaFile)}
-            onOpenClearCache={() => setIsClearCacheModalOpen(true)}
-            isClearingCache={isClearingCache}
-          />
-        </div>
-      </header>
-
-      {/* Global System Announcement Banner (Managed by Admin) */}
-      <SystemAnnouncementBanner
-        announcement={systemAnnouncement}
-        dismissedKey={dismissedAnnouncementKey}
-        onDismiss={setDismissedAnnouncementKey}
+    <div className="min-h-screen bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-slate-100 flex transition-colors">
+      {/* ZONE 1: LEFT NAVIGATION SIDEBAR (Desktop Fixed Rail + Mobile Drawer) */}
+      <StudioSidebar
+        activeView={workspaceView}
+        onSelectView={(nextView) => {
+          setWorkspaceView(nextView);
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }}
+        mobileOpen={isMobileSidebarOpen}
+        onCloseMobile={() => setIsMobileSidebarOpen(false)}
+        batchCount={batchItems.length}
+        historyCount={history.length}
+        activeGlossaryCount={activeGlossaryCount}
+        poolReadyCount={poolHealth.ready}
+        poolTotalCount={poolHealth.total}
+        activeKeyEffectiveStatus={activeKeyEffectiveStatus}
+        commercialAccess={commercialAccess}
+        onOpenGlossaryModal={() => setIsGlossaryModalOpen(true)}
+        onOpenApiKeyModal={() => openApiKeyModal('single')}
+        onOpenAdminModal={() => setIsAdminModalOpen(true)}
+        onOpenLicenseModal={() => setIsLicenseModalOpen(true)}
       />
 
-      {/* Local Preview Demo Admin Indicator Bar */}
-      {currentUser.authMode === 'local' && currentUser.role === 'admin' ? (
-        <div
-          data-testid="local-demo-admin-bar"
-          className="w-full bg-slate-100 dark:bg-[#111A2E]/90 border-b border-slate-200 dark:border-white/10"
-        >
-          <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300">
-            <span className="inline-flex items-center gap-1.5">
-              <Shield className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" aria-hidden="true" />
-              <span>Chế độ Demo Cục bộ — Đã cấp quyền Admin để test</span>
-            </span>
-            <button
-              type="button"
-              onClick={() => setIsAdminModalOpen(true)}
-              className="font-semibold text-amber-700 dark:text-amber-300 hover:underline whitespace-nowrap"
-            >
-              Mở Quản trị (Admin)
-            </button>
-          </div>
-        </div>
-      ) : null}
+      {/* RIGHT CONTENT SHELL (Top Bar + Main Workspace + Footer) */}
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* ZONE 2: SLIM TOP BAR (3-Step Progress Center + Auto-Pilot & Account Right) */}
+        <header className="sticky top-0 z-30 bg-white/95 dark:bg-[#0D1629]/95 backdrop-blur-md border-b border-slate-200 dark:border-white/10">
+          <div className="max-w-[1440px] mx-auto px-3 sm:px-5 h-14 flex items-center justify-between gap-2 sm:gap-3">
+            {/* LEFT: Mobile Sidebar Toggle + Mobile Brand / Desktop View Context */}
+            <div className="flex items-center gap-2 min-w-0 shrink-0">
+              <button
+                type="button"
+                data-testid="mobile-sidebar-toggle"
+                onClick={() => setIsMobileSidebarOpen(true)}
+                aria-label="Mở thanh điều hướng"
+                className="lg:hidden p-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-[#16213A] dark:hover:bg-[#1e2d4f] border border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200 transition-colors"
+              >
+                <Menu className="w-4 h-4" aria-hidden="true" />
+              </button>
 
-      {/* FOCUSED SINGLE-STEP WORKSPACE CONTAINER */}
-      <main className="flex-1 max-w-[1440px] w-full mx-auto px-3 sm:px-5 py-5 space-y-4">
-        {/* Expired Plan Banner */}
-        {commercialAccess.isExpired ? (
-          <div
-            role="alert"
-            data-testid="expired-plan-banner"
-            className="rounded-2xl bg-amber-50 dark:bg-amber-500/10 border border-amber-300 dark:border-amber-500/40 px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-          >
-            <div className="flex items-start gap-2.5 min-w-0">
-              <AlertTriangle
-                className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5"
-                aria-hidden="true"
-              />
-              <div className="min-w-0">
-                <p className="text-xs sm:text-sm font-bold text-amber-950 dark:text-amber-100">
-                  Gói sử dụng của tài khoản đã hết hạn
-                  {commercialAccess.expiresAtFormatted
-                    ? ` (hết hạn ngày ${commercialAccess.expiresAtFormatted})`
-                    : ''}
-                </p>
-                <p className="text-xs text-amber-800/90 dark:text-amber-200/85 mt-0.5 leading-relaxed">
-                  Các nút tạo mới tạm khóa. Bạn vẫn có thể xem, nghe, tải lại toàn bộ lịch sử bản thu cũ và quản lý Kho API Key bình thường.
-                </p>
+              <button
+                type="button"
+                onClick={() => handleSelectStudioStep(1)}
+                className="lg:hidden inline-flex items-center gap-2 text-left min-w-0"
+              >
+                <span className="w-7 h-7 rounded-lg bg-gradient-to-br from-cyan-400 via-sky-500 to-violet-500 flex items-center justify-center text-slate-950 shrink-0">
+                  <AudioLines className="w-4 h-4" aria-hidden="true" />
+                </span>
+                <span className="text-xs font-extrabold tracking-tight text-slate-900 dark:text-white truncate">
+                  KhmerVoiceAI
+                </span>
+              </button>
+
+              <div className="hidden lg:flex items-center gap-2 text-xs font-semibold text-slate-500 dark:text-slate-400 min-w-[120px]">
+                {workspaceView === 'batch' ? (
+                  <span className="text-slate-900 dark:text-white font-bold">
+                    Batch 10 video
+                  </span>
+                ) : workspaceView === 'history' ? (
+                  <span className="text-slate-900 dark:text-white font-bold">
+                    Lịch sử xuất
+                  </span>
+                ) : (
+                  <span className="text-cyan-700 dark:text-[#22D3EE] font-bold">
+                    Studio AI
+                  </span>
+                )}
               </div>
             </div>
-            <button
-              type="button"
-              data-testid="expired-banner-renew-button"
-              onClick={() => setIsLicenseModalOpen(true)}
-              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold transition-colors whitespace-nowrap shrink-0"
-            >
-              <Crown className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Nhập mã kích hoạt / Gia hạn ngay</span>
-            </button>
-          </div>
-        ) : null}
 
-        {/* Active Pipeline Status Banner on Step 1 & Step 2 when busy or error */}
-        {activeStep !== 3 && progress.stage !== 'idle' ? (
-          <div className="max-w-5xl mx-auto">
-            <PipelineStatusBar
-              progress={progress}
-              isAdmin={commercialAccess.isAdmin}
-              analysisStartedAtMs={analysisStartedAtMs}
-              onCancelAnalysis={mediaStepIndex !== null ? handleCancelAnalysis : undefined}
-              onDismissError={() => {
-                clearFailedAction();
-                setProgress({
-                  stage: 'idle',
-                  message: 'Sẵn sàng biên kịch, phân vai và lồng tiếng Khmer bản xứ.',
-                });
-              }}
-              onOpenApiKeyModal={(tab) => openApiKeyModal(tab ?? 'single')}
-              onRetry={
-                hasRetryAction
-                  ? () => {
-                      lastFailedActionRef.current?.();
-                    }
-                  : undefined
-              }
-            />
-          </div>
-        ) : null}
-
-        {/* STEP 1 WORKSPACE: Focused Script Input & Video/Audio Upload */}
-        {activeStep === 1 ? (
-          <ScriptTranslatorSection
-            voiceMode={voiceMode}
-            onChangeVoiceMode={handleChangeVoiceMode}
-            activeTab={step1Tab}
-            onChangeTab={setStep1Tab}
-            vietnameseInput={vietnameseInput}
-            onVietnameseInputChange={(val) => {
-              setVietnameseInput(val);
-              if (validationError) setValidationError(null);
-            }}
-            selectedContext={selectedContext}
-            onSelectContext={setSelectedContext}
-            onTranslate={handleTranslate}
-            isTranslating={progress.stage === 'translating' && mediaStepIndex === null}
-            validationError={validationError}
-            scriptTitle={scriptTitle}
-            contextSummary={contextSummary}
-            isCollapsed={false}
-            onToggleCollapse={() => setIsStep1Collapsed((v) => !v)}
-            lastUsedAnalysisModel={lastUsedAnalysisModel}
-            isLoadingModels={isLoadingModels}
-            onRefreshModels={handleRefreshAnalysisModels}
-            aiSpeakerBadge={aiSpeakerBadge}
-            isDetectingSpeakers={isDetectingSpeakers}
-            onRescanSpeakers={() =>
-              void handleQuickDetectSpeakers(undefined, { forceRescan: true })
-            }
-            mediaFile={mediaFile}
-            mediaPreviewUrl={mediaPreviewUrl}
-            mediaDurationSec={mediaDurationSec}
-            onMediaDurationDetected={(dur) => {
-              setMediaDurationSec(dur);
-              if (currentUserRef.current) {
-                const durCheck = checkVideoDurationAllowance(
-                  dur,
-                  evaluateCommercialAccess(currentUserRef.current)
-                );
-                if (!durCheck.allowed && durCheck.reason) {
-                  setMediaError(durCheck.reason);
-                }
-              }
-            }}
-            mediaError={mediaError}
-            mediaRawError={mediaRawError}
-            isAnalyzingMedia={mediaStepIndex !== null}
-            mediaStepIndex={mediaStepIndex}
-            mediaStepLabel={mediaStepLabel}
-            autoAnalyzeOnDrop={autoAnalyzeOnDrop}
-            onToggleAutoAnalyzeOnDrop={setAutoAnalyzeOnDrop}
-            autoPilotEnabled={autoPilotEnabled}
-            onToggleAutoPilot={setAutoPilotEnabled}
-            onRunAutoPilot={() => void handleRunAutoPilot()}
-            isRunningAutoPilot={isRunningAutoPilot}
-            onSelectMediaFile={handleSelectMediaFile}
-            onClearMediaFile={handleClearMediaFile}
-            onAnalyzeMedia={() => void handleAnalyzeMedia()}
-            onRetryMediaAction={() => {
-              if (lastMediaActionRef.current) {
-                lastMediaActionRef.current();
-              } else {
-                void handleAnalyzeMedia();
-              }
-            }}
-            isCreationLocked={isCreationLocked}
-            maxVideoDurationSec={commercialAccess.maxVideoDurationSec}
-            onOpenUpgradeModal={() => setIsLicenseModalOpen(true)}
-            isAdmin={commercialAccess.isAdmin}
-            zeroConfigStatus={zeroConfigStatus}
-            hasPersonalApiKey={apiKeyState.keys.length > 0}
-            onOpenApiKeyModal={() => openApiKeyModal('single')}
-            batchAccessAllowed={batchAccess.allowed}
-            batchAccessReason={batchAccess.reason}
-            batchItems={batchItems}
-            isBatchRunning={isBatchRunning}
-            isBatchPaused={isBatchPaused}
-            autoSaveFolderName={autoSaveFolderName}
-            onAddBatchFiles={handleAddBatchFiles}
-            onRemoveBatchItem={handleRemoveBatchItem}
-            onClearBatchQueue={handleClearBatchQueue}
-            onStartBatchQueue={() => void handleStartBatchQueue()}
-            onTogglePauseBatchQueue={handleTogglePauseBatchQueue}
-            onCancelBatchQueue={handleCancelBatchQueue}
-            lineCount={lines.length}
-            onGoToStep2={() => handleSelectStudioStep(2)}
-            onGoToStep3={() => handleSelectStudioStep(3)}
-          />
-        ) : null}
-
-        {/* STEP 2 WORKSPACE: 3-Column Voice & Casting Studio */}
-        {activeStep === 2 ? (
-          <CharacterCastSection
-            voiceMode={voiceMode}
-            characters={visibleCharacters}
-            relationshipSummary={relationshipSummary}
-            contextSummary={contextSummary}
-            onUpdateCharacter={handleUpdateCharacter}
-            onAutoCast={handleAutoCast}
-            isAutoCasting={progress.stage === 'casting'}
-            castingRationale={castingRationale}
-            onPreviewCharacterVoice={handlePreviewCharacterVoice}
-            previewingCharacterId={previewingCharacterId}
-            playingPreviewCharacterId={playingPreviewCharacterId}
-            previewingVoiceId={previewingVoiceId}
-            playingVoiceId={playingVoiceId}
-            cachedPreviewKeys={cachedPreviewKeys}
-            isCreationLocked={isCreationLocked}
-            isAdmin={commercialAccess.isAdmin}
-            onProceedToStep3={() => handleSelectStudioStep(3)}
-          />
-        ) : null}
-
-        {/* STEP 3 WORKSPACE: 2-Column Dialogue & MP4 Export Studio */}
-        {activeStep === 3 ? (
-          <div className="grid grid-cols-1 lg:grid-cols-[minmax(380px,46%)_minmax(0,54%)] gap-5 items-start">
-            {/* LEFT STICKY COLUMN: Live Video Preview Stage + Mixer Drawer + Pipeline + History */}
-            <aside className="space-y-4 lg:sticky lg:top-[76px] lg:max-h-[calc(100vh-92px)] lg:overflow-y-auto studio-scroll lg:pr-0.5 min-w-0">
-              <Step3VideoPreviewStage
-                videoUrl={mediaPreviewUrl}
-                videoFileName={mediaFile?.name}
-                hasVideoSource={hasVideoSource}
-                mediaDurationSec={mediaDurationSec}
-                activeTake={activeTake}
-                lines={lines}
-                characters={visibleCharacters}
+            {/* CENTER (Desktop lg+): 3-Step Workspace Progress */}
+            <div className="hidden lg:flex items-center justify-center shrink-0">
+              <StudioStepperBar
+                variant="header"
+                activeStep={activeStep}
+                onSelectStep={handleSelectStudioStep}
+                hasStep1Done={step1Done}
+                hasStep2Done={step2Done}
+                hasStep3Done={step3Done}
                 voiceMode={voiceMode}
-                mixerSettings={mixerSettings}
-                isRendering={isRendering}
-                canRender={validLines.length > 0}
-                renderStatusMessage={progress.message}
-                isCreationLocked={isCreationLocked}
-                onRenderMix={() => void handleRenderMix()}
-                isExportingVideo={isExportingVideo}
-                exportProgressPercent={exportProgressPercent}
-                exportProgressLabel={exportProgressLabel}
-                canExportMp4={commercialAccess.canExportMp4}
-                onExportVideo={() => void handleExportDubbedVideo()}
-                onOpenUpgradeModal={() => setIsLicenseModalOpen(true)}
-                onOpenSyncVideoPreview={() => {
-                  previewPlayer.stop();
-                  pauseWaveformPlayer();
-                  setPlayingAudioKey(null);
-                  setPlayingPreviewCharacterId(null);
-                  setPlayingVoiceId(null);
-                  setIsSyncPreviewOpen(true);
-                }}
-                onGoToStep1={() => handleSelectStudioStep(1)}
-                onActiveLineChange={setActiveVideoLineId}
-                hasVocalRemovalApi={hasVocalRemovalApi}
-                isAdmin={commercialAccess.isAdmin}
-                customBgmName={selectedCustomBgmName}
-                mixerDrawerContent={
-                  <AudioMixerPanel
-                    embedded
-                    settings={mixerSettings}
-                    onUpdateSettings={handleUpdateMixerSettings}
-                    customBgmList={customBgmList}
-                    onUploadBgm={handleUploadBgm}
-                    onAuditionBgm={handleAuditionBgm}
-                    playingAudioKey={playingAudioKey}
-                    uploadError={uploadError}
-                    hasSourceMedia={Boolean(mediaFile)}
-                    hasVocalRemovalApi={hasVocalRemovalApi}
-                    isAdmin={commercialAccess.isAdmin}
+                lineCount={lines.length}
+                hasMediaFile={Boolean(mediaFile)}
+              />
+            </div>
+
+            {/* RIGHT: Auto-Pilot (1 chạm) Switch + Account Menu (with Theme & Cache inside) */}
+            <div className="flex items-center gap-2 min-w-0 shrink-0">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autoPilotEnabled}
+                data-testid="topbar-autopilot-toggle"
+                onClick={() => setAutoPilotEnabled((prev) => !prev)}
+                title="Bật Auto-Pilot (1 chạm): tự động phân tích, chọn giọng và tạo lồng tiếng"
+                className={`inline-flex items-center gap-2 px-2.5 py-1.5 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  autoPilotEnabled
+                    ? 'bg-cyan-50 dark:bg-cyan-500/12 border-cyan-500/50 text-cyan-800 dark:text-[#22D3EE]'
+                    : 'bg-slate-100 dark:bg-[#16213A] border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-white/20'
+                }`}
+              >
+                <Zap
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    autoPilotEnabled
+                      ? 'text-cyan-600 dark:text-[#22D3EE]'
+                      : 'text-slate-400 dark:text-slate-500'
+                  }`}
+                  aria-hidden="true"
+                />
+                <span className="hidden sm:inline">Auto-Pilot (1 chạm)</span>
+                <span className="sm:hidden">Auto</span>
+                <span
+                  aria-hidden="true"
+                  className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full border transition-colors ${
+                    autoPilotEnabled
+                      ? 'bg-[#22D3EE] border-cyan-400'
+                      : 'bg-slate-300 dark:bg-slate-700 border-slate-300 dark:border-slate-600'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-2.5 w-2.5 rounded-full bg-white transition-transform ${
+                      autoPilotEnabled ? 'translate-x-3.5' : 'translate-x-0.5'
+                    }`}
                   />
+                </span>
+              </button>
+
+              <AccountMenuHeader
+                profile={currentUser}
+                isAdmin={commercialAccess.isAdmin}
+                theme={theme}
+                onToggleTheme={() =>
+                  setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))
+                }
+                syncState={accountSyncState}
+                lastSyncedAtIso={lastSyncedAtIso}
+                onSyncNow={handleManualSyncKeysNow}
+                onOpenLicenseModal={() => setIsLicenseModalOpen(true)}
+                onOpenClearCache={() => setIsClearCacheModalOpen(true)}
+                onOpenDiagnosticsModal={() => setIsDiagnosticsModalOpen(true)}
+                onSignOut={handleSignOut}
+                onNotify={(tone, title, desc) => pushToast(tone, title, desc)}
+              />
+            </div>
+          </div>
+
+          {/* Mobile / Tablet Compact 3-Step Switcher Row (< lg) when in Studio AI */}
+          {workspaceView === 'studio' ? (
+            <div className="lg:hidden">
+              <StudioStepperBar
+                variant="mobile-bar"
+                activeStep={activeStep}
+                onSelectStep={handleSelectStudioStep}
+                hasStep1Done={step1Done}
+                hasStep2Done={step2Done}
+                hasStep3Done={step3Done}
+                voiceMode={voiceMode}
+                lineCount={lines.length}
+                hasMediaFile={Boolean(mediaFile)}
+                onOpenClearCache={() => setIsClearCacheModalOpen(true)}
+                isClearingCache={isClearingCache}
+              />
+            </div>
+          ) : null}
+        </header>
+
+        {/* Global System Announcement Banner (Managed by Admin) */}
+        <SystemAnnouncementBanner
+          announcement={systemAnnouncement}
+          dismissedKey={dismissedAnnouncementKey}
+          onDismiss={setDismissedAnnouncementKey}
+        />
+
+        {/* Local Preview Demo Admin Indicator Bar */}
+        {currentUser.authMode === 'local' && currentUser.role === 'admin' ? (
+          <div
+            data-testid="local-demo-admin-bar"
+            className="w-full bg-slate-100 dark:bg-[#111A2E]/90 border-b border-slate-200 dark:border-white/10"
+          >
+            <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+              <span className="inline-flex items-center gap-1.5">
+                <Shield className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" aria-hidden="true" />
+                <span>Chế độ Demo Cục bộ — Đã cấp quyền Admin để test</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setIsAdminModalOpen(true)}
+                className="font-semibold text-amber-700 dark:text-amber-300 hover:underline whitespace-nowrap"
+              >
+                Mở Quản trị (Admin)
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {/* ZONE 3: MAIN WORKSPACE */}
+        <main className="flex-1 max-w-[1380px] w-full mx-auto px-3 sm:px-6 pt-5 sm:pt-6 pb-16 space-y-5">
+          {/* Expired Plan Banner */}
+          {commercialAccess.isExpired ? (
+            <div
+              role="alert"
+              data-testid="expired-plan-banner"
+              className="rounded-2xl bg-amber-50 dark:bg-amber-500/10 border border-amber-300 dark:border-amber-500/40 px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+            >
+              <div className="flex items-start gap-2.5 min-w-0">
+                <AlertTriangle
+                  className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5"
+                  aria-hidden="true"
+                />
+                <div className="min-w-0">
+                  <p className="text-xs sm:text-sm font-bold text-amber-950 dark:text-amber-100">
+                    Gói sử dụng của tài khoản đã hết hạn
+                    {commercialAccess.expiresAtFormatted
+                      ? ` (hết hạn ngày ${commercialAccess.expiresAtFormatted})`
+                      : ''}
+                  </p>
+                  <p className="text-xs text-amber-800/90 dark:text-amber-200/85 mt-0.5 leading-relaxed">
+                    Các nút tạo mới tạm khóa. Bạn vẫn có thể xem, nghe, tải lại toàn bộ lịch sử bản thu cũ và quản lý Kho API Key bình thường.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                data-testid="expired-banner-renew-button"
+                onClick={() => setIsLicenseModalOpen(true)}
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold transition-colors whitespace-nowrap shrink-0"
+              >
+                <Crown className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Nhập mã kích hoạt / Gia hạn ngay</span>
+              </button>
+            </div>
+          ) : null}
+
+          {/* Active Pipeline Status Banner (when busy or error outside Step 3) */}
+          {(workspaceView !== 'studio' || activeStep !== 3) && progress.stage !== 'idle' ? (
+            <div className="max-w-5xl mx-auto">
+              <PipelineStatusBar
+                progress={progress}
+                isAdmin={commercialAccess.isAdmin}
+                analysisStartedAtMs={analysisStartedAtMs}
+                onCancelAnalysis={mediaStepIndex !== null ? handleCancelAnalysis : undefined}
+                onDismissError={() => {
+                  clearFailedAction();
+                  setProgress({
+                    stage: 'idle',
+                    message: 'Sẵn sàng biên kịch, phân vai và lồng tiếng Khmer bản xứ.',
+                  });
+                }}
+                onOpenApiKeyModal={(tab) => openApiKeyModal(tab ?? 'single')}
+                onRetry={
+                  hasRetryAction
+                    ? () => {
+                        lastFailedActionRef.current?.();
+                      }
+                    : undefined
                 }
               />
+            </div>
+          ) : null}
 
-              {progress.stage !== 'idle' ? (
-                <PipelineStatusBar
-                  progress={progress}
-                  isAdmin={commercialAccess.isAdmin}
-                  analysisStartedAtMs={analysisStartedAtMs}
-                  onCancelAnalysis={
-                    mediaStepIndex !== null ? handleCancelAnalysis : undefined
+          {/* VIEW: BATCH 10 VIDEO */}
+          {workspaceView === 'batch' ? (
+            <ScriptTranslatorSection
+              viewMode="batch"
+              voiceMode={voiceMode}
+              onChangeVoiceMode={handleChangeVoiceMode}
+              activeTab={step1Tab}
+              onChangeTab={setStep1Tab}
+              vietnameseInput={vietnameseInput}
+              onVietnameseInputChange={(val) => {
+                setVietnameseInput(val);
+                if (validationError) setValidationError(null);
+              }}
+              selectedContext={selectedContext}
+              onSelectContext={setSelectedContext}
+              onTranslate={handleTranslate}
+              isTranslating={progress.stage === 'translating' && mediaStepIndex === null}
+              validationError={validationError}
+              scriptTitle={scriptTitle}
+              contextSummary={contextSummary}
+              isCollapsed={false}
+              onToggleCollapse={() => setIsStep1Collapsed((v) => !v)}
+              lastUsedAnalysisModel={lastUsedAnalysisModel}
+              isLoadingModels={isLoadingModels}
+              onRefreshModels={handleRefreshAnalysisModels}
+              aiSpeakerBadge={aiSpeakerBadge}
+              isDetectingSpeakers={isDetectingSpeakers}
+              onRescanSpeakers={() =>
+                void handleQuickDetectSpeakers(undefined, { forceRescan: true })
+              }
+              mediaFile={mediaFile}
+              mediaPreviewUrl={mediaPreviewUrl}
+              mediaDurationSec={mediaDurationSec}
+              onMediaDurationDetected={(dur) => {
+                setMediaDurationSec(dur);
+                if (currentUserRef.current) {
+                  const durCheck = checkVideoDurationAllowance(
+                    dur,
+                    evaluateCommercialAccess(currentUserRef.current)
+                  );
+                  if (!durCheck.allowed && durCheck.reason) {
+                    setMediaError(durCheck.reason);
                   }
-                  onDismissError={() => {
-                    clearFailedAction();
-                    setProgress({
-                      stage: 'idle',
-                      message: 'Sẵn sàng biên kịch, phân vai và lồng tiếng Khmer bản xứ.',
-                    });
-                  }}
-                  onOpenApiKeyModal={(tab) => openApiKeyModal(tab ?? 'single')}
-                  onRetry={
-                    hasRetryAction
-                      ? () => {
-                          lastFailedActionRef.current?.();
-                        }
-                      : undefined
-                  }
-                />
-              ) : null}
+                }
+              }}
+              mediaError={mediaError}
+              mediaRawError={mediaRawError}
+              isAnalyzingMedia={mediaStepIndex !== null}
+              mediaStepIndex={mediaStepIndex}
+              mediaStepLabel={mediaStepLabel}
+              autoAnalyzeOnDrop={autoAnalyzeOnDrop}
+              onToggleAutoAnalyzeOnDrop={setAutoAnalyzeOnDrop}
+              autoPilotEnabled={autoPilotEnabled}
+              onToggleAutoPilot={setAutoPilotEnabled}
+              onRunAutoPilot={() => void handleRunAutoPilot()}
+              isRunningAutoPilot={isRunningAutoPilot}
+              smartVocalRemovalEnabled={mixerSettings.keepOriginalVideoAudio}
+              onToggleSmartVocalRemoval={(enabled) =>
+                handleUpdateMixerSettings({ keepOriginalVideoAudio: enabled })
+              }
+              onSelectMediaFile={handleSelectMediaFile}
+              onClearMediaFile={handleClearMediaFile}
+              onAnalyzeMedia={() => void handleAnalyzeMedia()}
+              onRetryMediaAction={() => {
+                if (lastMediaActionRef.current) {
+                  lastMediaActionRef.current();
+                } else {
+                  void handleAnalyzeMedia();
+                }
+              }}
+              isCreationLocked={isCreationLocked}
+              maxVideoDurationSec={commercialAccess.maxVideoDurationSec}
+              onOpenUpgradeModal={() => setIsLicenseModalOpen(true)}
+              isAdmin={commercialAccess.isAdmin}
+              zeroConfigStatus={zeroConfigStatus}
+              hasPersonalApiKey={apiKeyState.keys.length > 0}
+              onOpenApiKeyModal={() => openApiKeyModal('single')}
+              batchAccessAllowed={batchAccess.allowed}
+              batchAccessReason={batchAccess.reason}
+              batchItems={batchItems}
+              isBatchRunning={isBatchRunning}
+              isBatchPaused={isBatchPaused}
+              autoSaveFolderName={autoSaveFolderName}
+              onAddBatchFiles={handleAddBatchFiles}
+              onRemoveBatchItem={handleRemoveBatchItem}
+              onClearBatchQueue={handleClearBatchQueue}
+              onStartBatchQueue={() => void handleStartBatchQueue()}
+              onTogglePauseBatchQueue={handleTogglePauseBatchQueue}
+              onCancelBatchQueue={handleCancelBatchQueue}
+              lineCount={lines.length}
+              onGoToStep2={() => handleSelectStudioStep(2)}
+              onGoToStep3={() => handleSelectStudioStep(3)}
+            />
+          ) : null}
+
+          {/* VIEW: LỊCH SỬ XUẤT */}
+          {workspaceView === 'history' ? (
+            <div data-testid="history-workspace-view" className="max-w-4xl mx-auto space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <span className="w-9 h-9 rounded-xl bg-cyan-500/12 border border-cyan-500/25 text-cyan-600 dark:text-[#22D3EE] flex items-center justify-center shrink-0">
+                    <History className="w-4 h-4" aria-hidden="true" />
+                  </span>
+                  <div>
+                    <h1 className="text-base font-bold text-slate-900 dark:text-white">
+                      Lịch sử xuất &amp; Bản thu đã lưu
+                    </h1>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Nghe lại, tải file .WAV, khôi phục kịch bản cũ hoặc ghép xuất lại Video .MP4
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setWorkspaceView('studio')}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white dark:bg-[#111A2E] hover:bg-slate-100 dark:hover:bg-[#16213A] border border-slate-200 dark:border-white/10 text-xs font-bold text-slate-700 dark:text-slate-200 transition-colors"
+                >
+                  <span>Quay lại Studio AI</span>
+                </button>
+              </div>
 
               <RenderAndHistoryPanel
-                collapsibleInStep3
+                collapsibleInStep3={false}
                 voiceMode={voiceMode}
                 theme={theme}
                 isAdmin={commercialAccess.isAdmin}
@@ -7677,136 +7581,342 @@ export default function App() {
                 canUseAutoSaveFolder={commercialAccess.canUseAutoSaveFolder}
                 isPlanExpired={commercialAccess.isExpired}
                 onOpenUpgradeModal={() => setIsLicenseModalOpen(true)}
-                videoExport={{
-                  videoFileName: mediaFile?.name,
-                  autoSaveEnabled: autoSaveVideoEnabled,
-                  onToggleAutoSave: setAutoSaveVideoEnabled,
-                  folderName: autoSaveFolderName,
-                  folderPermission,
-                  canPickFolderInEnv: pickerEnv.canPickFolder,
-                  isIframeEnv: pickerEnv.inIframe,
-                  iframeBlockedHintVisible,
-                  onPickFolder: handlePickAutoSaveFolder,
-                  onClearFolder: handleClearAutoSaveFolder,
-                  onRegrantFolderPermission: handleRegrantFolderPermission,
-                  exportTrackMode,
-                  onChangeExportTrackMode: setExportTrackMode,
-                  originalAudioPercent,
-                  onChangeOriginalAudioPercent: setOriginalAudioPercent,
-                  forceCfrSync,
-                  onToggleForceCfrSync: setForceCfrSync,
-                  isExportingVideo,
-                  exportProgressPercent,
-                  exportProgressLabel,
-                  exportError,
-                  onExportVideo: () => void handleExportDubbedVideo(),
-                  onCancelExport: handleCancelExportVideo,
-                  exportedVideo,
-                  isSavingCopy: isSavingVideoCopy,
-                  onSaveExportedVideoAgain: handleSaveExportedVideoAgain,
-                  onClearExportedVideo: handleClearExportedVideo,
-                }}
-              />
-            </aside>
-
-            {/* RIGHT COLUMN: Modern Khmer Dialogue Card List */}
-            <div className="min-w-0">
-              <DialogueTimelineSection
-                voiceMode={voiceMode}
-                lines={lines}
-                characters={visibleCharacters}
-                videoTimeSync={mixerSettings.videoTimeSync}
-                lineTimingMetrics={lineTimingMetrics}
-                mergeAdjacentTtsEnabled={mergeAdjacentTtsEnabled}
-                onToggleMergeAdjacentTts={setMergeAdjacentTtsEnabled}
-                onAddLine={handleAddLine}
-                onUpdateLine={handleUpdateLine}
-                onDeleteLine={handleDeleteLine}
-                onMoveLine={handleMoveLine}
-                onPreviewLine={(line) => void handlePreviewDialogueLine(line)}
-                previewingLineId={previewingLineId}
-                playingLineId={playingLineId}
-                cachedLineIds={cachedLineIds}
-                activeVideoLineId={activeVideoLineId}
-                isCreationLocked={isCreationLocked}
-                isAdmin={commercialAccess.isAdmin}
-                scriptTitle={scriptTitle}
-                defaultPauseSec={mixerSettings.linePauseSec}
-                onExportProject={handleExportProject}
-                onImportProjectFile={handleImportProjectFile}
-                onNotify={(tone, title, desc) => pushToast(tone, title, desc)}
+                videoExport={videoExportPanelProps}
               />
             </div>
-          </div>
-        ) : null}
-      </main>
+          ) : null}
 
-      {/* Subtle Refined Studio Footer */}
-      <footer className="border-t border-slate-200/80 dark:border-white/10 bg-white/70 dark:bg-[#0D1629]/80">
-        <div className="max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-            <span className="font-semibold text-slate-700 dark:text-slate-200">
-              Khmer AI Voice Studio Pro
-            </span>
-            <span>•</span>
-            <span>
-              {commercialAccess.isTrialActive
-                ? 'Dùng thử miễn phí 3 ngày • Đầy đủ tính năng • Xuất MP4: Sẵn sàng'
-                : commercialAccess.isExpired
-                  ? 'Gói đã hết hạn • Hỗ trợ nghe & tải lại lịch sử bản thu'
-                  : `${commercialAccess.planDisplayLabel} • Đầy đủ tính năng • Xuất MP4: Sẵn sàng`}
-            </span>
-          </div>
+          {/* VIEW: STUDIO AI (3-Step Progressive Disclosure Workspace) */}
+          {workspaceView === 'studio' && activeStep === 1 ? (
+            <ScriptTranslatorSection
+              viewMode="studio"
+              voiceMode={voiceMode}
+              onChangeVoiceMode={handleChangeVoiceMode}
+              activeTab={step1Tab}
+              onChangeTab={setStep1Tab}
+              vietnameseInput={vietnameseInput}
+              onVietnameseInputChange={(val) => {
+                setVietnameseInput(val);
+                if (validationError) setValidationError(null);
+              }}
+              selectedContext={selectedContext}
+              onSelectContext={setSelectedContext}
+              onTranslate={handleTranslate}
+              isTranslating={progress.stage === 'translating' && mediaStepIndex === null}
+              validationError={validationError}
+              scriptTitle={scriptTitle}
+              contextSummary={contextSummary}
+              isCollapsed={false}
+              onToggleCollapse={() => setIsStep1Collapsed((v) => !v)}
+              lastUsedAnalysisModel={lastUsedAnalysisModel}
+              isLoadingModels={isLoadingModels}
+              onRefreshModels={handleRefreshAnalysisModels}
+              aiSpeakerBadge={aiSpeakerBadge}
+              isDetectingSpeakers={isDetectingSpeakers}
+              onRescanSpeakers={() =>
+                void handleQuickDetectSpeakers(undefined, { forceRescan: true })
+              }
+              mediaFile={mediaFile}
+              mediaPreviewUrl={mediaPreviewUrl}
+              mediaDurationSec={mediaDurationSec}
+              onMediaDurationDetected={(dur) => {
+                setMediaDurationSec(dur);
+                if (currentUserRef.current) {
+                  const durCheck = checkVideoDurationAllowance(
+                    dur,
+                    evaluateCommercialAccess(currentUserRef.current)
+                  );
+                  if (!durCheck.allowed && durCheck.reason) {
+                    setMediaError(durCheck.reason);
+                  }
+                }
+              }}
+              mediaError={mediaError}
+              mediaRawError={mediaRawError}
+              isAnalyzingMedia={mediaStepIndex !== null}
+              mediaStepIndex={mediaStepIndex}
+              mediaStepLabel={mediaStepLabel}
+              autoAnalyzeOnDrop={autoAnalyzeOnDrop}
+              onToggleAutoAnalyzeOnDrop={setAutoAnalyzeOnDrop}
+              autoPilotEnabled={autoPilotEnabled}
+              onToggleAutoPilot={setAutoPilotEnabled}
+              onRunAutoPilot={() => void handleRunAutoPilot()}
+              isRunningAutoPilot={isRunningAutoPilot}
+              smartVocalRemovalEnabled={mixerSettings.keepOriginalVideoAudio}
+              onToggleSmartVocalRemoval={(enabled) =>
+                handleUpdateMixerSettings({ keepOriginalVideoAudio: enabled })
+              }
+              onOpenBatchView={() => setWorkspaceView('batch')}
+              onSelectMediaFile={handleSelectMediaFile}
+              onClearMediaFile={handleClearMediaFile}
+              onAnalyzeMedia={() => void handleAnalyzeMedia()}
+              onRetryMediaAction={() => {
+                if (lastMediaActionRef.current) {
+                  lastMediaActionRef.current();
+                } else {
+                  void handleAnalyzeMedia();
+                }
+              }}
+              isCreationLocked={isCreationLocked}
+              maxVideoDurationSec={commercialAccess.maxVideoDurationSec}
+              onOpenUpgradeModal={() => setIsLicenseModalOpen(true)}
+              isAdmin={commercialAccess.isAdmin}
+              zeroConfigStatus={zeroConfigStatus}
+              hasPersonalApiKey={apiKeyState.keys.length > 0}
+              onOpenApiKeyModal={() => openApiKeyModal('single')}
+              batchAccessAllowed={batchAccess.allowed}
+              batchAccessReason={batchAccess.reason}
+              batchItems={batchItems}
+              isBatchRunning={isBatchRunning}
+              isBatchPaused={isBatchPaused}
+              autoSaveFolderName={autoSaveFolderName}
+              onAddBatchFiles={handleAddBatchFiles}
+              onRemoveBatchItem={handleRemoveBatchItem}
+              onClearBatchQueue={handleClearBatchQueue}
+              onStartBatchQueue={() => void handleStartBatchQueue()}
+              onTogglePauseBatchQueue={handleTogglePauseBatchQueue}
+              onCancelBatchQueue={handleCancelBatchQueue}
+              lineCount={lines.length}
+              onGoToStep2={() => handleSelectStudioStep(2)}
+              onGoToStep3={() => handleSelectStudioStep(3)}
+            />
+          ) : null}
 
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-            <div
-              data-testid="footer-support-links"
-              className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300"
-            >
-              <span className="font-semibold">Hỗ trợ 24/7:</span>
-              <a
-                href={AUTHOR_SUPPORT_ZALO_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                data-testid="footer-zalo-support-link"
-                className="font-semibold text-[#0068FF] dark:text-sky-400 hover:underline"
-              >
-                Zalo
-              </a>
-              <span className="text-slate-300 dark:text-slate-600 select-none" aria-hidden="true">
-                |
-              </span>
-              <a
-                href={AUTHOR_SUPPORT_TELEGRAM_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                data-testid="footer-telegram-support-link"
-                className="font-semibold text-[#0EA5E9] dark:text-cyan-400 hover:underline"
-              >
-                Telegram
-              </a>
-            </div>
+          {/* STEP 2 WORKSPACE: Voice & Character Casting */}
+          {workspaceView === 'studio' && activeStep === 2 ? (
+            <CharacterCastSection
+              voiceMode={voiceMode}
+              characters={visibleCharacters}
+              relationshipSummary={relationshipSummary}
+              contextSummary={contextSummary}
+              onUpdateCharacter={handleUpdateCharacter}
+              onAutoCast={handleAutoCast}
+              isAutoCasting={progress.stage === 'casting'}
+              castingRationale={castingRationale}
+              onPreviewCharacterVoice={handlePreviewCharacterVoice}
+              previewingCharacterId={previewingCharacterId}
+              playingPreviewCharacterId={playingPreviewCharacterId}
+              previewingVoiceId={previewingVoiceId}
+              playingVoiceId={playingVoiceId}
+              cachedPreviewKeys={cachedPreviewKeys}
+              isCreationLocked={isCreationLocked}
+              isAdmin={commercialAccess.isAdmin}
+              onProceedToStep3={() => handleSelectStudioStep(3)}
+            />
+          ) : null}
 
-            {commercialAccess.isAdmin ? (
-              <div className="flex items-center gap-2.5">
-                <span className="hidden md:inline font-mono text-[10px] text-cyan-700 dark:text-cyan-300/80">
-                  {hasVocalRemovalApi ? 'Demucs AI' : 'VAD+Stereo'} • WSOLA • FFmpeg Copy
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setIsDiagnosticsModalOpen(true)}
-                  data-testid="footer-open-diagnostics-button"
-                  title="Mở Nhật ký hệ thống (Diagnostics)"
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-[#16213A] hover:bg-slate-200 dark:hover:bg-[#1e2d4f] border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white transition-colors"
-                >
-                  <Terminal className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Nhật ký hệ thống</span>
-                </button>
+          {/* STEP 3 WORKSPACE: Left = Bilingual Dialogue Cards | Right = Video Preview + Tabbed Control Panel */}
+          {workspaceView === 'studio' && activeStep === 3 ? (
+            <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,55%)_minmax(360px,45%)] gap-5 items-start">
+              {/* LEFT COLUMN: Spacious Bilingual Dialogue Cards */}
+              <div className="min-w-0">
+                <DialogueTimelineSection
+                  voiceMode={voiceMode}
+                  lines={lines}
+                  characters={visibleCharacters}
+                  videoTimeSync={mixerSettings.videoTimeSync}
+                  lineTimingMetrics={lineTimingMetrics}
+                  mergeAdjacentTtsEnabled={mergeAdjacentTtsEnabled}
+                  onToggleMergeAdjacentTts={setMergeAdjacentTtsEnabled}
+                  onAddLine={handleAddLine}
+                  onUpdateLine={handleUpdateLine}
+                  onDeleteLine={handleDeleteLine}
+                  onMoveLine={handleMoveLine}
+                  onPreviewLine={(line) => void handlePreviewDialogueLine(line)}
+                  previewingLineId={previewingLineId}
+                  playingLineId={playingLineId}
+                  cachedLineIds={cachedLineIds}
+                  activeVideoLineId={activeVideoLineId}
+                  isCreationLocked={isCreationLocked}
+                  isAdmin={commercialAccess.isAdmin}
+                  scriptTitle={scriptTitle}
+                  defaultPauseSec={mixerSettings.linePauseSec}
+                  onExportProject={handleExportProject}
+                  onImportProjectFile={handleImportProjectFile}
+                  onNotify={(tone, title, desc) => pushToast(tone, title, desc)}
+                />
               </div>
-            ) : null}
+
+              {/* RIGHT STICKY COLUMN: Video Preview Top + Tabbed Control Panel Below */}
+              <aside className="space-y-3.5 lg:sticky lg:top-[72px] lg:max-h-[calc(100vh-88px)] lg:overflow-y-auto studio-scroll lg:pr-0.5 pb-12 min-w-0">
+                <Step3VideoPreviewStage
+                  compactStageOnly
+                  videoUrl={mediaPreviewUrl}
+                  videoFileName={mediaFile?.name}
+                  hasVideoSource={hasVideoSource}
+                  mediaDurationSec={mediaDurationSec}
+                  activeTake={activeTake}
+                  lines={lines}
+                  characters={visibleCharacters}
+                  voiceMode={voiceMode}
+                  mixerSettings={mixerSettings}
+                  isRendering={isRendering}
+                  canRender={validLines.length > 0}
+                  renderStatusMessage={progress.message}
+                  isCreationLocked={isCreationLocked}
+                  onRenderMix={() => void handleRenderMix()}
+                  isExportingVideo={isExportingVideo}
+                  exportProgressPercent={exportProgressPercent}
+                  exportProgressLabel={exportProgressLabel}
+                  canExportMp4={commercialAccess.canExportMp4}
+                  onExportVideo={() => void handleExportDubbedVideo()}
+                  onOpenUpgradeModal={() => setIsLicenseModalOpen(true)}
+                  onOpenSyncVideoPreview={() => {
+                    previewPlayer.stop();
+                    pauseWaveformPlayer();
+                    setPlayingAudioKey(null);
+                    setPlayingPreviewCharacterId(null);
+                    setPlayingVoiceId(null);
+                    setIsSyncPreviewOpen(true);
+                  }}
+                  onGoToStep1={() => handleSelectStudioStep(1)}
+                  onActiveLineChange={setActiveVideoLineId}
+                  hasVocalRemovalApi={hasVocalRemovalApi}
+                  isAdmin={commercialAccess.isAdmin}
+                  customBgmName={selectedCustomBgmName}
+                />
+
+                {progress.stage !== 'idle' ? (
+                  <PipelineStatusBar
+                    progress={progress}
+                    isAdmin={commercialAccess.isAdmin}
+                    analysisStartedAtMs={analysisStartedAtMs}
+                    onCancelAnalysis={
+                      mediaStepIndex !== null ? handleCancelAnalysis : undefined
+                    }
+                    onDismissError={() => {
+                      clearFailedAction();
+                      setProgress({
+                        stage: 'idle',
+                        message: 'Sẵn sàng biên kịch, phân vai và lồng tiếng Khmer bản xứ.',
+                      });
+                    }}
+                    onOpenApiKeyModal={(tab) => openApiKeyModal(tab ?? 'single')}
+                    onRetry={
+                      hasRetryAction
+                        ? () => {
+                            lastFailedActionRef.current?.();
+                          }
+                        : undefined
+                    }
+                  />
+                ) : null}
+
+                <Step3StudioControlPanel
+                  voiceMode={voiceMode}
+                  theme={theme}
+                  lines={lines}
+                  lineTimingMetrics={lineTimingMetrics}
+                  scriptTitle={scriptTitle}
+                  settings={mixerSettings}
+                  onUpdateSettings={handleUpdateMixerSettings}
+                  apiEstimate={apiEstimate}
+                  mediaDurationSec={mediaDurationSec}
+                  hasVideoSource={hasVideoSource}
+                  hasSourceMedia={Boolean(mediaFile)}
+                  hasVocalRemovalApi={hasVocalRemovalApi}
+                  customBgmList={customBgmList}
+                  customBgmName={selectedCustomBgmName}
+                  onUploadBgm={handleUploadBgm}
+                  onAuditionBgm={handleAuditionBgm}
+                  playingAudioKey={playingAudioKey}
+                  uploadError={uploadError}
+                  onRenderMix={() => void handleRenderMix()}
+                  isRendering={isRendering}
+                  canRender={validLines.length > 0}
+                  statusMessage={progress.message}
+                  activeTake={activeTake}
+                  historyCount={history.length}
+                  waveformPlaySignal={waveformPlaySignal}
+                  onWaveformPlaybackChange={handleWaveformPlaybackChange}
+                  onDownloadTake={(take, variant) =>
+                    handleDownloadTake(
+                      history.find((h) => h.id === take.id) ?? take,
+                      variant
+                    )
+                  }
+                  onOpenHistoryView={() => setWorkspaceView('history')}
+                  videoExport={videoExportPanelProps}
+                  isCreationLocked={isCreationLocked}
+                  canExportMp4={commercialAccess.canExportMp4}
+                  canUseAutoSaveFolder={commercialAccess.canUseAutoSaveFolder}
+                  isPlanExpired={commercialAccess.isExpired}
+                  onOpenUpgradeModal={() => setIsLicenseModalOpen(true)}
+                  isAdmin={commercialAccess.isAdmin}
+                  onNotify={(tone, title, desc) => pushToast(tone, title, desc)}
+                />
+              </aside>
+            </div>
+          ) : null}
+        </main>
+
+        {/* Subtle Refined Studio Footer */}
+        <footer className="border-t border-slate-200/80 dark:border-white/10 bg-white/70 dark:bg-[#0D1629]/80">
+          <div className="max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              <span className="font-semibold text-slate-700 dark:text-slate-200">
+                KhmerVoiceAI Studio Pro
+              </span>
+              <span>•</span>
+              <span>
+                {commercialAccess.isTrialActive
+                  ? 'Dùng thử miễn phí 3 ngày • Đầy đủ tính năng • Xuất MP4: Sẵn sàng'
+                  : commercialAccess.isExpired
+                    ? 'Gói đã hết hạn • Hỗ trợ nghe & tải lại lịch sử bản thu'
+                    : `${commercialAccess.planDisplayLabel} • Đầy đủ tính năng • Xuất MP4: Sẵn sàng`}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <div
+                data-testid="footer-support-links"
+                className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300"
+              >
+                <span className="font-semibold">Hỗ trợ 24/7:</span>
+                <a
+                  href={AUTHOR_SUPPORT_ZALO_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="footer-zalo-support-link"
+                  className="font-semibold text-[#0068FF] dark:text-sky-400 hover:underline"
+                >
+                  Zalo
+                </a>
+                <span className="text-slate-300 dark:text-slate-600 select-none" aria-hidden="true">
+                  |
+                </span>
+                <a
+                  href={AUTHOR_SUPPORT_TELEGRAM_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="footer-telegram-support-link"
+                  className="font-semibold text-[#0EA5E9] dark:text-cyan-400 hover:underline"
+                >
+                  Telegram
+                </a>
+              </div>
+
+              {commercialAccess.isAdmin ? (
+                <div className="flex items-center gap-2.5">
+                  <span className="hidden md:inline font-mono text-[10px] text-cyan-700 dark:text-cyan-300/80">
+                    {hasVocalRemovalApi ? 'Demucs AI' : 'VAD+Stereo'} • WSOLA • FFmpeg Copy
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setIsDiagnosticsModalOpen(true)}
+                    data-testid="footer-open-diagnostics-button"
+                    title="Mở Nhật ký hệ thống (Diagnostics)"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-[#16213A] hover:bg-slate-200 dark:hover:bg-[#1e2d4f] border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white transition-colors"
+                  >
+                    <Terminal className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Nhật ký hệ thống</span>
+                  </button>
+                </div>
+              ) : null}
+            </div>
           </div>
-        </div>
-      </footer>
+        </footer>
+      </div>
 
       {/* Lazy-Loaded Heavy Studio Modals (fetched on demand via React.lazy + Suspense) */}
       <Suspense
