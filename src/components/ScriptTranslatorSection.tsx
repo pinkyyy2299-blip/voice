@@ -106,7 +106,9 @@ interface ScriptTranslatorSectionProps {
   // 0-Config 3-Video Free Trial (server GEMINI_API_KEY only)
   zeroConfigStatus?: ZeroConfigTrialStatus | null;
   hasPersonalApiKey?: boolean;
+  effectiveReadyKeyCount?: number;
   onOpenApiKeyModal?: () => void;
+  onOpenApiKeyGuide?: () => void;
   // Batch Queue (5-10 videos for Pro / Agency / Admin)
   batchAccessAllowed?: boolean;
   batchAccessReason?: string;
@@ -201,7 +203,9 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
   isAdmin = false,
   zeroConfigStatus = null,
   hasPersonalApiKey = false,
+  effectiveReadyKeyCount,
   onOpenApiKeyModal,
+  onOpenApiKeyGuide,
   batchAccessAllowed = false,
   batchAccessReason,
   batchItems = [],
@@ -452,9 +456,12 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
             {batchItems.length > 0 ? (
               <div
                 data-testid="batch-queue-panel"
-                className="rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#111A2E] overflow-hidden"
+                className="rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#111A2E]"
               >
-                <div className="px-4 py-3 border-b border-slate-200/80 dark:border-white/10 flex flex-wrap items-center justify-between gap-2.5">
+                <div
+                  data-testid="batch-sticky-toolbar"
+                  className="sticky top-14 z-20 rounded-t-2xl px-4 py-3 border-b border-slate-200/80 dark:border-white/10 bg-white/95 dark:bg-[#111A2E]/95 backdrop-blur-md flex flex-wrap items-center justify-between gap-2.5"
+                >
                   <div className="flex flex-wrap items-center gap-2 text-xs">
                     <h2 className="font-bold text-slate-900 dark:text-white">
                       Hàng đợi ({batchItems.length}/{MAX_BATCH_QUEUE_FILES})
@@ -855,17 +862,42 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
               )}
             </p>
           </div>
-          {onOpenApiKeyModal ? (
+          {onOpenApiKeyModal || onOpenApiKeyGuide ? (
             <button
               type="button"
               data-testid="zero-config-add-key-button"
-              onClick={onOpenApiKeyModal}
+              onClick={() => (onOpenApiKeyGuide ?? onOpenApiKeyModal)?.()}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white dark:bg-[#0B1120] border border-emerald-500/35 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100/70 dark:hover:bg-emerald-500/20 text-[11px] font-bold transition-colors whitespace-nowrap shrink-0"
             >
               <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
               <span>Thêm Key riêng (60s)</span>
             </button>
           ) : null}
+        </div>
+      ) : effectiveReadyKeyCount === 0 && (onOpenApiKeyGuide || onOpenApiKeyModal) ? (
+        <div
+          data-testid="step1-zero-key-banner"
+          className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-cyan-500/35 bg-cyan-50/85 dark:bg-cyan-500/10 px-4 py-2.5 text-xs text-cyan-950 dark:text-cyan-100"
+        >
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <KeyRound
+              className="w-4 h-4 shrink-0 text-cyan-600 dark:text-[#22D3EE]"
+              aria-hidden="true"
+            />
+            <p className="font-medium leading-snug">
+              <strong>Kho đang có 0 API Key sẵn sàng.</strong>{' '}
+              Thêm Gemini API Key miễn phí để tách thoại, dịch khẩu ngữ Khmer &amp; lồng tiếng mượt mà.
+            </p>
+          </div>
+          <button
+            type="button"
+            data-testid="step1-zero-key-guide-button"
+            onClick={() => (onOpenApiKeyGuide ?? onOpenApiKeyModal)?.()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-gradient-to-r from-[#06B6D4] to-[#22D3EE] hover:from-cyan-500 hover:to-cyan-300 text-slate-950 text-[11px] font-extrabold transition-all whitespace-nowrap shrink-0 shadow-xs"
+          >
+            <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Lấy Key miễn phí (60s)</span>
+          </button>
         </div>
       ) : null}
 
@@ -1523,7 +1555,7 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
               }
               onClick={handlePrimaryProcessClick}
               disabled={isBusy || isRunningAutoPilot || isCreationLocked}
-              className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-gradient-to-r from-[#22D3EE] to-emerald-400 hover:from-cyan-300 hover:to-emerald-300 disabled:opacity-55 disabled:cursor-not-allowed text-slate-950 font-extrabold text-sm shadow-lg shadow-cyan-500/20 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+              className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-gradient-to-r from-[#06B6D4] to-[#22D3EE] hover:from-cyan-500 hover:to-cyan-300 disabled:opacity-55 disabled:cursor-not-allowed text-slate-950 font-extrabold text-sm shadow-lg shadow-cyan-500/20 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
             >
               {isAnalyzingMedia || isTranslating || isRunningAutoPilot ? (
                 <>

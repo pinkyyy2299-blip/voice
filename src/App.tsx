@@ -7,7 +7,6 @@ import {
   Loader2,
   Menu,
   Shield,
-  Terminal,
   Zap,
 } from 'lucide-react';
 import type {
@@ -133,6 +132,7 @@ import {
   getActiveKeyCandidate,
   getEarliestCooldownRecoveryMs,
   resolvePoolStatus,
+  summarizeApiKeyVaultCounts,
   summarizePoolHealth,
   SYSTEM_KEY_ID,
   updatePoolKeyStatus,
@@ -314,7 +314,6 @@ import {
 } from './components/StudioSidebar';
 import { Step3VideoPreviewStage } from './components/Step3VideoPreviewStage';
 import { Step3StudioControlPanel } from './components/Step3StudioControlPanel';
-import { SupportContactWidget } from './components/SupportContactWidget';
 
 const ApiKeyManagerModal = lazy(() =>
   import('./components/ApiKeyManagerModal').then((m) => ({
@@ -498,16 +497,21 @@ export default function App() {
   const [isApiKeyModalOpen, setIsApiKeyModalOpen] = useState(false);
   const [apiKeyModalInitialTab, setApiKeyModalInitialTab] =
     useState<ApiKeyModalTab>('single');
+  const [apiKeyModalExpandGuide, setApiKeyModalExpandGuide] = useState(false);
   const [hasSystemEnvKey, setHasSystemEnvKey] = useState(false);
   const hasSystemEnvKeyRef = useRef(false);
   hasSystemEnvKeyRef.current = hasSystemEnvKey;
   const [hasVocalRemovalApi, setHasVocalRemovalApi] = useState<boolean | undefined>(undefined);
   const [zeroConfigStatus, setZeroConfigStatus] = useState<ZeroConfigTrialStatus | null>(null);
 
-  const openApiKeyModal = useCallback((tab: ApiKeyModalTab = 'single') => {
-    setApiKeyModalInitialTab(tab);
-    setIsApiKeyModalOpen(true);
-  }, []);
+  const openApiKeyModal = useCallback(
+    (tab: ApiKeyModalTab = 'single', options?: { expandGuide?: boolean }) => {
+      setApiKeyModalInitialTab(tab);
+      setApiKeyModalExpandGuide(Boolean(options?.expandGuide));
+      setIsApiKeyModalOpen(true);
+    },
+    []
+  );
 
   const refreshZeroConfigStatus = useCallback(async () => {
     try {
@@ -2001,9 +2005,9 @@ export default function App() {
     [apiKeyState]
   );
 
-  const poolHealth = useMemo(
-    () => summarizePoolHealth(apiKeyState, poolClockMs),
-    [apiKeyState, poolClockMs]
+  const apiKeyVaultCounts = useMemo(
+    () => summarizeApiKeyVaultCounts(apiKeyState, hasSystemEnvKey, poolClockMs),
+    [apiKeyState, hasSystemEnvKey, poolClockMs]
   );
 
   const activeKeyEffectiveStatus = useMemo(
@@ -2356,6 +2360,22 @@ export default function App() {
       };
     });
     pushToast('info', 'Đã xóa API Key khỏi kho tài khoản');
+  };
+
+  const handleDeleteApiKeys = (keyIds: string[]) => {
+    if (keyIds.length === 0) return;
+    const toDelete = new Set(keyIds);
+    updateApiKeyStateSync((prev) => {
+      const nextKeys = prev.keys.filter((k) => !toDelete.has(k.id));
+      const nextActive = toDelete.has(prev.activeKeyId)
+        ? nextKeys[0]?.id ?? SYSTEM_KEY_ID
+        : prev.activeKeyId;
+      return {
+        ...prev,
+        keys: nextKeys,
+        activeKeyId: nextActive,
+      };
+    });
   };
 
   const handleRenameApiKey = (keyId: string, nextLabel: string) => {
@@ -7174,8 +7194,8 @@ export default function App() {
         batchCount={batchItems.length}
         historyCount={history.length}
         activeGlossaryCount={activeGlossaryCount}
-        poolReadyCount={poolHealth.ready}
-        poolTotalCount={poolHealth.total}
+        poolReadyCount={apiKeyVaultCounts.readyCount}
+        poolTotalCount={apiKeyVaultCounts.totalCount}
         activeKeyEffectiveStatus={activeKeyEffectiveStatus}
         commercialAccess={commercialAccess}
         onOpenGlossaryModal={() => setIsGlossaryModalOpen(true)}
@@ -7496,7 +7516,9 @@ export default function App() {
               isAdmin={commercialAccess.isAdmin}
               zeroConfigStatus={zeroConfigStatus}
               hasPersonalApiKey={apiKeyState.keys.length > 0}
+              effectiveReadyKeyCount={apiKeyVaultCounts.readyCount}
               onOpenApiKeyModal={() => openApiKeyModal('single')}
+              onOpenApiKeyGuide={() => openApiKeyModal('bulk', { expandGuide: true })}
               batchAccessAllowed={batchAccess.allowed}
               batchAccessReason={batchAccess.reason}
               batchItems={batchItems}
@@ -7663,7 +7685,9 @@ export default function App() {
               isAdmin={commercialAccess.isAdmin}
               zeroConfigStatus={zeroConfigStatus}
               hasPersonalApiKey={apiKeyState.keys.length > 0}
+              effectiveReadyKeyCount={apiKeyVaultCounts.readyCount}
               onOpenApiKeyModal={() => openApiKeyModal('single')}
+              onOpenApiKeyGuide={() => openApiKeyModal('bulk', { expandGuide: true })}
               batchAccessAllowed={batchAccess.allowed}
               batchAccessReason={batchAccess.reason}
               batchItems={batchItems}
@@ -7897,21 +7921,9 @@ export default function App() {
               </div>
 
               {commercialAccess.isAdmin ? (
-                <div className="flex items-center gap-2.5">
-                  <span className="hidden md:inline font-mono text-[10px] text-cyan-700 dark:text-cyan-300/80">
-                    {hasVocalRemovalApi ? 'Demucs AI' : 'VAD+Stereo'} • WSOLA • FFmpeg Copy
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setIsDiagnosticsModalOpen(true)}
-                    data-testid="footer-open-diagnostics-button"
-                    title="Mở Nhật ký hệ thống (Diagnostics)"
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-[#16213A] hover:bg-slate-200 dark:hover:bg-[#1e2d4f] border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white transition-colors"
-                  >
-                    <Terminal className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Nhật ký hệ thống</span>
-                  </button>
-                </div>
+                <span className="hidden md:inline font-mono text-[10px] text-cyan-700 dark:text-cyan-300/80">
+                  {hasVocalRemovalApi ? 'Demucs AI' : 'VAD+Stereo'} • WSOLA • FFmpeg Copy
+                </span>
               ) : null}
             </div>
           </div>
@@ -7946,13 +7958,18 @@ export default function App() {
           <ApiKeyManagerModal
             open={isApiKeyModalOpen}
             initialTab={apiKeyModalInitialTab}
-            onClose={() => setIsApiKeyModalOpen(false)}
+            expandGuideOnOpen={apiKeyModalExpandGuide}
+            onClose={() => {
+              setIsApiKeyModalOpen(false);
+              setApiKeyModalExpandGuide(false);
+            }}
             apiKeyState={apiKeyState}
             hasSystemEnvKey={hasSystemEnvKey}
             onAddKey={handleAddApiKey}
             onBulkAddKeys={handleBulkAddKeys}
             onSelectActiveKey={handleSelectActiveKey}
             onDeleteKey={handleDeleteApiKey}
+            onDeleteKeys={handleDeleteApiKeys}
             onRenameKey={handleRenameApiKey}
             onMoveKey={handleMoveApiKey}
             onToggleAutoRotate={handleToggleAutoRotate}
@@ -8055,9 +8072,6 @@ export default function App() {
           />
         ) : null}
       </Suspense>
-
-      {/* Floating CSKH Support Widget (Zalo & Telegram) */}
-      <SupportContactWidget userEmail={currentUser.email} />
 
       {/* Corner Toast Notifications */}
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />

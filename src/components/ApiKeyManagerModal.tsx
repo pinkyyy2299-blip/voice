@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   Check,
@@ -20,6 +21,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -36,18 +38,20 @@ import type {
   StoredApiKey,
 } from '../types';
 import {
+  type ApiKeyStatusFilter,
   buildApiKeysBackupJson,
   DEFAULT_COOLDOWN_SEC,
   estimateKeyPoolDailyCapacity,
+  filterCustomApiKeys,
   formatCountdownMs,
   getKeyVisualState,
-  maskApiKey,
   MAX_CONCURRENT_KEY_TESTS,
   parseApiKeysBackupJson,
   parseBulkApiKeys,
   resolvePoolStatus,
   runConcurrentKeyTests,
-  summarizePoolHealth,
+  shouldShowSystemKeyInFilter,
+  summarizeApiKeyVaultCounts,
   SYSTEM_KEY_ID,
 } from '../utils/apiKeyManager';
 import {
@@ -64,6 +68,7 @@ export type ApiKeyModalTab = 'single' | 'bulk';
 interface ApiKeyManagerModalProps {
   open: boolean;
   initialTab?: ApiKeyModalTab;
+  expandGuideOnOpen?: boolean;
   onClose: () => void;
   apiKeyState: ApiKeyState;
   hasSystemEnvKey: boolean;
@@ -74,6 +79,7 @@ interface ApiKeyManagerModalProps {
   ) => void;
   onSelectActiveKey: (keyId: string) => void;
   onDeleteKey: (keyId: string) => void;
+  onDeleteKeys?: (keyIds: string[]) => void;
   onRenameKey?: (keyId: string, nextLabel: string) => void;
   onMoveKey?: (keyId: string, direction: 'up' | 'down') => void;
   onToggleAutoRotate: (enabled: boolean) => void;
@@ -92,45 +98,45 @@ interface ApiKeyManagerModalProps {
   ) => void;
 }
 
-const STATE_STYLES: Record<
+const COMPACT_STATE_STYLES: Record<
   KeyEffectiveVisualState,
   {
-    cardClass: string;
+    rowClass: string;
     dotClass: string;
     badgeClass: string;
     badgeLabel: string;
   }
 > = {
   active: {
-    cardClass:
-      'bg-blue-500/8 dark:bg-blue-500/10 border-blue-500/50 dark:border-blue-400/50',
-    dotClass: 'bg-blue-500',
+    rowClass:
+      'bg-cyan-500/8 dark:bg-cyan-500/10 border-cyan-500/45 dark:border-[#22D3EE]/45',
+    dotClass: 'bg-cyan-500 dark:bg-[#22D3EE]',
     badgeClass:
-      'bg-blue-500/15 text-blue-700 dark:text-blue-300 border border-blue-500/30',
+      'bg-cyan-500/15 text-cyan-800 dark:text-[#22D3EE] border border-cyan-500/35',
     badgeLabel: 'Đang dùng',
   },
   ready: {
-    cardClass:
-      'bg-white dark:bg-slate-950/60 border-slate-200 dark:border-white/10',
+    rowClass:
+      'bg-white dark:bg-[#0D1629]/80 border-slate-200 dark:border-white/10 hover:border-slate-300 dark:hover:border-white/20',
     dotClass: 'bg-emerald-500',
     badgeClass:
-      'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30',
+      'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border border-emerald-500/30',
     badgeLabel: 'Sẵn sàng',
   },
   cooldown: {
-    cardClass:
-      'bg-orange-500/8 dark:bg-orange-500/10 border-orange-500/45 dark:border-orange-400/45',
-    dotClass: 'bg-orange-500',
+    rowClass:
+      'bg-rose-500/5 border-rose-500/40 dark:bg-rose-500/8 dark:border-rose-500/40',
+    dotClass: 'bg-rose-500',
     badgeClass:
-      'bg-orange-500/15 text-orange-700 dark:text-orange-300 border border-orange-500/35',
-    badgeLabel: 'Đang nghỉ / Hết lượt',
+      'bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/35',
+    badgeLabel: 'Lỗi 429',
   },
   invalid: {
-    cardClass:
-      'bg-slate-100/90 dark:bg-slate-900/90 border-slate-300 dark:border-slate-700/80 opacity-85',
-    dotClass: 'bg-slate-400 dark:bg-slate-500',
+    rowClass:
+      'bg-rose-500/5 border-rose-500/40 dark:bg-rose-500/8 dark:border-rose-500/40',
+    dotClass: 'bg-rose-500',
     badgeClass:
-      'bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-300 dark:border-slate-700',
+      'bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/35',
     badgeLabel: 'Key lỗi',
   },
 };
@@ -138,6 +144,7 @@ const STATE_STYLES: Record<
 export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   open,
   initialTab = 'single',
+  expandGuideOnOpen = false,
   onClose,
   apiKeyState,
   hasSystemEnvKey,
@@ -145,6 +152,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   onBulkAddKeys,
   onSelectActiveKey,
   onDeleteKey,
+  onDeleteKeys,
   onRenameKey,
   onMoveKey,
   onToggleAutoRotate,
@@ -164,6 +172,19 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   const [bulkInput, setBulkInput] = useState('');
   const [bulkFeedback, setBulkFeedback] = useState<string | null>(null);
 
+  // Filter Pills & Instant Search
+  const [statusFilter, setStatusFilter] = useState<ApiKeyStatusFilter>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [confirmDeleteErrors, setConfirmDeleteErrors] = useState(false);
+
+  // Collapsible Add Panel & 60s Guide (auto-open when 0 keys or explicitly requested)
+  const [isAddPanelOpen, setIsAddPanelOpen] = useState<boolean>(
+    () => apiKeyState.keys.length === 0 || initialTab === 'bulk'
+  );
+  const [isGuideExpanded, setIsGuideExpanded] = useState<boolean>(
+    () => apiKeyState.keys.length === 0 || expandGuideOnOpen
+  );
+
   // Inline rename state
   const [editingKeyId, setEditingKeyId] = useState<string | null>(null);
   const [editingLabel, setEditingLabel] = useState('');
@@ -171,6 +192,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   // Testing & ticking clock for live cooldown countdowns
   const [testingKeyId, setTestingKeyId] = useState<string | null>(null);
   const [isBatchTesting, setIsBatchTesting] = useState(false);
+  const [batchTestModeLabel, setBatchTestModeLabel] = useState<'all' | 'errors'>('all');
   const [batchProgress, setBatchProgress] = useState<{
     completed: number;
     total: number;
@@ -179,26 +201,33 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     invalid: number;
   } | null>(null);
   const batchAbortRef = useRef<AbortController | null>(null);
-  const [isGuideExpanded, setIsGuideExpanded] = useState<boolean>(
-    () => apiKeyState.keys.length === 0
-  );
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [quotaVersion, setQuotaVersion] = useState<number>(0);
   const restoreInputRef = useRef<HTMLInputElement | null>(null);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (open) {
+    if (open && !wasOpenRef.current) {
+      wasOpenRef.current = true;
       setActiveTab(initialTab);
       setNowMs(Date.now());
       setFormError(null);
       setBulkFeedback(null);
-      setIsGuideExpanded(apiKeyState.keys.length === 0);
-    } else {
+      setStatusFilter('all');
+      setSearchQuery('');
+      setConfirmDeleteErrors(false);
+      setIsGuideExpanded(apiKeyState.keys.length === 0 || expandGuideOnOpen);
+      setIsAddPanelOpen(
+        apiKeyState.keys.length === 0 || initialTab === 'bulk' || expandGuideOnOpen
+      );
+    } else if (!open && wasOpenRef.current) {
+      wasOpenRef.current = false;
       batchAbortRef.current?.abort();
       batchAbortRef.current = null;
       setIsBatchTesting(false);
+      setConfirmDeleteErrors(false);
     }
-  }, [open, initialTab]);
+  }, [open, initialTab, expandGuideOnOpen, apiKeyState.keys.length]);
 
   useEffect(() => {
     return () => {
@@ -226,48 +255,73 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   useEffect(() => {
     if (!open) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        if (confirmDeleteErrors) {
+          setConfirmDeleteErrors(false);
+          return;
+        }
+        onClose();
+      }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [open, onClose]);
+  }, [open, onClose, confirmDeleteErrors]);
 
-  const poolSummary = useMemo(
-    () => summarizePoolHealth(apiKeyState, nowMs),
-    [apiKeyState, nowMs]
+  const vaultCounts = useMemo(
+    () => summarizeApiKeyVaultCounts(apiKeyState, hasSystemEnvKey, nowMs),
+    [apiKeyState, hasSystemEnvKey, nowMs]
   );
-
-  const effectiveReadyKeyCount = useMemo(() => {
-    const readyPersonal = apiKeyState.keys.filter(
-      (k) => resolvePoolStatus(k.status, k.cooldownUntil, nowMs) === 'ready'
-    ).length;
-    const systemReady =
-      hasSystemEnvKey &&
-      resolvePoolStatus(
-        apiKeyState.systemKeyMeta?.status ?? 'ready',
-        apiKeyState.systemKeyMeta?.cooldownUntil,
-        nowMs
-      ) === 'ready'
-        ? 1
-        : 0;
-    return readyPersonal + systemReady;
-  }, [apiKeyState, hasSystemEnvKey, nowMs]);
 
   const capacityEstimate = useMemo(
-    () => estimateKeyPoolDailyCapacity(effectiveReadyKeyCount),
-    [effectiveReadyKeyCount]
+    () => estimateKeyPoolDailyCapacity(vaultCounts.readyCount),
+    [vaultCounts.readyCount]
   );
+
+  const filteredCustomKeys = useMemo(
+    () =>
+      filterCustomApiKeys(apiKeyState.keys, {
+        statusFilter,
+        searchQuery,
+        nowMs,
+      }),
+    [apiKeyState.keys, statusFilter, searchQuery, nowMs]
+  );
+
+  const showSystemRow = useMemo(
+    () =>
+      shouldShowSystemKeyInFilter({
+        hasSystemEnvKey,
+        systemKeyMeta: apiKeyState.systemKeyMeta,
+        statusFilter,
+        searchQuery,
+        nowMs,
+      }),
+    [hasSystemEnvKey, apiKeyState.systemKeyMeta, statusFilter, searchQuery, nowMs]
+  );
+
+  const errorCustomKeyIds = useMemo(() => {
+    return apiKeyState.keys
+      .filter((k) => {
+        const eff = resolvePoolStatus(k.status, k.cooldownUntil, nowMs);
+        return eff === 'invalid' || eff === 'cooldown';
+      })
+      .map((k) => k.id);
+  }, [apiKeyState.keys, nowMs]);
 
   const testableKeyCount = apiKeyState.keys.length + (hasSystemEnvKey ? 1 : 0);
 
   const hasAnyPerModelCooldown = useMemo(() => {
     void quotaVersion;
     const allIds: Array<{ id: string; status: KeyPoolStatus; cooldownUntil?: number }> = [
-      {
-        id: SYSTEM_KEY_ID,
-        status: apiKeyState.systemKeyMeta?.status ?? 'ready',
-        cooldownUntil: apiKeyState.systemKeyMeta?.cooldownUntil,
-      },
+      ...(hasSystemEnvKey
+        ? [
+            {
+              id: SYSTEM_KEY_ID,
+              status: apiKeyState.systemKeyMeta?.status ?? 'ready',
+              cooldownUntil: apiKeyState.systemKeyMeta?.cooldownUntil,
+            },
+          ]
+        : []),
       ...apiKeyState.keys.map((k) => ({
         id: k.id,
         status: k.status,
@@ -279,7 +333,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
       const flash = getKeyTierBadgeStatus(item.id, 'flash', item.status, item.cooldownUntil, nowMs);
       return pro.state !== 'ready' || flash.state !== 'ready';
     });
-  }, [apiKeyState, nowMs, quotaVersion]);
+  }, [apiKeyState, hasSystemEnvKey, nowMs, quotaVersion]);
 
   const bulkNonEmptyLineCount = useMemo(
     () =>
@@ -291,6 +345,14 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   );
 
   if (!open) return null;
+
+  const visibleRowCount = filteredCustomKeys.length + (showSystemRow ? 1 : 0);
+  const totalPoolRows = apiKeyState.keys.length + 1;
+
+  const toggleStatusFilter = (target: ApiKeyStatusFilter) => {
+    setConfirmDeleteErrors(false);
+    setStatusFilter((prev) => (prev === target ? 'all' : target));
+  };
 
   const handleSingleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -497,29 +559,17 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     }
   };
 
-  const handleTestAllKeys = async () => {
-    const targets: Array<{ id: string; rawKey: string | null; label: string }> = [
-      ...(hasSystemEnvKey
-        ? [
-            {
-              id: SYSTEM_KEY_ID,
-              rawKey: null,
-              label: 'Key mặc định của hệ thống',
-            },
-          ]
-        : []),
-      ...apiKeyState.keys.map((k) => ({
-        id: k.id,
-        rawKey: k.key,
-        label: k.label,
-      })),
-    ];
-
+  const runBatchTestForTargets = async (
+    targets: Array<{ id: string; rawKey: string | null; label: string }>,
+    mode: 'all' | 'errors'
+  ) => {
     if (targets.length === 0) {
       onNotify(
         'warning',
-        'Chưa có API Key để kiểm tra',
-        'Hãy thêm ít nhất 1 Gemini API Key cá nhân trước khi chạy kiểm tra hàng loạt.'
+        mode === 'errors' ? 'Không có Key lỗi cần kiểm tra lại' : 'Chưa có API Key để kiểm tra',
+        mode === 'errors'
+          ? 'Tất cả Key trong kho đều đang sẵn sàng.'
+          : 'Hãy thêm ít nhất 1 Gemini API Key cá nhân trước khi chạy kiểm tra hàng loạt.'
       );
       return;
     }
@@ -527,6 +577,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     batchAbortRef.current?.abort();
     const controller = new AbortController();
     batchAbortRef.current = controller;
+    setBatchTestModeLabel(mode);
     setIsBatchTesting(true);
     let readyCount = 0;
     let cooldownCount = 0;
@@ -606,10 +657,112 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     }
   };
 
-  const renderStatusCard = (params: {
+  const handleTestAllKeys = async () => {
+    const targets: Array<{ id: string; rawKey: string | null; label: string }> = [
+      ...(hasSystemEnvKey
+        ? [
+            {
+              id: SYSTEM_KEY_ID,
+              rawKey: null,
+              label: 'Key mặc định của hệ thống',
+            },
+          ]
+        : []),
+      ...apiKeyState.keys.map((k) => ({
+        id: k.id,
+        rawKey: k.key,
+        label: k.label,
+      })),
+    ];
+    await runBatchTestForTargets(targets, 'all');
+  };
+
+  const handleRecheckErrorKeys = async () => {
+    const targets: Array<{ id: string; rawKey: string | null; label: string }> = [];
+    if (
+      hasSystemEnvKey &&
+      (vaultCounts.systemStatus === 'cooldown' || vaultCounts.systemStatus === 'invalid')
+    ) {
+      targets.push({
+        id: SYSTEM_KEY_ID,
+        rawKey: null,
+        label: 'Key mặc định của hệ thống',
+      });
+    }
+    for (const k of apiKeyState.keys) {
+      const eff = resolvePoolStatus(k.status, k.cooldownUntil, nowMs);
+      if (eff === 'cooldown' || eff === 'invalid') {
+        targets.push({ id: k.id, rawKey: k.key, label: k.label });
+      }
+    }
+    await runBatchTestForTargets(targets, 'errors');
+  };
+
+  const handleConfirmDeleteErrorKeys = () => {
+    if (errorCustomKeyIds.length === 0) {
+      setConfirmDeleteErrors(false);
+      return;
+    }
+    const count = errorCustomKeyIds.length;
+    if (onDeleteKeys) {
+      onDeleteKeys(errorCustomKeyIds);
+    } else {
+      for (const id of errorCustomKeyIds) {
+        onDeleteKey(id);
+      }
+    }
+    setConfirmDeleteErrors(false);
+    if (statusFilter === 'error') {
+      setStatusFilter('all');
+    }
+    onNotify(
+      'info',
+      `Đã xóa ${count} Key lỗi khỏi kho`,
+      'Chỉ giữ lại các Key đang sẵn sàng hoạt động.'
+    );
+  };
+
+  const renderCompactTierIndicator = (
+    tierLabel: 'Pro' | 'Flash',
+    badge: KeyTierBadgeStatus
+  ) => {
+    if (badge.state === 'ready') {
+      return (
+        <span
+          title={`${tierLabel}: Sẵn sàng`}
+          className="inline-flex items-center gap-1 text-[10px] font-mono text-emerald-700 dark:text-emerald-400 whitespace-nowrap"
+        >
+          <span>{tierLabel}</span>
+          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
+        </span>
+      );
+    }
+    if (badge.state === 'cooldown') {
+      return (
+        <span
+          title={`${tierLabel}: Đang nghỉ 429 (${formatCountdownMs(badge.remainingMs)})`}
+          className="inline-flex items-center gap-0.5 text-[10px] font-mono tabular-nums text-rose-600 dark:text-rose-400 whitespace-nowrap"
+        >
+          <span>{tierLabel}</span>
+          <span aria-hidden="true">×</span>
+        </span>
+      );
+    }
+    return (
+      <span
+        title={`${tierLabel}: Key lỗi (400/403)`}
+        className="inline-flex items-center gap-0.5 text-[10px] font-mono text-rose-600 dark:text-rose-400 whitespace-nowrap"
+      >
+        <span>{tierLabel}</span>
+        <span aria-hidden="true">×</span>
+      </span>
+    );
+  };
+
+  const renderCompactRow = (params: {
     id: string;
     label: string;
-    subtitle: string;
+    hoverTitle: string;
     maskedKey?: string;
     rawKey: string | null;
     poolStatus: KeyPoolStatus;
@@ -619,336 +772,369 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     customIndex?: number;
     customTotal?: number;
   }) => {
-    const isActive = apiKeyState.activeKeyId === params.id;
-    const isTesting = testingKeyId === params.id;
-    const isEditingName = editingKeyId === params.id;
+    void quotaVersion;
+    const isUnconfiguredSystem = Boolean(params.isSystem && !hasSystemEnvKey);
+    const isActive = apiKeyState.activeKeyId === params.id && !isUnconfiguredSystem;
+    const effectivePoolStatus = resolvePoolStatus(
+      params.poolStatus,
+      params.cooldownUntil,
+      nowMs
+    );
     const visualState = getKeyVisualState(
       isActive,
       params.poolStatus,
       params.cooldownUntil,
       nowMs
     );
-    const style = STATE_STYLES[visualState];
+    const style = COMPACT_STATE_STYLES[visualState];
+    const isTesting = testingKeyId === params.id;
     const remainingMs =
-      visualState === 'cooldown' && params.cooldownUntil
+      effectivePoolStatus === 'cooldown' && params.cooldownUntil
         ? Math.max(0, params.cooldownUntil - nowMs)
         : 0;
-    const proBadge: KeyTierBadgeStatus = getKeyTierBadgeStatus(
-      params.id,
-      'pro',
-      params.poolStatus,
-      params.cooldownUntil,
-      nowMs
-    );
-    const flashBadge: KeyTierBadgeStatus = getKeyTierBadgeStatus(
-      params.id,
-      'flash',
-      params.poolStatus,
-      params.cooldownUntil,
-      nowMs
-    );
-    const hasTierWarning = proBadge.state !== 'ready' || flashBadge.state !== 'ready';
+    const isEditing = !params.isSystem && editingKeyId === params.id;
 
-    const renderTierBadge = (tierName: 'Pro' | 'Flash', badge: KeyTierBadgeStatus) => {
-      const colorClass =
-        badge.state === 'ready'
-          ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
-          : badge.state === 'cooldown'
-            ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/35'
-            : 'bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border-slate-300 dark:border-slate-700';
-      return (
-        <span
-          data-testid={`key-tier-badge-${tierName.toLowerCase()}`}
-          data-tier-state={badge.state}
-          title={badge.reason || `${tierName}: ${badge.label}`}
-          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-semibold tabular-nums ${colorClass}`}
-        >
-          <span className="font-bold">{tierName}:</span>
-          {badge.state === 'cooldown' && badge.remainingMs > 0 ? (
-            <>
-              <Clock className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
-              <span>Nghỉ {formatCountdownMs(badge.remainingMs)}</span>
-            </>
-          ) : badge.state === 'ready' ? (
-            <span>Sẵn sàng</span>
-          ) : badge.state === 'unavailable' ? (
-            <span>Không hỗ trợ</span>
-          ) : (
-            <span>Key lỗi</span>
-          )}
-        </span>
-      );
-    };
+    const proBadge = !isUnconfiguredSystem
+      ? getKeyTierBadgeStatus(
+          params.id,
+          'pro',
+          params.poolStatus,
+          params.cooldownUntil,
+          nowMs
+        )
+      : null;
+    const flashBadge = !isUnconfiguredSystem
+      ? getKeyTierBadgeStatus(
+          params.id,
+          'flash',
+          params.poolStatus,
+          params.cooldownUntil,
+          nowMs
+        )
+      : null;
 
-    const commitRename = () => {
-      const cleaned = editingLabel.trim().slice(0, 60);
-      if (cleaned && onRenameKey) {
-        onRenameKey(params.id, cleaned);
-      }
-      setEditingKeyId(null);
-      setEditingLabel('');
-    };
+    const hasErrorDetail =
+      !isUnconfiguredSystem &&
+      (visualState === 'invalid' || visualState === 'cooldown');
+    const conciseErrorText =
+      visualState === 'cooldown'
+        ? params.lastError || 'Chạm giới hạn 429 — tự động xoay vòng'
+        : visualState === 'invalid'
+          ? params.lastError || 'Key không hợp lệ (400/403) — tự động bỏ qua'
+          : null;
+
+    const rowClass = isUnconfiguredSystem
+      ? 'bg-slate-50/90 dark:bg-slate-900/50 border-slate-200 dark:border-white/10'
+      : style.rowClass;
+
+    const dotClass = isUnconfiguredSystem
+      ? 'bg-slate-400 dark:bg-slate-500'
+      : style.dotClass;
 
     return (
       <div
         key={params.id}
-        data-testid={params.isSystem ? 'system-api-key-row' : 'custom-api-key-row'}
-        data-key-state={visualState}
-        className={`rounded-xl border px-3.5 py-3 flex flex-wrap items-center justify-between gap-2.5 transition-colors ${style.cardClass}`}
+        data-testid={params.isSystem ? 'api-key-row-system' : `api-key-row-${params.id}`}
+        title={params.hoverTitle}
+        className={`rounded-xl border px-3 py-2 transition-colors ${rowClass}`}
       >
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2">
+          {/* Left: Status dot + Label + Masked Key + Concise Status Badge */}
+          <div className="min-w-0 flex-1 flex flex-wrap items-center gap-x-2 gap-y-1">
             <span
-              className={`w-2 h-2 rounded-full shrink-0 ${style.dotClass}`}
+              className={`w-2 h-2 rounded-full shrink-0 ${dotClass}`}
               aria-hidden="true"
             />
-            {isEditingName ? (
-              <div className="inline-flex items-center gap-1">
+
+            {isEditing ? (
+              <div className="flex items-center gap-1 min-w-0">
                 <input
                   type="text"
                   value={editingLabel}
                   onChange={(e) => setEditingLabel(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      commitRename();
+                    if (e.key === 'Enter' && editingLabel.trim()) {
+                      onRenameKey?.(params.id, editingLabel.trim());
+                      setEditingKeyId(null);
                     } else if (e.key === 'Escape') {
                       setEditingKeyId(null);
                     }
                   }}
-                  aria-label="Sửa tên gợi nhớ cho Key"
-                  data-testid="rename-api-key-input"
                   autoFocus
-                  className="w-36 rounded-md bg-white dark:bg-slate-950 border border-blue-500 px-2 py-0.5 text-xs text-slate-900 dark:text-slate-100 focus:outline-none"
+                  aria-label="Đổi tên gợi nhớ cho API Key"
+                  className="w-36 sm:w-44 rounded-md bg-white dark:bg-slate-950 border border-cyan-500 px-2 py-0.5 text-xs text-slate-900 dark:text-slate-100 focus:outline-none"
                 />
                 <button
                   type="button"
-                  onClick={commitRename}
+                  onClick={() => {
+                    if (editingLabel.trim()) {
+                      onRenameKey?.(params.id, editingLabel.trim());
+                    }
+                    setEditingKeyId(null);
+                  }}
                   aria-label="Lưu tên Key"
-                  data-testid="save-rename-api-key-button"
-                  className="p-1 rounded bg-blue-600 hover:bg-blue-500 text-white"
+                  className="p-1 rounded bg-cyan-500 hover:bg-cyan-400 text-slate-950"
                 >
                   <Check className="w-3 h-3" aria-hidden="true" />
                 </button>
                 <button
                   type="button"
                   onClick={() => setEditingKeyId(null)}
-                  aria-label="Hủy sửa tên Key"
+                  aria-label="Hủy đổi tên Key"
                   className="p-1 rounded bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
                 >
                   <X className="w-3 h-3" aria-hidden="true" />
                 </button>
               </div>
             ) : (
-              <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+              <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate max-w-[165px]">
                 {params.label}
               </span>
             )}
+
             {params.maskedKey ? (
-              <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+              <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-slate-800/80 px-1.5 py-0.5 rounded shrink-0">
                 {params.maskedKey}
               </span>
             ) : null}
-            <span
-              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold ${style.badgeClass}`}
-            >
-              {visualState === 'cooldown' ? (
-                <>
-                  <Clock className="w-2.5 h-2.5" aria-hidden="true" />
-                  Đang nghỉ · {formatCountdownMs(remainingMs)}
-                </>
-              ) : visualState === 'active' ? (
-                <>
-                  <Check className="w-2.5 h-2.5" aria-hidden="true" />
-                  Đang dùng
-                </>
-              ) : (
-                style.badgeLabel
-              )}
-            </span>
-          </div>
 
-          {/* Dual Independent Pro & Flash Quota Badges */}
-          <div className="mt-1.5 pl-4 flex flex-wrap items-center gap-1.5">
-            {renderTierBadge('Pro', proBadge)}
-            {renderTierBadge('Flash', flashBadge)}
-          </div>
+            {isUnconfiguredSystem ? (
+              <span
+                data-testid="system-key-unconfigured-badge"
+                className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-md bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-300 dark:border-slate-700 whitespace-nowrap shrink-0"
+              >
+                Chưa cấu hình
+              </span>
+            ) : (
+              <span
+                className={`inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-md whitespace-nowrap shrink-0 ${style.badgeClass}`}
+              >
+                {visualState === 'active' || visualState === 'ready' ? (
+                  <CheckCircle2 className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                ) : visualState === 'cooldown' ? (
+                  <Clock className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                ) : (
+                  <XCircle className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                )}
+                <span>
+                  {visualState === 'cooldown' && remainingMs > 0
+                    ? `Lỗi 429 • ${formatCountdownMs(remainingMs)}`
+                    : style.badgeLabel}
+                </span>
+              </span>
+            )}
 
-          <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 pl-4">
-            {visualState === 'cooldown'
-              ? `Hết lượt (429) — Tự động mở lại sau ${formatCountdownMs(remainingMs)}.`
-              : visualState === 'invalid'
-                ? params.lastError ||
-                  'Lỗi 401/403 (sai key hoặc chưa bật quyền) — Tự động bỏ qua khi xoay vòng.'
-                : params.subtitle}
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-          {(visualState === 'cooldown' || visualState === 'invalid' || hasTierWarning) ? (
-            <button
-              type="button"
-              onClick={() => {
-                clearKeyModelQuotasForKey(params.id);
-                onUpdateKeyStatus(params.id, 'ready');
-                onNotify('info', `Đã reset trạng thái "${params.label}"`, 'Cả tầng Pro và Flash của Key đã sẵn sàng xoay vòng trở lại.');
-              }}
-              aria-label={`Reset trạng thái ${params.label}`}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-orange-500/35 bg-orange-500/10 hover:bg-orange-500/20 text-orange-700 dark:text-orange-300 text-[11px] font-semibold transition-colors"
-            >
-              <RotateCcw className="w-3 h-3" aria-hidden="true" />
-              Reset trạng thái
-            </button>
-          ) : null}
-
-          <button
-            type="button"
-            onClick={() => handleTestKey(params.id, params.rawKey, params.label)}
-            disabled={isTesting || isBatchTesting}
-            aria-label={`Kiểm tra Key ${params.label}`}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-white/10 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-[11px] font-medium text-slate-700 dark:text-slate-200 disabled:opacity-50 transition-colors"
-          >
-            {isTesting ? (
-              <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
-            ) : visualState === 'ready' || visualState === 'active' ? (
-              <CheckCircle2 className="w-3 h-3 text-emerald-500" aria-hidden="true" />
-            ) : visualState === 'invalid' ? (
-              <XCircle className="w-3 h-3 text-slate-400" aria-hidden="true" />
+            {/* Compact Pro / Flash Indicators (Hidden when system key is unconfigured) */}
+            {!isUnconfiguredSystem && proBadge && flashBadge ? (
+              <div className="hidden md:inline-flex items-center gap-2 pl-1 border-l border-slate-200 dark:border-white/10 shrink-0">
+                {renderCompactTierIndicator('Pro', proBadge)}
+                {renderCompactTierIndicator('Flash', flashBadge)}
+              </div>
             ) : null}
-            Kiểm tra Key
-          </button>
+          </div>
 
-          {!isActive && visualState !== 'invalid' ? (
+          {/* Right: Compact Actions (Secondary Neutral Style) */}
+          <div className="flex items-center gap-1 shrink-0">
+            {!isUnconfiguredSystem &&
+            (visualState === 'cooldown' ||
+              visualState === 'invalid' ||
+              (proBadge && proBadge.state !== 'ready') ||
+              (flashBadge && flashBadge.state !== 'ready')) ? (
+              <button
+                type="button"
+                onClick={() => {
+                  clearKeyModelQuotasForKey(params.id);
+                  onUpdateKeyStatus(params.id, 'ready');
+                  onNotify('info', `Đã mở lại ${params.label}`);
+                }}
+                title="Đưa Key trở lại trạng thái Sẵn sàng"
+                className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/80 dark:hover:bg-slate-700 border border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 transition-colors"
+                aria-label={`Reset trạng thái ${params.label}`}
+              >
+                <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            ) : null}
+
             <button
               type="button"
+              disabled={isTesting || isBatchTesting}
+              onClick={() => void handleTestKey(params.id, params.rawKey, params.label)}
+              title="Kiểm tra kết nối API Key này"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/80 dark:hover:bg-slate-700 border border-slate-200 dark:border-white/10 text-[11px] font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-50 transition-colors whitespace-nowrap"
+            >
+              {isTesting ? (
+                <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+              ) : null}
+              <span>{isTesting ? 'Đang thử...' : 'Kiểm tra'}</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid={
+                params.isSystem ? 'system-key-use-button' : `use-api-key-${params.id}`
+              }
+              disabled={isUnconfiguredSystem || isActive}
               onClick={() => onSelectActiveKey(params.id)}
-              aria-label={`Chọn ${params.label} làm Key đang dùng`}
-              className="px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-semibold transition-colors"
+              title={
+                isUnconfiguredSystem
+                  ? 'Chưa cấu hình biến môi trường GEMINI_API_KEY trên máy chủ'
+                  : isActive
+                    ? 'Key này đang được chọn làm ưu tiên'
+                    : 'Chọn Key này làm Key ưu tiên'
+              }
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors whitespace-nowrap ${
+                isActive
+                  ? 'bg-cyan-500/15 border-cyan-500/35 text-cyan-800 dark:text-[#22D3EE] cursor-default'
+                  : 'bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/80 dark:hover:bg-slate-700 border-slate-200 dark:border-white/10 text-slate-800 dark:text-slate-100 disabled:opacity-40 disabled:cursor-not-allowed'
+              }`}
             >
-              Dùng Key này
+              {isActive ? 'Đang dùng' : 'Dùng Key'}
             </button>
-          ) : null}
 
-          {!params.isSystem && onMoveKey && (params.customTotal ?? 0) > 1 ? (
-            <div className="inline-flex items-center gap-0.5">
-              <button
-                type="button"
-                disabled={(params.customIndex ?? 0) === 0}
-                onClick={() => onMoveKey(params.id, 'up')}
-                aria-label={`Đưa Key ${params.label} lên trên`}
-                title="Đưa lên trên"
-                data-testid="move-api-key-up-button"
-                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800 disabled:opacity-30 transition-colors"
-              >
-                <ArrowUp className="w-3.5 h-3.5" aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                disabled={(params.customIndex ?? 0) >= (params.customTotal ?? 1) - 1}
-                onClick={() => onMoveKey(params.id, 'down')}
-                aria-label={`Đưa Key ${params.label} xuống dưới`}
-                title="Đưa xuống dưới"
-                data-testid="move-api-key-down-button"
-                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-800 disabled:opacity-30 transition-colors"
-              >
-                <ArrowDown className="w-3.5 h-3.5" aria-hidden="true" />
-              </button>
-            </div>
-          ) : null}
+            {!params.isSystem ? (
+              <>
+                {onMoveKey &&
+                typeof params.customIndex === 'number' &&
+                typeof params.customTotal === 'number' &&
+                params.customTotal > 1 ? (
+                  <div className="hidden sm:flex items-center">
+                    <button
+                      type="button"
+                      disabled={params.customIndex === 0}
+                      onClick={() => onMoveKey(params.id, 'up')}
+                      aria-label={`Đưa ${params.label} lên ưu tiên cao hơn`}
+                      title="Tăng ưu tiên"
+                      className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-700/70 disabled:opacity-25 transition-colors"
+                    >
+                      <ArrowUp className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={params.customIndex === params.customTotal - 1}
+                      onClick={() => onMoveKey(params.id, 'down')}
+                      aria-label={`Đưa ${params.label} xuống ưu tiên thấp hơn`}
+                      title="Giảm ưu tiên"
+                      className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-700/70 disabled:opacity-25 transition-colors"
+                    >
+                      <ArrowDown className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                ) : null}
 
-          {!params.isSystem && onRenameKey ? (
-            <button
-              type="button"
-              onClick={() => {
-                setEditingKeyId(params.id);
-                setEditingLabel(params.label);
-              }}
-              aria-label={`Sửa tên Key ${params.label}`}
-              title="Sửa tên gợi nhớ"
-              data-testid="rename-api-key-button"
-              className="p-1.5 rounded-lg text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-500/10 transition-colors"
-            >
-              <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
-            </button>
-          ) : null}
+                {onRenameKey && !isEditing ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingKeyId(params.id);
+                      setEditingLabel(params.label);
+                    }}
+                    aria-label={`Đổi tên ${params.label}`}
+                    title="Đổi tên gợi nhớ"
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-cyan-600 dark:hover:text-[#22D3EE] hover:bg-cyan-500/10 transition-colors"
+                  >
+                    <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+                ) : null}
 
-          {!params.isSystem ? (
-            <button
-              type="button"
-              onClick={() => onDeleteKey(params.id)}
-              aria-label={`Xóa Key ${params.label}`}
-              title="Xóa Key"
-              className="p-1.5 rounded-lg text-slate-400 hover:text-red-500 hover:bg-red-500/10 transition-colors"
-            >
-              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-            </button>
-          ) : null}
+                <button
+                  type="button"
+                  onClick={() => onDeleteKey(params.id)}
+                  aria-label={`Xóa ${params.label}`}
+                  title="Xóa Key"
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-500/10 transition-colors"
+                >
+                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+              </>
+            ) : null}
+          </div>
         </div>
+
+        {/* Show concise concrete error reason ONLY when the key actually has an issue */}
+        {hasErrorDetail && conciseErrorText ? (
+          <p className="mt-1 pl-4 text-[11px] text-rose-700 dark:text-rose-300 truncate">
+            {conciseErrorText}
+          </p>
+        ) : null}
       </div>
     );
   };
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/75 backdrop-blur-sm"
       role="dialog"
       aria-modal="true"
       aria-labelledby="api-key-modal-title"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+      data-testid="api-key-manager-modal"
     >
-      <div className="w-full max-w-2xl rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-white/10 shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
-        {/* Header */}
-        <div className="px-5 py-4 border-b border-slate-200 dark:border-white/10 space-y-3">
-          <div className="flex items-start justify-between gap-3">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-9 h-9 rounded-lg bg-blue-500/15 border border-blue-500/30 flex items-center justify-center text-blue-600 dark:text-blue-400 shrink-0">
+      <div className="w-full max-w-4xl max-h-[90vh] flex flex-col rounded-2xl bg-white dark:bg-[#111A2E] border border-slate-200 dark:border-white/10 shadow-2xl overflow-hidden">
+        {/* ================= STICKY TOP HEADER + FILTER PILLS + SUB-TOOLBAR ================= */}
+        <div className="shrink-0 border-b border-slate-200 dark:border-white/10 bg-white dark:bg-[#111A2E] z-10">
+          {/* Header Row: Title + 3 Clickable Filter Pills + Backup/Close */}
+          <div className="px-4 sm:px-5 pt-4 pb-3 flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <div className="w-8 h-8 rounded-lg bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center text-cyan-600 dark:text-[#22D3EE] shrink-0">
                 <KeyRound className="w-4 h-4" aria-hidden="true" />
               </div>
-              <div className="min-w-0">
-                <h2
-                  id="api-key-modal-title"
-                  className="text-base font-bold text-slate-900 dark:text-slate-100 truncate"
+
+              <h2
+                id="api-key-modal-title"
+                className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white whitespace-nowrap"
+              >
+                Kho API Key ({vaultCounts.totalCount})
+              </h2>
+
+              {/* 3 Interactive Filter Pills */}
+              <div
+                role="group"
+                aria-label="Lọc trạng thái API Key"
+                className="flex flex-wrap items-center gap-1.5"
+              >
+                <button
+                  type="button"
+                  data-testid="api-key-filter-all"
+                  aria-pressed={statusFilter === 'all'}
+                  onClick={() => setStatusFilter('all')}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all whitespace-nowrap ${
+                    statusFilter === 'all'
+                      ? 'bg-cyan-500/15 text-cyan-800 dark:text-[#22D3EE] border-cyan-500/50 ring-1 ring-cyan-500/25'
+                      : 'bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/80 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-white/10'
+                  }`}
                 >
-                  Kho API Key &amp; Tự động xoay vòng (Auto-Failover)
-                </h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Lưu sẵn nhiều Gemini API Key — tự đổi Key chạy tiếp liền mạch khi chạm lỗi 429
-                </p>
+                  Tất cả ({vaultCounts.totalCount})
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="api-key-filter-ready"
+                  aria-pressed={statusFilter === 'ready'}
+                  onClick={() => toggleStatusFilter('ready')}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all whitespace-nowrap ${
+                    statusFilter === 'ready'
+                      ? 'bg-emerald-500/20 text-emerald-800 dark:text-emerald-300 border-emerald-500/60 ring-1 ring-emerald-500/35'
+                      : 'bg-emerald-500/12 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-400 border-emerald-500/35'
+                  }`}
+                >
+                  Sẵn sàng: {vaultCounts.readyCount}
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="api-key-filter-error"
+                  aria-pressed={statusFilter === 'error'}
+                  onClick={() => toggleStatusFilter('error')}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all whitespace-nowrap ${
+                    statusFilter === 'error'
+                      ? 'bg-rose-500/25 text-rose-800 dark:text-rose-200 border-rose-500/65 ring-1 ring-rose-500/40'
+                      : vaultCounts.errorCount > 0
+                        ? 'bg-rose-500/15 hover:bg-rose-500/25 text-rose-700 dark:text-rose-400 border-rose-500/40'
+                        : 'bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/70 dark:hover:bg-slate-700 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-white/10'
+                  }`}
+                >
+                  Key lỗi: {vaultCounts.errorCount}
+                </button>
               </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Đóng hộp thoại Quản lý API Key"
-              className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0"
-            >
-              <X className="w-4 h-4" aria-hidden="true" />
-            </button>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-              {syncState === 'syncing' ? (
-                <Loader2
-                  className="w-3.5 h-3.5 animate-spin text-cyan-600 dark:text-cyan-400 shrink-0"
-                  aria-hidden="true"
-                />
-              ) : (
-                <ShieldCheck
-                  className="w-3.5 h-3.5 text-emerald-500 shrink-0"
-                  aria-hidden="true"
-                />
-              )}
-              <span data-testid="modal-key-sync-status">
-                {syncState === 'syncing'
-                  ? 'Đang đồng bộ mã hóa AES-GCM theo tài khoản...'
-                  : authMode === 'supabase'
-                    ? 'Đã đồng bộ Cloud (Mã hóa AES-GCM theo tài khoản)'
-                    : 'Mã hóa AES-GCM & lưu cô lập theo tài khoản cục bộ'}
-              </span>
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
@@ -956,10 +1142,10 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 type="button"
                 onClick={handleExportBackup}
                 title="Xuất danh sách API Key ra file .json"
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 transition-colors"
+                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-white/10 bg-slate-100 dark:bg-slate-800/80 hover:bg-slate-200 dark:hover:bg-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 transition-colors"
               >
                 <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                Sao lưu (.json)
+                <span className="hidden sm:inline">Sao lưu</span>
               </button>
               <button
                 type="button"
@@ -969,10 +1155,10 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                   restoreInputRef.current?.click();
                 }}
                 title="Khôi phục danh sách API Key từ file .json"
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 transition-colors"
+                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-white/10 bg-slate-100 dark:bg-slate-800/80 hover:bg-slate-200 dark:hover:bg-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 transition-colors"
               >
                 <Upload className="w-3.5 h-3.5" aria-hidden="true" />
-                Khôi phục (.json)
+                <span className="hidden sm:inline">Khôi phục</span>
               </button>
               <input
                 ref={restoreInputRef}
@@ -983,13 +1169,172 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 aria-label="Chọn file JSON sao lưu API Key"
                 className="hidden"
               />
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Đóng hộp thoại Quản lý API Key"
+                className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
             </div>
+          </div>
+
+          {/* Sticky Sub-toolbar: Instant Search + Quick Actions */}
+          <div className="px-4 sm:px-5 py-2.5 border-t border-slate-200/80 dark:border-white/10 bg-slate-50/90 dark:bg-[#0D1629]/95 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              {/* Instant Search Input */}
+              <div className="relative flex-1 min-w-[200px] max-w-sm">
+                <Search
+                  className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  data-testid="api-key-search-input"
+                  placeholder="Tìm theo #số hoặc 4 ký tự cuối..."
+                  aria-label="Tìm kiếm API Key theo số thứ tự hoặc 4 ký tự cuối"
+                  className="w-full rounded-lg bg-white dark:bg-[#111A2E] border border-slate-300 dark:border-white/10 pl-8 pr-7 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-cyan-500 dark:focus:border-[#22D3EE]"
+                />
+                {searchQuery ? (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    aria-label="Xóa từ khóa tìm kiếm"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                  >
+                    <X className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+                ) : null}
+              </div>
+
+              {/* Right Quick Actions */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  data-testid="toggle-add-key-panel-button"
+                  onClick={() => setIsAddPanelOpen((v) => !v)}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                    isAddPanelOpen
+                      ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-800 dark:text-[#22D3EE]'
+                      : 'bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/80 dark:hover:bg-slate-700 border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200'
+                  }`}
+                >
+                  <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Thêm Key</span>
+                </button>
+
+                {vaultCounts.errorCount > 0 ? (
+                  <>
+                    <button
+                      type="button"
+                      data-testid="api-key-recheck-errors"
+                      disabled={isBatchTesting || testingKeyId !== null}
+                      onClick={() => void handleRecheckErrorKeys()}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/80 dark:hover:bg-slate-700 border border-slate-200 dark:border-white/10 text-[11px] font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-50 transition-colors whitespace-nowrap"
+                    >
+                      <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                      <span>Kiểm tra lại Key lỗi</span>
+                    </button>
+
+                    {vaultCounts.customErrorCount > 0 ? (
+                      <button
+                        type="button"
+                        data-testid="api-key-delete-errors"
+                        disabled={isBatchTesting}
+                        onClick={() => setConfirmDeleteErrors((v) => !v)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/40 text-[11px] font-semibold text-rose-700 dark:text-rose-300 disabled:opacity-50 transition-colors whitespace-nowrap"
+                      >
+                        <Trash2 className="w-3 h-3" aria-hidden="true" />
+                        <span>Xóa tất cả Key lỗi ({vaultCounts.customErrorCount})</span>
+                      </button>
+                    ) : null}
+                  </>
+                ) : null}
+
+                {vaultCounts.errorCount > 0 || hasAnyPerModelCooldown ? (
+                  <button
+                    type="button"
+                    disabled={isBatchTesting}
+                    onClick={() => {
+                      clearAllKeyModelQuotas();
+                      onResetAllStatuses();
+                      onNotify(
+                        'info',
+                        'Đã reset toàn bộ trạng thái kho Key',
+                        'Cả hạn mức Pro & Flash của tất cả Key đã trở về trạng thái Sẵn sàng.'
+                      );
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/80 dark:hover:bg-slate-700 border border-slate-200 dark:border-white/10 text-[11px] font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-50 transition-colors whitespace-nowrap"
+                  >
+                    <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                    <span>Reset tất cả</span>
+                  </button>
+                ) : null}
+
+                <button
+                  type="button"
+                  data-testid="test-all-api-keys-button"
+                  disabled={isBatchTesting || testingKeyId !== null || testableKeyCount === 0}
+                  onClick={() => void handleTestAllKeys()}
+                  title="Kiểm tra song song tối đa 3 luồng để tự phân loại Sẵn sàng / Đang nghỉ 429 / Key lỗi"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-gradient-to-r from-[#06B6D4] to-[#22D3EE] hover:from-cyan-500 hover:to-cyan-300 text-slate-950 text-[11px] font-extrabold disabled:opacity-50 transition-all whitespace-nowrap shadow-xs"
+                >
+                  {isBatchTesting ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <ListChecks className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                  <span>
+                    {isBatchTesting
+                      ? `Đang kiểm tra (${batchProgress?.completed ?? 0}/${batchProgress?.total ?? testableKeyCount})`
+                      : 'Kiểm tra tất cả Key'}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {/* Inline Confirmation Bar for Deleting All Error Keys */}
+            {confirmDeleteErrors && errorCustomKeyIds.length > 0 ? (
+              <div
+                data-testid="api-key-delete-errors-confirm"
+                role="alertdialog"
+                aria-label="Xác nhận xóa tất cả Key lỗi"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-rose-500/12 border border-rose-500/40 px-3 py-2 text-xs text-rose-800 dark:text-rose-200"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" aria-hidden="true" />
+                  <span className="font-semibold">
+                    Xác nhận xóa vĩnh viễn {errorCustomKeyIds.length} Key đang lỗi / 429 khỏi kho?
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    data-testid="api-key-delete-errors-cancel"
+                    onClick={() => setConfirmDeleteErrors(false)}
+                    className="px-2.5 py-1 rounded-md bg-white dark:bg-slate-800 border border-slate-200 dark:border-white/10 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700"
+                  >
+                    Hủy
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="api-key-delete-errors-confirm-btn"
+                    onClick={handleConfirmDeleteErrorKeys}
+                    className="px-2.5 py-1 rounded-md bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold"
+                  >
+                    Xác nhận xóa ({errorCustomKeyIds.length})
+                  </button>
+                </div>
+              </div>
+            ) : null}
           </div>
         </div>
 
-        {/* Scrollable Body */}
-        <div className="p-5 space-y-4 overflow-y-auto studio-scroll">
-
+        {/* ================= SCROLLABLE MIDDLE BODY ================= */}
+        <div className="flex-1 min-h-0 overflow-y-auto studio-scroll p-4 sm:p-5 space-y-3.5">
           {/* 60-Second Gemini API Key Assistant Card */}
           <div
             data-testid="api-key-60s-guide"
@@ -999,7 +1344,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 : 'bg-slate-50 dark:bg-slate-800/40 border-slate-200 dark:border-white/10'
             }`}
           >
-            <div className="px-4 py-2.5 flex items-center justify-between gap-2">
+            <div className="px-3.5 py-2 flex items-center justify-between gap-2">
               <button
                 type="button"
                 data-testid="toggle-api-key-guide-button"
@@ -1008,7 +1353,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 className="flex items-center gap-2 text-left min-w-0 flex-1"
               >
                 <Sparkles
-                  className="w-4 h-4 text-cyan-600 dark:text-cyan-400 shrink-0"
+                  className="w-3.5 h-3.5 text-cyan-600 dark:text-[#22D3EE] shrink-0"
                   aria-hidden="true"
                 />
                 <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
@@ -1026,7 +1371,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 target="_blank"
                 rel="noopener noreferrer"
                 data-testid="open-aistudio-apikey-link"
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-[11px] font-bold transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-gradient-to-r from-[#06B6D4] to-[#22D3EE] hover:from-cyan-500 hover:to-cyan-300 text-slate-950 text-[11px] font-bold transition-colors whitespace-nowrap shrink-0"
               >
                 <span>Mở Google AI Studio</span>
                 <ExternalLink className="w-3 h-3" aria-hidden="true" />
@@ -1034,22 +1379,22 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             </div>
 
             {isGuideExpanded ? (
-              <div className="px-4 pb-3.5 pt-1 border-t border-cyan-200/70 dark:border-white/10 space-y-2">
+              <div className="px-3.5 pb-3 pt-1 border-t border-cyan-200/70 dark:border-white/10 space-y-2">
                 <ol className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] text-slate-700 dark:text-slate-200">
-                  <li className="rounded-lg bg-white/80 dark:bg-slate-950/60 border border-slate-200/80 dark:border-white/10 p-2.5">
-                    <span className="font-bold text-cyan-700 dark:text-cyan-300 block mb-0.5">
+                  <li className="rounded-lg bg-white/80 dark:bg-[#0B1120]/80 border border-slate-200/80 dark:border-white/10 p-2.5">
+                    <span className="font-bold text-cyan-700 dark:text-[#22D3EE] block mb-0.5">
                       Bước 1 · Mở AI Studio
                     </span>
                     Bấm nút <strong>Mở Google AI Studio</strong> ở trên và đăng nhập bằng Gmail cá nhân.
                   </li>
-                  <li className="rounded-lg bg-white/80 dark:bg-slate-950/60 border border-slate-200/80 dark:border-white/10 p-2.5">
-                    <span className="font-bold text-cyan-700 dark:text-cyan-300 block mb-0.5">
+                  <li className="rounded-lg bg-white/80 dark:bg-[#0B1120]/80 border border-slate-200/80 dark:border-white/10 p-2.5">
+                    <span className="font-bold text-cyan-700 dark:text-[#22D3EE] block mb-0.5">
                       Bước 2 · Tạo Key miễn phí
                     </span>
                     Chọn <strong>Create API key</strong> → chọn dòng 2 → tạo dự án (<strong>Create a project</strong>) → chọn <strong>Create key</strong> (tạo thêm key cho đến khi đạt giới hạn của tài khoản).
                   </li>
-                  <li className="rounded-lg bg-white/80 dark:bg-slate-950/60 border border-slate-200/80 dark:border-white/10 p-2.5">
-                    <span className="font-bold text-cyan-700 dark:text-cyan-300 block mb-0.5">
+                  <li className="rounded-lg bg-white/80 dark:bg-[#0B1120]/80 border border-slate-200/80 dark:border-white/10 p-2.5">
+                    <span className="font-bold text-cyan-700 dark:text-[#22D3EE] block mb-0.5">
                       Bước 3 · Dán &amp; Xoay vòng
                     </span>
                     Copy tất cả key bạn có dán vào mục <strong>&quot;Nhập danh sách hàng loạt&quot;</strong> → chọn <strong>Lưu danh sách Key</strong>. <strong>Lời khuyên:</strong> dùng thêm nhiều tài khoản Gmail để tạo thêm key sẽ giúp bạn tạo được nhiều video, nhanh và mượt hơn.
@@ -1059,359 +1404,354 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             ) : null}
           </div>
 
-          {/* Add / Bulk Import Card with Tabs */}
-          <div className="rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-white/10 overflow-hidden">
-            <div
-              role="tablist"
-              aria-label="Chế độ nhập API Key"
-              className="grid grid-cols-2 border-b border-slate-200 dark:border-white/10 bg-slate-100/70 dark:bg-slate-900/50"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === 'single'}
-                onClick={() => setActiveTab('single')}
-                className={`px-4 py-2.5 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors border-b-2 ${
-                  activeTab === 'single'
-                    ? 'border-blue-500 text-blue-700 dark:text-blue-300 bg-white dark:bg-slate-900/80'
-                    : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
-                }`}
+          {/* Collapsible Add / Bulk Import Card */}
+          {isAddPanelOpen ? (
+            <div className="rounded-xl bg-slate-50 dark:bg-[#0D1629]/75 border border-slate-200 dark:border-white/10 overflow-hidden">
+              <div
+                role="tablist"
+                aria-label="Chế độ nhập API Key"
+                className="grid grid-cols-2 border-b border-slate-200 dark:border-white/10 bg-slate-100/70 dark:bg-slate-900/50"
               >
-                <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                Thêm từng Key
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === 'bulk'}
-                onClick={() => setActiveTab('bulk')}
-                className={`px-4 py-2.5 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors border-b-2 ${
-                  activeTab === 'bulk'
-                    ? 'border-blue-500 text-blue-700 dark:text-blue-300 bg-white dark:bg-slate-900/80'
-                    : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
-                }`}
-              >
-                <ListPlus className="w-3.5 h-3.5" aria-hidden="true" />
-                Nhập danh sách hàng loạt
-              </button>
-            </div>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'single'}
+                  onClick={() => setActiveTab('single')}
+                  className={`px-4 py-2 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors border-b-2 ${
+                    activeTab === 'single'
+                      ? 'border-cyan-500 text-cyan-700 dark:text-[#22D3EE] bg-white dark:bg-[#111A2E]'
+                      : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                  Thêm từng Key
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'bulk'}
+                  onClick={() => setActiveTab('bulk')}
+                  className={`px-4 py-2 text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors border-b-2 ${
+                    activeTab === 'bulk'
+                      ? 'border-cyan-500 text-cyan-700 dark:text-[#22D3EE] bg-white dark:bg-[#111A2E]'
+                      : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <ListPlus className="w-3.5 h-3.5" aria-hidden="true" />
+                  Nhập danh sách hàng loạt
+                </button>
+              </div>
 
-            {activeTab === 'single' ? (
-              <form onSubmit={handleSingleSubmit} className="p-4 space-y-3">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label
-                      htmlFor="new-api-key-label"
-                      className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1"
-                    >
-                      Tên gợi nhớ
-                    </label>
-                    <input
-                      id="new-api-key-label"
-                      type="text"
-                      value={labelInput}
-                      onChange={(e) => setLabelInput(e.target.value)}
-                      placeholder="VD: Key #1, Gmail phụ, Project 2..."
-                      className="w-full rounded-lg bg-white dark:bg-slate-950 border border-slate-300 dark:border-white/10 px-3 py-2 text-xs text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-blue-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="new-api-key-value"
-                      className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1"
-                    >
-                      Gemini API Key
-                    </label>
-                    <div className="relative">
-                      <input
-                        id="new-api-key-value"
-                        type={showKeyInput ? 'text' : 'password'}
-                        value={keyInput}
-                        onChange={(e) => {
-                          setKeyInput(e.target.value);
-                          if (formError) setFormError(null);
-                        }}
-                        placeholder="AIzaSy..."
-                        autoComplete="off"
-                        className="w-full rounded-lg bg-white dark:bg-slate-950 border border-slate-300 dark:border-white/10 pl-3 pr-9 py-2 text-xs font-mono text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-blue-500"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowKeyInput((v) => !v)}
-                        aria-label={showKeyInput ? 'Ẩn API Key' : 'Hiện API Key'}
-                        title={showKeyInput ? 'Ẩn API Key' : 'Hiện API Key'}
-                        className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              {activeTab === 'single' ? (
+                <form onSubmit={handleSingleSubmit} className="p-3.5 space-y-2.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label
+                        htmlFor="new-api-key-label"
+                        className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1"
                       >
-                        {showKeyInput ? (
-                          <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
-                        ) : (
-                          <Eye className="w-3.5 h-3.5" aria-hidden="true" />
-                        )}
-                      </button>
+                        Tên gợi nhớ
+                      </label>
+                      <input
+                        id="new-api-key-label"
+                        type="text"
+                        value={labelInput}
+                        onChange={(e) => setLabelInput(e.target.value)}
+                        placeholder="VD: Key #1, Gmail phụ, Project 2..."
+                        className="w-full rounded-lg bg-white dark:bg-[#0B1120] border border-slate-300 dark:border-white/10 px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-cyan-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="new-api-key-value"
+                        className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1"
+                      >
+                        Gemini API Key
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="new-api-key-value"
+                          type={showKeyInput ? 'text' : 'password'}
+                          value={keyInput}
+                          onChange={(e) => {
+                            setKeyInput(e.target.value);
+                            if (formError) setFormError(null);
+                          }}
+                          placeholder="AIzaSy..."
+                          autoComplete="off"
+                          className="w-full rounded-lg bg-white dark:bg-[#0B1120] border border-slate-300 dark:border-white/10 pl-3 pr-9 py-1.5 text-xs font-mono text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-cyan-500"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowKeyInput((v) => !v)}
+                          aria-label={showKeyInput ? 'Ẩn API Key' : 'Hiện API Key'}
+                          title={showKeyInput ? 'Ẩn API Key' : 'Hiện API Key'}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                        >
+                          {showKeyInput ? (
+                            <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+                          ) : (
+                            <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                          )}
+                        </button>
+                      </div>
                     </div>
                   </div>
+
+                  {formError ? (
+                    <p role="alert" className="text-xs text-rose-600 dark:text-rose-400">
+                      {formError}
+                    </p>
+                  ) : null}
+
+                  <div className="flex justify-end">
+                    <button
+                      type="submit"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-[#06B6D4] to-[#22D3EE] hover:from-cyan-500 hover:to-cyan-300 text-slate-950 text-xs font-bold transition-colors"
+                    >
+                      <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                      Lưu &amp; Thêm vào danh sách
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <div className="p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="bulk-api-keys-textarea"
+                      className="text-xs font-semibold text-slate-800 dark:text-slate-200"
+                    >
+                      Dán nhiều Gemini API Key (mỗi dòng 1 key)
+                    </label>
+                    <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                      {bulkNonEmptyLineCount} dòng đã dán
+                    </span>
+                  </div>
+
+                  <textarea
+                    id="bulk-api-keys-textarea"
+                    rows={4}
+                    value={bulkInput}
+                    onChange={(e) => {
+                      setBulkInput(e.target.value);
+                      if (bulkFeedback) setBulkFeedback(null);
+                    }}
+                    placeholder={
+                      'Hỗ trợ cả 2 định dạng (mỗi dòng 1 key):\nAIzaSyA1b2C3d4E5f6G7h8I9j0...\nKey Gmail 2 | AIzaSyX9y8Z7w6V5u4T3s2R1q0...'
+                    }
+                    className="w-full rounded-xl bg-white dark:bg-[#0B1120] border border-slate-300 dark:border-white/10 px-3 py-2 text-xs font-mono text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-cyan-500 resize-y leading-relaxed"
+                  />
+
+                  {bulkFeedback ? (
+                    <p role="alert" className="text-xs text-rose-600 dark:text-rose-400">
+                      {bulkFeedback}
+                    </p>
+                  ) : null}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Tự động lọc dòng trống, lọc trùng key và đồng bộ mã hóa AES-GCM.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleBulkSave}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-[#06B6D4] to-[#22D3EE] hover:from-cyan-500 hover:to-cyan-300 text-slate-950 text-xs font-bold transition-colors"
+                    >
+                      <ListPlus className="w-3.5 h-3.5" aria-hidden="true" />
+                      Lưu danh sách Key
+                    </button>
+                  </div>
                 </div>
-
-                {formError ? (
-                  <p role="alert" className="text-xs text-red-500 dark:text-red-400">
-                    {formError}
-                  </p>
-                ) : null}
-
-                <div className="flex justify-end">
-                  <button
-                    type="submit"
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition-colors"
-                  >
-                    <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                    Lưu &amp; Thêm vào danh sách
-                  </button>
-                </div>
-              </form>
-            ) : (
-              <div className="p-4 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <label
-                    htmlFor="bulk-api-keys-textarea"
-                    className="text-xs font-semibold text-slate-800 dark:text-slate-200"
-                  >
-                    Dán nhiều Gemini API Key (mỗi dòng 1 key)
-                  </label>
-                  <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                    {bulkNonEmptyLineCount} dòng đã dán
-                  </span>
-                </div>
-
-                <textarea
-                  id="bulk-api-keys-textarea"
-                  rows={5}
-                  value={bulkInput}
-                  onChange={(e) => {
-                    setBulkInput(e.target.value);
-                    if (bulkFeedback) setBulkFeedback(null);
-                  }}
-                  placeholder={
-                    'Hỗ trợ cả 2 định dạng (mỗi dòng 1 key):\nAIzaSyA1b2C3d4E5f6G7h8I9j0...\nKey Gmail 2 | AIzaSyX9y8Z7w6V5u4T3s2R1q0...\nProject Studio | AIzaSyM4n5B6v7C8x9Z0a1S2d3...'
-                  }
-                  className="w-full rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-white/10 px-3.5 py-2.5 text-xs font-mono text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-blue-500 resize-y leading-relaxed"
-                />
-
-                {bulkFeedback ? (
-                  <p role="alert" className="text-xs text-orange-600 dark:text-orange-400">
-                    {bulkFeedback}
-                  </p>
-                ) : null}
-
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Tự động lọc dòng trống, lọc trùng key và lưu bền vững vào localStorage.
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleBulkSave}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition-colors"
-                  >
-                    <ListPlus className="w-3.5 h-3.5" aria-hidden="true" />
-                    Lưu danh sách Key
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Auto-Rotate Failover Toggle */}
-          <label className="flex items-center justify-between gap-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-white/10 px-4 py-3 cursor-pointer">
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
-                <RefreshCw
-                  className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0"
-                  aria-hidden="true"
-                />
-                <span>Tự động xoay vòng Key khi gặp lỗi 429 / hết lượt</span>
-              </div>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                Đánh dấu Key hết lượt tạm nghỉ, tự bỏ qua Key lỗi (400/403) và chạy lại ngay đúng câu lệnh bằng Key sẵn sàng kế tiếp.
-              </p>
+              )}
             </div>
-            <input
-              type="checkbox"
-              checked={apiKeyState.autoRotateOn429}
-              onChange={(e) => onToggleAutoRotate(e.target.checked)}
-              className="h-4 w-4 accent-blue-600 rounded shrink-0"
-            />
-          </label>
+          ) : null}
 
-          {/* Pool Health Summary + Capacity + Test All + List */}
-          <div className="space-y-2.5">
-            {/* Estimated Key Pool Capacity Banner */}
+          {/* Compact Capacity + Auto-Rotate Row */}
+          <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] gap-2.5">
             <div
               data-testid="key-pool-capacity-banner"
-              className={`rounded-xl px-3.5 py-2.5 border flex items-center justify-between gap-2.5 text-xs ${
+              className={`rounded-xl px-3 py-2 border flex items-center gap-2 text-xs ${
                 capacityEstimate.readyKeys > 0
                   ? 'bg-emerald-500/8 dark:bg-emerald-500/10 border-emerald-500/30 text-emerald-900 dark:text-emerald-200'
                   : 'bg-amber-500/10 border-amber-500/35 text-amber-900 dark:text-amber-200'
               }`}
             >
-              <div className="flex items-center gap-2 min-w-0">
-                <Gauge className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span className="font-semibold leading-snug">
-                  {capacityEstimate.summaryText}
-                </span>
-              </div>
-              {capacityEstimate.readyKeys > 0 ? (
-                <span className="text-[11px] font-mono tabular-nums px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 shrink-0">
-                  ~{capacityEstimate.estimatedShortVideosPerDay} video/ngày
-                </span>
-              ) : null}
+              <Gauge className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span className="font-semibold text-[11px] leading-snug">
+                {capacityEstimate.summaryText}
+              </span>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <span className="font-semibold text-slate-800 dark:text-slate-200">
-                  Kho API Key ({poolSummary.total})
-                </span>
-                <span className="text-[11px] px-2 py-0.5 rounded-md bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 font-medium">
-                  Sẵn sàng: {poolSummary.ready}
-                </span>
-                {poolSummary.cooldown > 0 ? (
-                  <span className="text-[11px] px-2 py-0.5 rounded-md bg-orange-500/15 text-orange-700 dark:text-orange-300 font-medium">
-                    Đang nghỉ: {poolSummary.cooldown}
-                  </span>
-                ) : null}
-                {poolSummary.invalid > 0 ? (
-                  <span className="text-[11px] px-2 py-0.5 rounded-md bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400 font-medium">
-                    Key lỗi: {poolSummary.invalid}
-                  </span>
-                ) : null}
+            <label className="flex items-center justify-between gap-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/45 border border-slate-200 dark:border-white/10 px-3 py-2 cursor-pointer">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-800 dark:text-slate-100 min-w-0">
+                <RefreshCw
+                  className="w-3.5 h-3.5 text-cyan-600 dark:text-[#22D3EE] shrink-0"
+                  aria-hidden="true"
+                />
+                <span className="truncate">Tự động xoay vòng khi gặp lỗi 429 / 403</span>
               </div>
+              <input
+                type="checkbox"
+                checked={apiKeyState.autoRotateOn429}
+                onChange={(e) => onToggleAutoRotate(e.target.checked)}
+                className="h-3.5 w-3.5 accent-cyan-500 rounded shrink-0"
+              />
+            </label>
+          </div>
 
-              <div className="flex flex-wrap items-center gap-2">
+          {/* Compact Batch Test Progress Bar */}
+          {batchProgress ? (
+            <div
+              data-testid="batch-key-test-progress"
+              className="rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-white/10 px-3.5 py-2 space-y-1.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="font-semibold text-slate-700 dark:text-slate-200">
+                  {isBatchTesting
+                    ? `Đang kiểm tra ${batchTestModeLabel === 'errors' ? 'Key lỗi' : 'song song'} (tối đa ${MAX_CONCURRENT_KEY_TESTS} luồng): ${batchProgress.completed}/${batchProgress.total} Key`
+                    : `Kết quả kiểm tra (${batchProgress.completed}/${batchProgress.total} Key):`}
+                </span>
+                <div className="flex items-center gap-2 font-mono tabular-nums">
+                  <span className="text-emerald-600 dark:text-emerald-400">
+                    Sẵn sàng: {batchProgress.ready}
+                  </span>
+                  <span className="text-amber-600 dark:text-amber-400">
+                    429: {batchProgress.cooldown}
+                  </span>
+                  <span className="text-rose-600 dark:text-rose-400">
+                    Lỗi: {batchProgress.invalid}
+                  </span>
+                  {isBatchTesting ? (
+                    <button
+                      type="button"
+                      onClick={() => batchAbortRef.current?.abort()}
+                      className="ml-1 text-rose-600 dark:text-rose-400 hover:underline font-sans font-semibold"
+                    >
+                      Dừng
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setBatchProgress(null)}
+                      aria-label="Ẩn thanh kết quả kiểm tra"
+                      className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                    >
+                      <X className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+              </div>
+              <progress
+                value={batchProgress.completed}
+                max={Math.max(1, batchProgress.total)}
+                aria-label="Tiến độ kiểm tra hàng loạt API Key"
+                className={`block w-full h-1.5 rounded-full overflow-hidden [&::-webkit-progress-bar]:rounded-full [&::-webkit-progress-bar]:bg-slate-200 dark:[&::-webkit-progress-bar]:bg-slate-700 [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:transition-all ${
+                  isBatchTesting
+                    ? '[&::-webkit-progress-value]:bg-cyan-500 [&::-moz-progress-bar]:bg-cyan-500'
+                    : '[&::-webkit-progress-value]:bg-emerald-500 [&::-moz-progress-bar]:bg-emerald-500'
+                }`}
+              />
+            </div>
+          ) : null}
+
+          {/* Compact Key List (7–10 keys visible per screen) */}
+          <div className="space-y-1.5" data-testid="api-key-list">
+            {showSystemRow
+              ? renderCompactRow({
+                  id: SYSTEM_KEY_ID,
+                  label: 'Key mặc định của hệ thống',
+                  hoverTitle: hasSystemEnvKey
+                    ? 'Sử dụng GEMINI_API_KEY cấu hình sẵn trên máy chủ'
+                    : 'Chưa phát hiện biến môi trường GEMINI_API_KEY trên máy chủ',
+                  rawKey: null,
+                  poolStatus: apiKeyState.systemKeyMeta?.status ?? 'ready',
+                  cooldownUntil: apiKeyState.systemKeyMeta?.cooldownUntil,
+                  lastError: apiKeyState.systemKeyMeta?.lastError,
+                  isSystem: true,
+                })
+              : null}
+
+            {filteredCustomKeys.map((entry) =>
+              renderCompactRow({
+                id: entry.item.id,
+                label: entry.item.label,
+                hoverTitle:
+                  'Sẵn sàng thay thế tự động khi Key khác chạm giới hạn 429',
+                maskedKey: entry.maskedKey,
+                rawKey: entry.item.key,
+                poolStatus: entry.item.status,
+                cooldownUntil: entry.item.cooldownUntil,
+                lastError: entry.item.lastError,
+                customIndex: entry.index,
+                customTotal: apiKeyState.keys.length,
+              })
+            )}
+
+            {visibleRowCount === 0 ? (
+              <div
+                data-testid="api-key-empty-filter"
+                className="rounded-xl border border-dashed border-slate-300 dark:border-white/15 bg-slate-50/70 dark:bg-[#0D1629]/50 px-4 py-5 flex flex-wrap items-center justify-between gap-3 text-xs"
+              >
+                <span className="text-slate-600 dark:text-slate-300 font-medium">
+                  Không tìm thấy Key nào khớp bộ lọc hoặc từ khóa hiện tại.
+                </span>
                 <button
                   type="button"
-                  data-testid="test-all-api-keys-button"
-                  disabled={isBatchTesting || testingKeyId !== null || testableKeyCount === 0}
-                  onClick={() => void handleTestAllKeys()}
-                  title="Kiểm tra song song tối đa 3 luồng để tự phân loại Sẵn sàng / Đang nghỉ 429 / Key lỗi"
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-[11px] font-bold disabled:opacity-50 transition-colors whitespace-nowrap"
+                  data-testid="api-key-reset-filter-button"
+                  onClick={() => {
+                    setStatusFilter('all');
+                    setSearchQuery('');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-white/10 text-xs font-semibold text-slate-800 dark:text-slate-100 transition-colors"
                 >
-                  {isBatchTesting ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                  ) : (
-                    <ListChecks className="w-3.5 h-3.5" aria-hidden="true" />
-                  )}
-                  <span>
-                    {isBatchTesting
-                      ? `Đang kiểm tra (${batchProgress?.completed ?? 0}/${batchProgress?.total ?? testableKeyCount})`
-                      : 'Kiểm tra tất cả Key'}
-                  </span>
+                  <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Xem tất cả Key</span>
                 </button>
-
-                {poolSummary.cooldown > 0 || poolSummary.invalid > 0 || hasAnyPerModelCooldown ? (
-                  <button
-                    type="button"
-                    disabled={isBatchTesting}
-                    onClick={() => {
-                      clearAllKeyModelQuotas();
-                      onResetAllStatuses();
-                      onNotify('info', 'Đã reset toàn bộ trạng thái kho Key', 'Cả hạn mức Pro & Flash của tất cả Key đã trở về trạng thái Sẵn sàng.');
-                    }}
-                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 dark:text-blue-400 hover:underline disabled:opacity-50"
-                  >
-                    <RotateCcw className="w-3 h-3" aria-hidden="true" />
-                    Reset tất cả
-                  </button>
-                ) : null}
-              </div>
-            </div>
-
-            {/* Compact Batch Test Progress Bar */}
-            {batchProgress ? (
-              <div
-                data-testid="batch-key-test-progress"
-                className="rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-white/10 px-3.5 py-2.5 space-y-1.5"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                  <span className="font-semibold text-slate-700 dark:text-slate-200">
-                    {isBatchTesting
-                      ? `Đang kiểm tra song song (tối đa ${MAX_CONCURRENT_KEY_TESTS} luồng): ${batchProgress.completed}/${batchProgress.total} Key`
-                      : `Kết quả kiểm tra (${batchProgress.completed}/${batchProgress.total} Key):`}
-                  </span>
-                  <div className="flex items-center gap-2 font-mono tabular-nums">
-                    <span className="text-emerald-600 dark:text-emerald-400">
-                      Sẵn sàng: {batchProgress.ready}
-                    </span>
-                    <span className="text-orange-600 dark:text-orange-400">
-                      429: {batchProgress.cooldown}
-                    </span>
-                    <span className="text-slate-500 dark:text-slate-400">
-                      Lỗi: {batchProgress.invalid}
-                    </span>
-                    {isBatchTesting ? (
-                      <button
-                        type="button"
-                        onClick={() => batchAbortRef.current?.abort()}
-                        className="ml-1 text-red-600 dark:text-red-400 hover:underline font-sans font-semibold"
-                      >
-                        Dừng
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setBatchProgress(null)}
-                        aria-label="Ẩn thanh kết quả kiểm tra"
-                        className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-                      >
-                        <X className="w-3.5 h-3.5" aria-hidden="true" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-                <progress
-                  value={batchProgress.completed}
-                  max={Math.max(1, batchProgress.total)}
-                  aria-label="Tiến độ kiểm tra hàng loạt API Key"
-                  className={`block w-full h-1.5 rounded-full overflow-hidden [&::-webkit-progress-bar]:rounded-full [&::-webkit-progress-bar]:bg-slate-200 dark:[&::-webkit-progress-bar]:bg-slate-700 [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:transition-all ${
-                    isBatchTesting
-                      ? '[&::-webkit-progress-value]:bg-cyan-500 [&::-moz-progress-bar]:bg-cyan-500'
-                      : '[&::-webkit-progress-value]:bg-emerald-500 [&::-moz-progress-bar]:bg-emerald-500'
-                  }`}
-                />
               </div>
             ) : null}
-
-            <div className="space-y-2" data-testid="api-key-list">
-              {/* System Default Key Card */}
-              {renderStatusCard({
-                id: SYSTEM_KEY_ID,
-                label: 'Key mặc định của hệ thống',
-                subtitle: hasSystemEnvKey
-                  ? 'Sử dụng GEMINI_API_KEY cấu hình sẵn trên máy chủ'
-                  : 'Chưa phát hiện biến môi trường GEMINI_API_KEY trên máy chủ',
-                rawKey: null,
-                poolStatus: apiKeyState.systemKeyMeta?.status ?? 'ready',
-                cooldownUntil: apiKeyState.systemKeyMeta?.cooldownUntil,
-                lastError: apiKeyState.systemKeyMeta?.lastError,
-                isSystem: true,
-              })}
-
-              {/* Custom Pool Key Cards */}
-              {apiKeyState.keys.map((item, idx) =>
-                renderStatusCard({
-                  id: item.id,
-                  label: item.label,
-                  subtitle: 'Sẵn sàng thay thế tự động khi Key khác chạm giới hạn 429',
-                  maskedKey: maskApiKey(item.key),
-                  rawKey: item.key,
-                  poolStatus: item.status,
-                  cooldownUntil: item.cooldownUntil,
-                  lastError: item.lastError,
-                  customIndex: idx,
-                  customTotal: apiKeyState.keys.length,
-                })
-              )}
-            </div>
           </div>
+        </div>
+
+        {/* ================= STICKY FOOTER ================= */}
+        <div
+          data-testid="api-key-modal-footer"
+          className="shrink-0 px-4 sm:px-5 py-2.5 border-t border-slate-200 dark:border-white/10 bg-slate-50/95 dark:bg-[#0D1629] flex flex-wrap items-center justify-between gap-2 text-[11px]"
+        >
+          <div className="flex flex-wrap items-center gap-3 min-w-0">
+            <span
+              data-testid="api-key-footer-count"
+              className="font-mono tabular-nums font-bold text-slate-800 dark:text-slate-100"
+            >
+              Hiển thị {visibleRowCount} / {totalPoolRows} Key
+            </span>
+
+            <span
+              data-testid="modal-key-sync-status"
+              className="hidden sm:inline-flex items-center gap-1.5 text-slate-500 dark:text-slate-400 truncate"
+            >
+              {syncState === 'syncing' ? (
+                <Loader2 className="w-3 h-3 animate-spin text-cyan-500 shrink-0" aria-hidden="true" />
+              ) : (
+                <ShieldCheck className="w-3 h-3 text-emerald-500 shrink-0" aria-hidden="true" />
+              )}
+              <span>
+                {syncState === 'syncing'
+                  ? 'Đang đồng bộ mã hóa AES-GCM...'
+                  : authMode === 'supabase'
+                    ? 'Đồng bộ Cloud AES-GCM'
+                    : 'Lưu mã hóa AES-GCM cục bộ'}
+              </span>
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-3.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-white/10 text-xs font-semibold text-slate-800 dark:text-slate-100 transition-colors"
+          >
+            Đóng
+          </button>
         </div>
       </div>
     </div>

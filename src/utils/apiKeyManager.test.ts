@@ -8,18 +8,23 @@ import {
   DEFAULT_COOLDOWN_SEC,
   DEFAULT_SYSTEM_KEY_META,
   estimateKeyPoolDailyCapacity,
+  filterCustomApiKeys,
   findNextAvailableKey,
   formatCountdownMs,
   getActiveKeyCandidate,
   getEarliestCooldownRecoveryMs,
   getKeyVisualState,
+  isPoolKeyInErrorState,
   loadApiKeyState,
   maskApiKey,
   parseApiKeysBackupJson,
   parseBulkApiKeys,
   parseRetryAfterSeconds,
   resolvePoolStatus,
+  resolveSystemKeyDisplayStatus,
   runConcurrentKeyTests,
+  shouldShowSystemKeyInFilter,
+  summarizeApiKeyVaultCounts,
   summarizePoolHealth,
   SYSTEM_KEY_ID,
   updatePoolKeyStatus,
@@ -250,3 +255,180 @@ test('runConcurrentKeyTests enforces max 3 concurrent workers and reports progre
   assert.equal(progressEvents.length, 7);
   assert.equal(progressEvents[progressEvents.length - 1], 7);
 });
+
+test('filterCustomApiKeys filters accurately by status pill (all, ready, error) and cooldown expiry', () => {
+  const allEntries = filterCustomApiKeys(SAMPLE_STATE.keys, {
+    statusFilter: 'all',
+    searchQuery: '',
+    nowMs: BASE_NOW,
+  });
+  assert.deepEqual(
+    allEntries.map((e) => e.item.id),
+    ['k1', 'k2', 'k3', 'k4']
+  );
+
+  const readyEntries = filterCustomApiKeys(SAMPLE_STATE.keys, {
+    statusFilter: 'ready',
+    searchQuery: '',
+    nowMs: BASE_NOW,
+  });
+  assert.deepEqual(
+    readyEntries.map((e) => e.item.id),
+    ['k1', 'k4']
+  );
+
+  const errorEntries = filterCustomApiKeys(SAMPLE_STATE.keys, {
+    statusFilter: 'error',
+    searchQuery: '',
+    nowMs: BASE_NOW,
+  });
+  assert.deepEqual(
+    errorEntries.map((e) => e.item.id),
+    ['k2', 'k3']
+  );
+  assert.equal(isPoolKeyInErrorState('invalid', undefined, BASE_NOW), true);
+  assert.equal(isPoolKeyInErrorState('cooldown', BASE_NOW + 60_000, BASE_NOW), true);
+  assert.equal(isPoolKeyInErrorState('cooldown', BASE_NOW - 1000, BASE_NOW), false);
+
+  // After k3's cooldown expires (+70s), k3 moves from error back into ready
+  const errorAfterExpiry = filterCustomApiKeys(SAMPLE_STATE.keys, {
+    statusFilter: 'error',
+    searchQuery: '',
+    nowMs: BASE_NOW + 70_000,
+  });
+  assert.deepEqual(
+    errorAfterExpiry.map((e) => e.item.id),
+    ['k2']
+  );
+});
+
+test('filterCustomApiKeys instant search matches #number, number, label, and last 4 characters', () => {
+  const keys = [
+    ...SAMPLE_STATE.keys,
+    {
+      id: 'k5',
+      label: 'Gmail Chính Studio',
+      key: 'AIzaSyZZZZZZZZZZZZZZZZZZZe7Ww',
+      addedAt: '2026-01-01T00:00:00Z',
+      status: 'ready' as const,
+    },
+  ];
+
+  // Match by #number
+  const byHash = filterCustomApiKeys(keys, {
+    statusFilter: 'all',
+    searchQuery: '#5',
+    nowMs: BASE_NOW,
+  });
+  assert.deepEqual(
+    byHash.map((e) => e.item.id),
+    ['k5']
+  );
+
+  // Match by bare number
+  const byNum = filterCustomApiKeys(keys, {
+    statusFilter: 'all',
+    searchQuery: '2',
+    nowMs: BASE_NOW,
+  });
+  assert.deepEqual(
+    byNum.map((e) => e.item.id),
+    ['k2']
+  );
+
+  // Match by last 4 chars (case-insensitive)
+  const byLast4 = filterCustomApiKeys(keys, {
+    statusFilter: 'all',
+    searchQuery: 'e7ww',
+    nowMs: BASE_NOW,
+  });
+  assert.deepEqual(
+    byLast4.map((e) => e.item.id),
+    ['k5']
+  );
+
+  // Match by label substring
+  const byLabel = filterCustomApiKeys(keys, {
+    statusFilter: 'ready',
+    searchQuery: 'chính studio',
+    nowMs: BASE_NOW,
+  });
+  assert.deepEqual(
+    byLabel.map((e) => e.item.id),
+    ['k5']
+  );
+
+  // Non-matching query returns empty list
+  const noMatch = filterCustomApiKeys(keys, {
+    statusFilter: 'all',
+    searchQuery: 'zzzz-not-found',
+    nowMs: BASE_NOW,
+  });
+  assert.equal(noMatch.length, 0);
+});
+
+test('system key reports unconfigured when hasSystemEnvKey=false and never inflates ready/error counts', () => {
+  assert.equal(
+    resolveSystemKeyDisplayStatus(false, { status: 'ready' }, BASE_NOW),
+    'unconfigured'
+  );
+  assert.equal(
+    resolveSystemKeyDisplayStatus(true, { status: 'ready' }, BASE_NOW),
+    'ready'
+  );
+  assert.equal(
+    resolveSystemKeyDisplayStatus(
+      true,
+      { status: 'cooldown', cooldownUntil: BASE_NOW + 10_000 },
+      BASE_NOW
+    ),
+    'cooldown'
+  );
+
+  const countsWithoutEnv = summarizeApiKeyVaultCounts(SAMPLE_STATE, false, BASE_NOW);
+  assert.equal(countsWithoutEnv.systemConfigured, false);
+  assert.equal(countsWithoutEnv.systemStatus, 'unconfigured');
+  assert.equal(countsWithoutEnv.totalCount, 4);
+  assert.equal(countsWithoutEnv.readyCount, 2);
+  assert.equal(countsWithoutEnv.errorCount, 2);
+
+  const countsWithEnv = summarizeApiKeyVaultCounts(SAMPLE_STATE, true, BASE_NOW);
+  assert.equal(countsWithEnv.systemConfigured, true);
+  assert.equal(countsWithEnv.systemStatus, 'ready');
+  assert.equal(countsWithEnv.totalCount, 5);
+  assert.equal(countsWithEnv.readyCount, 3);
+  assert.equal(countsWithEnv.errorCount, 2);
+
+  // Unconfigured system key shows under 'all', but hidden under 'ready' and 'error'
+  assert.equal(
+    shouldShowSystemKeyInFilter({
+      hasSystemEnvKey: false,
+      systemKeyMeta: { status: 'ready' },
+      statusFilter: 'all',
+      searchQuery: '',
+      nowMs: BASE_NOW,
+    }),
+    true
+  );
+  assert.equal(
+    shouldShowSystemKeyInFilter({
+      hasSystemEnvKey: false,
+      systemKeyMeta: { status: 'ready' },
+      statusFilter: 'ready',
+      searchQuery: '',
+      nowMs: BASE_NOW,
+    }),
+    false
+  );
+  assert.equal(
+    shouldShowSystemKeyInFilter({
+      hasSystemEnvKey: false,
+      systemKeyMeta: { status: 'ready' },
+      statusFilter: 'error',
+      searchQuery: '',
+      nowMs: BASE_NOW,
+    }),
+    false
+  );
+});
+

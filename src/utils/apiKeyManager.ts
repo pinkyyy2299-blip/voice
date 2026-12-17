@@ -822,3 +822,224 @@ export async function runConcurrentKeyTests<TItem, TResult>(
   return results;
 }
 
+// =============================================================================
+// API Key Vault Filter Pills, Instant Search & System Key Display State Helpers
+// =============================================================================
+
+export type ApiKeyStatusFilter = 'all' | 'ready' | 'error';
+export type SystemKeyDisplayStatus = 'unconfigured' | KeyPoolStatus;
+
+/**
+ * Resolves the UI status of the default server system key.
+ * Never reports 'ready' when GEMINI_API_KEY is not configured on the server.
+ */
+export function resolveSystemKeyDisplayStatus(
+  hasSystemEnvKey: boolean,
+  systemKeyMeta: SystemKeyMeta | undefined,
+  nowMs: number = Date.now()
+): SystemKeyDisplayStatus {
+  if (!hasSystemEnvKey) return 'unconfigured';
+  return resolvePoolStatus(
+    systemKeyMeta?.status ?? 'ready',
+    systemKeyMeta?.cooldownUntil,
+    nowMs
+  );
+}
+
+/**
+ * Returns true if a key is currently unusable ('invalid' or active 'cooldown').
+ */
+export function isPoolKeyInErrorState(
+  status: KeyPoolStatus,
+  cooldownUntil: number | undefined,
+  nowMs: number = Date.now()
+): boolean {
+  const effective = resolvePoolStatus(status, cooldownUntil, nowMs);
+  return effective === 'invalid' || effective === 'cooldown';
+}
+
+export interface ApiKeyVaultCounts {
+  totalCount: number;
+  readyCount: number;
+  errorCount: number;
+  cooldownCount: number;
+  invalidCount: number;
+  customTotalCount: number;
+  customReadyCount: number;
+  customErrorCount: number;
+  systemConfigured: boolean;
+  systemStatus: SystemKeyDisplayStatus;
+}
+
+/**
+ * Computes consistent filter-pill counts for the API Key Vault and Sidebar.
+ * An unconfigured system key is excluded from both readyCount and errorCount.
+ */
+export function summarizeApiKeyVaultCounts(
+  state: ApiKeyState,
+  hasSystemEnvKey: boolean,
+  nowMs: number = Date.now()
+): ApiKeyVaultCounts {
+  const systemStatus = resolveSystemKeyDisplayStatus(
+    hasSystemEnvKey,
+    state.systemKeyMeta,
+    nowMs
+  );
+
+  let customReadyCount = 0;
+  let customCooldownCount = 0;
+  let customInvalidCount = 0;
+
+  for (const item of state.keys) {
+    const eff = resolvePoolStatus(item.status, item.cooldownUntil, nowMs);
+    if (eff === 'ready') customReadyCount += 1;
+    else if (eff === 'cooldown') customCooldownCount += 1;
+    else customInvalidCount += 1;
+  }
+
+  const customErrorCount = customCooldownCount + customInvalidCount;
+  const sysReady = systemStatus === 'ready' ? 1 : 0;
+  const sysCooldown = systemStatus === 'cooldown' ? 1 : 0;
+  const sysInvalid = systemStatus === 'invalid' ? 1 : 0;
+
+  const cooldownCount = customCooldownCount + sysCooldown;
+  const invalidCount = customInvalidCount + sysInvalid;
+  const readyCount = customReadyCount + sysReady;
+  const errorCount = cooldownCount + invalidCount;
+  const totalCount = state.keys.length + (hasSystemEnvKey ? 1 : 0);
+
+  return {
+    totalCount,
+    readyCount,
+    errorCount,
+    cooldownCount,
+    invalidCount,
+    customTotalCount: state.keys.length,
+    customReadyCount,
+    customErrorCount,
+    systemConfigured: hasSystemEnvKey,
+    systemStatus,
+  };
+}
+
+export interface FilteredCustomApiKeyEntry {
+  item: StoredApiKey;
+  index: number;
+  displayNumber: number;
+  effectiveStatus: KeyPoolStatus;
+  isError: boolean;
+  maskedKey: string;
+}
+
+/**
+ * Filters personal BYOK keys by status pill ('all' | 'ready' | 'error') and instant search query
+ * supporting #number (e.g. "#14"), number ("14"), label, masked key, or last 4 characters.
+ */
+export function filterCustomApiKeys(
+  keys: readonly StoredApiKey[],
+  options: {
+    statusFilter: ApiKeyStatusFilter;
+    searchQuery: string;
+    nowMs?: number;
+  }
+): FilteredCustomApiKeyEntry[] {
+  const nowMs = options.nowMs ?? Date.now();
+  const rawQuery = options.searchQuery.trim().toLowerCase();
+  const strippedHash = rawQuery.startsWith('#') ? rawQuery.slice(1).trim() : '';
+  const isStrictHashNumber =
+    rawQuery.startsWith('#') && strippedHash.length > 0 && /^\d+$/.test(strippedHash);
+
+  const results: FilteredCustomApiKeyEntry[] = [];
+
+  for (let index = 0; index < keys.length; index++) {
+    const item = keys[index];
+    const displayNumber = index + 1;
+    const effectiveStatus = resolvePoolStatus(item.status, item.cooldownUntil, nowMs);
+    const isError = effectiveStatus === 'invalid' || effectiveStatus === 'cooldown';
+
+    if (options.statusFilter === 'ready' && effectiveStatus !== 'ready') {
+      continue;
+    }
+    if (options.statusFilter === 'error' && !isError) {
+      continue;
+    }
+
+    const maskedKey = maskApiKey(item.key);
+
+    if (rawQuery.length > 0) {
+      const labelLower = item.label.toLowerCase();
+      const last4Lower = item.key.trim().slice(-4).toLowerCase();
+      const maskedLower = maskedKey.toLowerCase();
+      const keyLower = item.key.trim().toLowerCase();
+      const hashTag = `#${displayNumber}`;
+
+      let matched = false;
+      if (isStrictHashNumber) {
+        matched =
+          String(displayNumber) === strippedHash ||
+          labelLower.includes(rawQuery);
+      } else {
+        matched =
+          hashTag.includes(rawQuery) ||
+          String(displayNumber) === rawQuery ||
+          labelLower.includes(rawQuery) ||
+          last4Lower.includes(rawQuery) ||
+          maskedLower.includes(rawQuery) ||
+          keyLower.endsWith(rawQuery);
+      }
+
+      if (!matched) continue;
+    }
+
+    results.push({
+      item,
+      index,
+      displayNumber,
+      effectiveStatus,
+      isError,
+      maskedKey,
+    });
+  }
+
+  return results;
+}
+
+/**
+ * Determines whether the System Default Key row should be visible under current filter & search.
+ * When GEMINI_API_KEY is unconfigured, it is hidden under 'ready' and 'error' filters.
+ */
+export function shouldShowSystemKeyInFilter(options: {
+  hasSystemEnvKey: boolean;
+  systemKeyMeta: SystemKeyMeta | undefined;
+  statusFilter: ApiKeyStatusFilter;
+  searchQuery: string;
+  nowMs?: number;
+}): boolean {
+  const nowMs = options.nowMs ?? Date.now();
+  const sysStatus = resolveSystemKeyDisplayStatus(
+    options.hasSystemEnvKey,
+    options.systemKeyMeta,
+    nowMs
+  );
+
+  if (options.statusFilter === 'ready' && sysStatus !== 'ready') {
+    return false;
+  }
+  if (
+    options.statusFilter === 'error' &&
+    sysStatus !== 'cooldown' &&
+    sysStatus !== 'invalid'
+  ) {
+    return false;
+  }
+
+  const rawQuery = options.searchQuery.trim().toLowerCase();
+  if (!rawQuery) return true;
+
+  const searchable = options.hasSystemEnvKey
+    ? 'key mặc định của hệ thống system default gemini_api_key'
+    : 'key mặc định của hệ thống system default chưa cấu hình unconfigured';
+  return searchable.includes(rawQuery);
+}
+
+

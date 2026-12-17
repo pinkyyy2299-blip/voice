@@ -480,7 +480,7 @@ export const LicenseActivationModal: React.FC<LicenseActivationModalProps> = ({
         </div>
 
         {/* Scrollable Body */}
-        <div className="flex-1 overflow-y-auto studio-scroll p-5 space-y-5">
+        <div className="flex-1 min-h-0 overflow-y-auto studio-scroll p-4 sm:p-5 space-y-5">
           {/* ================= TAB 1: VIETQR AUTOMATED CHECKOUT ================= */}
           {activeTab === 'vietqr' ? (
             <div className="space-y-4" data-testid="checkout-panel-vietqr">
@@ -728,7 +728,7 @@ export const LicenseActivationModal: React.FC<LicenseActivationModalProps> = ({
                             setActiveOrder(null);
                             setQrErrorMsg(null);
                           }}
-                          className="w-full py-2.5 px-4 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold transition-colors"
+                          className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-[#06B6D4] to-[#22D3EE] hover:from-cyan-500 hover:to-cyan-300 text-slate-950 text-xs font-extrabold transition-all"
                         >
                           Tạo mã QR mới
                         </button>
@@ -957,7 +957,7 @@ export const LicenseActivationModal: React.FC<LicenseActivationModalProps> = ({
                     disabled={isCreatingOrder || !selectedPlan || !isVietQrConfigured}
                     data-testid="create-vietqr-order-button"
                     onClick={() => void handleCreateOrder()}
-                    className="w-full py-3 px-4 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-sm font-bold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                    className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-[#06B6D4] to-[#22D3EE] hover:from-cyan-500 hover:to-cyan-300 text-slate-950 text-sm font-extrabold inline-flex items-center justify-center gap-2 shadow-md shadow-cyan-500/20 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     {isCreatingOrder ? (
                       <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
@@ -1062,7 +1062,7 @@ export const LicenseActivationModal: React.FC<LicenseActivationModalProps> = ({
                   type="submit"
                   disabled={isSubmittingKey}
                   data-testid="license-redeem-submit"
-                  className="w-full py-2.5 px-4 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-60"
+                  className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-[#06B6D4] to-[#22D3EE] hover:from-cyan-500 hover:to-cyan-300 text-slate-950 text-sm font-extrabold inline-flex items-center justify-center gap-2 shadow-md shadow-cyan-500/20 transition-all disabled:opacity-60"
                 >
                   {isSubmittingKey ? (
                     <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />

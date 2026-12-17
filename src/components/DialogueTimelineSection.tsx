@@ -240,12 +240,15 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = R
     <section
       id="step-3-timeline"
       aria-labelledby="heading-step-3"
-      className="scroll-mt-20 rounded-2xl bg-white dark:bg-[#111A2E] border border-slate-200 dark:border-white/10 shadow-sm dark:shadow-[0_14px_40px_rgba(2,6,23,0.45)] overflow-hidden transition-colors"
+      className="scroll-mt-20 rounded-2xl bg-white dark:bg-[#111A2E] border border-slate-200 dark:border-white/10 shadow-sm dark:shadow-[0_14px_40px_rgba(2,6,23,0.45)] transition-colors"
     >
-      {/* Header Row */}
-      <div className="px-4 sm:px-5 py-3.5 flex flex-wrap items-center justify-between gap-2.5 border-b border-slate-200/80 dark:border-white/10 bg-slate-50/70 dark:bg-[#16213A]/65">
+      {/* Sticky Header Action Toolbar */}
+      <div
+        data-testid="dialogue-sticky-toolbar"
+        className="sticky top-14 z-20 rounded-t-2xl px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-2.5 border-b border-slate-200/80 dark:border-white/10 bg-slate-50/95 dark:bg-[#16213A]/95 backdrop-blur-md"
+      >
         <div className="flex items-center gap-2.5 min-w-0">
-          <span className="w-7 h-7 rounded-lg bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border border-cyan-500/35 flex items-center justify-center text-xs font-bold shrink-0">
+          <span className="w-7 h-7 rounded-lg bg-cyan-500/15 text-cyan-700 dark:text-[#22D3EE] border border-cyan-500/35 flex items-center justify-center text-xs font-bold shrink-0">
             3
           </span>
           <div className="min-w-0">
@@ -263,7 +266,7 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = R
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
           <button
             type="button"
             data-testid="open-subtitle-export-button"

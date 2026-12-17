@@ -254,7 +254,11 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                 data-testid="step3-render-mix-button"
                 onClick={onRenderMix}
                 disabled={isRendering || !canRender || isCreationLocked}
-                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 dark:bg-cyan-500 dark:hover:bg-cyan-400 disabled:opacity-50 disabled:cursor-not-allowed text-white dark:text-slate-950 text-xs font-bold transition-colors whitespace-nowrap shrink-0"
+                className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl disabled:opacity-50 disabled:cursor-not-allowed text-xs font-bold transition-all whitespace-nowrap shrink-0 ${
+                  activeTake
+                    ? 'bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/80 dark:hover:bg-slate-700 border border-slate-200 dark:border-white/10 text-slate-800 dark:text-slate-100'
+                    : 'bg-gradient-to-r from-[#06B6D4] to-[#22D3EE] hover:from-cyan-500 hover:to-cyan-300 text-slate-950 shadow-xs'
+                }`}
               >
                 {isRendering ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
@@ -784,7 +788,7 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
               videoExport.onExportVideo();
             }}
             disabled={!canClickExportMp4 && canExportMp4}
-            className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-gradient-to-r from-[#F59E0B] to-[#EA580C] hover:from-amber-400 hover:to-orange-500 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-extrabold text-sm shadow-sm transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+            className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-gradient-to-r from-[#06B6D4] to-[#22D3EE] hover:from-cyan-500 hover:to-cyan-300 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-extrabold text-sm shadow-md shadow-cyan-500/20 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
           >
             {videoExport.isExportingVideo ? (
               <>
@@ -808,7 +812,7 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
             <button
               type="button"
               onClick={videoExport.onCancelExport}
-              className="px-3 py-3 rounded-xl bg-slate-200 hover:bg-slate-300 dark:bg-slate-800 dark:hover:bg-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 transition-colors shrink-0"
+              className="px-3 py-3 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/80 dark:hover:bg-slate-700 border border-slate-200 dark:border-white/10 text-xs font-bold text-slate-700 dark:text-slate-200 transition-colors shrink-0"
             >
               Hủy
             </button>
@@ -819,13 +823,13 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
           <div className="space-y-1">
             <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
               <div
-                className="h-full bg-amber-500 transition-all duration-200"
+                className="h-full bg-cyan-500 transition-all duration-200"
                 style={{
                   width: `${Math.max(4, Math.min(100, videoExport.exportProgressPercent))}%`,
                 }}
               />
             </div>
-            <p className="text-[11px] text-amber-700 dark:text-amber-300 text-center">
+            <p className="text-[11px] text-cyan-700 dark:text-[#22D3EE] text-center">
               {videoExport.exportProgressLabel || 'Đang đóng gói video MP4...'}
             </p>
           </div>
