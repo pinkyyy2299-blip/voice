@@ -1,4 +1,5 @@
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
+import type { ExportAspectRatio, VideoFitMode } from '../types';
 import {
   getSingleThreadedFfmpeg,
   muxVideoWithDubbedAudio,
@@ -6,8 +7,10 @@ import {
   type MuxVideoResult,
 } from '../audio/videoMuxer';
 import {
+  buildFfmpegAspectVideoFilter,
   clampOriginalVolumeRatio,
   inferVideoInputExtension,
+  resolveAspectExportDimensions,
 } from '../audio/ffmpegCommandBuilder';
 import {
   drawSubtitleOnCanvas,
@@ -27,6 +30,8 @@ export interface HardsubExportOptions {
   dubbedVolume?: number;
   cues: HardsubCue[];
   subtitleStyle: SubtitleStyleConfig;
+  exportAspectRatio?: ExportAspectRatio;
+  videoFitMode?: VideoFitMode;
   signal?: AbortSignal;
   onProgress?: (percent: number, label: string) => void;
   onFallbackMode?: (reason: string) => void;
@@ -63,6 +68,87 @@ export function computeSafeHardsubDimensions(
     width: toEven(Math.round(rawW * scale)),
     height: toEven(Math.round(rawH * scale)),
   };
+}
+
+/**
+ * Computes the target export canvas/video dimensions for a chosen aspect ratio:
+ * - '9:16': 1080×1920 (if source long edge >= 1080) or 720×1280
+ * - '16:9': 1920×1080 or 1280×720
+ * - '1:1':  1080×1080 or 720×720
+ * - 'original': delegates to `computeSafeHardsubDimensions(srcWidth, srcHeight)`
+ */
+export function computeTargetExportDimensions(
+  srcWidth: number,
+  srcHeight: number,
+  aspectRatio: ExportAspectRatio = '9:16',
+  maxCap720p = false
+): SafeDimensions {
+  if (aspectRatio === 'original') {
+    return maxCap720p
+      ? computeSafeHardsubDimensions(srcWidth, srcHeight, 720, 1280)
+      : computeSafeHardsubDimensions(srcWidth, srcHeight);
+  }
+  return resolveAspectExportDimensions(srcWidth, srcHeight, aspectRatio, maxCap720p);
+}
+
+/**
+ * Draws a source video frame onto the target canvas sized to `targetW × targetH`,
+ * applying either blurred full-frame padding (`blur_pad`) or center-crop fill (`crop_fill`).
+ */
+export function drawVideoFrameWithAspectFit(
+  ctx: CanvasRenderingContext2D,
+  video: CanvasImageSource,
+  srcWidth: number,
+  srcHeight: number,
+  targetWidth: number,
+  targetHeight: number,
+  fitMode: VideoFitMode = 'blur_pad'
+): void {
+  const sw = Math.max(2, srcWidth);
+  const sh = Math.max(2, srcHeight);
+  const srcRatio = sw / sh;
+  const targetRatio = targetWidth / targetHeight;
+
+  if (Math.abs(srcRatio - targetRatio) / targetRatio <= 0.01) {
+    ctx.drawImage(video, 0, 0, targetWidth, targetHeight);
+    return;
+  }
+
+  if (fitMode === 'crop_fill') {
+    const scaleCover = Math.max(targetWidth / sw, targetHeight / sh);
+    const cropW = targetWidth / scaleCover;
+    const cropH = targetHeight / scaleCover;
+    const sx = Math.max(0, (sw - cropW) / 2);
+    const sy = Math.max(0, (sh - cropH) / 2);
+    ctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, targetWidth, targetHeight);
+    return;
+  }
+
+  // blur_pad: full-bleed blurred background + subtle dark scrim + sharp centered video
+  const scaleCover = Math.max(targetWidth / sw, targetHeight / sh) * 1.06;
+  const bgW = sw * scaleCover;
+  const bgH = sh * scaleCover;
+  const bgX = (targetWidth - bgW) / 2;
+  const bgY = (targetHeight - bgH) / 2;
+
+  ctx.save();
+  try {
+    ctx.filter = 'blur(24px)';
+  } catch {
+    // Ignore if browser canvas lacks CSS filter support
+  }
+  ctx.drawImage(video, bgX, bgY, bgW, bgH);
+  ctx.restore();
+
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
+  ctx.fillRect(0, 0, targetWidth, targetHeight);
+
+  const scaleContain = Math.min(targetWidth / sw, targetHeight / sh);
+  const fgW = sw * scaleContain;
+  const fgH = sh * scaleContain;
+  const fgX = (targetWidth - fgW) / 2;
+  const fgY = (targetHeight - fgH) / 2;
+  ctx.drawImage(video, fgX, fgY, fgW, fgH);
 }
 
 /**
@@ -118,6 +204,8 @@ export function buildFfmpegSubtitleOverlayArgs(params: {
   originalVolume: number;
   dubbedVolume: number;
   hasOriginalAudio: boolean;
+  exportAspectRatio?: ExportAspectRatio;
+  videoFitMode?: VideoFitMode;
 }): string[] {
   const {
     videoInputPath,
@@ -129,6 +217,8 @@ export function buildFfmpegSubtitleOverlayArgs(params: {
     originalVolume,
     dubbedVolume,
     hasOriginalAudio,
+    exportAspectRatio = 'original',
+    videoFitMode = 'blur_pad',
   } = params;
 
   const args: string[] = ['-fflags', '+genpts', '-i', videoInputPath, '-i', audioInputPath];
@@ -136,9 +226,12 @@ export function buildFfmpegSubtitleOverlayArgs(params: {
     args.push('-i', item.path);
   }
 
-  const filterParts: string[] = [
-    `[0:v]scale=${width}:${height}:flags=lanczos,format=rgba[vbase]`,
-  ];
+  const baseVideoFilter =
+    exportAspectRatio !== 'original'
+      ? `[0:v]${buildFfmpegAspectVideoFilter(width, height, videoFitMode)},format=rgba[vbase]`
+      : `[0:v]scale=${width}:${height}:flags=lanczos,format=rgba[vbase]`;
+
+  const filterParts: string[] = [baseVideoFilter];
 
   let prevLabel = 'vbase';
   for (let i = 0; i < overlayFiles.length; i += 1) {
@@ -632,6 +725,8 @@ async function exportHardsubViaWebCodecs(
     dubbedVolume = 1,
     cues,
     subtitleStyle,
+    exportAspectRatio = '9:16',
+    videoFitMode = 'blur_pad',
     signal,
     onProgress,
   } = options;
@@ -650,7 +745,11 @@ async function exportHardsubViaWebCodecs(
         ? videoDurationSec
         : 5;
 
-  const { width, height } = computeSafeHardsubDimensions(srcWidth, srcHeight);
+  const { width, height } = computeTargetExportDimensions(
+    srcWidth,
+    srcHeight,
+    exportAspectRatio
+  );
   const fps = durationSec > 180 ? 25 : 30;
   const encoderConfig = await resolveSupportedH264EncoderConfig(width, height, fps);
 
@@ -777,7 +876,15 @@ async function exportHardsubViaWebCodecs(
       const tSec = Math.min(Math.max(0, durationSec - 0.002), frameIdx / fps);
       await seekVideoToTime(video, tSec, signal);
 
-      ctx.drawImage(video, 0, 0, width, height);
+      drawVideoFrameWithAspectFit(
+        ctx,
+        video,
+        srcWidth,
+        srcHeight,
+        width,
+        height,
+        videoFitMode
+      );
 
       const activeCue = findActiveHardsubCue(cues, tSec);
       if (activeCue) {
@@ -944,6 +1051,8 @@ async function exportHardsubViaFfmpegPngFallback(
     dubbedVolume = 1,
     cues,
     subtitleStyle,
+    exportAspectRatio = '9:16',
+    videoFitMode = 'blur_pad',
     signal,
     onProgress,
     onFallbackMode,
@@ -971,7 +1080,12 @@ async function exportHardsubViaFfmpegPngFallback(
   video.load();
 
   // Cap fallback WASM overlay resolution cleanly at 720p for fast browser performance
-  const { width, height } = computeSafeHardsubDimensions(srcWidth, srcHeight, 720, 1280);
+  const { width, height } = computeTargetExportDimensions(
+    srcWidth,
+    srcHeight,
+    exportAspectRatio,
+    true
+  );
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
@@ -1045,6 +1159,8 @@ async function exportHardsubViaFfmpegPngFallback(
       originalVolume,
       dubbedVolume,
       hasOriginalAudio: clampOriginalVolumeRatio(originalVolume) > 0.001,
+      exportAspectRatio,
+      videoFitMode,
     });
 
     let exitCode = await ffmpeg.exec(args);
@@ -1060,6 +1176,8 @@ async function exportHardsubViaFfmpegPngFallback(
         originalVolume: 0,
         dubbedVolume,
         hasOriginalAudio: false,
+        exportAspectRatio,
+        videoFitMode,
       });
       exitCode = await ffmpeg.exec(retryArgs);
     }
@@ -1114,6 +1232,8 @@ export async function exportHardsubbedVideo(
       audioBlob: options.audioBlob,
       originalVolume: options.originalVolume,
       dubbedVolume: options.dubbedVolume,
+      exportAspectRatio: options.exportAspectRatio ?? '9:16',
+      videoFitMode: options.videoFitMode ?? 'blur_pad',
       signal: options.signal,
       onProgress: options.onProgress,
     });

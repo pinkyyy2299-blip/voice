@@ -12,16 +12,18 @@ export interface SubtitleStyleConfig {
   enabled: boolean;
   preset: SubtitlePresetId;
   fontFamily: KhmerSubtitleFontFamily;
-  /** Font size as percentage of video height (2.5 - 8.0) */
+  /** Font size as percentage of video height (2.2 - 8.5) */
   fontSizePercent: number;
-  /** Horizontal center normalized coordinate (0..1, default 0.5) */
+  /** Horizontal center normalized coordinate (0.08..0.92, default 0.5) */
   posX: number;
-  /** Vertical center normalized coordinate (0..1, default 0.80) */
+  /** Vertical center normalized coordinate (0.08..0.92, default 0.80) */
   posY: number;
-  /** Max subtitle container width as percentage of video width (50 - 96) */
+  /** Max subtitle container width as percentage of video width (45 - 96) */
   maxWidthPercent: number;
   /** Background box opacity (0..1) */
   bgOpacity: number;
+  /** Whether to render Vietnamese subtitle line below Khmer (default false) */
+  showVietnamese: boolean;
   /** Preview-only TikTok/Reels safe zone guide overlay (never rendered to export) */
   showSafeZone: boolean;
 }
@@ -69,6 +71,7 @@ export const SUBTITLE_PRESET_META: Record<
     shortDesc: string;
     defaultBgOpacity: number;
     usesBackgroundBox: boolean;
+    defaultShowVietnamese: boolean;
   }
 > = {
   tiktok: {
@@ -77,6 +80,7 @@ export const SUBTITLE_PRESET_META: Record<
     shortDesc: 'Chữ trắng viền đen sắc nét',
     defaultBgOpacity: 0,
     usesBackgroundBox: false,
+    defaultShowVietnamese: false,
   },
   cover_box: {
     id: 'cover_box',
@@ -84,6 +88,7 @@ export const SUBTITLE_PRESET_META: Record<
     shortDesc: 'Khung đen đậm che phụ đề cũ',
     defaultBgOpacity: 0.9,
     usesBackgroundBox: true,
+    defaultShowVietnamese: false,
   },
   ads_yellow: {
     id: 'ads_yellow',
@@ -91,6 +96,7 @@ export const SUBTITLE_PRESET_META: Record<
     shortDesc: 'Chữ vàng đậm viền đen dày',
     defaultBgOpacity: 0,
     usesBackgroundBox: false,
+    defaultShowVietnamese: false,
   },
   bilingual: {
     id: 'bilingual',
@@ -98,6 +104,7 @@ export const SUBTITLE_PRESET_META: Record<
     shortDesc: 'Khmer lớn + Việt nhỏ gọn',
     defaultBgOpacity: 0.78,
     usesBackgroundBox: true,
+    defaultShowVietnamese: true,
   },
 };
 
@@ -110,11 +117,19 @@ export const DEFAULT_SUBTITLE_STYLE_CONFIG: SubtitleStyleConfig = {
   posY: 0.8,
   maxWidthPercent: 86,
   bgOpacity: 0,
+  showVietnamese: false,
   showSafeZone: false,
 };
 
-const MIN_POS = 0.06;
-const MAX_POS = 0.94;
+export const SUBTITLE_MIN_POS = 0.08;
+export const SUBTITLE_MAX_POS = 0.92;
+export const SUBTITLE_MIN_FONT_SIZE_PERCENT = 2.2;
+export const SUBTITLE_MAX_FONT_SIZE_PERCENT = 8.5;
+export const SUBTITLE_MIN_MAX_WIDTH_PERCENT = 45;
+export const SUBTITLE_MAX_MAX_WIDTH_PERCENT = 96;
+
+const MIN_POS = SUBTITLE_MIN_POS;
+const MAX_POS = SUBTITLE_MAX_POS;
 const CENTER_SNAP_TOLERANCE = 0.02;
 
 function clampNumber(value: number, min: number, max: number, fallback: number): number {
@@ -175,8 +190,8 @@ export function sanitizeSubtitleStyleConfig(
       typeof raw.fontSizePercent === 'number'
         ? raw.fontSizePercent
         : base.fontSizePercent,
-      2.5,
-      8.0,
+      SUBTITLE_MIN_FONT_SIZE_PERCENT,
+      SUBTITLE_MAX_FONT_SIZE_PERCENT,
       base.fontSizePercent
     ),
     posX: clampedPos.posX,
@@ -185,8 +200,8 @@ export function sanitizeSubtitleStyleConfig(
       typeof raw.maxWidthPercent === 'number'
         ? raw.maxWidthPercent
         : base.maxWidthPercent,
-      50,
-      96,
+      SUBTITLE_MIN_MAX_WIDTH_PERCENT,
+      SUBTITLE_MAX_MAX_WIDTH_PERCENT,
       base.maxWidthPercent
     ),
     bgOpacity: clampNumber(
@@ -197,6 +212,10 @@ export function sanitizeSubtitleStyleConfig(
       1,
       SUBTITLE_PRESET_META[preset].defaultBgOpacity
     ),
+    showVietnamese:
+      typeof raw.showVietnamese === 'boolean'
+        ? raw.showVietnamese
+        : preset === 'bilingual',
     showSafeZone:
       typeof raw.showSafeZone === 'boolean' ? raw.showSafeZone : base.showSafeZone,
   };
@@ -211,6 +230,7 @@ export function applySubtitlePreset(
     ...current,
     preset,
     bgOpacity: meta.defaultBgOpacity,
+    showVietnamese: meta.defaultShowVietnamese,
   });
 }
 
@@ -507,9 +527,13 @@ export function drawSubtitleOnCanvas(
   if (!cue || width <= 0 || height <= 0) return null;
   const style = sanitizeSubtitleStyleConfig(rawStyle);
 
-  const primaryText = (cue.khmerText || cue.vietnameseText || '').trim();
+  const primaryText = (
+    cue.khmerText ||
+    (style.showVietnamese ? cue.vietnameseText : '') ||
+    ''
+  ).trim();
   const secondaryText =
-    style.preset === 'bilingual' && cue.khmerText && cue.vietnameseText
+    style.showVietnamese && cue.khmerText && cue.vietnameseText
       ? cue.vietnameseText.trim()
       : '';
 

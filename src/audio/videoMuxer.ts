@@ -1,12 +1,16 @@
 import type { FFmpeg } from '@ffmpeg/ffmpeg';
+import type { ExportAspectRatio, VideoFitMode } from '../types';
 import { detectVideoExportMimeSupport } from '../utils/autoSaveFolder';
 import {
+  buildFfmpegAspectVideoFilter,
   buildFfmpegRemuxArgs,
   buildFfmpegUltrafastTranscodeArgs,
   clampOriginalVolumeRatio,
   inferVideoInputExtension,
   isMissingAudioStreamFfmpegLog,
+  resolveAspectExportDimensions,
   shouldForceCfrTranscodeFromFfmpegLog,
+  shouldKeepStreamCopyForAspectRatio,
 } from './ffmpegCommandBuilder';
 
 export type VideoMuxEngine = 'ffmpeg' | 'browser_fallback';
@@ -27,6 +31,8 @@ export interface MuxVideoOptions {
   originalVolume?: number; // 0..0.3 (default 0: replace original audio cleanly with Khmer dub)
   dubbedVolume?: number; // 0..1 (default 1)
   forceCfrSync?: boolean; // Lock output video frames to CFR starting at PTS 0.000s (anti-desync for TikTok/iPhone VFR)
+  exportAspectRatio?: ExportAspectRatio;
+  videoFitMode?: VideoFitMode;
   signal?: AbortSignal;
   onProgress?: (percent: number, label: string) => void;
 }
@@ -320,10 +326,116 @@ async function readSourceVideoBytes(
   return new Uint8Array(ab);
 }
 
+async function probeVideoDimensionsFromUrl(
+  videoUrl: string,
+  signal?: AbortSignal
+): Promise<{ width: number; height: number } | null> {
+  if (typeof document === 'undefined' || !videoUrl) return null;
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve(null);
+      return;
+    }
+    const video = document.createElement('video');
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'metadata';
+
+    let settled = false;
+    const finish = (dims: { width: number; height: number } | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      video.removeEventListener('loadedmetadata', onMeta);
+      video.removeEventListener('error', onErr);
+      signal?.removeEventListener('abort', onAbort);
+      try {
+        video.removeAttribute('src');
+        video.load();
+      } catch {
+        // Ignore cleanup errors
+      }
+      resolve(dims);
+    };
+    const onMeta = () => {
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        finish({ width: video.videoWidth, height: video.videoHeight });
+      } else {
+        finish(null);
+      }
+    };
+    const onErr = () => finish(null);
+    const onAbort = () => finish(null);
+
+    const timer = window.setTimeout(() => finish(null), 3500);
+    video.addEventListener('loadedmetadata', onMeta, { once: true });
+    video.addEventListener('error', onErr, { once: true });
+    signal?.addEventListener('abort', onAbort, { once: true });
+    video.src = videoUrl;
+    video.load();
+  });
+}
+
+function drawAspectFittedFrameOnCanvas(
+  ctx: CanvasRenderingContext2D,
+  video: HTMLVideoElement,
+  srcW: number,
+  srcH: number,
+  targetW: number,
+  targetH: number,
+  fitMode: VideoFitMode
+): void {
+  const safeSrcW = Math.max(2, srcW);
+  const safeSrcH = Math.max(2, srcH);
+  const srcRatio = safeSrcW / safeSrcH;
+  const targetRatio = targetW / targetH;
+  if (Math.abs(srcRatio - targetRatio) / targetRatio <= 0.01) {
+    ctx.drawImage(video, 0, 0, targetW, targetH);
+    return;
+  }
+
+  if (fitMode === 'crop_fill') {
+    const scaleCover = Math.max(targetW / safeSrcW, targetH / safeSrcH);
+    const cropW = targetW / scaleCover;
+    const cropH = targetH / scaleCover;
+    const sx = Math.max(0, (safeSrcW - cropW) / 2);
+    const sy = Math.max(0, (safeSrcH - cropH) / 2);
+    ctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, targetW, targetH);
+    return;
+  }
+
+  // blur_pad: blurred cover backdrop + subtle dark scrim + sharp centered foreground
+  const scaleCover = Math.max(targetW / safeSrcW, targetH / safeSrcH) * 1.06;
+  const bgW = safeSrcW * scaleCover;
+  const bgH = safeSrcH * scaleCover;
+  const bgX = (targetW - bgW) / 2;
+  const bgY = (targetH - bgH) / 2;
+
+  ctx.save();
+  try {
+    ctx.filter = 'blur(24px)';
+  } catch {
+    // Ignore if canvas filter is unsupported
+  }
+  ctx.drawImage(video, bgX, bgY, bgW, bgH);
+  ctx.restore();
+
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
+  ctx.fillRect(0, 0, targetW, targetH);
+
+  const scaleContain = Math.min(targetW / safeSrcW, targetH / safeSrcH);
+  const fgW = safeSrcW * scaleContain;
+  const fgH = safeSrcH * scaleContain;
+  const fgX = (targetW - fgW) / 2;
+  const fgY = (targetH - fgH) / 2;
+  ctx.drawImage(video, fgX, fgY, fgW, fgH);
+}
+
 /**
  * Layer 1: Single-threaded FFmpeg.wasm lossless-video remuxing (`-c:v copy`).
  * - Uses ONLY `@ffmpeg/core` single-threaded (no SharedArrayBuffer required in iframes).
- * - Preserves original video quality untouched (`-c:v copy`).
+ * - Preserves original video quality untouched (`-c:v copy`) when aspect ratio matches.
+ * - Automatically reframes via `libx264 -preset ultrafast` when target aspect ratio differs (e.g. 16:9 -> 9:16).
  * - At 0% original audio: replaces audio track directly (`-map 0:v:0 -map 1:a:0 -c:a aac`).
  * - At 1%–30% original audio: blends via `amix`, automatically falling back to direct audio
  *   replacement if the source video has NO audio stream (prevents `filter_complex` crash).
@@ -339,11 +451,37 @@ async function muxVideoViaFfmpegWasm(options: MuxVideoOptions): Promise<MuxVideo
     originalVolume = 0,
     dubbedVolume = 1,
     forceCfrSync = false,
+    exportAspectRatio = 'original',
+    videoFitMode = 'blur_pad',
     signal,
     onProgress,
   } = options;
 
   const origVolClamped = clampOriginalVolumeRatio(originalVolume);
+  const sourceDims =
+    exportAspectRatio !== 'original'
+      ? await probeVideoDimensionsFromUrl(videoUrl, signal)
+      : null;
+  const canKeepAspectStreamCopy = sourceDims
+    ? shouldKeepStreamCopyForAspectRatio(
+        sourceDims.width,
+        sourceDims.height,
+        exportAspectRatio
+      )
+    : true;
+  const targetDims =
+    !canKeepAspectStreamCopy && sourceDims
+      ? resolveAspectExportDimensions(
+          sourceDims.width,
+          sourceDims.height,
+          exportAspectRatio
+        )
+      : null;
+  const aspectVideoFilter = targetDims
+    ? buildFfmpegAspectVideoFilter(targetDims.width, targetDims.height, videoFitMode)
+    : undefined;
+  const needsAspectReframe = Boolean(aspectVideoFilter);
+
   const ffmpeg = await getSingleThreadedFfmpeg(signal, onProgress);
 
   if (signal?.aborted) {
@@ -402,12 +540,13 @@ async function muxVideoViaFfmpegWasm(options: MuxVideoOptions): Promise<MuxVideo
     await ffmpeg.writeFile(audioInputPath, audioBytes);
     wroteAudio = true;
 
-    let usedMuxMode: VideoMuxMode = forceCfrSync ? 'ultrafast_transcode' : 'stream_copy';
+    let usedMuxMode: VideoMuxMode =
+      forceCfrSync || needsAspectReframe ? 'ultrafast_transcode' : 'stream_copy';
     let effectiveHasOrigAudio = origVolClamped > 0.001;
     let exitCode = -1;
-    let needsCfrTranscode = forceCfrSync;
+    let needsCfrTranscode = forceCfrSync || needsAspectReframe;
 
-    if (!forceCfrSync) {
+    if (!forceCfrSync && !needsAspectReframe) {
       activeProgressLabel = 'FFmpeg đang ghép hình gốc (-c:v copy)...';
       onProgress?.(20, 'FFmpeg đang ghép âm thanh Khmer (giữ nguyên hình gốc)...');
 
@@ -460,15 +599,19 @@ async function muxVideoViaFfmpegWasm(options: MuxVideoOptions): Promise<MuxVideo
       }
     }
 
-    // Attempt 3 / CFR Lock: re-encode via `libx264 -preset ultrafast -vsync cfr -vf setpts=PTS-STARTPTS`
+    // Attempt 3 / CFR Lock / Aspect Reframe: re-encode via `libx264 -preset ultrafast`
     if (needsCfrTranscode) {
-      const reasonMsg = forceCfrSync
-        ? 'Đang khóa đồng bộ khung hình tuyệt đối CFR (libx264 ultrafast)...'
-        : exitCode === 0
-          ? 'Phát hiện video VFR / lệch PTS gốc — tự động khóa đồng bộ khung hình CFR (libx264 ultrafast)...'
-          : 'Định dạng hình gốc cần tương thích MP4 — tự chuyển mã siêu tốc CFR (libx264 ultrafast)...';
-      activeProgressLabel = 'FFmpeg đang khóa khung hình CFR (libx264 ultrafast)...';
-      onProgress?.(forceCfrSync ? 22 : 40, reasonMsg);
+      const reasonMsg = needsAspectReframe && targetDims
+        ? `Đang căn khung ${exportAspectRatio} (${targetDims.width}×${targetDims.height}, ${videoFitMode === 'blur_pad' ? 'Nền mờ' : 'Cắt đầy'})...`
+        : forceCfrSync
+          ? 'Đang khóa đồng bộ khung hình tuyệt đối CFR (libx264 ultrafast)...'
+          : exitCode === 0
+            ? 'Phát hiện video VFR / lệch PTS gốc — tự động khóa đồng bộ khung hình CFR (libx264 ultrafast)...'
+            : 'Định dạng hình gốc cần tương thích MP4 — tự chuyển mã siêu tốc CFR (libx264 ultrafast)...';
+      activeProgressLabel = needsAspectReframe
+        ? `FFmpeg đang xuất khung ${exportAspectRatio} (libx264 ultrafast)...`
+        : 'FFmpeg đang khóa khung hình CFR (libx264 ultrafast)...';
+      onProgress?.(forceCfrSync || needsAspectReframe ? 22 : 40, reasonMsg);
       usedMuxMode = 'ultrafast_transcode';
       let args = buildFfmpegUltrafastTranscodeArgs({
         videoInputPath,
@@ -477,6 +620,7 @@ async function muxVideoViaFfmpegWasm(options: MuxVideoOptions): Promise<MuxVideo
         originalVolume: effectiveHasOrigAudio ? origVolClamped : 0,
         dubbedVolume,
         hasOriginalAudioTrack: effectiveHasOrigAudio,
+        videoFilter: aspectVideoFilter,
       });
       logBuffer = '';
       exitCode = await ffmpeg.exec(args);
@@ -491,6 +635,7 @@ async function muxVideoViaFfmpegWasm(options: MuxVideoOptions): Promise<MuxVideo
           originalVolume: 0,
           dubbedVolume,
           hasOriginalAudioTrack: false,
+          videoFilter: aspectVideoFilter,
         });
         logBuffer = '';
         exitCode = await ffmpeg.exec(args);
@@ -537,8 +682,8 @@ async function muxVideoViaFfmpegWasm(options: MuxVideoOptions): Promise<MuxVideo
       engine: 'ffmpeg',
       muxMode: usedMuxMode,
       durationSec: videoDurationSec && videoDurationSec > 0 ? videoDurationSec : 0,
-      width: 0,
-      height: 0,
+      width: targetDims?.width ?? sourceDims?.width ?? 0,
+      height: targetDims?.height ?? sourceDims?.height ?? 0,
       sizeBytes: outBlob.size,
     };
   } finally {
@@ -635,6 +780,8 @@ export async function muxVideoViaBrowserRecorder(
     audioBlob,
     originalVolume = 0,
     dubbedVolume = 1,
+    exportAspectRatio = 'original',
+    videoFitMode = 'blur_pad',
     signal,
     onProgress,
   } = options;
@@ -681,12 +828,13 @@ export async function muxVideoViaBrowserRecorder(
       Number.isFinite(video.duration) && video.duration > 0 ? video.duration : decodedAudio.duration;
     const targetDuration = Math.max(videoDuration, decodedAudio.duration);
 
-    // Cap dimensions to Full HD (1920x1080) while keeping exact aspect ratio & even dimensions
     const srcW = Math.max(2, video.videoWidth || 1280);
     const srcH = Math.max(2, video.videoHeight || 720);
-    const scale = Math.min(1, 1920 / Math.max(srcW, srcH));
-    const width = Math.max(2, Math.round((srcW * scale) / 2) * 2);
-    const height = Math.max(2, Math.round((srcH * scale) / 2) * 2);
+    const { width, height } = resolveAspectExportDimensions(
+      srcW,
+      srcH,
+      exportAspectRatio
+    );
 
     const canvas = document.createElement('canvas');
     canvas.width = width;
@@ -800,7 +948,7 @@ export async function muxVideoViaBrowserRecorder(
       video.addEventListener('seeked', onSeeked, { once: true });
       window.setTimeout(r, 120);
     });
-    ctx2d.drawImage(video, 0, 0, width, height);
+    drawAspectFittedFrameOnCanvas(ctx2d, video, srcW, srcH, width, height, videoFitMode);
 
     onProgress?.(10, `Đang ghép hình & giọng Khmer (${extension.toUpperCase()})...`);
 
@@ -845,7 +993,7 @@ export async function muxVideoViaBrowserRecorder(
     const drawLoop = () => {
       if (stopped) return;
       if (video.readyState >= 2) {
-        ctx2d.drawImage(video, 0, 0, width, height);
+        drawAspectFittedFrameOnCanvas(ctx2d, video, srcW, srcH, width, height, videoFitMode);
       }
       const elapsedSec = (performance.now() - startWallMs) / 1000;
       const pct = Math.min(96, Math.max(10, Math.round((elapsedSec / Math.max(0.2, targetDuration)) * 90 + 8)));

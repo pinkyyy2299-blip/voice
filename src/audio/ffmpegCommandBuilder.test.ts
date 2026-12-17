@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildFfmpegAspectVideoFilter,
   buildFfmpegRemuxArgs,
   buildFfmpegUltrafastTranscodeArgs,
   clampOriginalVolumeRatio,
   inferVideoInputExtension,
   isMissingAudioStreamFfmpegLog,
   shouldForceCfrTranscodeFromFfmpegLog,
+  shouldKeepStreamCopyForAspectRatio,
 } from './ffmpegCommandBuilder';
 
 test('clampOriginalVolumeRatio enforces strict 0%–30% bounds', () => {
@@ -171,4 +173,49 @@ test('shouldForceCfrTranscodeFromFfmpegLog detects non-zero start PTS, edit list
     false
   );
 });
+
+test('shouldKeepStreamCopyForAspectRatio keeps -c:v copy for original or matching aspect ratio within 4% tolerance', () => {
+  assert.equal(shouldKeepStreamCopyForAspectRatio(1920, 1080, 'original'), true);
+  assert.equal(shouldKeepStreamCopyForAspectRatio(1080, 1920, '9:16'), true);
+  assert.equal(shouldKeepStreamCopyForAspectRatio(720, 1280, '9:16'), true);
+  // Within 4% tolerance of 9:16 (0.5625 -> 0.575 is ~2.2% diff)
+  assert.equal(shouldKeepStreamCopyForAspectRatio(575, 1000, '9:16'), true);
+  // 16:9 source exported as 9:16 requires re-framing (no stream copy)
+  assert.equal(shouldKeepStreamCopyForAspectRatio(1920, 1080, '9:16'), false);
+  assert.equal(shouldKeepStreamCopyForAspectRatio(1080, 1080, '9:16'), false);
+  assert.equal(shouldKeepStreamCopyForAspectRatio(1080, 1080, '1:1'), true);
+  assert.equal(shouldKeepStreamCopyForAspectRatio(1920, 1080, '16:9'), true);
+});
+
+test('buildFfmpegAspectVideoFilter builds valid blur_pad and crop_fill filters and integrates cleanly into ultrafast transcode args', () => {
+  const blurFilter = buildFfmpegAspectVideoFilter(1080, 1920, 'blur_pad');
+  assert.ok(blurFilter.includes('split[bg][fg]'));
+  assert.ok(blurFilter.includes('boxblur=20:5'));
+  assert.ok(blurFilter.includes('eq=brightness=-0.12'));
+  assert.ok(blurFilter.includes('overlay=(W-w)/2:(H-h)/2'));
+  assert.ok(blurFilter.includes('setpts=PTS-STARTPTS'));
+
+  const cropFilter = buildFfmpegAspectVideoFilter(1080, 1920, 'crop_fill');
+  assert.ok(cropFilter.includes('force_original_aspect_ratio=increase'));
+  assert.ok(cropFilter.includes('crop=1080:1920'));
+  assert.ok(cropFilter.includes('setpts=PTS-STARTPTS'));
+
+  const transcodeArgs = buildFfmpegUltrafastTranscodeArgs({
+    videoInputPath: 'in_vid.mp4',
+    audioInputPath: 'in_aud.wav',
+    outputPath: 'out.mp4',
+    originalVolume: 0,
+    hasOriginalAudioTrack: true,
+    videoFilter: blurFilter,
+  });
+  assert.ok(transcodeArgs.includes('-filter_complex'));
+  const fc = transcodeArgs[transcodeArgs.indexOf('-filter_complex') + 1];
+  assert.ok(fc.includes('[0:v:0]'));
+  assert.ok(fc.includes('[vout]'));
+  assert.ok(transcodeArgs.includes('[vout]'));
+  assert.equal(transcodeArgs[transcodeArgs.indexOf('-c:v') + 1], 'libx264');
+  assert.equal(transcodeArgs[transcodeArgs.indexOf('-preset') + 1], 'ultrafast');
+  assert.equal(transcodeArgs[transcodeArgs.indexOf('-pix_fmt') + 1], 'yuv420p');
+});
+
 

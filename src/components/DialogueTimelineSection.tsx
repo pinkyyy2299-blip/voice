@@ -104,7 +104,7 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = R
   const [isSubtitlePanelOpen, setIsSubtitlePanelOpen] = useState(false);
   const [subtitleFormat, setSubtitleFormat] = useState<SubtitleFormat>('srt');
   const [subtitleLangMode, setSubtitleLangMode] =
-    useState<SubtitleLanguageMode>('bilingual');
+    useState<SubtitleLanguageMode>('khmer');
   const projectFileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {

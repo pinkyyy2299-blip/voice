@@ -23,6 +23,7 @@ import {
 import type {
   CustomAudioAsset,
   DialogueLine,
+  ExportAspectRatio,
   LineTimingMetrics,
   MixerSettings,
   RecordingTake,
@@ -30,6 +31,7 @@ import type {
   SubtitleLanguageMode,
   ThemeMode,
   ToastTone,
+  VideoFitMode,
   VoiceMode,
 } from '../types';
 import { BUILTIN_BGM_LIST, normalizeLegacyBgmId } from '../data/presets';
@@ -100,6 +102,11 @@ interface Step3StudioControlPanelProps {
   subtitleStyle?: SubtitleStyleConfig;
   onChangeSubtitleStyle?: (patch: Partial<SubtitleStyleConfig>) => void;
   onSelectSubtitlePreset?: (preset: SubtitlePresetId) => void;
+  // Target Export Aspect Ratio & Fit Mode (defaults to 9:16 Reels/TikTok + blur_pad)
+  exportAspectRatio?: ExportAspectRatio;
+  onChangeExportAspectRatio?: (ratio: ExportAspectRatio) => void;
+  videoFitMode?: VideoFitMode;
+  onChangeVideoFitMode?: (mode: VideoFitMode) => void;
 }
 
 export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = ({
@@ -142,12 +149,16 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
   subtitleStyle,
   onChangeSubtitleStyle,
   onSelectSubtitlePreset,
+  exportAspectRatio = '9:16',
+  onChangeExportAspectRatio,
+  videoFitMode = 'blur_pad',
+  onChangeVideoFitMode,
 }) => {
   const [activeTab, setActiveTab] = useState<Step3ControlTab>('voice_mix');
   const [isVoiceAdvancedOpen, setIsVoiceAdvancedOpen] = useState(false);
   const [isExportAdvancedOpen, setIsExportAdvancedOpen] = useState(false);
   const [subtitleLangMode, setSubtitleLangMode] =
-    useState<SubtitleLanguageMode>('bilingual');
+    useState<SubtitleLanguageMode>('khmer');
 
   const bgmLabel = useMemo(() => {
     const normalized = normalizeLegacyBgmId(settings.bgmSelection);
@@ -199,6 +210,23 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
     !isCreationLocked;
 
   const hasVoiceOnlyAudio = Boolean(activeTake?.voiceOnlyWavUrl);
+
+  const exportFormatSummary = useMemo(() => {
+    const aspectSummary =
+      exportAspectRatio === '9:16'
+        ? '9:16 (1080×1920) · Reels/TikTok'
+        : exportAspectRatio === '16:9'
+          ? '16:9 (1920×1080) · YouTube'
+          : exportAspectRatio === '1:1'
+            ? '1:1 (1080×1080) · Vuông'
+            : 'Tỷ lệ gốc · Giữ nguyên khung';
+    const subSummary = subtitleStyle?.enabled
+      ? subtitleStyle.showVietnamese
+        ? 'Phụ đề Song ngữ (KM + VI)'
+        : 'Chỉ phụ đề Khmer'
+      : 'Không gắn chữ';
+    return `${aspectSummary} · ${subSummary}`;
+  }, [exportAspectRatio, subtitleStyle?.enabled, subtitleStyle?.showVietnamese]);
 
   return (
     <section
@@ -663,6 +691,94 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
               </div>
             ) : null}
 
+            {/* EXPORT ASPECT RATIO & FIT MODE (Default 9:16 Reels/TikTok + blur_pad) */}
+            {onChangeExportAspectRatio ? (
+              <div
+                data-testid="export-aspect-ratio-card"
+                className="rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-[#0D1629] p-3 space-y-2.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-slate-900 dark:text-white">
+                    Tỷ lệ khung hình xuất
+                  </span>
+                  <span className="text-[10px] font-mono font-semibold text-cyan-700 dark:text-[#22D3EE]">
+                    {exportAspectRatio === '9:16'
+                      ? '1080×1920'
+                      : exportAspectRatio === '16:9'
+                        ? '1920×1080'
+                        : exportAspectRatio === '1:1'
+                          ? '1080×1080'
+                          : 'Gốc'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  {(
+                    [
+                      { id: '9:16', label: '9:16 Reels/TikTok', testId: 'export-aspect-9-16' },
+                      { id: '16:9', label: '16:9 Ngang', testId: 'export-aspect-16-9' },
+                      { id: '1:1', label: '1:1 Vuông', testId: 'export-aspect-1-1' },
+                      { id: 'original', label: 'Gốc (Tự động)', testId: 'export-aspect-original' },
+                    ] as Array<{ id: ExportAspectRatio; label: string; testId: string }>
+                  ).map((item) => {
+                    const active = exportAspectRatio === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        data-testid={item.testId}
+                        aria-pressed={active}
+                        onClick={() => onChangeExportAspectRatio(item.id)}
+                        className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition-colors text-center ${
+                          active
+                            ? 'bg-cyan-500/15 border-cyan-500 dark:border-[#22D3EE] text-cyan-900 dark:text-[#22D3EE]'
+                            : 'bg-white dark:bg-[#111A2E] border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-300 hover:border-cyan-400/60'
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {exportAspectRatio !== 'original' && onChangeVideoFitMode ? (
+                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-200/80 dark:border-white/10">
+                    <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                      Kiểu lấp khung
+                    </span>
+                    <div className="inline-flex rounded-lg bg-white dark:bg-[#111A2E] p-0.5 border border-slate-200 dark:border-white/10">
+                      <button
+                        type="button"
+                        data-testid="export-fit-blur_pad"
+                        aria-pressed={videoFitMode === 'blur_pad'}
+                        onClick={() => onChangeVideoFitMode('blur_pad')}
+                        className={`px-2 py-1 rounded-md text-[10px] font-bold transition-colors ${
+                          videoFitMode === 'blur_pad'
+                            ? 'bg-cyan-600 dark:bg-[#22D3EE] text-white dark:text-slate-950'
+                            : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                        }`}
+                      >
+                        Nền mờ đủ khung
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="export-fit-crop_fill"
+                        aria-pressed={videoFitMode === 'crop_fill'}
+                        onClick={() => onChangeVideoFitMode('crop_fill')}
+                        className={`px-2 py-1 rounded-md text-[10px] font-bold transition-colors ${
+                          videoFitMode === 'crop_fill'
+                            ? 'bg-cyan-600 dark:bg-[#22D3EE] text-white dark:text-slate-950'
+                            : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                        }`}
+                      >
+                        Cắt đầy khung
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
             {/* HARDSUB KHMER CONTROL CARD (Default OFF -> keeps -c:v copy instant export) */}
             {subtitleStyle && onChangeSubtitleStyle ? (
               <div
@@ -770,6 +886,43 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                           );
                         })}
                       </div>
+                    </div>
+
+                    {/* 1b. Optional Bilingual Vietnamese Subtitle Toggle (Default OFF) */}
+                    <div className="flex items-center justify-between gap-2.5 rounded-lg bg-white/80 dark:bg-[#111A2E] border border-slate-200 dark:border-white/10 px-2.5 py-2">
+                      <div className="min-w-0">
+                        <span className="text-[11px] font-bold text-slate-800 dark:text-slate-100 block truncate">
+                          Hiện phụ đề tiếng Việt (Song ngữ)
+                        </span>
+                        <span className="text-[10px] text-slate-500 dark:text-slate-400 block truncate">
+                          {subtitleStyle.showVietnamese
+                            ? 'Đang hiện thêm dòng dịch Việt bên dưới chữ Khmer'
+                            : 'Đang tắt — chỉ hiển thị phụ đề tiếng Khmer sạch đẹp'}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={subtitleStyle.showVietnamese}
+                        aria-label="Hiện phụ đề tiếng Việt (Song ngữ)"
+                        data-testid="hardsub-vietnamese-toggle"
+                        onClick={() =>
+                          onChangeSubtitleStyle({
+                            showVietnamese: !subtitleStyle.showVietnamese,
+                          })
+                        }
+                        className={`relative inline-flex h-4.5 w-8 shrink-0 items-center rounded-full border transition-colors ${
+                          subtitleStyle.showVietnamese
+                            ? 'bg-[#06B6D4] border-cyan-400'
+                            : 'bg-slate-300 dark:bg-slate-700 border-slate-300 dark:border-slate-600'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-3 w-3 rounded-full bg-white shadow-xs transition-transform ${
+                            subtitleStyle.showVietnamese ? 'translate-x-3.5' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </button>
                     </div>
 
                     {/* 2. Quick Position Row + Safe Zone Toggle */}
@@ -889,8 +1042,8 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                             type="range"
                             data-testid="hardsub-font-size-slider"
                             aria-label="Cỡ chữ phụ đề Khmer"
-                            min={2.5}
-                            max={8.0}
+                            min={2.2}
+                            max={8.5}
                             step={0.1}
                             value={subtitleStyle.fontSizePercent}
                             onChange={(e) =>
@@ -915,8 +1068,8 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                             type="range"
                             data-testid="hardsub-pos-y-slider"
                             aria-label="Vị trí dọc phụ đề"
-                            min={6}
-                            max={94}
+                            min={8}
+                            max={92}
                             step={1}
                             value={Math.round(subtitleStyle.posY * 100)}
                             onChange={(e) =>
@@ -941,9 +1094,9 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                             type="range"
                             data-testid="hardsub-max-width-slider"
                             aria-label="Độ rộng khung phụ đề"
-                            min={50}
+                            min={45}
                             max={96}
-                            step={2}
+                            step={1}
                             value={Math.round(subtitleStyle.maxWidthPercent)}
                             onChange={(e) =>
                               onChangeSubtitleStyle({
@@ -1160,6 +1313,14 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
             </button>
           ) : null}
         </div>
+
+        {/* Live Export Format Summary */}
+        <p
+          data-testid="export-format-summary"
+          className="text-[11px] font-medium text-slate-600 dark:text-slate-300 text-center"
+        >
+          {exportFormatSummary}
+        </p>
 
         {videoExport.isExportingVideo ? (
           <div className="space-y-1">

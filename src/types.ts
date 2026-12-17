@@ -57,6 +57,10 @@ export type Step1InputTab = 'text' | 'media';
 
 export type ThemeMode = 'dark' | 'light';
 
+export type ExportAspectRatio = '9:16' | 'original' | '16:9' | '1:1';
+
+export type VideoFitMode = 'blur_pad' | 'crop_fill';
+
 export type TtsModelId =
   | 'auto'
   | 'gemini-3.8-flash-lite-tts'

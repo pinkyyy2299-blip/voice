@@ -18,8 +18,10 @@ import {
 import type {
   CharacterProfile,
   DialogueLine,
+  ExportAspectRatio,
   LineTimingMetrics,
   RecordingTake,
+  VideoFitMode,
   VoiceMode,
 } from '../types';
 import { formatTimecode } from '../utils/scriptHelpers';
@@ -29,6 +31,12 @@ import {
   findActiveLineIdAtTime,
 } from '../utils/studioUiHelpers';
 import { sanitizeWavDownloadFilename } from '../utils/recordingHistoryHelpers';
+import {
+  buildHardsubCues,
+  findActiveHardsubCue,
+  type SubtitleStyleConfig,
+} from '../utils/khmerSubtitleRenderer';
+import { SubtitlePreviewOverlay } from './SubtitlePreviewOverlay';
 
 interface SyncVideoPreviewModalProps {
   open: boolean;
@@ -46,6 +54,9 @@ interface SyncVideoPreviewModalProps {
   canExportMp4?: boolean;
   onExportVideo?: () => void;
   onOpenUpgradeModal?: () => void;
+  subtitleStyle?: SubtitleStyleConfig;
+  exportAspectRatio?: ExportAspectRatio;
+  videoFitMode?: VideoFitMode;
 }
 
 const NLE_BG_BARS = [
@@ -70,15 +81,26 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
   canExportMp4 = true,
   onExportVideo,
   onOpenUpgradeModal,
+  subtitleStyle,
+  exportAspectRatio = '9:16',
+  videoFitMode = 'blur_pad',
 }) => {
+  const modalStageRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const bgVideoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const cueRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const timelineContainerRef = useRef<HTMLDivElement | null>(null);
 
   const [audioSourceMode, setAudioSourceMode] = useState<'dub' | 'original'>('dub');
   const [showKhmerSub, setShowKhmerSub] = useState(true);
-  const [showVietnameseSub, setShowVietnameseSub] = useState(true);
+  const [showVietnameseSub, setShowVietnameseSub] = useState(
+    Boolean(subtitleStyle?.showVietnamese)
+  );
+  const [videoNaturalDimensions, setVideoNaturalDimensions] = useState<{
+    width: number;
+    height: number;
+  } | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [videoDuration, setVideoDuration] = useState(0);
@@ -137,6 +159,7 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
   useEffect(() => {
     if (!open) {
       videoRef.current?.pause();
+      bgVideoRef.current?.pause();
       audioRef.current?.pause();
       setIsPlaying(false);
       setPlaybackError(null);
@@ -144,6 +167,7 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
     }
 
     setAudioSourceMode('dub');
+    setShowVietnameseSub(Boolean(subtitleStyle?.showVietnamese));
     setCurrentTime(0);
     setIsPlaying(false);
     setPlaybackError(null);
@@ -158,7 +182,7 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
     return () => {
       window.removeEventListener('keydown', handleKey);
     };
-  }, [open, onClose]);
+  }, [open, onClose, subtitleStyle?.showVietnamese]);
 
   useEffect(() => {
     applyExclusiveAudio(audioSourceMode, volume);
@@ -189,6 +213,15 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
   const activeLine = useMemo(
     () => lines.find((l) => l.id === activeLineId) ?? null,
     [lines, activeLineId]
+  );
+
+  const hardsubCues = useMemo(
+    () =>
+      buildHardsubCues({
+        lines,
+        lineTimingMetrics,
+      }),
+    [lines, lineTimingMetrics]
   );
 
   // Auto-scroll active transcript cue smoothly into view
@@ -253,9 +286,13 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
   const seekBoth = (targetSec: number) => {
     const clamped = Math.max(0, Math.min(effectiveDuration, targetSec));
     const vid = videoRef.current;
+    const bgVid = bgVideoRef.current;
     const aud = audioRef.current;
     if (vid) {
       vid.currentTime = Math.min(clamped, vid.duration || clamped);
+    }
+    if (bgVid) {
+      bgVid.currentTime = Math.min(clamped, bgVid.duration || clamped);
     }
     if (aud) {
       aud.currentTime = Math.min(clamped, aud.duration || clamped);
@@ -265,12 +302,14 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
 
   const handleTogglePlay = async () => {
     const vid = videoRef.current;
+    const bgVid = bgVideoRef.current;
     const aud = audioRef.current;
     if (!vid || !aud) return;
     setPlaybackError(null);
 
     if (isPlaying) {
       vid.pause();
+      bgVid?.pause();
       aud.pause();
       setIsPlaying(false);
       return;
@@ -280,11 +319,15 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
       seekBoth(0);
     } else {
       aud.currentTime = Math.min(vid.currentTime, aud.duration || vid.currentTime);
+      if (bgVid) bgVid.currentTime = vid.currentTime;
     }
 
     applyExclusiveAudio(audioSourceMode, volume);
 
     try {
+      if (bgVid) {
+        void bgVid.play().catch(() => {});
+      }
       await Promise.all([vid.play(), aud.play()]);
       setIsPlaying(true);
     } catch {
@@ -292,6 +335,7 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
         'Trình duyệt chặn tự phát đồng bộ. Hãy bấm nút Phát lại một lần nữa.'
       );
       vid.pause();
+      bgVid?.pause();
       aud.pause();
       setIsPlaying(false);
     }
@@ -503,52 +547,124 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
 
           {/* SECTION 2: MIDDLE 2-COLUMN SPLIT (VIDEO PLAYER ~64% + SYNCED TRANSCRIPT ~36%) */}
           <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.75fr)_minmax(300px,1fr)] gap-4 items-stretch">
-            {/* LEFT: 16:9 VIDEO + FLOATING DUAL SUBTITLES + TRANSPORT */}
+            {/* LEFT: TARGET-ASPECT VIDEO + SUBTITLES + TRANSPORT */}
             <div className="rounded-xl bg-[#060A14] border border-slate-200 dark:border-white/10 overflow-hidden flex flex-col">
-              <div className="relative aspect-video bg-black flex-1 flex items-center justify-center overflow-hidden">
-                <video
-                  ref={videoRef}
-                  src={videoUrl}
-                  muted={audioSourceMode === 'dub'}
-                  playsInline
-                  preload="auto"
-                  onLoadedMetadata={(e) => {
-                    if (Number.isFinite(e.currentTarget.duration)) {
-                      setVideoDuration(e.currentTarget.duration);
-                    }
-                    applyExclusiveAudio(audioSourceMode, volume);
-                  }}
-                  onTimeUpdate={() => syncDubAudioToVideo(false)}
-                  onPlaying={() => syncDubAudioToVideo(true)}
-                  onSeeked={() => syncDubAudioToVideo(false)}
-                  onWaiting={() => {
-                    audioRef.current?.pause();
-                  }}
-                  onEnded={() => {
-                    audioRef.current?.pause();
-                    setIsPlaying(false);
-                  }}
-                  onClick={() => void handleTogglePlay()}
-                  className="w-full h-full object-contain cursor-pointer"
-                />
+              <div className="bg-black flex-1 flex items-center justify-center p-2 overflow-hidden">
+                {(() => {
+                  const frameClass =
+                    exportAspectRatio === '9:16'
+                      ? 'aspect-[9/16] h-[360px] sm:h-[400px] w-auto mx-auto'
+                      : exportAspectRatio === '1:1'
+                        ? 'aspect-square h-[360px] sm:h-[400px] w-auto mx-auto'
+                        : 'aspect-video w-full';
+                  const useBlurBackdrop =
+                    exportAspectRatio !== 'original' && videoFitMode === 'blur_pad';
+                  const useCropCover =
+                    exportAspectRatio !== 'original' && videoFitMode === 'crop_fill';
+                  const effectiveModalStyle: SubtitleStyleConfig | null =
+                    subtitleStyle && subtitleStyle.enabled
+                      ? {
+                          ...subtitleStyle,
+                          showVietnamese: showVietnameseSub,
+                          showSafeZone: false,
+                        }
+                      : null;
+                  const modalActiveCue =
+                    findActiveHardsubCue(hardsubCues, currentTime) ??
+                    (activeLine
+                      ? {
+                          khmerText: activeLine.khmerText,
+                          vietnameseText: activeLine.vietnameseMeaning,
+                        }
+                      : null);
 
-                {/* Floating Dual-Line Subtitle Overlay */}
-                {activeLine && (showKhmerSub || showVietnameseSub) ? (
-                  <div className="absolute bottom-3.5 left-4 right-4 pointer-events-none flex justify-center">
-                    <div className="max-w-[92%] rounded-xl bg-slate-950/82 backdrop-blur-sm border border-white/15 px-4 py-2.5 text-center shadow-xl space-y-1">
-                      {showKhmerSub ? (
-                        <p className="font-khmer text-sm sm:text-base font-bold text-white leading-snug">
-                          {activeLine.khmerText}
-                        </p>
+                  return (
+                    <div
+                      ref={modalStageRef}
+                      className={`relative bg-black overflow-hidden rounded-lg ${frameClass}`}
+                    >
+                      {useBlurBackdrop ? (
+                        <video
+                          ref={bgVideoRef}
+                          src={videoUrl}
+                          muted
+                          playsInline
+                          preload="auto"
+                          aria-hidden="true"
+                          className="absolute inset-0 w-full h-full object-cover scale-110 blur-xl opacity-65 brightness-75 pointer-events-none"
+                        />
                       ) : null}
-                      {showVietnameseSub && activeLine.vietnameseMeaning ? (
-                        <p className="text-xs italic text-cyan-200/95 leading-snug">
-                          {activeLine.vietnameseMeaning}
-                        </p>
+                      <video
+                        ref={videoRef}
+                        src={videoUrl}
+                        muted={audioSourceMode === 'dub'}
+                        playsInline
+                        preload="auto"
+                        onLoadedMetadata={(e) => {
+                          if (Number.isFinite(e.currentTarget.duration)) {
+                            setVideoDuration(e.currentTarget.duration);
+                          }
+                          if (
+                            e.currentTarget.videoWidth > 0 &&
+                            e.currentTarget.videoHeight > 0
+                          ) {
+                            setVideoNaturalDimensions({
+                              width: e.currentTarget.videoWidth,
+                              height: e.currentTarget.videoHeight,
+                            });
+                          }
+                          applyExclusiveAudio(audioSourceMode, volume);
+                        }}
+                        onTimeUpdate={() => syncDubAudioToVideo(false)}
+                        onPlaying={() => syncDubAudioToVideo(true)}
+                        onSeeked={() => syncDubAudioToVideo(false)}
+                        onWaiting={() => {
+                          bgVideoRef.current?.pause();
+                          audioRef.current?.pause();
+                        }}
+                        onEnded={() => {
+                          bgVideoRef.current?.pause();
+                          audioRef.current?.pause();
+                          setIsPlaying(false);
+                        }}
+                        onClick={() => void handleTogglePlay()}
+                        className={`relative z-10 w-full h-full cursor-pointer ${
+                          useCropCover ? 'object-cover' : 'object-contain'
+                        }`}
+                      />
+
+                      {/* WYSIWYG Hardsub preview when enabled, otherwise clean floating subtitle */}
+                      {effectiveModalStyle && (showKhmerSub || showVietnameseSub) && modalActiveCue ? (
+                        <SubtitlePreviewOverlay
+                          readOnly
+                          stageRef={modalStageRef}
+                          videoDimensions={videoNaturalDimensions}
+                          cue={{
+                            khmerText: showKhmerSub ? modalActiveCue.khmerText : '',
+                            vietnameseText: showVietnameseSub ? modalActiveCue.vietnameseText : '',
+                          }}
+                          styleConfig={effectiveModalStyle}
+                          exportAspectRatio={exportAspectRatio}
+                        />
+                      ) : activeLine && (showKhmerSub || showVietnameseSub) ? (
+                        <div className="absolute bottom-3.5 left-4 right-4 z-20 pointer-events-none flex justify-center">
+                          <div className="max-w-[92%] rounded-xl bg-slate-950/82 backdrop-blur-sm border border-white/15 px-4 py-2.5 text-center shadow-xl space-y-1">
+                            {showKhmerSub ? (
+                              <p className="font-khmer text-sm sm:text-base font-bold text-white leading-snug">
+                                {activeLine.khmerText}
+                              </p>
+                            ) : null}
+                            {showVietnameseSub && activeLine.vietnameseMeaning ? (
+                              <p className="text-xs italic text-cyan-200/95 leading-snug">
+                                {activeLine.vietnameseMeaning}
+                              </p>
+                            ) : null}
+                          </div>
+                        </div>
                       ) : null}
                     </div>
-                  </div>
-                ) : null}
+                  );
+                })()}
               </div>
 
               {/* Transport Controls */}

@@ -18,6 +18,7 @@ import type {
   CharacterProfile,
   CustomAudioAsset,
   DialogueLine,
+  ExportAspectRatio,
   GeminiVoiceId,
   GlossaryEntry,
   KeyPoolStatus,
@@ -38,6 +39,7 @@ import type {
   ToastTone,
   TtsModelId,
   UserProfile,
+  VideoFitMode,
   VisualKeyframe,
   VoiceMode,
 } from './types';
@@ -612,6 +614,7 @@ export default function App() {
   const isBatchPausedRef = useRef<boolean>(false);
   const batchCancelRef = useRef<boolean>(false);
   const batchPrewarmAbortRef = useRef<AbortController | null>(null);
+  const batchPrewarmTaskRef = useRef<{ file: File; promise: Promise<void> } | null>(null);
   const batchPauseResolversRef = useRef<Array<() => void>>([]);
   const resolveBatchPauseWaiters = useCallback(() => {
     const waiters = batchPauseResolversRef.current.splice(0);
@@ -695,6 +698,55 @@ export default function App() {
       saveSubtitleStyleConfig(next);
       return next;
     });
+  }, []);
+
+  // Persisted Export Aspect Ratio (default 9:16 Reels/TikTok) & Fit Mode (default blur_pad)
+  const [exportAspectRatio, setExportAspectRatio] = useState<ExportAspectRatio>(() => {
+    try {
+      const saved = window.localStorage.getItem('khmer_studio_export_aspect_ratio_v1');
+      if (saved === '9:16' || saved === 'original' || saved === '16:9' || saved === '1:1') {
+        return saved;
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+    return '9:16';
+  });
+  const exportAspectRatioRef = useRef<ExportAspectRatio>(exportAspectRatio);
+  exportAspectRatioRef.current = exportAspectRatio;
+
+  const handleChangeExportAspectRatio = useCallback((ratio: ExportAspectRatio) => {
+    exportAspectRatioRef.current = ratio;
+    setExportAspectRatio(ratio);
+    try {
+      window.localStorage.setItem('khmer_studio_export_aspect_ratio_v1', ratio);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const [videoFitMode, setVideoFitMode] = useState<VideoFitMode>(() => {
+    try {
+      const saved = window.localStorage.getItem('khmer_studio_video_fit_mode_v1');
+      if (saved === 'blur_pad' || saved === 'crop_fill') {
+        return saved;
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+    return 'blur_pad';
+  });
+  const videoFitModeRef = useRef<VideoFitMode>(videoFitMode);
+  videoFitModeRef.current = videoFitMode;
+
+  const handleChangeVideoFitMode = useCallback((mode: VideoFitMode) => {
+    videoFitModeRef.current = mode;
+    setVideoFitMode(mode);
+    try {
+      window.localStorage.setItem('khmer_studio_video_fit_mode_v1', mode);
+    } catch {
+      // Ignore storage errors
+    }
   }, []);
 
   const [customBgmList, setCustomBgmList] = useState<CustomAudioAsset[]>([]);
@@ -1885,6 +1937,8 @@ export default function App() {
         activeSubtitleStyle.enabled && hardsubCues.length > 0;
 
       try {
+        const activeAspectRatio = exportAspectRatioRef.current;
+        const activeFitMode = videoFitModeRef.current;
         const result = shouldBurnHardsub
           ? await exportHardsubbedVideo({
               videoUrl: targetPreviewUrl,
@@ -1896,6 +1950,8 @@ export default function App() {
               dubbedVolume: 1,
               cues: hardsubCues,
               subtitleStyle: activeSubtitleStyle,
+              exportAspectRatio: activeAspectRatio,
+              videoFitMode: activeFitMode,
               signal: controller.signal,
               onProgress: (percent, label) => {
                 setExportProgressPercent(percent);
@@ -1914,6 +1970,8 @@ export default function App() {
               originalVolume: effectiveOriginalVolume,
               dubbedVolume: 1,
               forceCfrSync,
+              exportAspectRatio: activeAspectRatio,
+              videoFitMode: activeFitMode,
               signal: controller.signal,
               onProgress: (percent, label) => {
                 setExportProgressPercent(percent);
@@ -2577,6 +2635,7 @@ export default function App() {
     batchCancelRef.current = true;
     batchPrewarmAbortRef.current?.abort();
     batchPrewarmAbortRef.current = null;
+    batchPrewarmTaskRef.current = null;
     isBatchPausedRef.current = false;
     isBatchRunningRef.current = false;
     resolveBatchPauseWaiters();
@@ -2922,7 +2981,7 @@ export default function App() {
         vietnameseInput,
         selectedContext,
         voiceMode,
-        'auto',
+        translationQualityRef.current === 'pro' ? 'gemini-2.5-pro' : 'auto',
         undefined,
         glossaryRef.current
       );
@@ -5541,7 +5600,10 @@ export default function App() {
                 error: decodeErr,
               };
             }
-          })()
+          })().catch(() => ({
+            originalVideoAudioBuffer: null,
+            rawOriginalAudioBufferForVad: null,
+          }))
         : null;
 
     try {
@@ -6555,7 +6617,11 @@ export default function App() {
         lineTimingMetrics: resolvedLineTimingMetrics,
       };
     } catch (err) {
-      if (isAbortError(err) || renderSignal.aborted) {
+      const wasAborted = isAbortError(err) || renderSignal.aborted;
+      if (!renderAbortController.signal.aborted) {
+        renderAbortController.abort();
+      }
+      if (wasAborted) {
         setProgress({
           stage: 'idle',
           message: 'Sẵn sàng biên kịch, phân vai và lồng tiếng Khmer bản xứ.',
@@ -6826,6 +6892,7 @@ export default function App() {
     batchCancelRef.current = true;
     batchPrewarmAbortRef.current?.abort();
     batchPrewarmAbortRef.current = null;
+    batchPrewarmTaskRef.current = null;
     isBatchPausedRef.current = false;
     setIsBatchPaused(false);
     resolveBatchPauseWaiters();
@@ -6987,6 +7054,7 @@ export default function App() {
     batchCancelRef.current = false;
     batchPrewarmAbortRef.current?.abort();
     batchPrewarmAbortRef.current = null;
+    batchPrewarmTaskRef.current = null;
     isBatchPausedRef.current = false;
     setIsBatchPaused(false);
     isBatchRunningRef.current = true;
@@ -7009,8 +7077,18 @@ export default function App() {
         processItem: async (item, setStage) => {
           const tempPreviewUrl = URL.createObjectURL(item.file);
           try {
-            // Stage 1: Analyze & Translate
+            // Stage 1: Analyze & Translate (await in-flight lookahead pre-warm first to avoid duplicate Gemini calls)
             setStage('analyzing');
+            if (batchPrewarmTaskRef.current?.file === item.file) {
+              const inFlightPrewarm = batchPrewarmTaskRef.current;
+              await inFlightPrewarm.promise;
+              if (batchPrewarmTaskRef.current === inFlightPrewarm) {
+                batchPrewarmTaskRef.current = null;
+              }
+              if (batchCancelRef.current) {
+                return { ok: false, errorMessage: 'Đã hủy hàng đợi.' };
+              }
+            }
             mediaErrorRef.current = null;
             const analysisOutcome = await handleAnalyzeMedia(item.file, {
               autoTriggered: true,
@@ -7071,7 +7149,14 @@ export default function App() {
                 batchPrewarmAbortRef.current?.abort();
                 const prewarmCtrl = new AbortController();
                 batchPrewarmAbortRef.current = prewarmCtrl;
-                void prewarmBatchItemAnalysisCache(nextQueuedItem.file, prewarmCtrl.signal);
+                const prewarmPromise = prewarmBatchItemAnalysisCache(
+                  nextQueuedItem.file,
+                  prewarmCtrl.signal
+                ).catch(() => undefined);
+                batchPrewarmTaskRef.current = {
+                  file: nextQueuedItem.file,
+                  promise: prewarmPromise,
+                };
               }
             }
 
@@ -7135,6 +7220,15 @@ export default function App() {
           } finally {
             URL.revokeObjectURL(tempPreviewUrl);
             clearInstrumentalTrackCache(item.file);
+            if (preparedMediaCacheRef.current?.file === item.file) {
+              preparedMediaCacheRef.current = null;
+            }
+            if (visualKeyframesCacheRef.current?.file === item.file) {
+              visualKeyframesCacheRef.current = null;
+            }
+            if (batchPrewarmTaskRef.current?.file === item.file) {
+              batchPrewarmTaskRef.current = null;
+            }
           }
         },
       });
@@ -7165,6 +7259,7 @@ export default function App() {
         pendingPrewarm.abort();
       }
       batchPrewarmAbortRef.current = null;
+      batchPrewarmTaskRef.current = null;
       isBatchRunningRef.current = false;
       setIsBatchRunning(false);
       isBatchPausedRef.current = false;
@@ -8246,6 +8341,10 @@ export default function App() {
                   subtitleStyle={subtitleStyle}
                   onChangeSubtitleStyle={handleChangeSubtitleStyle}
                   lineTimingMetrics={lineTimingMetrics}
+                  exportAspectRatio={exportAspectRatio}
+                  onChangeExportAspectRatio={handleChangeExportAspectRatio}
+                  videoFitMode={videoFitMode}
+                  onChangeVideoFitMode={handleChangeVideoFitMode}
                 />
 
                 {progress.stage !== 'idle' ? (
@@ -8321,6 +8420,10 @@ export default function App() {
                   subtitleStyle={subtitleStyle}
                   onChangeSubtitleStyle={handleChangeSubtitleStyle}
                   onSelectSubtitlePreset={handleSelectSubtitlePreset}
+                  exportAspectRatio={exportAspectRatio}
+                  onChangeExportAspectRatio={handleChangeExportAspectRatio}
+                  videoFitMode={videoFitMode}
+                  onChangeVideoFitMode={handleChangeVideoFitMode}
                 />
               </aside>
             </div>
@@ -8497,6 +8600,9 @@ export default function App() {
             canExportMp4={commercialAccess.canExportMp4}
             onExportVideo={() => void handleExportDubbedVideo()}
             onOpenUpgradeModal={() => setIsLicenseModalOpen(true)}
+            subtitleStyle={subtitleStyle}
+            exportAspectRatio={exportAspectRatio}
+            videoFitMode={videoFitMode}
           />
         ) : null}
 

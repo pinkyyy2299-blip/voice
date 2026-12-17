@@ -7,6 +7,7 @@ import {
   buildHardsubCues,
   clampSubtitlePosition,
   computeContainedVideoRect,
+  drawSubtitleOnCanvas,
   findActiveHardsubCue,
   sanitizeSubtitleStyleConfig,
   snapSubtitlePosX,
@@ -23,9 +24,49 @@ function createMonospaceMeasurer(charWidthPx = 10): TextMeasurer {
   };
 }
 
+function createMockCanvasContext() {
+  const filledTexts: string[] = [];
+  const strokedTexts: string[] = [];
+  const ctx = {
+    font: '',
+    fillStyle: '',
+    strokeStyle: '',
+    lineWidth: 1,
+    lineJoin: 'round',
+    miterLimit: 2,
+    textAlign: 'center',
+    textBaseline: 'middle',
+    shadowColor: '',
+    shadowBlur: 0,
+    shadowOffsetY: 0,
+    save() {},
+    restore() {},
+    beginPath() {},
+    closePath() {},
+    moveTo() {},
+    lineTo() {},
+    arcTo() {},
+    quadraticCurveTo() {},
+    fill() {},
+    stroke() {},
+    measureText(text: string) {
+      return { width: Array.from(text).length * 10 };
+    },
+    fillText(text: string) {
+      filledTexts.push(text);
+    },
+    strokeText(text: string) {
+      strokedTexts.push(text);
+    },
+  } as unknown as CanvasRenderingContext2D;
+
+  return { ctx, filledTexts, strokedTexts };
+}
+
 describe('khmerSubtitleRenderer', () => {
-  it('defaults Hardsub to OFF with Kantumruy Pro at bottom-center (0.5, 0.80)', () => {
+  it('defaults Hardsub to OFF with showVietnamese OFF and Kantumruy Pro at bottom-center (0.5, 0.80)', () => {
     assert.equal(DEFAULT_SUBTITLE_STYLE_CONFIG.enabled, false);
+    assert.equal(DEFAULT_SUBTITLE_STYLE_CONFIG.showVietnamese, false);
     assert.equal(DEFAULT_SUBTITLE_STYLE_CONFIG.preset, 'tiktok');
     assert.equal(DEFAULT_SUBTITLE_STYLE_CONFIG.fontFamily, 'Kantumruy Pro');
     assert.equal(DEFAULT_SUBTITLE_STYLE_CONFIG.posX, 0.5);
@@ -66,8 +107,8 @@ describe('khmerSubtitleRenderer', () => {
     assert.deepEqual(wrapped, ['សួស្តី', 'កម្ពុជា']);
   });
 
-  it('clamps subtitle positions strictly inside safe normalized bounds', () => {
-    assert.deepEqual(clampSubtitlePosition(-0.5, 1.4), { posX: 0.06, posY: 0.94 });
+  it('clamps subtitle positions strictly inside safe normalized bounds (0.08..0.92)', () => {
+    assert.deepEqual(clampSubtitlePosition(-0.5, 1.4), { posX: 0.08, posY: 0.92 });
     assert.deepEqual(clampSubtitlePosition(0.5, 0.8), { posX: 0.5, posY: 0.8 });
     assert.deepEqual(clampSubtitlePosition(Number.NaN, Number.POSITIVE_INFINITY), {
       posX: 0.5,
@@ -94,14 +135,26 @@ describe('khmerSubtitleRenderer', () => {
     });
   });
 
-  it('updates bgOpacity cleanly when applying presets and sanitizes invalid persisted values', () => {
+  it('updates bgOpacity & showVietnamese cleanly when applying presets and sanitizes invalid persisted values', () => {
     const cover = applySubtitlePreset(DEFAULT_SUBTITLE_STYLE_CONFIG, 'cover_box');
     assert.equal(cover.preset, 'cover_box');
     assert.equal(cover.bgOpacity, SUBTITLE_PRESET_META.cover_box.defaultBgOpacity);
+    assert.equal(cover.showVietnamese, false);
 
-    const ads = applySubtitlePreset(cover, 'ads_yellow');
+    const bilingual = applySubtitlePreset(cover, 'bilingual');
+    assert.equal(bilingual.preset, 'bilingual');
+    assert.equal(bilingual.showVietnamese, true);
+
+    const ads = applySubtitlePreset(bilingual, 'ads_yellow');
     assert.equal(ads.preset, 'ads_yellow');
     assert.equal(ads.bgOpacity, 0);
+    assert.equal(ads.showVietnamese, false);
+
+    // Backward compatibility: persisted config without showVietnamese defaults to true only for 'bilingual'
+    const legacyBilingual = sanitizeSubtitleStyleConfig({ preset: 'bilingual' });
+    assert.equal(legacyBilingual.showVietnamese, true);
+    const legacyTiktok = sanitizeSubtitleStyleConfig({ preset: 'tiktok' });
+    assert.equal(legacyTiktok.showVietnamese, false);
 
     const sanitized = sanitizeSubtitleStyleConfig({
       enabled: true,
@@ -116,11 +169,54 @@ describe('khmerSubtitleRenderer', () => {
     assert.equal(sanitized.enabled, true);
     assert.equal(sanitized.preset, 'tiktok');
     assert.equal(sanitized.fontFamily, 'Kantumruy Pro');
-    assert.equal(sanitized.fontSizePercent, 8);
-    assert.equal(sanitized.maxWidthPercent, 50);
-    assert.equal(sanitized.posX, 0.94);
-    assert.equal(sanitized.posY, 0.06);
+    assert.equal(sanitized.fontSizePercent, 8.5);
+    assert.equal(sanitized.maxWidthPercent, 45);
+    assert.equal(sanitized.posX, 0.92);
+    assert.equal(sanitized.posY, 0.08);
     assert.equal(sanitized.bgOpacity, 1);
+    assert.equal(sanitized.showVietnamese, false);
+  });
+
+  it('gates Vietnamese subtitle rendering strictly on style.showVietnamese in drawSubtitleOnCanvas', () => {
+    const cue = {
+      khmerText: 'សួស្តីអ្នកទាំងអស់គ្នា',
+      vietnameseText: 'Xin chào mọi người',
+    };
+
+    const khmerOnlyRun = createMockCanvasContext();
+    drawSubtitleOnCanvas(
+      khmerOnlyRun.ctx,
+      1080,
+      1920,
+      cue,
+      { ...DEFAULT_SUBTITLE_STYLE_CONFIG, enabled: true, preset: 'bilingual', showVietnamese: false }
+    );
+    assert.ok(
+      khmerOnlyRun.filledTexts.some((t) => t.includes('សួស្តី')),
+      'Expected Khmer text to be drawn'
+    );
+    assert.equal(
+      khmerOnlyRun.filledTexts.some((t) => t.includes('Xin chào')),
+      false,
+      'Vietnamese text must NOT be drawn when showVietnamese is false'
+    );
+
+    const bilingualRun = createMockCanvasContext();
+    drawSubtitleOnCanvas(
+      bilingualRun.ctx,
+      1080,
+      1920,
+      cue,
+      { ...DEFAULT_SUBTITLE_STYLE_CONFIG, enabled: true, preset: 'tiktok', showVietnamese: true }
+    );
+    assert.ok(
+      bilingualRun.filledTexts.some((t) => t.includes('សួស្តី')),
+      'Expected Khmer text to be drawn'
+    );
+    assert.ok(
+      bilingualRun.filledTexts.some((t) => t.includes('Xin chào')),
+      'Expected Vietnamese text to be drawn when showVietnamese is true'
+    );
   });
 
   it('computes exact object-contain video rectangle for both portrait and landscape videos', () => {

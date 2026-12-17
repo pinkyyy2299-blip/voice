@@ -20,9 +20,11 @@ import {
 import type {
   CharacterProfile,
   DialogueLine,
+  ExportAspectRatio,
   LineTimingMetrics,
   MixerSettings,
   RecordingTake,
+  VideoFitMode,
   VoiceMode,
 } from '../types';
 import { BUILTIN_BGM_LIST, normalizeLegacyBgmId } from '../data/presets';
@@ -76,6 +78,11 @@ interface Step3VideoPreviewStageProps {
   subtitleStyle?: SubtitleStyleConfig;
   onChangeSubtitleStyle?: (patch: Partial<SubtitleStyleConfig>) => void;
   lineTimingMetrics?: Record<string, LineTimingMetrics>;
+  /** Target aspect ratio & fit mode (defaults to 9:16 Reels/TikTok + blur_pad) */
+  exportAspectRatio?: ExportAspectRatio;
+  onChangeExportAspectRatio?: (ratio: ExportAspectRatio) => void;
+  videoFitMode?: VideoFitMode;
+  onChangeVideoFitMode?: (mode: VideoFitMode) => void;
 }
 
 const DEFAULT_TRACK1_BARS = [
@@ -120,10 +127,16 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
   subtitleStyle,
   onChangeSubtitleStyle,
   lineTimingMetrics,
+  exportAspectRatio = '9:16',
+  onChangeExportAspectRatio,
+  videoFitMode = 'blur_pad',
+  onChangeVideoFitMode,
 }) => {
   const stageBoxRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const bgVideoRef = useRef<HTMLVideoElement | null>(null);
   const dubAudioRef = useRef<HTMLAudioElement | null>(null);
+  const lastVolumeBeforeMuteRef = useRef<number>(95);
 
   const [audioSource, setAudioSource] = useState<'dub' | 'original'>(
     activeTake ? 'dub' : 'original'
@@ -260,10 +273,14 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
 
   const syncDubAudioToVideo = (forceResume = false) => {
     const vid = videoRef.current;
+    const bgVid = bgVideoRef.current;
     const aud = dubAudioRef.current;
     if (!hasVideoSource || !vid) return;
     const t = vid.currentTime;
     setCurrentTime(t);
+    if (bgVid && Math.abs(bgVid.currentTime - t) > 0.15) {
+      bgVid.currentTime = t;
+    }
     if (effectiveAudioSource === 'dub' && aud && activeTake) {
       const audDur = Number.isFinite(aud.duration) && aud.duration > 0 ? aud.duration : Infinity;
       if (t < audDur && Math.abs(aud.currentTime - t) > AV_SYNC_DRIFT_THRESHOLD_SEC) {
@@ -281,11 +298,15 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
     let rafId = 0;
     const tick = () => {
       const vid = videoRef.current;
+      const bgVid = bgVideoRef.current;
       const aud = dubAudioRef.current;
 
       if (hasVideoSource && vid) {
         const t = vid.currentTime;
         setCurrentTime(t);
+        if (bgVid && Math.abs(bgVid.currentTime - t) > 0.15) {
+          bgVid.currentTime = t;
+        }
         if (effectiveAudioSource === 'dub' && aud && activeTake) {
           const audDur = Number.isFinite(aud.duration) && aud.duration > 0 ? aud.duration : Infinity;
           if (Math.abs(aud.currentTime - t) > AV_SYNC_DRIFT_THRESHOLD_SEC && t < audDur) {
@@ -306,10 +327,12 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
 
   const handleTogglePlay = async () => {
     const vid = videoRef.current;
+    const bgVid = bgVideoRef.current;
     const aud = dubAudioRef.current;
 
     if (isPlaying) {
       vid?.pause();
+      bgVid?.pause();
       aud?.pause();
       setIsPlaying(false);
       return;
@@ -321,7 +344,12 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
       if (hasVideoSource && vid) {
         if (vid.ended || vid.currentTime >= effectiveDuration - 0.08) {
           vid.currentTime = 0;
+          if (bgVid) bgVid.currentTime = 0;
           if (aud) aud.currentTime = 0;
+        }
+        if (bgVid) {
+          bgVid.currentTime = vid.currentTime;
+          void bgVid.play().catch(() => {});
         }
         if (aud && activeTake) {
           aud.currentTime = Math.min(vid.currentTime, aud.duration || vid.currentTime);
@@ -347,6 +375,9 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
     setCurrentTime(clamped);
     if (videoRef.current) {
       videoRef.current.currentTime = clamped;
+    }
+    if (bgVideoRef.current) {
+      bgVideoRef.current.currentTime = clamped;
     }
     if (dubAudioRef.current) {
       const maxAud = dubAudioRef.current.duration || clamped;
@@ -414,152 +445,258 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
         />
       ) : null}
 
-      {/* 1. LIVE 16:9 VIDEO PREVIEW STAGE (or Studio Audio Stage when Text-only) */}
+      {/* 0. COMPACT ASPECT RATIO & FIT MODE HEADER BAR */}
       <div
-        ref={stageBoxRef}
-        className={`relative bg-[#060A14] overflow-hidden border-b border-slate-200 dark:border-white/10 group ${
-          compactStageOnly
-            ? subtitleStyle?.enabled
-              ? 'h-[224px] sm:h-[244px]'
-              : 'h-[196px] sm:h-[212px]'
-            : 'aspect-video'
-        }`}
+        data-testid="preview-aspect-toolbar"
+        className="px-3 py-2 bg-slate-50 dark:bg-[#0D1629] border-b border-slate-200 dark:border-white/10 flex flex-wrap items-center justify-between gap-2"
       >
-        {hasVideoSource && videoUrl ? (
-          <video
-            ref={videoRef}
-            src={videoUrl}
-            playsInline
-            muted={effectiveAudioSource === 'dub'}
-            preload="metadata"
-            onLoadedMetadata={(e) => {
-              const dur = e.currentTarget.duration;
-              if (Number.isFinite(dur) && dur > 0) setDuration(dur);
-              if (e.currentTarget.videoWidth > 0 && e.currentTarget.videoHeight > 0) {
-                setVideoNaturalDimensions({
-                  width: e.currentTarget.videoWidth,
-                  height: e.currentTarget.videoHeight,
-                });
-              }
-              applyExclusiveAudioRouting(effectiveAudioSource, volume);
-            }}
-            onTimeUpdate={() => syncDubAudioToVideo(false)}
-            onPlaying={() => syncDubAudioToVideo(true)}
-            onSeeked={() => syncDubAudioToVideo(false)}
-            onWaiting={() => {
-              dubAudioRef.current?.pause();
-            }}
-            onEnded={() => {
-              setIsPlaying(false);
-              dubAudioRef.current?.pause();
-            }}
-            onClick={() => void handleTogglePlay()}
-            className="w-full h-full object-contain cursor-pointer"
-          />
-        ) : subtitleStyle?.enabled ? (
-          /* Clean Dark 16:9 Preview Canvas Backdrop so WYSIWYG Hardsub pops clearly */
-          <div className="w-full h-full relative bg-gradient-to-br from-[#070B14] via-[#0E1729] to-[#081222]">
-            <div
-              className="absolute inset-0 opacity-20 pointer-events-none"
-              style={{
-                backgroundImage:
-                  'radial-gradient(circle at 1px 1px, rgba(148,163,184,0.35) 1px, transparent 0)',
-                backgroundSize: '20px 20px',
-              }}
-            />
-          </div>
-        ) : (
-          /* Clean Text-Only Studio Stage */
-          <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center bg-gradient-to-br from-[#0B1120] via-[#111A2E] to-[#0E1E36]">
-            <div className="w-12 h-12 rounded-2xl bg-cyan-500/15 border border-cyan-400/35 text-cyan-300 flex items-center justify-center mb-3 shadow-[0_0_24px_rgba(34,211,238,0.2)]">
-              <AudioWaveform className="w-6 h-6" aria-hidden="true" />
-            </div>
-            <p className="text-sm font-bold text-white">
-              {activeTake
-                ? 'Chế độ Phòng thu Audio (Không có Video gốc)'
-                : 'Chưa tải Video gốc — Đang ở chế độ Kịch bản thoại'}
-            </p>
-            <p className="text-xs text-slate-400 mt-1 max-w-sm">
-              {activeTake
-                ? 'Bạn có thể phát ngay bản thu Khmer bên dưới hoặc tải video ở Bước 1 để ghép xuất MP4.'
-                : 'Bấm "Tạo lồng tiếng & Mix" bên dưới để tạo file WAV, hoặc tải Video gốc ở Bước 1.'}
-            </p>
-            {onGoToStep1 ? (
+        <div
+          role="radiogroup"
+          aria-label="Chọn tỷ lệ khung hình xem trước và xuất"
+          className="inline-flex flex-wrap items-center gap-1"
+        >
+          {(
+            [
+              { id: '9:16', label: '9:16 Reels/TikTok', testId: 'preview-aspect-9-16' },
+              { id: '16:9', label: '16:9', testId: 'preview-aspect-16-9' },
+              { id: '1:1', label: '1:1', testId: 'preview-aspect-1-1' },
+              { id: 'original', label: 'Gốc', testId: 'preview-aspect-original' },
+            ] as const
+          ).map((opt) => {
+            const active = exportAspectRatio === opt.id;
+            return (
               <button
+                key={opt.id}
                 type="button"
-                onClick={onGoToStep1}
-                className="mt-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/40 text-xs font-bold text-cyan-200 transition-colors"
+                role="radio"
+                aria-checked={active}
+                data-testid={opt.testId}
+                onClick={() => onChangeExportAspectRatio?.(opt.id)}
+                className={`px-2 py-1 rounded-md text-[11px] font-bold border transition-colors whitespace-nowrap ${
+                  active
+                    ? 'bg-cyan-600 dark:bg-[#22D3EE] text-white dark:text-slate-950 border-cyan-600 dark:border-[#22D3EE]'
+                    : 'bg-white dark:bg-[#111A2E] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-white/10 hover:border-cyan-400/60'
+                }`}
               >
-                <Upload className="w-3.5 h-3.5" aria-hidden="true" />
-                Tải Video ở Bước 1
+                {opt.label}
               </button>
-            ) : null}
-          </div>
-        )}
-
-        {/* Interactive WYSIWYG Hardsub Drag & Drop Overlay (only when Hardsub is enabled) */}
-        {subtitleStyle?.enabled && onChangeSubtitleStyle ? (
-          <SubtitlePreviewOverlay
-            stageRef={stageBoxRef}
-            videoDimensions={hasVideoSource ? videoNaturalDimensions : null}
-            cue={
-              findActiveHardsubCue(hardsubCues, currentTime) ??
-              (isPlaying
-                ? null
-                : activeLine
-                  ? {
-                      khmerText: activeLine.khmerText,
-                      vietnameseText: activeLine.vietnameseMeaning,
-                    }
-                  : hardsubCues[0] ?? null)
-            }
-            styleConfig={subtitleStyle}
-            onChangeStyle={onChangeSubtitleStyle}
-          />
-        ) : null}
-
-        {/* Top-Left Video Filename Pill & Top-Right Fullscreen NLE Button */}
-        <div className="absolute top-2.5 left-2.5 right-2.5 z-20 flex items-center justify-between gap-2 pointer-events-none">
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950/75 backdrop-blur-md border border-white/10 text-[11px] font-semibold text-slate-100 max-w-[70%] truncate">
-            <Film className="w-3 h-3 text-cyan-400 shrink-0" aria-hidden="true" />
-            <span className="truncate">
-              {videoFileName || (hasVideoSource ? 'Video gốc' : 'Phòng thu Khmer')}
-            </span>
-          </span>
-
-          {hasVideoSource && activeTake ? (
-            <button
-              type="button"
-              data-testid="open-sync-video-preview-button"
-              onClick={onOpenSyncVideoPreview}
-              title="Mở trình xem đồng bộ toàn màn hình (NLE Timeline)"
-              className="pointer-events-auto inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950/80 hover:bg-cyan-500 hover:text-slate-950 backdrop-blur-md border border-white/15 hover:border-cyan-400 text-[11px] font-bold text-cyan-200 transition-colors"
-            >
-              <Maximize2 className="w-3 h-3" aria-hidden="true" />
-              <span className="hidden sm:inline">Xem đồng bộ NLE</span>
-            </button>
-          ) : null}
+            );
+          })}
         </div>
 
-        {/* Synced Floating Dual-Line Subtitle Overlay (hidden when WYSIWYG Hardsub is active) */}
-        {activeLine && hasVideoSource && !subtitleStyle?.enabled ? (
-          <div className="absolute bottom-3 left-3 right-3 pointer-events-none flex justify-center">
-            <div className="max-w-[94%] rounded-xl bg-slate-950/80 backdrop-blur-sm border border-white/10 px-3.5 py-2 text-center shadow-lg">
-              <p className="font-khmer text-xs sm:text-sm font-bold text-white leading-snug line-clamp-2">
-                {activeLine.khmerText}
-              </p>
-              {activeLine.vietnameseMeaning ? (
-                <p className="text-[11px] text-cyan-200/90 mt-0.5 line-clamp-1">
-                  {activeLine.vietnameseMeaning}
-                </p>
-              ) : null}
-            </div>
+        {exportAspectRatio !== 'original' ? (
+          <div
+            role="radiogroup"
+            aria-label="Kiểu lấp khung video"
+            className="inline-flex items-center rounded-lg bg-white dark:bg-[#111A2E] p-0.5 border border-slate-200 dark:border-white/10"
+          >
+            {(
+              [
+                { id: 'blur_pad', label: 'Nền mờ đủ khung', testId: 'preview-fit-blur_pad' },
+                { id: 'crop_fill', label: 'Cắt đầy khung', testId: 'preview-fit-crop_fill' },
+              ] as const
+            ).map((opt) => {
+              const active = videoFitMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  data-testid={opt.testId}
+                  onClick={() => onChangeVideoFitMode?.(opt.id)}
+                  className={`px-2 py-0.5 rounded-md text-[10px] font-bold transition-colors whitespace-nowrap ${
+                    active
+                      ? 'bg-slate-900 dark:bg-cyan-500/20 text-white dark:text-[#22D3EE]'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
           </div>
         ) : null}
       </div>
 
-      {/* Compact Video Transport Bar */}
-      <div className="px-4 py-2.5 bg-slate-50 dark:bg-[#0D1629] border-b border-slate-200 dark:border-white/10 flex items-center gap-2.5">
+      {/* 1. TARGET ASPECT RATIO VIDEO PREVIEW STAGE (9:16 Reels/TikTok default) */}
+      <div className="relative bg-[#060A14] border-b border-slate-200 dark:border-white/10 px-2.5 py-2.5 flex items-center justify-center overflow-hidden">
+        {(() => {
+          const activeHardsubCue = findActiveHardsubCue(hardsubCues, currentTime);
+          const fallbackPreviewCue =
+            hardsubCues[0] ??
+            (lines[0]
+              ? {
+                  khmerText: lines[0].khmerText,
+                  vietnameseText: lines[0].vietnameseMeaning,
+                }
+              : null);
+          const effectiveHardsubCue = activeHardsubCue ?? fallbackPreviewCue;
+          const isPlaceholderCue = Boolean(!activeHardsubCue && effectiveHardsubCue);
+
+          const stageFrameClass =
+            exportAspectRatio === '9:16'
+              ? 'aspect-[9/16] h-[390px] sm:h-[470px] xl:h-[520px] max-h-[540px] xl:max-h-[580px] w-auto mx-auto'
+              : exportAspectRatio === '1:1'
+                ? 'aspect-square w-full max-w-[380px] sm:max-w-[440px] max-h-[460px] mx-auto'
+                : 'aspect-video w-full';
+
+          const useBlurBackdrop =
+            hasVideoSource &&
+            Boolean(videoUrl) &&
+            exportAspectRatio !== 'original' &&
+            videoFitMode === 'blur_pad';
+          const useCropCover =
+            hasVideoSource &&
+            Boolean(videoUrl) &&
+            exportAspectRatio !== 'original' &&
+            videoFitMode === 'crop_fill';
+
+          return (
+            <div
+              ref={stageBoxRef}
+              data-testid="step3-preview-aspect-frame"
+              data-aspect-ratio={exportAspectRatio}
+              data-fit-mode={videoFitMode}
+              className={`relative bg-black overflow-hidden rounded-xl border border-white/10 shadow-[0_8px_28px_rgba(0,0,0,0.55)] group ${stageFrameClass}`}
+            >
+              {hasVideoSource && videoUrl ? (
+                <>
+                  {useBlurBackdrop ? (
+                    <video
+                      ref={bgVideoRef}
+                      src={videoUrl}
+                      muted
+                      playsInline
+                      preload="metadata"
+                      aria-hidden="true"
+                      className="absolute inset-0 w-full h-full object-cover scale-110 blur-xl opacity-65 brightness-75 pointer-events-none"
+                    />
+                  ) : null}
+                  <video
+                    ref={videoRef}
+                    src={videoUrl}
+                    playsInline
+                    muted={effectiveAudioSource === 'dub'}
+                    preload="metadata"
+                    onLoadedMetadata={(e) => {
+                      const dur = e.currentTarget.duration;
+                      if (Number.isFinite(dur) && dur > 0) setDuration(dur);
+                      if (e.currentTarget.videoWidth > 0 && e.currentTarget.videoHeight > 0) {
+                        setVideoNaturalDimensions({
+                          width: e.currentTarget.videoWidth,
+                          height: e.currentTarget.videoHeight,
+                        });
+                      }
+                      applyExclusiveAudioRouting(effectiveAudioSource, volume);
+                    }}
+                    onTimeUpdate={() => syncDubAudioToVideo(false)}
+                    onPlaying={() => syncDubAudioToVideo(true)}
+                    onSeeked={() => syncDubAudioToVideo(false)}
+                    onWaiting={() => {
+                      bgVideoRef.current?.pause();
+                      dubAudioRef.current?.pause();
+                    }}
+                    onEnded={() => {
+                      setIsPlaying(false);
+                      bgVideoRef.current?.pause();
+                      dubAudioRef.current?.pause();
+                    }}
+                    onClick={() => void handleTogglePlay()}
+                    className={`relative z-10 w-full h-full cursor-pointer ${
+                      useCropCover ? 'object-cover' : 'object-contain'
+                    }`}
+                  />
+                </>
+              ) : subtitleStyle?.enabled ? (
+                /* Clean Dark Target-Aspect Preview Backdrop so WYSIWYG Hardsub pops clearly */
+                <div className="w-full h-full relative bg-gradient-to-br from-[#070B14] via-[#0E1729] to-[#081222]">
+                  <div
+                    className="absolute inset-0 opacity-20 pointer-events-none"
+                    style={{
+                      backgroundImage:
+                        'radial-gradient(circle at 1px 1px, rgba(148,163,184,0.35) 1px, transparent 0)',
+                      backgroundSize: '20px 20px',
+                    }}
+                  />
+                </div>
+              ) : (
+                /* Clean Text-Only Studio Stage */
+                <div className="w-full h-full flex flex-col items-center justify-center p-5 text-center bg-gradient-to-br from-[#0B1120] via-[#111A2E] to-[#0E1E36]">
+                  <div className="w-11 h-11 rounded-2xl bg-cyan-500/15 border border-cyan-400/35 text-cyan-300 flex items-center justify-center mb-3 shadow-[0_0_24px_rgba(34,211,238,0.2)]">
+                    <AudioWaveform className="w-5 h-5" aria-hidden="true" />
+                  </div>
+                  <p className="text-xs sm:text-sm font-bold text-white">
+                    {activeTake
+                      ? 'Phòng thu Audio (Chưa có Video gốc)'
+                      : 'Chưa tải Video gốc'}
+                  </p>
+                  <p className="text-[11px] text-slate-400 mt-1 max-w-[220px]">
+                    {activeTake
+                      ? 'Phát bản thu Khmer bên dưới hoặc tải video ở Bước 1 để ghép MP4.'
+                      : 'Tải Video ở Bước 1 hoặc bấm Tạo lồng tiếng để xuất WAV.'}
+                  </p>
+                  {onGoToStep1 ? (
+                    <button
+                      type="button"
+                      onClick={onGoToStep1}
+                      className="mt-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/40 text-xs font-bold text-cyan-200 transition-colors"
+                    >
+                      <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                      Tải Video
+                    </button>
+                  ) : null}
+                </div>
+              )}
+
+              {/* Interactive WYSIWYG Hardsub Drag & Resize Overlay */}
+              {subtitleStyle?.enabled && onChangeSubtitleStyle ? (
+                <SubtitlePreviewOverlay
+                  stageRef={stageBoxRef}
+                  videoDimensions={hasVideoSource ? videoNaturalDimensions : null}
+                  cue={effectiveHardsubCue}
+                  styleConfig={subtitleStyle}
+                  onChangeStyle={onChangeSubtitleStyle}
+                  exportAspectRatio={exportAspectRatio}
+                  isPreviewPlaceholder={isPlaceholderCue}
+                />
+              ) : null}
+
+              {/* Top-Left Compact Video Filename Pill */}
+              <div className="absolute top-2 left-2 right-2 z-10 flex items-center justify-between gap-1.5 pointer-events-none">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-950/75 backdrop-blur-md border border-white/10 text-[10px] font-semibold text-slate-100 max-w-[85%] truncate">
+                  <Film className="w-3 h-3 text-cyan-400 shrink-0" aria-hidden="true" />
+                  <span className="truncate">
+                    {videoFileName || (hasVideoSource ? 'Video gốc' : 'Khung 9:16 Khmer')}
+                  </span>
+                </span>
+              </div>
+
+              {/* Synced Floating Subtitle Overlay when Hardsub is OFF (Khmer-only unless showVietnamese is ON) */}
+              {activeLine && hasVideoSource && !subtitleStyle?.enabled ? (
+                <div className="absolute bottom-3 left-2.5 right-2.5 z-10 pointer-events-none flex justify-center">
+                  <div className="max-w-[94%] rounded-xl bg-slate-950/80 backdrop-blur-sm border border-white/10 px-3 py-1.5 text-center shadow-lg">
+                    <p className="font-khmer text-xs sm:text-sm font-bold text-white leading-snug line-clamp-2">
+                      {activeLine.khmerText}
+                    </p>
+                    {subtitleStyle?.showVietnamese && activeLine.vietnameseMeaning ? (
+                      <p className="text-[11px] text-cyan-200/90 mt-0.5 line-clamp-1">
+                        {activeLine.vietnameseMeaning}
+                      </p>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          );
+        })()}
+      </div>
+
+      {/* Compact Video Transport Bar — placed cleanly BELOW the video frame (never covers bottom subtitles) */}
+      <div
+        data-testid="step3-video-transport-bar"
+        className="px-3.5 py-2.5 bg-slate-50 dark:bg-[#0D1629] border-b border-slate-200 dark:border-white/10 flex items-center gap-2"
+      >
         <button
           type="button"
           data-testid="step3-stage-play-button"
@@ -591,12 +728,26 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
           className="flex-1 studio-slider min-w-0"
         />
 
-        <div className="hidden sm:flex items-center gap-1.5 w-20 shrink-0">
-          {volume === 0 ? (
-            <VolumeX className="w-3.5 h-3.5 text-slate-400 shrink-0" aria-hidden="true" />
-          ) : (
-            <Volume2 className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400 shrink-0" aria-hidden="true" />
-          )}
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            aria-label={volume === 0 ? 'Bật tiếng xem trước' : 'Tắt tiếng xem trước'}
+            onClick={() => {
+              if (volume === 0) {
+                setVolume(lastVolumeBeforeMuteRef.current || 95);
+              } else {
+                lastVolumeBeforeMuteRef.current = volume;
+                setVolume(0);
+              }
+            }}
+            className="p-1.5 rounded-lg text-slate-500 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10 transition-colors"
+          >
+            {volume === 0 ? (
+              <VolumeX className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+            ) : (
+              <Volume2 className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" aria-hidden="true" />
+            )}
+          </button>
           <input
             type="range"
             aria-label="Âm lượng phát xem trước"
@@ -605,9 +756,23 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
             step={1}
             value={volume}
             onChange={(e) => setVolume(Number(e.target.value))}
-            className="w-full studio-slider"
+            className="hidden sm:block w-16 studio-slider"
           />
         </div>
+
+        {hasVideoSource && activeTake ? (
+          <button
+            type="button"
+            data-testid="open-sync-video-preview-button"
+            onClick={onOpenSyncVideoPreview}
+            title="Mở trình xem đồng bộ toàn màn hình (Sync Preview)"
+            aria-label="Mở trình xem đồng bộ toàn màn hình"
+            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-white dark:bg-[#16213A] hover:bg-cyan-500 hover:text-slate-950 border border-slate-200 dark:border-white/15 hover:border-cyan-400 text-[11px] font-bold text-cyan-700 dark:text-cyan-200 transition-colors shrink-0"
+          >
+            <Maximize2 className="w-3.5 h-3.5" aria-hidden="true" />
+            <span className="hidden xl:inline">Sync</span>
+          </button>
+        ) : null}
       </div>
 
       {/* Body Controls */}

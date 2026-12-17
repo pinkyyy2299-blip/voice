@@ -166,3 +166,25 @@ test('buildSubtitleFilename generates clean ASCII filenames with language and fo
   assert.equal(buildSubtitleFilename('   ', 'vtt', 'khmer'), 'khmer_studio_subtitles_km.vtt');
   assert.equal(buildSubtitleFilename('Video 01', 'srt', 'vietnamese'), 'video_01_vi.srt');
 });
+
+test('exportSubtitles in default khmer mode outputs strictly Khmer text with zero Vietnamese lines in both SRT and VTT', () => {
+  const srt = exportSubtitles({
+    lines: SAMPLE_LINES,
+    format: 'srt',
+    languageMode: 'khmer',
+  });
+  assert.ok(srt.content.includes('សួស្តីបងប្អូនទាំងអស់គ្នា'));
+  assert.ok(srt.content.includes('ថ្ងៃនេះមានប្រូម៉ូសិនពិសេស —> ៥០%'));
+  assert.equal(srt.content.includes('Chào tất cả anh chị em'), false);
+  assert.equal(srt.content.includes('Hôm nay có khuyến mãi đặc biệt 50%'), false);
+
+  const vtt = exportSubtitles({
+    lines: SAMPLE_LINES,
+    format: 'vtt',
+    languageMode: 'khmer',
+  });
+  assert.ok(vtt.content.startsWith('WEBVTT\n\n'));
+  assert.ok(vtt.content.includes('សួស្តីបងប្អូនទាំងអស់គ្នា'));
+  assert.equal(vtt.content.includes('Chào tất cả anh chị em'), false);
+  assert.equal(vtt.content.includes('Hôm nay có khuyến mãi đặc biệt 50%'), false);
+});
