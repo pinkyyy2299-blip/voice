@@ -1,16 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  clearCachedVerifiedProfiles,
   getCurrentUserProfile,
   LOCAL_ACCOUNTS_STORAGE_KEY,
+  readCachedVerifiedProfile,
   requestPasswordReset,
+  shouldAcceptIncomingProfileUpdate,
   signInAccount,
   signOutAccount,
   signUpAccount,
   updateAccountPassword,
   verifyLocalOtpAndResetPassword,
+  writeCachedVerifiedProfile,
   type StorageLike,
 } from './authService';
+import type { UserProfile } from '../types';
 
 function createMemoryStorage(): StorageLike {
   const map = new Map<string, string>();
@@ -183,3 +188,80 @@ test('authService Local Mode: forgot password 6-digit OTP reset & authenticated 
   );
   assert.equal(finalLogin.ok, true);
 });
+
+test('authService anti-downgrade guard: verified Admin/Agency/Pro profiles are cached and NEVER downgraded by transient fallbacks', () => {
+  const storage = createMemoryStorage();
+
+  const verifiedAdmin: UserProfile = {
+    id: 'uid-admin-1',
+    email: 'admin@studio.vn',
+    fullName: 'Admin Boss',
+    role: 'admin',
+    plan: 'agency',
+    expiresAt: null,
+    status: 'active',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    authMode: 'supabase',
+    isFallbackProfile: false,
+  };
+
+  const transientFreeFallback: UserProfile = {
+    id: 'uid-admin-1',
+    email: 'admin@studio.vn',
+    fullName: 'admin',
+    role: 'user',
+    plan: 'free',
+    expiresAt: '2026-01-04T00:00:00.000Z',
+    status: 'active',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    authMode: 'supabase',
+    isFallbackProfile: true,
+  };
+
+  const verifiedPro: UserProfile = {
+    id: 'uid-pro-1',
+    email: 'pro@studio.vn',
+    fullName: 'Khách Pro',
+    role: 'user',
+    plan: 'pro',
+    expiresAt: '2027-01-01T00:00:00.000Z',
+    status: 'active',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    authMode: 'supabase',
+    isFallbackProfile: false,
+  };
+
+  // Fallback profiles are NOT allowed to overwrite the verified cache
+  writeCachedVerifiedProfile(verifiedAdmin, storage);
+  writeCachedVerifiedProfile(transientFreeFallback, storage);
+  const cached = readCachedVerifiedProfile('uid-admin-1', storage);
+  assert.ok(cached);
+  assert.equal(cached.role, 'admin');
+  assert.equal(cached.plan, 'agency');
+  assert.equal(cached.expiresAt, null);
+
+  // Anti-downgrade check: fallback NEVER downgrades verified Admin or Pro/Agency
+  assert.equal(shouldAcceptIncomingProfileUpdate(verifiedAdmin, transientFreeFallback), false);
+  assert.equal(
+    shouldAcceptIncomingProfileUpdate(verifiedPro, {
+      ...transientFreeFallback,
+      id: 'uid-pro-1',
+    }),
+    false
+  );
+
+  // Genuine DB-verified update IS accepted (e.g. admin upgraded or plan renewed)
+  assert.equal(
+    shouldAcceptIncomingProfileUpdate(verifiedPro, {
+      ...verifiedPro,
+      plan: 'agency',
+      isFallbackProfile: false,
+    }),
+    true
+  );
+
+  // Clearing cache on sign-out removes cached verified profile
+  clearCachedVerifiedProfiles('uid-admin-1', storage);
+  assert.equal(readCachedVerifiedProfile('uid-admin-1', storage), null);
+});
+

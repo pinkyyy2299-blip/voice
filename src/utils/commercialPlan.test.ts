@@ -176,16 +176,39 @@ test('commercialPlan: Expired non-admin account locks creation buttons while adm
 
   const adminUser = makeUser({
     role: 'admin',
-    plan: 'pro',
+    plan: 'free',
+    status: 'locked',
     expiresAt: '2020-01-01T00:00:00Z',
   });
   const adminAccess = evaluateCommercialAccess(adminUser, nowMs);
   assert.equal(adminAccess.isAdmin, true);
+  assert.equal(adminAccess.isLocked, false);
   assert.equal(adminAccess.isExpired, false);
   assert.equal(adminAccess.canCreateNewContent, true);
   assert.equal(adminAccess.canExportMp4, true);
+  assert.equal(adminAccess.canUseAutoSaveFolder, true);
   assert.equal(adminAccess.maxVideoDurationSec, null);
   assert.equal(adminAccess.requiresSingleSession, false);
+  assert.equal(adminAccess.planDisplayLabel, 'Quản trị viên (Admin)');
+  assert.equal(adminAccess.expiresAtFormatted, 'Vĩnh viễn');
+
+  const proNullExpiry = evaluateCommercialAccess(
+    makeUser({ plan: 'pro', expiresAt: null }),
+    nowMs
+  );
+  assert.equal(proNullExpiry.isLifetime, true);
+  assert.equal(proNullExpiry.isExpired, false);
+  assert.equal(proNullExpiry.expiresAtFormatted, 'Vĩnh viễn');
+  assert.equal(proNullExpiry.planDisplayLabel, 'PRO Vĩnh viễn');
+
+  const agencyNullExpiry = evaluateCommercialAccess(
+    makeUser({ plan: 'agency', expiresAt: null }),
+    nowMs
+  );
+  assert.equal(agencyNullExpiry.isLifetime, true);
+  assert.equal(agencyNullExpiry.isExpired, false);
+  assert.equal(agencyNullExpiry.expiresAtFormatted, 'Vĩnh viễn');
+  assert.equal(agencyNullExpiry.planDisplayLabel, 'AGENCY Vĩnh viễn');
 });
 
 test('commercialPlan: Single Active Session applies strictly to Free & Pro, NOT Agency or Admin', () => {

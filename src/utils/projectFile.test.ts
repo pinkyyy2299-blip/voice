@@ -174,3 +174,74 @@ test('buildProjectDownloadFilename generates clean .khmerproj.json filenames', (
     'khmer_studio_project.khmerproj.json'
   );
 });
+
+test('buildProjectFileJson & parseProjectFileJson preserve and sanitize per-segment subtitleStyleOverride', () => {
+  const linesWithOverride: DialogueLine[] = [
+    {
+      ...SAMPLE_LINES[0],
+      subtitleStyleOverride: {
+        preset: 'solid_black',
+        posX: 0.48,
+        posY: 0.72,
+        maxWidthPercent: 86,
+        boxHeightPercent: 22,
+        bgOpacity: 1,
+        showVietnamese: true,
+      },
+    },
+  ];
+
+  const json = buildProjectFileJson({
+    scriptTitle: 'Hardsub Override Project',
+    contextSummary: 'Test per-segment override',
+    voiceMode: 'single',
+    characters: SAMPLE_CHARACTERS,
+    lines: linesWithOverride,
+    mixerSettings: FALLBACK_MIXER,
+  });
+
+  const parsed = parseProjectFileJson(json, FALLBACK_MIXER);
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.deepEqual(parsed.project.lines[0].subtitleStyleOverride, {
+      preset: 'solid_black',
+      posX: 0.48,
+      posY: 0.72,
+      maxWidthPercent: 86,
+      boxHeightPercent: 22,
+      bgOpacity: 1,
+      showVietnamese: true,
+    });
+  }
+
+  // Clamps out-of-range numeric override values and drops unknown keys
+  const untrustedJson = JSON.stringify({
+    schemaVersion: 1,
+    scriptTitle: 'Clamp Override',
+    voiceMode: 'single',
+    characters: SAMPLE_CHARACTERS,
+    lines: [
+      {
+        ...SAMPLE_LINES[0],
+        subtitleStyleOverride: {
+          posX: 999,
+          posY: -50,
+          bgOpacity: 5,
+          maliciousField: 'drop_me',
+        },
+      },
+    ],
+    mixerSettings: FALLBACK_MIXER,
+  });
+  const clamped = parseProjectFileJson(untrustedJson, FALLBACK_MIXER);
+  assert.equal(clamped.ok, true);
+  if (clamped.ok) {
+    const ov = clamped.project.lines[0].subtitleStyleOverride;
+    assert.ok(ov);
+    assert.ok((ov.posX ?? 0) <= 0.95);
+    assert.ok((ov.posY ?? 0) >= 0.05);
+    assert.equal(ov.bgOpacity, 1);
+    assert.equal('maliciousField' in ov, false);
+  }
+});
+

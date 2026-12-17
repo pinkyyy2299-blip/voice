@@ -17,6 +17,7 @@ import {
   normalizeGender,
   normalizeVoiceId,
 } from './scriptHelpers';
+import { sanitizeSubtitleStyleOverride } from './khmerSubtitleRenderer';
 
 export const PROJECT_FILE_SCHEMA_VERSION = 1 as const;
 export const PROJECT_FILE_EXTENSION = '.khmerproj.json';
@@ -158,6 +159,9 @@ function sanitizeLineForProject(
 
   const startTime = cleanString(rec.startTime, 24).trim() || undefined;
   const endTime = cleanString(rec.endTime, 24).trim() || undefined;
+  const subtitleStyleOverride = sanitizeSubtitleStyleOverride(
+    rec.subtitleStyleOverride
+  );
 
   return {
     id: cleanString(rec.id, 80).trim() || `line_${index + 1}`,
@@ -173,6 +177,7 @@ function sanitizeLineForProject(
     ),
     actingNote: cleanString(rec.actingNote, 300).trim(),
     ...(voiceOverride ? { voiceOverride } : {}),
+    ...(subtitleStyleOverride ? { subtitleStyleOverride } : {}),
     ...(startTime ? { startTime } : {}),
     ...(endTime ? { endTime } : {}),
   };

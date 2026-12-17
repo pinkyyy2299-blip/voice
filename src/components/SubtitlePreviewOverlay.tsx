@@ -8,7 +8,9 @@ import {
   computeEdgeResizePatch,
   computeSubtitleBoxRect,
   ensureKhmerFontsReady,
+  hexToRgba,
   resolveSubtitleBoxBackgroundCss,
+  resolveSubtitleStyleForSegment,
   sanitizeSubtitleStyleConfig,
   snapSubtitlePosX,
   wrapKhmerText,
@@ -16,21 +18,39 @@ import {
   type SubtitleBoxLayoutMetrics,
   type SubtitleResizeHandle,
   type SubtitleStyleConfig,
+  type SubtitleStyleOverride,
   type TextMeasurer,
 } from '../utils/khmerSubtitleRenderer';
+
+type OverlayCueInput = Pick<HardsubCue, 'khmerText' | 'vietnameseText'> & {
+  lineId?: string;
+  styleOverride?: SubtitleStyleOverride;
+};
 
 interface SubtitlePreviewOverlayProps {
   stageRef: React.RefObject<HTMLDivElement | null>;
   videoDimensions: { width: number; height: number } | null;
-  cue: Pick<HardsubCue, 'khmerText' | 'vietnameseText'> | null;
+  cue: OverlayCueInput | null;
   styleConfig: SubtitleStyleConfig;
   onChangeStyle?: (patch: Partial<SubtitleStyleConfig>) => void;
   exportAspectRatio?: ExportAspectRatio;
   isPreviewPlaceholder?: boolean;
   readOnly?: boolean;
+  /** 1-based index of the active segment being edited/displayed */
+  activeSegmentIndex?: number;
+  /** Total number of dialogue segments */
+  totalSegments?: number;
+  /** Current editing scope ('global' edits all synced lines, 'segment' edits only active line) */
+  editScope?: 'global' | 'segment';
+  /** True when the displayed segment has a custom per-segment styleOverride */
+  hasSegmentOverride?: boolean;
+  onChangeEditScope?: (scope: 'global' | 'segment') => void;
+  onResetSegmentOverride?: () => void;
+  onApplySegmentStyleToAll?: () => void;
+  onNavigateSegment?: (delta: -1 | 1) => void;
 }
 
-const SAMPLE_PREVIEW_CUE: Pick<HardsubCue, 'khmerText' | 'vietnameseText'> = {
+const SAMPLE_PREVIEW_CUE: OverlayCueInput = {
   khmerText: 'សួស្តីអ្នកទាំងអស់គ្នា ថ្ងៃនេះមានប្រូម៉ូសិនពិសេសណាស់!',
   vietnameseText: 'Xin chào mọi người, hôm nay có khuyến mãi đặc biệt!',
 };
@@ -59,10 +79,22 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
   exportAspectRatio = '9:16',
   isPreviewPlaceholder = false,
   readOnly = false,
+  activeSegmentIndex = 1,
+  totalSegments = 1,
+  editScope = 'global',
+  hasSegmentOverride = false,
+  onChangeEditScope,
+  onResetSegmentOverride,
+  onApplySegmentStyleToAll,
+  onNavigateSegment,
 }) => {
   const styleConfig = useMemo(
-    () => sanitizeSubtitleStyleConfig(rawStyleConfig),
-    [rawStyleConfig]
+    () =>
+      resolveSubtitleStyleForSegment(
+        sanitizeSubtitleStyleConfig(rawStyleConfig),
+        cue?.styleOverride
+      ),
+    [rawStyleConfig, cue?.styleOverride]
   );
 
   const overlayRef = useRef<HTMLDivElement | null>(null);
@@ -171,7 +203,6 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
     interactiveWidth: number;
     interactiveLeft: number;
   } | null>(() => {
-    // Depend on fontTick so we re-measure once Google Fonts finish loading
     void fontTick;
     if (videoRect.width < 10 || videoRect.height < 10) return null;
 
@@ -235,9 +266,6 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
       secondaryLineCount: secondaryLines.length,
     });
 
-    // For boxed presets & full_band, layout.width IS already exact maxWidthPercent% (or 100%).
-    // For transparent text-only presets (tiktok / ads_yellow), expose full maxWidthPercent%
-    // on the interactive box so horizontal drag handles reflect & control exact wrap width.
     const interactiveWidth = layout.isFullBand
       ? videoRect.width
       : layout.isFixedWidthBox
@@ -369,11 +397,27 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
   }
 
   const { layout, primaryLines, secondaryLines, interactiveWidth, interactiveLeft } = computed;
+  const isSegmentScope = editScope === 'segment';
   const isInteracting = interactionMode !== null;
   const isDragging = interactionMode === 'drag';
-  const showInteractiveChrome = !readOnly && (isInteracting || isHovered || isSelected);
+  const showInteractiveChrome =
+    !readOnly && (isInteracting || isHovered || isSelected || isSegmentScope);
   const showSafeZoneOverlay = !readOnly && (isInteracting || styleConfig.showSafeZone);
   const isPortraitSafeZone = exportAspectRatio === '9:16' || videoRect.height > videoRect.width;
+
+  const accentBorderClass = isSegmentScope ? 'border-[#F59E0B]' : 'border-[#22D3EE]';
+  const accentBorderSoftClass = isSegmentScope
+    ? 'border-[#F59E0B]/85'
+    : 'border-[#22D3EE]/85';
+  const accentHoverBorderClass = isSegmentScope
+    ? 'hover:border-[#F59E0B]/75'
+    : 'hover:border-[#22D3EE]/70';
+  const accentHandleBarClass = isSegmentScope
+    ? 'bg-[#F59E0B] border border-slate-950/70 shadow-[0_0_8px_rgba(245,158,11,0.9)]'
+    : 'bg-[#22D3EE] border border-slate-950/70 shadow-[0_0_8px_rgba(34,211,238,0.9)]';
+  const accentCornerDotClass = isSegmentScope
+    ? 'bg-[#F59E0B] border-2 border-slate-950 shadow-[0_0_8px_rgba(245,158,11,0.9)]'
+    : 'bg-[#22D3EE] border-2 border-slate-950 shadow-[0_0_8px_rgba(34,211,238,0.9)]';
 
   const centeredLabel =
     Math.abs(styleConfig.posX - 0.5) < 0.005
@@ -389,7 +433,7 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
       ? Math.round(styleConfig.boxHeightPercent)
       : Math.round((layout.height / Math.max(1, videoRect.height)) * 100);
 
-  const toolbarBelow = layout.y < 40;
+  const toolbarBelow = layout.y < 92;
   const bgStyle = resolveSubtitleBoxBackgroundCss(styleConfig);
 
   // Typography styles matching drawSubtitleOnCanvas 1:1
@@ -405,8 +449,8 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
     if (styleConfig.preset === 'tiktok') {
       return {
         ...base,
-        color: '#FFFFFF',
-        WebkitTextStroke: `${Math.max(1.5, Math.round(layout.fontSize * 0.1))}px rgba(0, 0, 0, 0.96)`,
+        color: styleConfig.textColor,
+        WebkitTextStroke: `${Math.max(1.5, Math.round(layout.fontSize * 0.1))}px ${hexToRgba(styleConfig.strokeColor, 0.96)}`,
         paintOrder: 'stroke fill',
         textShadow: '0 2px 6px rgba(0, 0, 0, 0.88)',
       };
@@ -414,8 +458,8 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
     if (styleConfig.preset === 'ads_yellow') {
       return {
         ...base,
-        color: '#FFE600',
-        WebkitTextStroke: `${Math.max(2, Math.round(layout.fontSize * 0.13))}px #09090B`,
+        color: styleConfig.textColor,
+        WebkitTextStroke: `${Math.max(2, Math.round(layout.fontSize * 0.13))}px ${styleConfig.strokeColor}`,
         paintOrder: 'stroke fill',
         textShadow: '0 2px 6px rgba(0, 0, 0, 0.92)',
       };
@@ -423,22 +467,22 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
     if (styleConfig.preset === 'solid_white') {
       return {
         ...base,
-        color: '#0F172A',
+        color: styleConfig.textColor,
         textShadow: 'none',
       };
     }
     if (styleConfig.preset === 'blur_bar') {
       return {
         ...base,
-        color: '#FFFFFF',
-        WebkitTextStroke: `${Math.max(0.8, Number((layout.fontSize * 0.045).toFixed(1)))}px rgba(0, 0, 0, 0.85)`,
+        color: styleConfig.textColor,
+        WebkitTextStroke: `${Math.max(0.8, Number((layout.fontSize * 0.045).toFixed(1)))}px ${hexToRgba(styleConfig.strokeColor, 0.85)}`,
         paintOrder: 'stroke fill',
         textShadow: '0 1px 3px rgba(0, 0, 0, 0.72)',
       };
     }
     return {
       ...base,
-      color: '#FFFFFF',
+      color: styleConfig.textColor,
       textShadow: '0 1px 3px rgba(0, 0, 0, 0.55)',
     };
   })();
@@ -506,12 +550,16 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
         </div>
       ) : null}
 
-      {/* Smart Center Snap Guide Line (#22D3EE) */}
+      {/* Smart Center Snap Guide Line */}
       {isDragging && isSnappedToCenter ? (
         <div
           data-testid="hardsub-center-snap-guide"
           aria-hidden="true"
-          className="absolute top-0 bottom-0 left-1/2 -translate-x-1/2 border-l border-dashed border-[#22D3EE] shadow-[0_0_8px_rgba(34,211,238,0.85)] pointer-events-none"
+          className={`absolute top-0 bottom-0 left-1/2 -translate-x-1/2 border-l border-dashed pointer-events-none ${
+            isSegmentScope
+              ? 'border-[#F59E0B] shadow-[0_0_8px_rgba(245,158,11,0.85)]'
+              : 'border-[#22D3EE] shadow-[0_0_8px_rgba(34,211,238,0.85)]'
+          }`}
         />
       ) : null}
 
@@ -519,6 +567,10 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
       <div
         data-testid="hardsub-subtitle-box"
         data-preset={styleConfig.preset}
+        data-edit-scope={editScope}
+        data-has-override={hasSegmentOverride ? 'true' : 'false'}
+        data-text-color={styleConfig.textColor}
+        data-bg-color={styleConfig.bgColor}
         data-box-width-pct={effectiveDisplayWidthPercent}
         data-box-height-pct={effectiveDisplayHeightPercent}
         onPointerEnter={() => setIsHovered(true)}
@@ -535,6 +587,16 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
               : undefined,
         }}
       >
+        {/* Compact Segment Override Corner Tag */}
+        {!readOnly && (isSegmentScope || hasSegmentOverride) ? (
+          <div
+            data-testid="hardsub-segment-badge"
+            className="absolute -top-4 left-0 z-20 pointer-events-none inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#F59E0B] text-slate-950 text-[8px] font-extrabold leading-none shadow"
+          >
+            <span>Câu #{activeSegmentIndex} · Riêng</span>
+          </div>
+        ) : null}
+
         {/* Actual Subtitle Visual Background & Vertically/Horizontally Centered Text */}
         <div
           className="w-full h-full flex flex-col items-center justify-center overflow-hidden pointer-events-none"
@@ -581,77 +643,179 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
                 onClick={(e) => e.stopPropagation()}
                 onPointerDown={(e) => e.stopPropagation()}
                 className={`absolute left-1/2 -translate-x-1/2 ${
-                  toolbarBelow ? 'top-full pt-1.5' : 'bottom-full pb-1.5'
+                  toolbarBelow
+                    ? 'top-full pt-3'
+                    : isSegmentScope || hasSegmentOverride
+                      ? 'bottom-full pb-6'
+                      : 'bottom-full pb-3'
                 } z-30 pointer-events-auto`}
               >
-                <div className="inline-flex items-center gap-1 px-1.5 py-1 rounded-lg bg-slate-950/92 border border-[#22D3EE]/55 shadow-lg whitespace-nowrap">
-                  <button
-                    type="button"
-                    data-testid="hardsub-fontsize-dec"
-                    aria-label="Giảm cỡ chữ phụ đề"
-                    onClick={() =>
-                      onChangeStyle({
-                        fontSizePercent: Number(
-                          clampRange(
-                            styleConfig.fontSizePercent - 0.3,
-                            SUBTITLE_MIN_FONT_SIZE_PERCENT,
-                            SUBTITLE_MAX_FONT_SIZE_PERCENT
-                          ).toFixed(1)
-                        ),
-                      })
-                    }
-                    className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-cyan-500/25 text-[10px] font-extrabold text-white transition-colors"
-                  >
-                    A-
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="hardsub-fontsize-inc"
-                    aria-label="Tăng cỡ chữ phụ đề"
-                    onClick={() =>
-                      onChangeStyle({
-                        fontSizePercent: Number(
-                          clampRange(
-                            styleConfig.fontSizePercent + 0.3,
-                            SUBTITLE_MIN_FONT_SIZE_PERCENT,
-                            SUBTITLE_MAX_FONT_SIZE_PERCENT
-                          ).toFixed(1)
-                        ),
-                      })
-                    }
-                    className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-cyan-500/25 text-[10px] font-extrabold text-white transition-colors"
-                  >
-                    A+
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="hardsub-mini-center"
-                    aria-label="Căn giữa phụ đề theo chiều ngang"
-                    onClick={() => onChangeStyle({ posX: 0.5 })}
-                    className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-cyan-500/25 text-[10px] font-bold text-[#22D3EE] transition-colors"
-                  >
-                    Căn giữa
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="hardsub-mini-fit-height"
-                    aria-label="Đưa chiều cao khung về tự khít theo chữ"
-                    onClick={() => onChangeStyle({ boxHeightPercent: 0 })}
-                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold transition-colors ${
-                      styleConfig.boxHeightPercent === 0
-                        ? 'bg-cyan-500/25 text-[#22D3EE]'
-                        : 'bg-white/10 hover:bg-cyan-500/25 text-slate-200'
-                    }`}
-                  >
-                    Khít chữ
-                  </button>
-                  <span
-                    data-testid="hardsub-mini-metrics"
-                    className="pl-1 border-l border-white/15 text-[9px] font-mono text-slate-200"
-                  >
-                    Cỡ {styleConfig.fontSizePercent.toFixed(1)}% · Rộng{' '}
-                    {effectiveDisplayWidthPercent}% · Cao {effectiveDisplayHeightPercent}%
-                  </span>
+                <div
+                  className={`flex flex-col items-center gap-1 px-1.5 py-1 rounded-lg bg-slate-950/94 border shadow-xl ${
+                    isSegmentScope ? 'border-[#F59E0B]/70' : 'border-[#22D3EE]/55'
+                  }`}
+                >
+                  {/* Row 1: Scope Switcher + Prev/Next Segment + Quick Reset */}
+                  {onChangeEditScope || onNavigateSegment || (hasSegmentOverride && onResetSegmentOverride) ? (
+                    <div className="flex items-center gap-1 whitespace-nowrap">
+                      {onChangeEditScope ? (
+                        <div className="inline-flex items-center rounded bg-white/10 p-0.5">
+                          <button
+                            type="button"
+                            data-testid="subtitle-scope-global"
+                            aria-pressed={!isSegmentScope}
+                            onClick={() => onChangeEditScope('global')}
+                            className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold transition-colors ${
+                              !isSegmentScope
+                                ? 'bg-[#22D3EE] text-slate-950'
+                                : 'text-slate-200 hover:text-white'
+                            }`}
+                          >
+                            Tất cả câu
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="subtitle-scope-segment"
+                            aria-pressed={isSegmentScope}
+                            onClick={() => onChangeEditScope('segment')}
+                            className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold transition-colors ${
+                              isSegmentScope
+                                ? 'bg-[#F59E0B] text-slate-950'
+                                : 'text-slate-200 hover:text-white'
+                            }`}
+                          >
+                            Chỉ câu #{activeSegmentIndex}
+                          </button>
+                        </div>
+                      ) : null}
+
+                      {onNavigateSegment && totalSegments > 1 ? (
+                        <div className="inline-flex items-center gap-0.5">
+                          <button
+                            type="button"
+                            data-testid="subtitle-nav-prev"
+                            aria-label="Chuyển về câu thoại trước"
+                            title="Câu trước"
+                            onClick={() => onNavigateSegment(-1)}
+                            className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[10px] font-extrabold text-white transition-colors"
+                          >
+                            &lt;
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="subtitle-nav-next"
+                            aria-label="Chuyển sang câu thoại tiếp theo"
+                            title="Câu sau"
+                            onClick={() => onNavigateSegment(1)}
+                            className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[10px] font-extrabold text-white transition-colors"
+                          >
+                            &gt;
+                          </button>
+                        </div>
+                      ) : null}
+
+                      {hasSegmentOverride && onResetSegmentOverride ? (
+                        <button
+                          type="button"
+                          data-testid="hardsub-mini-reset-segment"
+                          title="Đưa câu này về đồng bộ theo kiểu chung"
+                          onClick={onResetSegmentOverride}
+                          className="px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/40 text-[9px] font-bold text-amber-200 transition-colors"
+                        >
+                          Mặc định
+                        </button>
+                      ) : null}
+
+                      {hasSegmentOverride && onApplySegmentStyleToAll ? (
+                        <button
+                          type="button"
+                          data-testid="hardsub-mini-apply-all"
+                          title="Áp dụng kiểu câu này cho toàn bộ video"
+                          onClick={onApplySegmentStyleToAll}
+                          className="px-1.5 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/35 border border-cyan-400/40 text-[9px] font-bold text-cyan-200 transition-colors"
+                        >
+                          Cho tất cả
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  {/* Row 2: Font Size, Center, Fit Height & Live Dimensions */}
+                  <div className="inline-flex items-center gap-1 whitespace-nowrap">
+                    <button
+                      type="button"
+                      data-testid="hardsub-fontsize-dec"
+                      aria-label="Giảm cỡ chữ phụ đề"
+                      onClick={() =>
+                        onChangeStyle({
+                          fontSizePercent: Number(
+                            clampRange(
+                              styleConfig.fontSizePercent - 0.3,
+                              SUBTITLE_MIN_FONT_SIZE_PERCENT,
+                              SUBTITLE_MAX_FONT_SIZE_PERCENT
+                            ).toFixed(1)
+                          ),
+                        })
+                      }
+                      className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-cyan-500/25 text-[10px] font-extrabold text-white transition-colors"
+                    >
+                      A-
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="hardsub-fontsize-inc"
+                      aria-label="Tăng cỡ chữ phụ đề"
+                      onClick={() =>
+                        onChangeStyle({
+                          fontSizePercent: Number(
+                            clampRange(
+                              styleConfig.fontSizePercent + 0.3,
+                              SUBTITLE_MIN_FONT_SIZE_PERCENT,
+                              SUBTITLE_MAX_FONT_SIZE_PERCENT
+                            ).toFixed(1)
+                          ),
+                        })
+                      }
+                      className="px-1.5 py-0.5 rounded bg-white/10 hover:bg-cyan-500/25 text-[10px] font-extrabold text-white transition-colors"
+                    >
+                      A+
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="hardsub-mini-center"
+                      aria-label="Căn giữa phụ đề theo chiều ngang"
+                      onClick={() => onChangeStyle({ posX: 0.5 })}
+                      className={`px-1.5 py-0.5 rounded bg-white/10 text-[10px] font-bold transition-colors ${
+                        isSegmentScope
+                          ? 'hover:bg-amber-500/25 text-[#F59E0B]'
+                          : 'hover:bg-cyan-500/25 text-[#22D3EE]'
+                      }`}
+                    >
+                      Căn giữa
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="hardsub-mini-fit-height"
+                      aria-label="Đưa chiều cao khung về tự khít theo chữ"
+                      onClick={() => onChangeStyle({ boxHeightPercent: 0 })}
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-bold transition-colors ${
+                        styleConfig.boxHeightPercent === 0
+                          ? isSegmentScope
+                            ? 'bg-amber-500/25 text-[#F59E0B]'
+                            : 'bg-cyan-500/25 text-[#22D3EE]'
+                          : 'bg-white/10 hover:bg-cyan-500/25 text-slate-200'
+                      }`}
+                    >
+                      Khít chữ
+                    </button>
+                    <span
+                      data-testid="hardsub-mini-metrics"
+                      className="pl-1 border-l border-white/15 text-[9px] font-mono text-slate-200"
+                    >
+                      Cỡ {styleConfig.fontSizePercent.toFixed(1)}% · Rộng{' '}
+                      {effectiveDisplayWidthPercent}% · Cao {effectiveDisplayHeightPercent}%
+                    </span>
+                  </div>
                 </div>
               </div>
             ) : null}
@@ -689,14 +853,18 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
                   posY: Number(clamped.posY.toFixed(4)),
                 });
               }}
-              className={`absolute inset-0 pointer-events-auto touch-none select-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#22D3EE] ${
-                layout.isFullBand ? 'rounded-none' : 'rounded-lg'
-              } ${
+              className={`absolute inset-0 pointer-events-auto touch-none select-none transition-colors focus-visible:outline-none focus-visible:ring-2 ${
+                isSegmentScope
+                  ? 'focus-visible:ring-[#F59E0B]'
+                  : 'focus-visible:ring-[#22D3EE]'
+              } ${layout.isFullBand ? 'rounded-none' : 'rounded-lg'} ${
                 isDragging
-                  ? 'cursor-grabbing border border-dashed border-[#22D3EE] bg-cyan-400/10 shadow-[0_0_14px_rgba(34,211,238,0.28)]'
+                  ? isSegmentScope
+                    ? 'cursor-grabbing border border-dashed border-[#F59E0B] bg-amber-400/10 shadow-[0_0_14px_rgba(245,158,11,0.3)]'
+                    : 'cursor-grabbing border border-dashed border-[#22D3EE] bg-cyan-400/10 shadow-[0_0_14px_rgba(34,211,238,0.28)]'
                   : showInteractiveChrome
-                    ? 'cursor-grab active:cursor-grabbing border border-dashed border-[#22D3EE]/85'
-                    : 'cursor-grab active:cursor-grabbing border border-transparent hover:border-[#22D3EE]/70'
+                    ? `cursor-grab active:cursor-grabbing border border-dashed ${accentBorderSoftClass}`
+                    : `cursor-grab active:cursor-grabbing border border-transparent ${accentHoverBorderClass}`
               }`}
             />
 
@@ -706,11 +874,11 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
                 data-testid="hardsub-placeholder-hint"
                 className="absolute -bottom-5 left-1/2 -translate-x-1/2 px-1.5 py-0.2 rounded bg-slate-950/75 text-[8px] font-semibold text-slate-300/90 whitespace-nowrap pointer-events-none"
               >
-                Xem thử vị trí
+                Xem thử vị trí (Câu #{activeSegmentIndex})
               </span>
             ) : null}
 
-            {/* 1. Left Edge Width Resize Handle (cursor-ew-resize, fixes Right edge) */}
+            {/* 1. Left Edge Width Resize Handle */}
             <div
               data-testid="subtitle-resize-left"
               role="slider"
@@ -728,10 +896,10 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
                   : 'opacity-0 hover:opacity-100 focus-visible:opacity-100'
               }`}
             >
-              <span className="w-1.5 h-6 rounded-full bg-[#22D3EE] border border-slate-950/70 shadow-[0_0_8px_rgba(34,211,238,0.9)]" />
+              <span className={`w-1.5 h-6 rounded-full ${accentHandleBarClass}`} />
             </div>
 
-            {/* 2. Right Edge Width Resize Handle (cursor-ew-resize, fixes Left edge) */}
+            {/* 2. Right Edge Width Resize Handle */}
             <div
               data-testid="subtitle-resize-right"
               role="slider"
@@ -749,10 +917,10 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
                   : 'opacity-0 hover:opacity-100 focus-visible:opacity-100'
               }`}
             >
-              <span className="w-1.5 h-6 rounded-full bg-[#22D3EE] border border-slate-950/70 shadow-[0_0_8px_rgba(34,211,238,0.9)]" />
+              <span className={`w-1.5 h-6 rounded-full ${accentHandleBarClass}`} />
             </div>
 
-            {/* 3. Top Edge Height Resize Handle (cursor-ns-resize, fixes Bottom edge) */}
+            {/* 3. Top Edge Height Resize Handle */}
             <div
               data-testid="subtitle-resize-top"
               role="slider"
@@ -770,10 +938,10 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
                   : 'opacity-0 hover:opacity-100 focus-visible:opacity-100'
               }`}
             >
-              <span className="h-1.5 w-7 rounded-full bg-[#22D3EE] border border-slate-950/70 shadow-[0_0_8px_rgba(34,211,238,0.9)]" />
+              <span className={`h-1.5 w-7 rounded-full ${accentHandleBarClass}`} />
             </div>
 
-            {/* 4. Bottom Edge Height Resize Handle (cursor-ns-resize, fixes Top edge) */}
+            {/* 4. Bottom Edge Height Resize Handle */}
             <div
               data-testid="subtitle-resize-bottom"
               role="slider"
@@ -791,10 +959,10 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
                   : 'opacity-0 hover:opacity-100 focus-visible:opacity-100'
               }`}
             >
-              <span className="h-1.5 w-7 rounded-full bg-[#22D3EE] border border-slate-950/70 shadow-[0_0_8px_rgba(34,211,238,0.9)]" />
+              <span className={`h-1.5 w-7 rounded-full ${accentHandleBarClass}`} />
             </div>
 
-            {/* 5. Bottom-Right Corner Cyan Dot Font Size Resize Handle (cursor-nwse-resize) */}
+            {/* 5. Bottom-Right Corner Dot Font Size Resize Handle */}
             <div
               data-testid="subtitle-resize-font"
               role="slider"
@@ -806,7 +974,7 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
               onPointerUp={endInteraction}
               onPointerCancel={endInteraction}
               onClick={(e) => e.stopPropagation()}
-              className={`absolute -right-2 -bottom-2 w-4 h-4 rounded-full pointer-events-auto touch-none cursor-nwse-resize bg-[#22D3EE] border-2 border-slate-950 shadow-[0_0_8px_rgba(34,211,238,0.9)] transition-opacity z-30 ${
+              className={`absolute -right-2 -bottom-2 w-4 h-4 rounded-full pointer-events-auto touch-none cursor-nwse-resize transition-opacity z-30 ${accentCornerDotClass} ${
                 showInteractiveChrome || interactionMode === 'resize-font'
                   ? 'opacity-100'
                   : 'opacity-0 hover:opacity-100 focus-visible:opacity-100'
@@ -820,8 +988,11 @@ export const SubtitlePreviewOverlay: React.FC<SubtitlePreviewOverlayProps> = ({
       {!readOnly && isInteracting ? (
         <div
           data-testid="hardsub-coord-badge"
-          className="absolute top-2 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded-md bg-slate-950/90 border border-[#22D3EE]/60 text-[10px] font-mono font-bold text-[#22D3EE] shadow-md whitespace-nowrap pointer-events-none z-30"
+          className={`absolute top-2 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded-md bg-slate-950/90 border text-[10px] font-mono font-bold shadow-md whitespace-nowrap pointer-events-none z-30 ${accentBorderClass} ${
+            isSegmentScope ? 'text-[#F59E0B]' : 'text-[#22D3EE]'
+          }`}
         >
+          {isSegmentScope ? `Câu #${activeSegmentIndex} · ` : ''}
           {interactionMode === 'resize-left' || interactionMode === 'resize-right'
             ? `Rộng: ${effectiveDisplayWidthPercent}% · ${centeredLabel}`
             : interactionMode === 'resize-top' || interactionMode === 'resize-bottom'

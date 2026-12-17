@@ -32,11 +32,20 @@ export interface SubtitleStyleConfig {
   boxHeightPercent: number;
   /** Background box opacity (0..1) */
   bgOpacity: number;
+  /** Primary Khmer text fill color (#RRGGBB) */
+  textColor: string;
+  /** Primary Khmer text outline/stroke color (#RRGGBB) */
+  strokeColor: string;
+  /** Background box base color (#RRGGBB) */
+  bgColor: string;
   /** Whether to render Vietnamese subtitle line below Khmer (default false) */
   showVietnamese: boolean;
   /** Preview-only TikTok/Reels safe zone guide overlay (never rendered to export) */
   showSafeZone: boolean;
 }
+
+/** Per-segment style override (inherits every unset key from global SubtitleStyleConfig) */
+export type SubtitleStyleOverride = Partial<Omit<SubtitleStyleConfig, 'enabled'>>;
 
 export interface HardsubCue {
   index: number;
@@ -45,6 +54,7 @@ export interface HardsubCue {
   endSec: number;
   khmerText: string;
   vietnameseText: string;
+  styleOverride?: SubtitleStyleOverride;
 }
 
 export interface SubtitleRenderBox {
@@ -141,6 +151,22 @@ export const QUICK_SUBTITLE_PRESETS: readonly SubtitlePresetId[] = [
   'ads_yellow',
 ] as const;
 
+export const SUBTITLE_TEXT_COLOR_SWATCHES = [
+  '#FFFFFF',
+  '#FFE600',
+  '#0F172A',
+  '#22D3EE',
+  '#FF4D4F',
+] as const;
+
+export const SUBTITLE_BG_COLOR_SWATCHES = [
+  '#000000',
+  '#FFFFFF',
+  '#0F172A',
+  '#FACC15',
+  '#DC2626',
+] as const;
+
 export const SUBTITLE_PRESET_META: Record<
   SubtitlePresetId,
   {
@@ -148,6 +174,9 @@ export const SUBTITLE_PRESET_META: Record<
     label: string;
     shortDesc: string;
     defaultBgOpacity: number;
+    defaultTextColor: string;
+    defaultStrokeColor: string;
+    defaultBgColor: string;
     usesBackgroundBox: boolean;
     defaultShowVietnamese: boolean;
   }
@@ -157,6 +186,9 @@ export const SUBTITLE_PRESET_META: Record<
     label: 'Che đen 100%',
     shortDesc: 'Nền đen tuyền đặc 100%, chữ trắng đậm',
     defaultBgOpacity: 1.0,
+    defaultTextColor: '#FFFFFF',
+    defaultStrokeColor: '#000000',
+    defaultBgColor: '#000000',
     usesBackgroundBox: true,
     defaultShowVietnamese: false,
   },
@@ -165,6 +197,9 @@ export const SUBTITLE_PRESET_META: Record<
     label: 'Che mờ kính',
     shortDesc: 'Làm mờ chữ gốc tự nhiên + kính tối',
     defaultBgOpacity: 0.55,
+    defaultTextColor: '#FFFFFF',
+    defaultStrokeColor: '#000000',
+    defaultBgColor: '#0A0F1C',
     usesBackgroundBox: true,
     defaultShowVietnamese: false,
   },
@@ -173,6 +208,9 @@ export const SUBTITLE_PRESET_META: Record<
     label: 'Băng đen tràn',
     shortDesc: 'Dải đen đặc 100% tràn kín chiều ngang',
     defaultBgOpacity: 1.0,
+    defaultTextColor: '#FFFFFF',
+    defaultStrokeColor: '#000000',
+    defaultBgColor: '#000000',
     usesBackgroundBox: true,
     defaultShowVietnamese: false,
   },
@@ -181,6 +219,9 @@ export const SUBTITLE_PRESET_META: Record<
     label: 'Hộp trắng',
     shortDesc: 'Nền trắng đặc 100%, chữ đen sắc nét',
     defaultBgOpacity: 1.0,
+    defaultTextColor: '#0F172A',
+    defaultStrokeColor: '#000000',
+    defaultBgColor: '#FFFFFF',
     usesBackgroundBox: true,
     defaultShowVietnamese: false,
   },
@@ -189,6 +230,9 @@ export const SUBTITLE_PRESET_META: Record<
     label: 'TikTok',
     shortDesc: 'Chữ trắng viền đen sắc nét, không nền',
     defaultBgOpacity: 0,
+    defaultTextColor: '#FFFFFF',
+    defaultStrokeColor: '#000000',
+    defaultBgColor: '#000000',
     usesBackgroundBox: false,
     defaultShowVietnamese: false,
   },
@@ -197,6 +241,9 @@ export const SUBTITLE_PRESET_META: Record<
     label: 'Vàng Ads',
     shortDesc: 'Chữ vàng đậm viền đen dày nổi bật',
     defaultBgOpacity: 0,
+    defaultTextColor: '#FFE600',
+    defaultStrokeColor: '#09090B',
+    defaultBgColor: '#000000',
     usesBackgroundBox: false,
     defaultShowVietnamese: false,
   },
@@ -205,6 +252,9 @@ export const SUBTITLE_PRESET_META: Record<
     label: 'Che sub gốc',
     shortDesc: 'Khung đen đậm che phụ đề cũ',
     defaultBgOpacity: 0.9,
+    defaultTextColor: '#FFFFFF',
+    defaultStrokeColor: '#000000',
+    defaultBgColor: '#000000',
     usesBackgroundBox: true,
     defaultShowVietnamese: false,
   },
@@ -213,6 +263,9 @@ export const SUBTITLE_PRESET_META: Record<
     label: 'Song ngữ',
     shortDesc: 'Khmer lớn + Việt nhỏ gọn',
     defaultBgOpacity: 0.78,
+    defaultTextColor: '#FFFFFF',
+    defaultStrokeColor: '#000000',
+    defaultBgColor: '#080D19',
     usesBackgroundBox: true,
     defaultShowVietnamese: true,
   },
@@ -228,6 +281,9 @@ export const DEFAULT_SUBTITLE_STYLE_CONFIG: SubtitleStyleConfig = {
   maxWidthPercent: 86,
   boxHeightPercent: 0,
   bgOpacity: 0,
+  textColor: '#FFFFFF',
+  strokeColor: '#000000',
+  bgColor: '#000000',
   showVietnamese: false,
   showSafeZone: false,
 };
@@ -297,6 +353,30 @@ export function snapSubtitlePosX(posX: number): {
   return { posX: Number(clamped.toFixed(4)), isSnappedToCenter: false };
 }
 
+export function normalizeHexColor(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) {
+    return trimmed.toUpperCase();
+  }
+  if (/^#[0-9a-fA-F]{3}$/.test(trimmed)) {
+    const r = trimmed[1];
+    const g = trimmed[2];
+    const b = trimmed[3];
+    return `#${r}${r}${g}${g}${b}${b}`.toUpperCase();
+  }
+  return fallback;
+}
+
+export function hexToRgba(hex: string, alpha: number): string {
+  const safeHex = normalizeHexColor(hex, '#000000');
+  const r = parseInt(safeHex.slice(1, 3), 16);
+  const g = parseInt(safeHex.slice(3, 5), 16);
+  const b = parseInt(safeHex.slice(5, 7), 16);
+  const clampedAlpha = clampNumber(alpha, 0, 1, 1);
+  return `rgba(${r}, ${g}, ${b}, ${clampedAlpha.toFixed(2)})`;
+}
+
 export function sanitizeSubtitleStyleConfig(
   raw: Partial<SubtitleStyleConfig> | null | undefined
 ): SubtitleStyleConfig {
@@ -306,6 +386,7 @@ export function sanitizeSubtitleStyleConfig(
   }
   const preset: SubtitlePresetId =
     raw.preset && raw.preset in SUBTITLE_PRESET_META ? raw.preset : base.preset;
+  const presetMeta = SUBTITLE_PRESET_META[preset];
   const fontFamily: KhmerSubtitleFontFamily =
     raw.fontFamily &&
     (KHMER_SUBTITLE_FONTS as readonly string[]).includes(raw.fontFamily)
@@ -342,11 +423,14 @@ export function sanitizeSubtitleStyleConfig(
     bgOpacity: clampNumber(
       typeof raw.bgOpacity === 'number'
         ? raw.bgOpacity
-        : SUBTITLE_PRESET_META[preset].defaultBgOpacity,
+        : presetMeta.defaultBgOpacity,
       0,
       1,
-      SUBTITLE_PRESET_META[preset].defaultBgOpacity
+      presetMeta.defaultBgOpacity
     ),
+    textColor: normalizeHexColor(raw.textColor, presetMeta.defaultTextColor),
+    strokeColor: normalizeHexColor(raw.strokeColor, presetMeta.defaultStrokeColor),
+    bgColor: normalizeHexColor(raw.bgColor, presetMeta.defaultBgColor),
     showVietnamese:
       typeof raw.showVietnamese === 'boolean'
         ? raw.showVietnamese
@@ -356,16 +440,169 @@ export function sanitizeSubtitleStyleConfig(
   };
 }
 
+/**
+ * Returns true if the override object contains at least one defined key.
+ */
+export function hasSubtitleStyleOverride(
+  override?: SubtitleStyleOverride | null
+): boolean {
+  if (!override || typeof override !== 'object') return false;
+  for (const key of Object.keys(override) as Array<keyof SubtitleStyleOverride>) {
+    if (override[key] !== undefined) return true;
+  }
+  return false;
+}
+
+/**
+ * Sanitizes an untrusted per-segment SubtitleStyleOverride (e.g. from project JSON).
+ * Returns `undefined` when no valid override keys remain.
+ */
+export function sanitizeSubtitleStyleOverride(
+  raw: unknown
+): SubtitleStyleOverride | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const out: SubtitleStyleOverride = {};
+
+  if (typeof rec.preset === 'string' && rec.preset in SUBTITLE_PRESET_META) {
+    out.preset = rec.preset as SubtitlePresetId;
+  }
+  if (
+    typeof rec.fontFamily === 'string' &&
+    (KHMER_SUBTITLE_FONTS as readonly string[]).includes(rec.fontFamily)
+  ) {
+    out.fontFamily = rec.fontFamily as KhmerSubtitleFontFamily;
+  }
+  if (typeof rec.fontSizePercent === 'number' && Number.isFinite(rec.fontSizePercent)) {
+    out.fontSizePercent = clampNumber(
+      rec.fontSizePercent,
+      SUBTITLE_MIN_FONT_SIZE_PERCENT,
+      SUBTITLE_MAX_FONT_SIZE_PERCENT,
+      DEFAULT_SUBTITLE_STYLE_CONFIG.fontSizePercent
+    );
+  }
+  if (typeof rec.posX === 'number' && Number.isFinite(rec.posX)) {
+    out.posX = clampNumber(
+      rec.posX,
+      SUBTITLE_MIN_POS,
+      SUBTITLE_MAX_POS,
+      DEFAULT_SUBTITLE_STYLE_CONFIG.posX
+    );
+  }
+  if (typeof rec.posY === 'number' && Number.isFinite(rec.posY)) {
+    out.posY = clampNumber(
+      rec.posY,
+      SUBTITLE_MIN_POS,
+      SUBTITLE_MAX_POS,
+      DEFAULT_SUBTITLE_STYLE_CONFIG.posY
+    );
+  }
+  if (typeof rec.maxWidthPercent === 'number' && Number.isFinite(rec.maxWidthPercent)) {
+    out.maxWidthPercent = clampNumber(
+      rec.maxWidthPercent,
+      SUBTITLE_MIN_MAX_WIDTH_PERCENT,
+      SUBTITLE_MAX_MAX_WIDTH_PERCENT,
+      DEFAULT_SUBTITLE_STYLE_CONFIG.maxWidthPercent
+    );
+  }
+  if (typeof rec.boxHeightPercent === 'number' && Number.isFinite(rec.boxHeightPercent)) {
+    out.boxHeightPercent = sanitizeBoxHeightPercent(rec.boxHeightPercent);
+  }
+  if (typeof rec.bgOpacity === 'number' && Number.isFinite(rec.bgOpacity)) {
+    out.bgOpacity = clampNumber(rec.bgOpacity, 0, 1, 0);
+  }
+  if (typeof rec.textColor === 'string') {
+    const normalized = normalizeHexColor(rec.textColor, '');
+    if (normalized) out.textColor = normalized;
+  }
+  if (typeof rec.strokeColor === 'string') {
+    const normalized = normalizeHexColor(rec.strokeColor, '');
+    if (normalized) out.strokeColor = normalized;
+  }
+  if (typeof rec.bgColor === 'string') {
+    const normalized = normalizeHexColor(rec.bgColor, '');
+    if (normalized) out.bgColor = normalized;
+  }
+  if (typeof rec.showVietnamese === 'boolean') {
+    out.showVietnamese = rec.showVietnamese;
+  }
+  if (typeof rec.showSafeZone === 'boolean') {
+    out.showSafeZone = rec.showSafeZone;
+  }
+
+  return hasSubtitleStyleOverride(out) ? out : undefined;
+}
+
+/**
+ * Resolves the effective SubtitleStyleConfig for a single dialogue segment by inheriting
+ * from `globalStyle` and safely merging any per-segment `override`.
+ * - When `override` is empty/null/undefined -> returns `globalStyle` directly.
+ * - When `override.preset` switches preset without explicit color/opacity fields ->
+ *   applies the new preset's signature visual defaults while preserving custom geometry.
+ * - Always preserves `enabled: globalStyle.enabled` and clamps all bounds safely.
+ */
+export function resolveSubtitleStyleForSegment(
+  globalStyle: SubtitleStyleConfig,
+  override?: SubtitleStyleOverride | null
+): SubtitleStyleConfig {
+  if (!hasSubtitleStyleOverride(override)) {
+    return globalStyle;
+  }
+  const cleanOverride: SubtitleStyleOverride = {};
+  for (const key of Object.keys(override!) as Array<keyof SubtitleStyleOverride>) {
+    const val = override![key];
+    if (val !== undefined) {
+      (cleanOverride as Record<string, unknown>)[key] = val;
+    }
+  }
+
+  const presetChanged =
+    cleanOverride.preset !== undefined &&
+    cleanOverride.preset in SUBTITLE_PRESET_META &&
+    cleanOverride.preset !== globalStyle.preset;
+
+  const presetVisualDefaults: Partial<SubtitleStyleConfig> = presetChanged
+    ? {
+        bgOpacity: SUBTITLE_PRESET_META[cleanOverride.preset!].defaultBgOpacity,
+        textColor: SUBTITLE_PRESET_META[cleanOverride.preset!].defaultTextColor,
+        strokeColor: SUBTITLE_PRESET_META[cleanOverride.preset!].defaultStrokeColor,
+        bgColor: SUBTITLE_PRESET_META[cleanOverride.preset!].defaultBgColor,
+      }
+    : {};
+
+  return sanitizeSubtitleStyleConfig({
+    ...globalStyle,
+    ...presetVisualDefaults,
+    ...cleanOverride,
+    enabled: globalStyle.enabled,
+  });
+}
+
+/**
+ * Builds the preset visual patch for scoped per-segment preset switching
+ * (preserves custom posX, posY, maxWidthPercent, boxHeightPercent, fontSizePercent).
+ */
+export function buildSubtitlePresetOverridePatch(
+  preset: SubtitlePresetId
+): SubtitleStyleOverride {
+  const meta = SUBTITLE_PRESET_META[preset];
+  return {
+    preset,
+    bgOpacity: meta.defaultBgOpacity,
+    textColor: meta.defaultTextColor,
+    strokeColor: meta.defaultStrokeColor,
+    bgColor: meta.defaultBgColor,
+    showVietnamese: meta.defaultShowVietnamese,
+  };
+}
+
 export function applySubtitlePreset(
   current: SubtitleStyleConfig,
   preset: SubtitlePresetId
 ): SubtitleStyleConfig {
-  const meta = SUBTITLE_PRESET_META[preset];
   return sanitizeSubtitleStyleConfig({
     ...current,
-    preset,
-    bgOpacity: meta.defaultBgOpacity,
-    showVietnamese: meta.defaultShowVietnamese,
+    ...buildSubtitlePresetOverridePatch(preset),
   });
 }
 
@@ -836,6 +1073,9 @@ export function buildHardsubCues(params: {
       endSec: item.endSec,
       khmerText,
       vietnameseText,
+      ...(hasSubtitleStyleOverride(src?.subtitleStyleOverride)
+        ? { styleOverride: { ...src!.subtitleStyleOverride } }
+        : {}),
     });
   }
   return result;
@@ -914,34 +1154,31 @@ export function resolveSubtitleBoxBackgroundCss(
   backdropFilter?: string;
   borderColor?: string;
 } {
-  const opacity = Number(clampNumber(style.bgOpacity, 0, 1, 0).toFixed(2));
+  const safeStyle = sanitizeSubtitleStyleConfig(style);
+  const opacity = clampNumber(safeStyle.bgOpacity, 0, 1, 0);
 
-  if (style.preset === 'solid_white') {
+  if (safeStyle.preset === 'blur_bar') {
     return {
-      backgroundColor: `rgba(255, 255, 255, ${opacity})`,
-    };
-  }
-  if (style.preset === 'blur_bar') {
-    return {
-      backgroundColor: `rgba(10, 15, 28, ${opacity})`,
+      backgroundColor: hexToRgba(safeStyle.bgColor, opacity),
       backdropFilter: 'blur(18px)',
       borderColor: 'rgba(255, 255, 255, 0.16)',
     };
   }
-  if (style.preset === 'solid_black' || style.preset === 'full_band' || style.preset === 'cover_box') {
+  if (safeStyle.preset === 'bilingual') {
     return {
-      backgroundColor: `rgba(0, 0, 0, ${opacity})`,
-    };
-  }
-  if (style.preset === 'bilingual') {
-    return {
-      backgroundColor: `rgba(8, 13, 25, ${opacity})`,
+      backgroundColor: hexToRgba(safeStyle.bgColor, opacity),
       borderColor: 'rgba(255, 255, 255, 0.14)',
     };
   }
-  if (opacity > 0.01) {
+  if (
+    safeStyle.preset === 'solid_white' ||
+    safeStyle.preset === 'solid_black' ||
+    safeStyle.preset === 'full_band' ||
+    safeStyle.preset === 'cover_box' ||
+    opacity > 0.01
+  ) {
     return {
-      backgroundColor: `rgba(0, 0, 0, ${opacity})`,
+      backgroundColor: hexToRgba(safeStyle.bgColor, opacity),
     };
   }
   return { backgroundColor: 'transparent' };
@@ -949,19 +1186,27 @@ export function resolveSubtitleBoxBackgroundCss(
 
 /**
  * Draws a single Khmer (or Bilingual) subtitle cue onto a 2D Canvas using the selected
- * preset, font, sizing, and normalized coordinates. Strictly clamps the rendered box
- * inside canvas bounds and NEVER draws Preview Safe Zone guides.
+ * preset, font, sizing, custom colors, and normalized coordinates.
+ * Automatically resolves per-cue `styleOverride` against `rawStyle` via `resolveSubtitleStyleForSegment`.
+ * Strictly clamps the rendered box inside canvas bounds and NEVER draws Preview Safe Zone guides.
  */
 export function drawSubtitleOnCanvas(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
-  cue: Pick<HardsubCue, 'khmerText' | 'vietnameseText'> | null,
+  cue:
+    | (Pick<HardsubCue, 'khmerText' | 'vietnameseText'> & {
+        styleOverride?: SubtitleStyleOverride;
+      })
+    | null,
   rawStyle: SubtitleStyleConfig,
   options?: DrawSubtitleCanvasOptions
 ): SubtitleRenderBox | null {
   if (!cue || width <= 0 || height <= 0) return null;
-  const style = sanitizeSubtitleStyleConfig(rawStyle);
+  const style = resolveSubtitleStyleForSegment(
+    sanitizeSubtitleStyleConfig(rawStyle),
+    cue.styleOverride
+  );
 
   const primaryText = (
     cue.khmerText ||
@@ -1085,12 +1330,12 @@ export function drawSubtitleOnCanvas(
 
         // Frosted dark glass tint on top of blurred video backdrop
         drawRoundedRectPath(ctx, clampedX, clampedY, boxWidth, boxHeight, borderRadius);
-        ctx.fillStyle = `rgba(10, 15, 28, ${effectiveOpacity.toFixed(2)})`;
+        ctx.fillStyle = hexToRgba(style.bgColor, effectiveOpacity);
         ctx.fill();
       } else {
         // Transparent PNG fallback (FFmpeg overlay has no underlying pixels -> opaque dark cover)
         drawRoundedRectPath(ctx, clampedX, clampedY, boxWidth, boxHeight, borderRadius);
-        ctx.fillStyle = 'rgba(10, 15, 28, 0.96)';
+        ctx.fillStyle = hexToRgba(style.bgColor, Math.max(0.96, effectiveOpacity));
         ctx.fill();
       }
 
@@ -1099,14 +1344,7 @@ export function drawSubtitleOnCanvas(
       ctx.stroke();
     } else {
       drawRoundedRectPath(ctx, clampedX, clampedY, boxWidth, boxHeight, borderRadius);
-      if (style.preset === 'solid_white') {
-        ctx.fillStyle = `rgba(255, 255, 255, ${effectiveOpacity.toFixed(2)})`;
-      } else if (style.preset === 'bilingual') {
-        ctx.fillStyle = `rgba(8, 13, 25, ${effectiveOpacity.toFixed(2)})`;
-      } else {
-        // solid_black, full_band, cover_box, or custom bgOpacity
-        ctx.fillStyle = `rgba(0, 0, 0, ${effectiveOpacity.toFixed(2)})`;
-      }
+      ctx.fillStyle = hexToRgba(style.bgColor, effectiveOpacity);
       ctx.fill();
 
       if (style.preset === 'bilingual') {
@@ -1133,44 +1371,44 @@ export function drawSubtitleOnCanvas(
       ctx.shadowBlur = Math.max(4, Math.round(fontSize * 0.22));
       ctx.shadowOffsetX = 0;
       ctx.shadowOffsetY = Math.max(1, Math.round(fontSize * 0.06));
-      ctx.strokeStyle = 'rgba(0, 0, 0, 0.96)';
+      ctx.strokeStyle = hexToRgba(style.strokeColor, 0.96);
       ctx.lineWidth = Math.max(3, Math.round(fontSize * 0.15));
       ctx.strokeText(line, centerX, cursorY);
       ctx.shadowBlur = 0;
       ctx.shadowOffsetY = 0;
-      ctx.fillStyle = '#FFFFFF';
+      ctx.fillStyle = style.textColor;
       ctx.fillText(line, centerX, cursorY);
     } else if (style.preset === 'ads_yellow') {
       ctx.shadowColor = 'rgba(0, 0, 0, 0.92)';
       ctx.shadowBlur = Math.max(5, Math.round(fontSize * 0.24));
       ctx.shadowOffsetX = 0;
       ctx.shadowOffsetY = Math.max(2, Math.round(fontSize * 0.08));
-      ctx.strokeStyle = '#09090B';
+      ctx.strokeStyle = style.strokeColor;
       ctx.lineWidth = Math.max(4, Math.round(fontSize * 0.2));
       ctx.strokeText(line, centerX, cursorY);
       ctx.shadowBlur = 0;
       ctx.shadowOffsetY = 0;
-      ctx.fillStyle = '#FFE600';
+      ctx.fillStyle = style.textColor;
       ctx.fillText(line, centerX, cursorY);
     } else if (style.preset === 'solid_white') {
       ctx.shadowColor = 'transparent';
       ctx.shadowBlur = 0;
       ctx.shadowOffsetX = 0;
       ctx.shadowOffsetY = 0;
-      ctx.fillStyle = '#0F172A';
+      ctx.fillStyle = style.textColor;
       ctx.fillText(line, centerX, cursorY);
     } else if (style.preset === 'blur_bar') {
-      // White Khmer text with thin dark outline for crisp legibility over frosted video
+      // Khmer text with thin dark outline for crisp legibility over frosted video
       ctx.shadowColor = 'rgba(0, 0, 0, 0.72)';
       ctx.shadowBlur = Math.max(2, Math.round(fontSize * 0.12));
       ctx.shadowOffsetX = 0;
       ctx.shadowOffsetY = 1;
-      ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)';
+      ctx.strokeStyle = hexToRgba(style.strokeColor, 0.85);
       ctx.lineWidth = Math.max(1.5, Math.round(fontSize * 0.08));
       ctx.strokeText(line, centerX, cursorY);
       ctx.shadowBlur = 0;
       ctx.shadowOffsetY = 0;
-      ctx.fillStyle = '#FFFFFF';
+      ctx.fillStyle = style.textColor;
       ctx.fillText(line, centerX, cursorY);
     } else {
       // solid_black, full_band, cover_box, bilingual
@@ -1178,7 +1416,7 @@ export function drawSubtitleOnCanvas(
       ctx.shadowBlur = Math.max(2, Math.round(fontSize * 0.08));
       ctx.shadowOffsetX = 0;
       ctx.shadowOffsetY = 1;
-      ctx.fillStyle = '#FFFFFF';
+      ctx.fillStyle = style.textColor;
       ctx.fillText(line, centerX, cursorY);
     }
     cursorY += primaryLineHeight;

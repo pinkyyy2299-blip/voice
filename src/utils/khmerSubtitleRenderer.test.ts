@@ -6,14 +6,19 @@ import {
   SUBTITLE_PRESET_META,
   applySubtitlePreset,
   buildHardsubCues,
+  buildSubtitlePresetOverridePatch,
   clampSubtitlePosition,
   computeContainedVideoRect,
   computeEdgeResizePatch,
   computeSubtitleBoxRect,
   drawSubtitleOnCanvas,
   findActiveHardsubCue,
+  hasSubtitleStyleOverride,
+  resolveSubtitleBoxBackgroundCss,
+  resolveSubtitleStyleForSegment,
   sanitizeBoxHeightPercent,
   sanitizeSubtitleStyleConfig,
+  sanitizeSubtitleStyleOverride,
   snapSubtitlePosX,
   wrapKhmerText,
   type TextMeasurer,
@@ -580,5 +585,180 @@ describe('khmerSubtitleRenderer', () => {
     assert.equal(findActiveHardsubCue(cues, 2.7), null);
     assert.equal(findActiveHardsubCue(cues, 4.9)?.lineId, 'l2');
     assert.equal(findActiveHardsubCue(cues, 5.5), null);
+  });
+
+  it('hasSubtitleStyleOverride accurately detects empty vs non-empty overrides', () => {
+    assert.equal(hasSubtitleStyleOverride(undefined), false);
+    assert.equal(hasSubtitleStyleOverride(null), false);
+    assert.equal(hasSubtitleStyleOverride({}), false);
+    assert.equal(hasSubtitleStyleOverride({ posY: undefined, textColor: undefined }), false);
+    assert.equal(hasSubtitleStyleOverride({ textColor: '#FFE600' }), true);
+    assert.equal(hasSubtitleStyleOverride({ posY: 0.25 }), true);
+  });
+
+  it('resolveSubtitleStyleForSegment inherits global when empty, merges & clamps partial overrides, and adopts preset defaults cleanly', () => {
+    const globalStyle = sanitizeSubtitleStyleConfig({
+      ...DEFAULT_SUBTITLE_STYLE_CONFIG,
+      enabled: true,
+      preset: 'tiktok',
+      posX: 0.5,
+      posY: 0.8,
+      fontSizePercent: 4.5,
+      maxWidthPercent: 86,
+      boxHeightPercent: 0,
+    });
+
+    // Empty/null override returns equivalent global style
+    assert.deepEqual(resolveSubtitleStyleForSegment(globalStyle, undefined), globalStyle);
+    assert.deepEqual(resolveSubtitleStyleForSegment(globalStyle, {}), globalStyle);
+
+    // Partial override merges & clamps bounds safely while keeping global enabled flag
+    const clamped = resolveSubtitleStyleForSegment(globalStyle, {
+      posX: 1.5,
+      posY: -0.3,
+      maxWidthPercent: 120,
+      boxHeightPercent: 88,
+      fontSizePercent: 15,
+      textColor: '#ffe600',
+      bgColor: '#dc2626',
+      bgOpacity: 1.5,
+    });
+    assert.equal(clamped.enabled, true);
+    assert.equal(clamped.posX, 0.92);
+    assert.equal(clamped.posY, 0.08);
+    assert.equal(clamped.maxWidthPercent, 100);
+    assert.equal(clamped.boxHeightPercent, 45);
+    assert.equal(clamped.fontSizePercent, 8.5);
+    assert.equal(clamped.textColor, '#FFE600');
+    assert.equal(clamped.bgColor, '#DC2626');
+    assert.equal(clamped.bgOpacity, 1);
+
+    // Preset switch in override automatically adopts target preset colors/opacity unless explicitly overridden
+    const switchedToWhite = resolveSubtitleStyleForSegment(globalStyle, {
+      preset: 'solid_white',
+      posY: 0.25,
+    });
+    assert.equal(switchedToWhite.preset, 'solid_white');
+    assert.equal(switchedToWhite.bgColor, '#FFFFFF');
+    assert.equal(switchedToWhite.textColor, '#0F172A');
+    assert.equal(switchedToWhite.bgOpacity, 1);
+    assert.equal(switchedToWhite.posY, 0.25);
+
+    // buildSubtitlePresetOverridePatch preserves geometry fields and updates visual preset fields
+    const presetPatch = buildSubtitlePresetOverridePatch('solid_black');
+    assert.equal(presetPatch.preset, 'solid_black');
+    assert.equal(presetPatch.bgColor, '#000000');
+    assert.equal(presetPatch.bgOpacity, 1);
+    assert.equal(presetPatch.posY, undefined);
+
+    // sanitizeSubtitleStyleOverride drops empty/invalid values cleanly
+    assert.equal(sanitizeSubtitleStyleOverride({}), undefined);
+    const cleaned = sanitizeSubtitleStyleOverride({
+      textColor: '#ff00aa',
+      bgColor: 'not-a-hex',
+      posY: 0.3,
+    });
+    assert.deepEqual(cleaned, { textColor: '#FF00AA', posY: 0.3 });
+  });
+
+  it('renders custom textColor, bgColor, and independent per-cue overrides 1:1 in resolveSubtitleBoxBackgroundCss and drawSubtitleOnCanvas', () => {
+    const globalStyle = sanitizeSubtitleStyleConfig({
+      ...DEFAULT_SUBTITLE_STYLE_CONFIG,
+      enabled: true,
+      preset: 'tiktok',
+      posX: 0.5,
+      posY: 0.82,
+      maxWidthPercent: 86,
+      boxHeightPercent: 0,
+    });
+
+    // Cue 1: inherits global tiktok at bottom
+    const cue1 = { khmerText: 'សួស្តីទី១', vietnameseText: '' };
+    const run1 = createMockCanvasContext();
+    const box1 = drawSubtitleOnCanvas(run1.ctx, 1080, 1920, cue1, globalStyle);
+    assert.ok(box1);
+    assert.equal(run1.filledBoxes.length, 0);
+    assert.equal(run1.filledTexts[0].fillStyle, '#FFFFFF');
+
+    // Cue 2: solid_black override at top (posY: 0.2) with custom red bg & yellow text + 20% box height
+    const cue2 = {
+      khmerText: 'សួស្តីទី២',
+      vietnameseText: '',
+      styleOverride: {
+        preset: 'solid_black' as const,
+        posY: 0.2,
+        maxWidthPercent: 70,
+        boxHeightPercent: 20,
+        textColor: '#FFE600',
+        bgColor: '#DC2626',
+        bgOpacity: 0.9,
+      },
+    };
+    const resolved2 = resolveSubtitleStyleForSegment(globalStyle, cue2.styleOverride);
+    assert.equal(resolveSubtitleBoxBackgroundCss(resolved2).backgroundColor, 'rgba(220, 38, 38, 0.90)');
+
+    const run2 = createMockCanvasContext();
+    const box2 = drawSubtitleOnCanvas(run2.ctx, 1080, 1920, cue2, globalStyle);
+    assert.ok(box2);
+    assert.equal(box2.width, Math.round(1080 * 0.7));
+    assert.equal(box2.height, Math.round(1920 * 0.2));
+    assert.ok(box2.y < box1.y, 'Cue 2 at posY=0.2 must render higher than Cue 1 at posY=0.82');
+    assert.equal(run2.filledBoxes[0], 'rgba(220, 38, 38, 0.90)');
+    assert.equal(run2.filledTexts[0].fillStyle, '#FFE600');
+
+    // Cue 3: full_band override always spans 100% width
+    const cue3 = {
+      khmerText: 'សួស្តីទី៣',
+      vietnameseText: '',
+      styleOverride: {
+        preset: 'full_band' as const,
+        posY: 0.5,
+      },
+    };
+    const run3 = createMockCanvasContext();
+    const box3 = drawSubtitleOnCanvas(run3.ctx, 1080, 1920, cue3, globalStyle);
+    assert.ok(box3);
+    assert.equal(box3.x, 0);
+    assert.equal(box3.width, 1080);
+  });
+
+  it('buildHardsubCues propagates per-segment subtitleStyleOverride and omits empty overrides', () => {
+    const lines: DialogueLine[] = [
+      {
+        id: 'seg-1',
+        characterId: 'c1',
+        characterName: 'MC',
+        khmerText: 'សួស្តី',
+        vietnameseMeaning: 'Xin chào',
+        emotion: 'Tự nhiên',
+        actingNote: '',
+        startTime: '00:00.0',
+        endTime: '00:02.0',
+        subtitleStyleOverride: {
+          preset: 'solid_black',
+          textColor: '#FFE600',
+          posY: 0.25,
+        },
+      },
+      {
+        id: 'seg-2',
+        characterId: 'c1',
+        characterName: 'MC',
+        khmerText: 'អរគុណ',
+        vietnameseMeaning: 'Cảm ơn',
+        emotion: 'Vui vẻ',
+        actingNote: '',
+        startTime: '00:02.0',
+        endTime: '00:04.0',
+      },
+    ];
+    const cues = buildHardsubCues({ lines });
+    assert.equal(cues.length, 2);
+    assert.deepEqual(cues[0].styleOverride, {
+      preset: 'solid_black',
+      textColor: '#FFE600',
+      posY: 0.25,
+    });
+    assert.equal(cues[1].styleOverride, undefined);
   });
 });

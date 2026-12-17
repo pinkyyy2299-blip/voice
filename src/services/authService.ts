@@ -16,8 +16,10 @@ export const LOCAL_ACCOUNTS_STORAGE_KEY = 'khmer_studio_local_accounts_v1';
 export const LOCAL_SESSION_STORAGE_KEY = 'khmer_studio_local_session_v1';
 export const LOCAL_OTP_STORAGE_KEY = 'khmer_studio_local_otp_v1';
 export const ACTIVE_SESSION_TOKEN_KEY = 'khmer_studio_active_session_token_v1';
-export const AUTH_BOOTSTRAP_TIMEOUT_MS = 5000;
+export const VERIFIED_PROFILE_CACHE_PREFIX = 'khmer_studio_verified_profile_';
+export const AUTH_BOOTSTRAP_TIMEOUT_MS = 6500;
 const OTP_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const PROFILE_FETCH_RETRY_DELAYS_MS = [400, 1000] as const;
 
 export async function withAuthTimeout<T>(
   task: Promise<T>,
@@ -280,62 +282,291 @@ function readClientSessionToken(
   }
 }
 
-async function fetchSupabaseUserProfile(user: {
-  id: string;
-  email?: string;
-  created_at?: string;
-  user_metadata?: Record<string, unknown>;
-}): Promise<UserProfile> {
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getVerifiedProfileCacheKey(userId: string): string {
+  return `${VERIFIED_PROFILE_CACHE_PREFIX}${userId.trim()}`;
+}
+
+/**
+ * Reads the last DB-verified profile snapshot for `userId` from localStorage (UI anti-downgrade cache only;
+ * never trusted for server-side authorization).
+ */
+export function readCachedVerifiedProfile(
+  userId: string,
+  storage?: StorageLike | null
+): UserProfile | null {
+  const cleanId = userId.trim();
+  if (!cleanId) return null;
+  const targetStorage =
+    storage !== undefined
+      ? storage
+      : typeof window !== 'undefined'
+        ? window.localStorage
+        : null;
+  if (!targetStorage) return null;
+  try {
+    const raw = targetStorage.getItem(getVerifiedProfileCacheKey(cleanId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<UserProfile> | null;
+    if (!parsed || typeof parsed !== 'object' || parsed.id !== cleanId || !parsed.email) {
+      return null;
+    }
+    return normalizeUserProfileFields({
+      id: parsed.id,
+      email: parsed.email,
+      fullName: parsed.fullName,
+      role: parsed.role,
+      plan: parsed.plan,
+      expiresAt: parsed.expiresAt ?? null,
+      status: parsed.status,
+      createdAt: parsed.createdAt,
+      authMode: parsed.authMode === 'local' ? 'local' : 'supabase',
+      activeSessionToken: parsed.activeSessionToken ?? null,
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Persists a freshly verified DB profile into localStorage so transient network glitches never flash Free (Hết hạn).
+ */
+export function writeCachedVerifiedProfile(
+  profile: UserProfile,
+  storage?: StorageLike | null
+): void {
+  if (!profile.id || profile.isFallbackProfile) return;
+  const targetStorage =
+    storage !== undefined
+      ? storage
+      : typeof window !== 'undefined'
+        ? window.localStorage
+        : null;
+  if (!targetStorage) return;
+  try {
+    const toStore: UserProfile = {
+      id: profile.id,
+      email: profile.email,
+      fullName: profile.fullName,
+      role: profile.role,
+      plan: profile.plan,
+      expiresAt: profile.expiresAt,
+      status: profile.status,
+      createdAt: profile.createdAt,
+      authMode: profile.authMode,
+      activeSessionToken: profile.activeSessionToken ?? null,
+    };
+    targetStorage.setItem(getVerifiedProfileCacheKey(profile.id), JSON.stringify(toStore));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+/**
+ * Clears cached verified profiles from localStorage on sign-out.
+ */
+export function clearCachedVerifiedProfiles(
+  userId?: string | null,
+  storage?: StorageLike | null
+): void {
+  const targetStorage =
+    storage !== undefined
+      ? storage
+      : typeof window !== 'undefined'
+        ? window.localStorage
+        : null;
+  if (!targetStorage) return;
+  try {
+    if (userId && userId.trim()) {
+      targetStorage.removeItem(getVerifiedProfileCacheKey(userId));
+      return;
+    }
+    if (typeof window !== 'undefined' && targetStorage === window.localStorage) {
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < window.localStorage.length; i += 1) {
+        const key = window.localStorage.key(i);
+        if (key && key.startsWith(VERIFIED_PROFILE_CACHE_PREFIX)) {
+          keysToRemove.push(key);
+        }
+      }
+      for (const key of keysToRemove) {
+        window.localStorage.removeItem(key);
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+/**
+ * Guards UI profile state against transient fallback downgrades:
+ * - A fallback profile (`isFallbackProfile: true`) NEVER overwrites an existing verified profile of the same user,
+ *   and NEVER downgrades `admin -> user` or `pro/agency -> free`.
+ * - A genuine DB-verified profile (`!incoming.isFallbackProfile`) is always accepted.
+ */
+export function shouldAcceptIncomingProfileUpdate(
+  current: UserProfile | null,
+  incoming: UserProfile
+): boolean {
+  if (!current || current.id !== incoming.id) return true;
+  if (!incoming.isFallbackProfile) return true;
+  // Incoming is a fallback snapshot — never overwrite an already-verified profile of the same user
+  if (!current.isFallbackProfile) return false;
+  if (current.role === 'admin' && incoming.role !== 'admin') return false;
+  if ((current.plan === 'pro' || current.plan === 'agency') && incoming.plan === 'free') {
+    return false;
+  }
+  return true;
+}
+
+async function fetchSupabaseUserProfile(
+  user: {
+    id: string;
+    email?: string;
+    created_at?: string;
+    user_metadata?: Record<string, unknown>;
+  },
+  options: {
+    returnNullOnFailure: true;
+    storage?: StorageLike | null;
+  }
+): Promise<UserProfile | null>;
+async function fetchSupabaseUserProfile(
+  user: {
+    id: string;
+    email?: string;
+    created_at?: string;
+    user_metadata?: Record<string, unknown>;
+  },
+  options?: {
+    returnNullOnFailure?: false;
+    storage?: StorageLike | null;
+  }
+): Promise<UserProfile>;
+async function fetchSupabaseUserProfile(
+  user: {
+    id: string;
+    email?: string;
+    created_at?: string;
+    user_metadata?: Record<string, unknown>;
+  },
+  options?: {
+    returnNullOnFailure?: boolean;
+    storage?: StorageLike | null;
+  }
+): Promise<UserProfile | null> {
   const supabase = getSupabaseClient();
   const meta = user.user_metadata ?? {};
   let dbProfile: Record<string, unknown> | null = null;
 
   if (supabase) {
-    try {
-      const profileLookup = (async (): Promise<Record<string, unknown> | null> => {
-        const { data, error } = await supabase
-          .from('profiles')
-          .select('full_name, role, plan, expires_at, status, active_session_token, created_at')
-          .eq('id', user.id)
-          .maybeSingle();
-        if (!error && data && typeof data === 'object') {
-          return data as Record<string, unknown>;
-        }
-        // Backwards-compatible fallback if older deployment used `user_profiles`
-        const fallback = await supabase
-          .from('user_profiles')
-          .select('full_name, role, plan, expires_at, status')
-          .eq('user_id', user.id)
-          .maybeSingle();
-        if (!fallback.error && fallback.data && typeof fallback.data === 'object') {
-          return fallback.data as Record<string, unknown>;
-        }
-        return null;
-      })();
+    const queryProfileOnce = async (): Promise<Record<string, unknown> | null> => {
+      const { data, error } = await supabase
+        .from('profiles')
+        .select('full_name, role, plan, expires_at, status, active_session_token, created_at')
+        .eq('id', user.id)
+        .maybeSingle();
+      if (!error && data && typeof data === 'object') {
+        return data as Record<string, unknown>;
+      }
+      // Backwards-compatible fallback if older deployment used `user_profiles`
+      const fallback = await supabase
+        .from('user_profiles')
+        .select('full_name, role, plan, expires_at, status')
+        .eq('user_id', user.id)
+        .maybeSingle();
+      if (!fallback.error && fallback.data && typeof fallback.data === 'object') {
+        return fallback.data as Record<string, unknown>;
+      }
+      return null;
+    };
 
-      const { value } = await withAuthTimeout(profileLookup, 4000, null);
-      dbProfile = value;
-    } catch {
-      // Optional table or network timeout — fall back cleanly to user_metadata defaults
+    // Initial attempt + up to 2 retries (400ms, 1000ms) on transient error / null
+    const maxAttempts = 1 + PROFILE_FETCH_RETRY_DELAYS_MS.length;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        const { value } = await withAuthTimeout(queryProfileOnce(), 3500, null);
+        if (value) {
+          dbProfile = value;
+          break;
+        }
+      } catch {
+        // Retry below
+      }
+      if (attempt < PROFILE_FETCH_RETRY_DELAYS_MS.length) {
+        await sleepMs(PROFILE_FETCH_RETRY_DELAYS_MS[attempt]);
+      }
     }
   }
 
-  return normalizeUserProfileFields({
-    id: user.id,
-    email: user.email || '',
-    fullName:
-      (dbProfile?.full_name as string | undefined) ||
-      (meta.full_name as string | undefined) ||
-      (meta.fullName as string | undefined) ||
-      null,
-    role: dbProfile?.role ?? meta.role,
-    plan: dbProfile?.plan ?? meta.plan,
-    expiresAt: dbProfile?.expires_at ?? meta.expires_at ?? meta.expiresAt,
-    status: dbProfile?.status ?? meta.status,
-    createdAt: (dbProfile?.created_at as string | undefined) ?? user.created_at ?? null,
-    authMode: 'supabase',
-    activeSessionToken: dbProfile?.active_session_token ?? null,
-  });
+  if (dbProfile) {
+    const verifiedProfile: UserProfile = {
+      ...normalizeUserProfileFields({
+        id: user.id,
+        email: user.email || '',
+        fullName:
+          (dbProfile.full_name as string | undefined) ||
+          (meta.full_name as string | undefined) ||
+          (meta.fullName as string | undefined) ||
+          null,
+        role: dbProfile.role ?? meta.role,
+        plan: dbProfile.plan ?? meta.plan,
+        expiresAt: dbProfile.expires_at ?? null,
+        status: dbProfile.status ?? meta.status,
+        createdAt: (dbProfile.created_at as string | undefined) ?? user.created_at ?? null,
+        authMode: 'supabase',
+        activeSessionToken: dbProfile.active_session_token ?? null,
+      }),
+      isFallbackProfile: false,
+    };
+    writeCachedVerifiedProfile(verifiedProfile, options?.storage);
+    return verifiedProfile;
+  }
+
+  // DB profile temporarily unreachable (network glitch, token refresh race, or lock contention)
+  if (options?.returnNullOnFailure) {
+    return null;
+  }
+
+  // Prefer the last DB-verified profile from localStorage so Admin / Pro / Agency never drop to Free (Hết hạn)
+  const cachedVerified = readCachedVerifiedProfile(user.id, options?.storage);
+  if (cachedVerified) {
+    return {
+      ...cachedVerified,
+      email: user.email || cachedVerified.email,
+      isFallbackProfile: true,
+    };
+  }
+
+  // Never fabricate a fake expired 3-day Free trial from created_at when DB is temporarily unreachable
+  const metaRole: AccountRole = meta.role === 'admin' ? 'admin' : 'user';
+  const metaPlan: AccountPlan =
+    meta.plan === 'pro' || meta.plan === 'agency' ? meta.plan : 'free';
+  const metaExpiresRaw = meta.expires_at ?? meta.expiresAt;
+  const metaExpiresAt =
+    typeof metaExpiresRaw === 'string' && metaExpiresRaw.trim() ? metaExpiresRaw.trim() : null;
+
+  return {
+    ...normalizeUserProfileFields({
+      id: user.id,
+      email: user.email || '',
+      fullName:
+        (meta.full_name as string | undefined) ||
+        (meta.fullName as string | undefined) ||
+        null,
+      role: metaRole,
+      plan: metaPlan,
+      expiresAt: metaExpiresAt,
+      status: meta.status === 'locked' ? 'locked' : 'active',
+      createdAt: user.created_at ?? null,
+      authMode: 'supabase',
+      activeSessionToken: null,
+    }),
+    isFallbackProfile: true,
+  };
 }
 
 function mapSupabaseAuthError(message: string): string {
@@ -902,6 +1133,7 @@ export async function signOutAccount(adapters?: AuthStorageAdapters): Promise<vo
   const storages = getDefaultStorages(adapters);
   writeLocalSession(storages, null);
   persistClientSessionToken(storages, null, adapters);
+  clearCachedVerifiedProfiles(null, storages.local);
   try {
     storages.session?.removeItem(LOCAL_OTP_STORAGE_KEY);
   } catch {
@@ -911,7 +1143,10 @@ export async function signOutAccount(adapters?: AuthStorageAdapters): Promise<vo
 
 /**
  * Subscribes to Supabase auth events (including `PASSWORD_RECOVERY` when opening a reset link).
- * Returns an unsubscribe cleanup callback.
+ *
+ * CRITICAL (Supabase JS v2): NEVER await `supabase.from(...)` directly inside the `onAuthStateChange` callback
+ * because Supabase holds an internal `navigator.locks` mutex while dispatching auth events (`TOKEN_REFRESHED`,
+ * `SIGNED_IN`, tab resume). Always defer DB queries via `setTimeout(..., 0)` with a monotonic sequence guard.
  */
 export function subscribeSupabaseAuthChanges(callbacks: {
   onPasswordRecovery: () => void;
@@ -923,40 +1158,65 @@ export function subscribeSupabaseAuthChanges(callbacks: {
     return () => {};
   }
 
+  let authEventSeq = 0;
+  let unsubscribed = false;
+  const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+
   try {
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((event, session) => {
+      if (unsubscribed) return;
       if (event === 'PASSWORD_RECOVERY') {
         callbacks.onPasswordRecovery();
         return;
       }
       if (event === 'SIGNED_OUT') {
+        authEventSeq += 1;
+        clearCachedVerifiedProfiles();
         callbacks.onSignedOut();
         return;
       }
-      if ((event === 'SIGNED_IN' || event === 'USER_UPDATED') && session?.user) {
+      if (
+        (event === 'SIGNED_IN' || event === 'USER_UPDATED' || event === 'TOKEN_REFRESHED') &&
+        session?.user
+      ) {
+        const mySeq = ++authEventSeq;
+        const eventUser = session.user;
         const localTokenBeforeFetch = readClientSessionToken(getDefaultStorages());
-        void fetchSupabaseUserProfile(session.user)
-          .then((profile) => {
-            const latestLocalToken =
-              readClientSessionToken(getDefaultStorages()) || localTokenBeforeFetch;
-            if (event === 'SIGNED_IN' && latestLocalToken) {
-              callbacks.onUserUpdated({
-                ...profile,
-                activeSessionToken: latestLocalToken,
-              });
-              return;
-            }
-            callbacks.onUserUpdated(profile);
-          })
-          .catch(() => {
-            // Ignore transient profile sync errors on auth event
-          });
+        const timer = setTimeout(() => {
+          pendingTimers.delete(timer);
+          if (unsubscribed || mySeq !== authEventSeq) return;
+          void fetchSupabaseUserProfile(eventUser, { returnNullOnFailure: true })
+            .then((profile) => {
+              // If DB temporarily failed -> profile is null -> NEVER overwrite or downgrade currentUser!
+              if (!profile || unsubscribed || mySeq !== authEventSeq) return;
+              const latestLocalToken =
+                readClientSessionToken(getDefaultStorages()) || localTokenBeforeFetch;
+              if (event === 'SIGNED_IN' && latestLocalToken) {
+                callbacks.onUserUpdated({
+                  ...profile,
+                  activeSessionToken: latestLocalToken,
+                });
+                return;
+              }
+              callbacks.onUserUpdated(profile);
+            })
+            .catch(() => {
+              // Ignore transient profile sync errors on auth event
+            });
+        }, 0);
+        pendingTimers.add(timer);
       }
     });
 
     return () => {
+      unsubscribed = true;
+      authEventSeq += 1;
+      for (const timer of pendingTimers) {
+        clearTimeout(timer);
+      }
+      pendingTimers.clear();
       try {
         subscription.unsubscribe();
       } catch {

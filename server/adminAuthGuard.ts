@@ -122,12 +122,13 @@ function extractBearerToken(headers: HeaderLookupInput): string {
 async function fetchJsonWithTimeout(
   url: string,
   init: RequestInit,
-  timeoutMs = 10_000
+  timeoutMs = 10_000,
+  fetchImpl: typeof fetch = fetch
 ): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    return await fetchImpl(url, { ...init, signal: controller.signal });
   } finally {
     clearTimeout(timer);
   }
@@ -167,40 +168,57 @@ async function fetchProfileWithFallback(params: {
   serviceRoleKey: string;
   anonKey: string;
   accessToken: string;
+  fetchImpl?: typeof fetch;
 }): Promise<Response> {
-  const { profileUrl, serviceRoleKey, anonKey, accessToken } = params;
+  const { profileUrl, serviceRoleKey, anonKey, accessToken, fetchImpl = fetch } = params;
   const cleanServiceKey = serviceRoleKey.trim();
 
   if (cleanServiceKey) {
-    const primaryRes = await fetchJsonWithTimeout(profileUrl, {
-      method: 'GET',
-      headers: buildSupabaseServiceHeaders(cleanServiceKey),
-    });
+    const primaryRes = await fetchJsonWithTimeout(
+      profileUrl,
+      {
+        method: 'GET',
+        headers: buildSupabaseServiceHeaders(cleanServiceKey),
+      },
+      10_000,
+      fetchImpl
+    );
     if (primaryRes.ok) {
       return primaryRes;
     }
 
     // Automatic single fallback to verified caller session JWT (permitted by RLS "Users read own profile")
     try {
-      const fallbackRes = await fetchJsonWithTimeout(profileUrl, {
-        method: 'GET',
-        headers: buildUserSessionProfileHeaders(anonKey, accessToken),
-      });
+      const fallbackRes = await fetchJsonWithTimeout(
+        profileUrl,
+        {
+          method: 'GET',
+          headers: buildUserSessionProfileHeaders(anonKey, accessToken),
+        },
+        10_000,
+        fetchImpl
+      );
       return fallbackRes;
     } catch {
       return primaryRes;
     }
   }
 
-  return fetchJsonWithTimeout(profileUrl, {
-    method: 'GET',
-    headers: buildUserSessionProfileHeaders(anonKey, accessToken),
-  });
+  return fetchJsonWithTimeout(
+    profileUrl,
+    {
+      method: 'GET',
+      headers: buildUserSessionProfileHeaders(anonKey, accessToken),
+    },
+    10_000,
+    fetchImpl
+  );
 }
 
 export async function verifyAdminRequest(
   headers: HeaderLookupInput,
-  env: Record<string, string | undefined> = process.env
+  env: Record<string, string | undefined> = process.env,
+  fetchImpl: typeof fetch = fetch
 ): Promise<AdminAuthResult> {
   const { supabaseUrl, supabaseAnonKey } = resolveSupabasePublicEnv(
     env as Record<string, unknown>
@@ -248,14 +266,19 @@ export async function verifyAdminRequest(
   let userId = '';
   let email = '';
   try {
-    const userRes = await fetchJsonWithTimeout(`${baseUrl}/auth/v1/user`, {
-      method: 'GET',
-      headers: {
-        apikey: supaConfig.anonKey,
-        Authorization: `Bearer ${accessToken}`,
-        Accept: 'application/json',
+    const userRes = await fetchJsonWithTimeout(
+      `${baseUrl}/auth/v1/user`,
+      {
+        method: 'GET',
+        headers: {
+          apikey: supaConfig.anonKey,
+          Authorization: `Bearer ${accessToken}`,
+          Accept: 'application/json',
+        },
       },
-    });
+      10_000,
+      fetchImpl
+    );
     if (!userRes.ok) {
       return {
         ok: false,
@@ -291,6 +314,7 @@ export async function verifyAdminRequest(
       serviceRoleKey,
       anonKey: supaConfig.anonKey,
       accessToken,
+      fetchImpl,
     });
 
     if (!profileRes.ok) {
@@ -390,6 +414,11 @@ export interface VerifyActiveUserOptions {
   nowMs?: number;
   enforceRateLimit?: boolean;
   requireSessionToken?: boolean;
+  /**
+   * When true (used exclusively by `test-key`), skips `PLAN_EXPIRED` rejection
+   * while STILL strictly enforcing `401` authentication and `403 ACCOUNT_LOCKED`.
+   */
+  allowExpired?: boolean;
 }
 
 const vocalRemovalRequestLog = new Map<string, number[]>();
@@ -918,8 +947,9 @@ export async function verifyActiveUserRequest(
     }
   }
 
-  // Step 4: Enforce subscription/trial expiration for non-admin accounts (active admins and lifetime Pro/Agency with null expires_at are exempt)
-  if (role !== 'admin') {
+  // Step 4: Enforce subscription/trial expiration for non-admin accounts
+  // (active admins, lifetime Pro/Agency with null expires_at, and explicit `allowExpired` routes like `test-key` are exempt)
+  if (role !== 'admin' && options.allowExpired !== true) {
     const isLifetimePaidPlan = (plan === 'pro' || plan === 'agency') && !expiresAtRaw;
     if (!isLifetimePaidPlan) {
       const expiresMs = expiresAtRaw ? Date.parse(expiresAtRaw) : NaN;

@@ -36,9 +36,13 @@ import {
 } from '../utils/studioUiHelpers';
 import {
   QUICK_SUBTITLE_PRESETS,
+  SUBTITLE_BG_COLOR_SWATCHES,
   SUBTITLE_PRESET_META,
+  SUBTITLE_TEXT_COLOR_SWATCHES,
   buildHardsubCues,
   findActiveHardsubCue,
+  hasSubtitleStyleOverride,
+  resolveSubtitleStyleForSegment,
   type SubtitlePresetId,
   type SubtitleStyleConfig,
 } from '../utils/khmerSubtitleRenderer';
@@ -82,6 +86,13 @@ interface Step3VideoPreviewStageProps {
   subtitleStyle?: SubtitleStyleConfig;
   onChangeSubtitleStyle?: (patch: Partial<SubtitleStyleConfig>) => void;
   onSelectSubtitlePreset?: (preset: SubtitlePresetId) => void;
+  subtitleEditScope?: 'global' | 'segment';
+  onChangeSubtitleEditScope?: (scope: 'global' | 'segment') => void;
+  selectedSubtitleSegmentId?: string | null;
+  onSelectSubtitleSegmentId?: (segmentId: string | null) => void;
+  onResetSegmentSubtitleStyle?: (segmentId: string) => void;
+  onApplySegmentStyleToAll?: (segmentId: string) => void;
+  externalSeekRequest?: { timeSec: number; nonce: number } | null;
   lineTimingMetrics?: Record<string, LineTimingMetrics>;
   /** Target aspect ratio & fit mode (defaults to 9:16 Reels/TikTok + blur_pad) */
   exportAspectRatio?: ExportAspectRatio;
@@ -132,6 +143,13 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
   subtitleStyle,
   onChangeSubtitleStyle,
   onSelectSubtitlePreset,
+  subtitleEditScope = 'global',
+  onChangeSubtitleEditScope,
+  selectedSubtitleSegmentId = null,
+  onSelectSubtitleSegmentId,
+  onResetSegmentSubtitleStyle,
+  onApplySegmentStyleToAll,
+  externalSeekRequest = null,
   lineTimingMetrics,
   exportAspectRatio = '9:16',
   onChangeExportAspectRatio,
@@ -376,7 +394,7 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
     }
   };
 
-  const handleSeek = (nextSec: number) => {
+  const handleSeek = (nextSec: number, clearManualSelection = false) => {
     const clamped = Math.max(0, Math.min(effectiveDuration, nextSec));
     setCurrentTime(clamped);
     if (videoRef.current) {
@@ -388,6 +406,116 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
     if (dubAudioRef.current) {
       const maxAud = dubAudioRef.current.duration || clamped;
       dubAudioRef.current.currentTime = Math.min(clamped, maxAud);
+    }
+    if (clearManualSelection) {
+      onSelectSubtitleSegmentId?.(null);
+    }
+  };
+
+  // Honor external seek requests (e.g. clicking "Chỉnh riêng" on a card in DialogueTimelineSection)
+  const lastSeekNonceRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!externalSeekRequest) return;
+    if (lastSeekNonceRef.current === externalSeekRequest.nonce) return;
+    lastSeekNonceRef.current = externalSeekRequest.nonce;
+    handleSeek(externalSeekRequest.timeSec, false);
+  }, [externalSeekRequest]);
+
+  // Resolve the cue & segment currently displayed on the preview overlay
+  const activeTimeHardsubCue = useMemo(
+    () => findActiveHardsubCue(hardsubCues, currentTime),
+    [hardsubCues, currentTime]
+  );
+
+  const selectedSegmentCue = useMemo(() => {
+    if (!selectedSubtitleSegmentId) return null;
+    const foundCue = hardsubCues.find((c) => c.lineId === selectedSubtitleSegmentId);
+    if (foundCue) return foundCue;
+    const foundLineIdx = lines.findIndex((l) => l.id === selectedSubtitleSegmentId);
+    if (foundLineIdx >= 0) {
+      const line = lines[foundLineIdx];
+      return {
+        index: foundLineIdx + 1,
+        lineId: line.id,
+        startSec: 0,
+        endSec: 2,
+        khmerText: line.khmerText,
+        vietnameseText: line.vietnameseMeaning,
+        styleOverride: line.subtitleStyleOverride,
+      };
+    }
+    return null;
+  }, [selectedSubtitleSegmentId, hardsubCues, lines]);
+
+  const displayedHardsubCue = useMemo(() => {
+    if (isPlaying) {
+      return activeTimeHardsubCue ?? hardsubCues[0] ?? null;
+    }
+    if (selectedSegmentCue) {
+      return selectedSegmentCue;
+    }
+    if (activeTimeHardsubCue) {
+      return activeTimeHardsubCue;
+    }
+    if (hardsubCues[0]) {
+      return hardsubCues[0];
+    }
+    if (lines[0]) {
+      return {
+        index: 1,
+        lineId: lines[0].id,
+        startSec: 0,
+        endSec: 2,
+        khmerText: lines[0].khmerText,
+        vietnameseText: lines[0].vietnameseMeaning,
+        styleOverride: lines[0].subtitleStyleOverride,
+      };
+    }
+    return null;
+  }, [isPlaying, activeTimeHardsubCue, selectedSegmentCue, hardsubCues, lines]);
+
+  const displayedSegmentLine = useMemo(() => {
+    if (displayedHardsubCue?.lineId) {
+      const found = lines.find((l) => l.id === displayedHardsubCue.lineId);
+      if (found) return found;
+    }
+    return lines[0] ?? null;
+  }, [displayedHardsubCue, lines]);
+
+  const displayedSegmentIndex = useMemo(() => {
+    if (!displayedSegmentLine) return 1;
+    const idx = lines.findIndex((l) => l.id === displayedSegmentLine.id);
+    return idx >= 0 ? idx + 1 : 1;
+  }, [displayedSegmentLine, lines]);
+
+  const hasDisplayedSegmentOverride = useMemo(
+    () => hasSubtitleStyleOverride(displayedSegmentLine?.subtitleStyleOverride),
+    [displayedSegmentLine?.subtitleStyleOverride]
+  );
+
+  const effectiveControlsStyle = useMemo(() => {
+    if (!subtitleStyle) return undefined;
+    if (subtitleEditScope === 'segment' && displayedSegmentLine) {
+      return resolveSubtitleStyleForSegment(
+        subtitleStyle,
+        displayedSegmentLine.subtitleStyleOverride
+      );
+    }
+    return subtitleStyle;
+  }, [subtitleStyle, subtitleEditScope, displayedSegmentLine]);
+
+  const handleNavigateSubtitleSegment = (delta: -1 | 1) => {
+    if (lines.length === 0) return;
+    const currentIdx = displayedSegmentLine
+      ? Math.max(0, lines.findIndex((l) => l.id === displayedSegmentLine.id))
+      : 0;
+    const nextIdx = (currentIdx + delta + lines.length) % lines.length;
+    const nextLine = lines[nextIdx];
+    if (!nextLine) return;
+    onSelectSubtitleSegmentId?.(nextLine.id);
+    const targetCue = hardsubCues.find((c) => c.lineId === nextLine.id);
+    if (!isPlaying && targetCue) {
+      handleSeek(targetCue.startSec + 0.05, false);
     }
   };
 
@@ -528,17 +656,10 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
       {/* 1. TARGET ASPECT RATIO VIDEO PREVIEW STAGE (9:16 Reels/TikTok default) */}
       <div className="relative bg-[#060A14] border-b border-slate-200 dark:border-white/10 px-2.5 py-2.5 flex items-center justify-center overflow-hidden">
         {(() => {
-          const activeHardsubCue = findActiveHardsubCue(hardsubCues, currentTime);
-          const fallbackPreviewCue =
-            hardsubCues[0] ??
-            (lines[0]
-              ? {
-                  khmerText: lines[0].khmerText,
-                  vietnameseText: lines[0].vietnameseMeaning,
-                }
-              : null);
-          const effectiveHardsubCue = activeHardsubCue ?? fallbackPreviewCue;
-          const isPlaceholderCue = Boolean(!activeHardsubCue && effectiveHardsubCue);
+          const effectiveHardsubCue = displayedHardsubCue;
+          const isPlaceholderCue = Boolean(
+            !activeTimeHardsubCue && !selectedSegmentCue && effectiveHardsubCue
+          );
 
           const stageFrameClass =
             exportAspectRatio === '9:16'
@@ -667,6 +788,22 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
                   onChangeStyle={onChangeSubtitleStyle}
                   exportAspectRatio={exportAspectRatio}
                   isPreviewPlaceholder={isPlaceholderCue}
+                  activeSegmentIndex={displayedSegmentIndex}
+                  totalSegments={lines.length}
+                  editScope={subtitleEditScope}
+                  hasSegmentOverride={hasDisplayedSegmentOverride}
+                  onChangeEditScope={onChangeSubtitleEditScope}
+                  onResetSegmentOverride={
+                    displayedSegmentLine && onResetSegmentSubtitleStyle
+                      ? () => onResetSegmentSubtitleStyle(displayedSegmentLine.id)
+                      : undefined
+                  }
+                  onApplySegmentStyleToAll={
+                    displayedSegmentLine && onApplySegmentStyleToAll
+                      ? () => onApplySegmentStyleToAll(displayedSegmentLine.id)
+                      : undefined
+                  }
+                  onNavigateSegment={handleNavigateSubtitleSegment}
                 />
               ) : null}
 
@@ -731,7 +868,7 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
           max={effectiveDuration}
           step={0.05}
           value={Math.min(currentTime, effectiveDuration)}
-          onChange={(e) => handleSeek(Number(e.target.value))}
+          onChange={(e) => handleSeek(Number(e.target.value), true)}
           disabled={!hasVideoSource && !activeTake}
           className="flex-1 studio-slider min-w-0"
         />
@@ -922,9 +1059,15 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
                     <span className="text-xs font-bold text-slate-900 dark:text-white truncate">
                       Phụ đề cứng (Hardsub)
                     </span>
-                    {subtitleStyle.enabled ? (
-                      <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 text-[9px] font-extrabold text-cyan-800 dark:text-[#22D3EE] whitespace-nowrap">
-                        {SUBTITLE_PRESET_META[subtitleStyle.preset].label}
+                    {subtitleStyle.enabled && effectiveControlsStyle ? (
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold whitespace-nowrap ${
+                          subtitleEditScope === 'segment'
+                            ? 'bg-amber-500/20 text-amber-800 dark:text-amber-300'
+                            : 'bg-cyan-500/20 text-cyan-800 dark:text-[#22D3EE]'
+                        }`}
+                      >
+                        {SUBTITLE_PRESET_META[effectiveControlsStyle.preset].label}
                       </span>
                     ) : null}
                   </div>
@@ -957,16 +1100,121 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
               </span>
             </button>
 
-            {subtitleStyle.enabled ? (
+            {subtitleStyle.enabled && effectiveControlsStyle ? (
               <div
                 data-testid="preview-hardsub-quick-strip"
                 className="pt-2 border-t border-cyan-200/70 dark:border-white/10 space-y-2"
               >
+                {/* Scope Status Row: "Áp dụng: Tất cả câu" vs "Áp dụng riêng: Câu #N" */}
+                {onChangeSubtitleEditScope ? (
+                  <div
+                    data-testid="preview-hardsub-scope-row"
+                    className={`flex flex-wrap items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 border ${
+                      subtitleEditScope === 'segment'
+                        ? 'bg-amber-500/12 border-amber-500/45'
+                        : 'bg-white/80 dark:bg-[#0D1629] border-slate-200 dark:border-white/10'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span
+                        data-testid="preview-hardsub-scope-label"
+                        className={`text-[10px] font-extrabold ${
+                          subtitleEditScope === 'segment'
+                            ? 'text-amber-800 dark:text-amber-300'
+                            : 'text-cyan-800 dark:text-[#22D3EE]'
+                        }`}
+                      >
+                        {subtitleEditScope === 'segment'
+                          ? `Áp dụng riêng: Câu #${displayedSegmentIndex}`
+                          : 'Áp dụng: Tất cả câu'}
+                      </span>
+
+                      <div className="inline-flex items-center rounded bg-slate-200/70 dark:bg-white/10 p-0.5">
+                        <button
+                          type="button"
+                          onClick={() => onChangeSubtitleEditScope('global')}
+                          className={`px-1.5 py-0.5 rounded text-[9px] font-bold transition-colors ${
+                            subtitleEditScope === 'global'
+                              ? 'bg-cyan-600 dark:bg-[#22D3EE] text-white dark:text-slate-950'
+                              : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                          }`}
+                        >
+                          Tất cả câu
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onChangeSubtitleEditScope('segment')}
+                          className={`px-1.5 py-0.5 rounded text-[9px] font-bold transition-colors ${
+                            subtitleEditScope === 'segment'
+                              ? 'bg-[#F59E0B] text-slate-950'
+                              : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                          }`}
+                        >
+                          Chỉ câu #{displayedSegmentIndex}
+                        </button>
+                      </div>
+
+                      {lines.length > 1 ? (
+                        <div className="inline-flex items-center gap-0.5">
+                          <button
+                            type="button"
+                            data-testid="preview-segment-prev"
+                            aria-label="Câu thoại trước"
+                            onClick={() => handleNavigateSubtitleSegment(-1)}
+                            className="px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-white/10 hover:bg-slate-300 dark:hover:bg-white/20 text-[10px] font-bold text-slate-700 dark:text-slate-200"
+                          >
+                            &lt;
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="preview-segment-next"
+                            aria-label="Câu thoại tiếp theo"
+                            onClick={() => handleNavigateSubtitleSegment(1)}
+                            className="px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-white/10 hover:bg-slate-300 dark:hover:bg-white/20 text-[10px] font-bold text-slate-700 dark:text-slate-200"
+                          >
+                            &gt;
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
+
+                    {displayedSegmentLine &&
+                    (subtitleEditScope === 'segment' || hasDisplayedSegmentOverride) ? (
+                      <div className="flex items-center gap-1">
+                        {hasDisplayedSegmentOverride && onResetSegmentSubtitleStyle ? (
+                          <button
+                            type="button"
+                            data-testid="preview-reset-segment-style"
+                            onClick={() =>
+                              onResetSegmentSubtitleStyle(displayedSegmentLine.id)
+                            }
+                            className="px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/35 border border-amber-500/40 text-[9px] font-bold text-amber-800 dark:text-amber-200 transition-colors whitespace-nowrap"
+                          >
+                            Đặt lại theo chung
+                          </button>
+                        ) : null}
+                        {onApplySegmentStyleToAll ? (
+                          <button
+                            type="button"
+                            data-testid="preview-apply-segment-to-all"
+                            onClick={() =>
+                              onApplySegmentStyleToAll(displayedSegmentLine.id)
+                            }
+                            className="px-1.5 py-0.5 rounded bg-cyan-500/18 hover:bg-cyan-500/30 border border-cyan-500/40 text-[9px] font-bold text-cyan-800 dark:text-cyan-200 transition-colors whitespace-nowrap"
+                          >
+                            Áp dụng cho tất cả
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+
                 {/* 6 Quick Subtitle Presets */}
                 <div className="flex flex-wrap items-center gap-1">
                   {QUICK_SUBTITLE_PRESETS.map((presetId) => {
                     const meta = SUBTITLE_PRESET_META[presetId];
-                    const active = subtitleStyle.preset === presetId;
+                    const active = effectiveControlsStyle.preset === presetId;
                     return (
                       <button
                         key={presetId}
@@ -984,7 +1232,9 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
                         }
                         className={`px-2 py-1 rounded-md text-[10px] font-bold border transition-colors whitespace-nowrap ${
                           active
-                            ? 'bg-cyan-600 dark:bg-[#22D3EE] text-white dark:text-slate-950 border-cyan-600 dark:border-[#22D3EE]'
+                            ? subtitleEditScope === 'segment'
+                              ? 'bg-[#F59E0B] text-slate-950 border-[#F59E0B]'
+                              : 'bg-cyan-600 dark:bg-[#22D3EE] text-white dark:text-slate-950 border-cyan-600 dark:border-[#22D3EE]'
                             : 'bg-white dark:bg-[#0D1629] text-slate-700 dark:text-slate-200 border-slate-200 dark:border-white/10 hover:border-cyan-400/60'
                         }`}
                       >
@@ -994,9 +1244,90 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
                   })}
                 </div>
 
-                {/* Compact Background Opacity Slider (when preset uses box) + Compact Vietnamese Toggle */}
+                {/* Compact Text Color & Background Color Swatches + Native Color Inputs */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <div className="flex items-center gap-1">
+                    <span className="text-[10px] font-semibold text-slate-600 dark:text-slate-300 mr-0.5">
+                      Màu chữ
+                    </span>
+                    {SUBTITLE_TEXT_COLOR_SWATCHES.map((hex) => {
+                      const active =
+                        effectiveControlsStyle.textColor.toUpperCase() === hex;
+                      return (
+                        <button
+                          key={hex}
+                          type="button"
+                          data-testid={`preview-text-swatch-${hex.slice(1)}`}
+                          aria-label={`Chọn màu chữ ${hex}`}
+                          onClick={() => onChangeSubtitleStyle({ textColor: hex })}
+                          style={{ backgroundColor: hex }}
+                          className={`w-4 h-4 rounded-full border transition-transform ${
+                            active
+                              ? 'ring-2 ring-offset-1 ring-cyan-400 dark:ring-offset-[#0D1629] scale-110 border-white'
+                              : 'border-slate-400/70 hover:scale-105'
+                          }`}
+                        />
+                      );
+                    })}
+                    <input
+                      type="color"
+                      data-testid="preview-text-color-picker"
+                      aria-label="Chọn màu chữ tùy chỉnh"
+                      value={effectiveControlsStyle.textColor}
+                      onChange={(e) =>
+                        onChangeSubtitleStyle({
+                          textColor: e.target.value.toUpperCase(),
+                        })
+                      }
+                      className="w-4.5 h-4.5 p-0 border border-slate-300 dark:border-white/20 rounded cursor-pointer bg-transparent"
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-1">
+                    <span className="text-[10px] font-semibold text-slate-600 dark:text-slate-300 mr-0.5">
+                      Màu nền
+                    </span>
+                    {SUBTITLE_BG_COLOR_SWATCHES.map((hex) => {
+                      const active =
+                        effectiveControlsStyle.bgColor.toUpperCase() === hex &&
+                        (SUBTITLE_PRESET_META[effectiveControlsStyle.preset]
+                          .usesBackgroundBox ||
+                          effectiveControlsStyle.bgOpacity > 0.01);
+                      return (
+                        <button
+                          key={hex}
+                          type="button"
+                          data-testid={`preview-bg-swatch-${hex.slice(1)}`}
+                          aria-label={`Chọn màu nền ${hex}`}
+                          onClick={() => onChangeSubtitleStyle({ bgColor: hex })}
+                          style={{ backgroundColor: hex }}
+                          className={`w-4 h-4 rounded-full border transition-transform ${
+                            active
+                              ? 'ring-2 ring-offset-1 ring-amber-400 dark:ring-offset-[#0D1629] scale-110 border-white'
+                              : 'border-slate-400/70 hover:scale-105'
+                          }`}
+                        />
+                      );
+                    })}
+                    <input
+                      type="color"
+                      data-testid="preview-bg-color-picker"
+                      aria-label="Chọn màu nền tùy chỉnh"
+                      value={effectiveControlsStyle.bgColor}
+                      onChange={(e) =>
+                        onChangeSubtitleStyle({
+                          bgColor: e.target.value.toUpperCase(),
+                        })
+                      }
+                      className="w-4.5 h-4.5 p-0 border border-slate-300 dark:border-white/20 rounded cursor-pointer bg-transparent"
+                    />
+                  </div>
+                </div>
+
+                {/* Compact Background Opacity Slider + Compact Vietnamese Toggle */}
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  {SUBTITLE_PRESET_META[subtitleStyle.preset].usesBackgroundBox ? (
+                  {SUBTITLE_PRESET_META[effectiveControlsStyle.preset]
+                    .usesBackgroundBox || effectiveControlsStyle.bgOpacity > 0.01 ? (
                     <div className="flex items-center gap-1.5 flex-1 min-w-[155px]">
                       <span className="text-[10px] font-semibold text-slate-600 dark:text-slate-300 whitespace-nowrap">
                         Độ đục nền
@@ -1008,7 +1339,7 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
                         min={0}
                         max={100}
                         step={5}
-                        value={Math.round(subtitleStyle.bgOpacity * 100)}
+                        value={Math.round(effectiveControlsStyle.bgOpacity * 100)}
                         onChange={(e) =>
                           onChangeSubtitleStyle({
                             bgOpacity: Number(e.target.value) / 100,
@@ -1017,7 +1348,7 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
                         className="flex-1 studio-slider min-w-[60px]"
                       />
                       <span className="text-[10px] font-mono font-bold text-cyan-700 dark:text-[#22D3EE] w-8 text-right shrink-0">
-                        {Math.round(subtitleStyle.bgOpacity * 100)}%
+                        {Math.round(effectiveControlsStyle.bgOpacity * 100)}%
                       </span>
                     </div>
                   ) : (
@@ -1029,21 +1360,21 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
                   <button
                     type="button"
                     role="switch"
-                    aria-checked={subtitleStyle.showVietnamese}
+                    aria-checked={effectiveControlsStyle.showVietnamese}
                     data-testid="preview-hardsub-vietnamese-toggle"
                     onClick={() =>
                       onChangeSubtitleStyle({
-                        showVietnamese: !subtitleStyle.showVietnamese,
+                        showVietnamese: !effectiveControlsStyle.showVietnamese,
                       })
                     }
                     className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold border transition-colors whitespace-nowrap shrink-0 ${
-                      subtitleStyle.showVietnamese
+                      effectiveControlsStyle.showVietnamese
                         ? 'bg-cyan-500/18 border-cyan-400/70 text-cyan-800 dark:text-[#22D3EE]'
                         : 'bg-white dark:bg-[#0D1629] border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:border-cyan-400/50'
                     }`}
                   >
                     <span>Tiếng Việt:</span>
-                    <strong>{subtitleStyle.showVietnamese ? 'Bật' : 'Tắt'}</strong>
+                    <strong>{effectiveControlsStyle.showVietnamese ? 'Bật' : 'Tắt'}</strong>
                   </button>
                 </div>
               </div>

@@ -130,11 +130,15 @@ import {
 import {
   applySubtitlePreset,
   buildHardsubCues,
+  buildSubtitlePresetOverridePatch,
+  hasSubtitleStyleOverride,
   loadSubtitleStyleConfig,
+  resolveSubtitleStyleForSegment,
   sanitizeSubtitleStyleConfig,
   saveSubtitleStyleConfig,
   type SubtitlePresetId,
   type SubtitleStyleConfig,
+  type SubtitleStyleOverride,
 } from './utils/khmerSubtitleRenderer';
 import { exportHardsubbedVideo } from './services/hardsubExporter';
 import {
@@ -174,6 +178,7 @@ import {
 import {
   getCurrentUserProfile,
   resolveActiveAuthMode,
+  shouldAcceptIncomingProfileUpdate,
   signOutAccount,
   subscribeSupabaseAuthChanges,
 } from './services/authService';
@@ -561,6 +566,39 @@ export default function App() {
 
   // Toast Notifications
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const toastTimersRef = useRef<number[]>([]);
+
+  const pushToast = useCallback(
+    (
+      tone: ToastTone,
+      title: string,
+      description?: string,
+      action?: { label: string; onClick: () => void }
+    ) => {
+      const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      setToasts((prev) => [
+        ...prev.slice(-3),
+        {
+          id,
+          tone,
+          title,
+          description,
+          actionLabel: action?.label,
+          onAction: action?.onClick,
+        },
+      ]);
+      const timerId = window.setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+        toastTimersRef.current = toastTimersRef.current.filter((t) => t !== timerId);
+      }, 5200);
+      toastTimersRef.current.push(timerId);
+    },
+    []
+  );
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
 
   // Step 1: Active Workspace View, Step, Voice Mode, Tabs (Media vs Text) & Script Translator
   const [workspaceView, setWorkspaceView] = useState<SidebarWorkspaceView>('studio');
@@ -679,26 +717,266 @@ export default function App() {
   const subtitleStyleRef = useRef<SubtitleStyleConfig>(subtitleStyle);
   subtitleStyleRef.current = subtitleStyle;
 
-  const handleChangeSubtitleStyle = useCallback(
-    (patch: Partial<SubtitleStyleConfig>) => {
+  const [subtitleEditScope, setSubtitleEditScope] = useState<'global' | 'segment'>('global');
+  const subtitleEditScopeRef = useRef<'global' | 'segment'>(subtitleEditScope);
+  subtitleEditScopeRef.current = subtitleEditScope;
+
+  const [selectedSubtitleSegmentId, setSelectedSubtitleSegmentId] = useState<string | null>(null);
+  const [previewSeekRequest, setPreviewSeekRequest] = useState<{
+    timeSec: number;
+    nonce: number;
+  } | null>(null);
+
+  const linesRef = useRef<DialogueLine[]>(lines);
+  linesRef.current = lines;
+
+  const effectiveSelectedSubtitleSegmentId = useMemo(() => {
+    if (
+      selectedSubtitleSegmentId &&
+      lines.some((l) => l.id === selectedSubtitleSegmentId)
+    ) {
+      return selectedSubtitleSegmentId;
+    }
+    if (activeVideoLineId && lines.some((l) => l.id === activeVideoLineId)) {
+      return activeVideoLineId;
+    }
+    return lines[0]?.id ?? null;
+  }, [selectedSubtitleSegmentId, activeVideoLineId, lines]);
+
+  const effectiveSelectedSubtitleSegmentIdRef = useRef<string | null>(
+    effectiveSelectedSubtitleSegmentId
+  );
+  effectiveSelectedSubtitleSegmentIdRef.current = effectiveSelectedSubtitleSegmentId;
+
+  const customSubtitleOverrideCount = useMemo(
+    () => lines.filter((l) => hasSubtitleStyleOverride(l.subtitleStyleOverride)).length,
+    [lines]
+  );
+
+  const activeRecordRef = useRef<RecordingHistoryItem | null>(null);
+
+  const resetSubtitleEditScope = useCallback(() => {
+    setSubtitleEditScope('global');
+    setSelectedSubtitleSegmentId(null);
+  }, []);
+
+  const syncSubtitleOverridesToActiveRecord = useCallback((nextLines: DialogueLine[]) => {
+    const rec = activeRecordRef.current;
+    if (!rec) return;
+    if (!rec.scriptSnapshot.lines.some((sl) => nextLines.some((l) => l.id === sl.id))) {
+      return;
+    }
+    const updatedSnapshot = cloneScriptSnapshot({
+      ...rec.scriptSnapshot,
+      lines: nextLines,
+    });
+    setHistory((prev) =>
+      prev.map((item) =>
+        item.id === rec.id ? { ...item, scriptSnapshot: updatedSnapshot } : item
+      )
+    );
+    void updateRecordingScriptSnapshotInDb(rec.id, updatedSnapshot);
+  }, []);
+
+  const handlePatchSubtitleStyle = useCallback(
+    (patch: Partial<SubtitleStyleConfig>, explicitSegmentId?: string | null) => {
+      // `enabled` always controls global Hardsub master switch
+      if (typeof patch.enabled === 'boolean') {
+        const enabledVal = patch.enabled;
+        setSubtitleStyle((prev) => {
+          const next = sanitizeSubtitleStyleConfig({ ...prev, enabled: enabledVal });
+          subtitleStyleRef.current = next;
+          saveSubtitleStyleConfig(next);
+          return next;
+        });
+      }
+
+      const restEntries = Object.entries(patch).filter(
+        ([k, v]) => k !== 'enabled' && v !== undefined
+      );
+      if (restEntries.length === 0) return;
+
+      const overridePatch = Object.fromEntries(restEntries) as SubtitleStyleOverride;
+      const scope = subtitleEditScopeRef.current;
+      const targetId =
+        explicitSegmentId !== undefined
+          ? explicitSegmentId
+          : effectiveSelectedSubtitleSegmentIdRef.current;
+
+      if (scope === 'segment' && targetId) {
+        const nextLines = linesRef.current.map((line) => {
+          if (line.id !== targetId) return line;
+          const currentEffective = resolveSubtitleStyleForSegment(
+            subtitleStyleRef.current,
+            line.subtitleStyleOverride
+          );
+          const enrichedPatch: SubtitleStyleOverride = { ...overridePatch };
+          if (
+            enrichedPatch.bgColor !== undefined &&
+            enrichedPatch.bgOpacity === undefined &&
+            currentEffective.bgOpacity <= 0.01
+          ) {
+            enrichedPatch.bgOpacity = 0.9;
+          }
+          const nextOverride: SubtitleStyleOverride = {
+            ...(line.subtitleStyleOverride ?? {}),
+            ...enrichedPatch,
+          };
+          return {
+            ...line,
+            subtitleStyleOverride: nextOverride,
+          };
+        });
+        linesRef.current = nextLines;
+        setLines(nextLines);
+        syncSubtitleOverridesToActiveRecord(nextLines);
+        return;
+      }
+
       setSubtitleStyle((prev) => {
-        const next = sanitizeSubtitleStyleConfig({ ...prev, ...patch });
+        const enrichedPatch: Partial<SubtitleStyleConfig> = { ...overridePatch };
+        if (
+          enrichedPatch.bgColor !== undefined &&
+          enrichedPatch.bgOpacity === undefined &&
+          prev.bgOpacity <= 0.01
+        ) {
+          enrichedPatch.bgOpacity = 0.9;
+        }
+        const next = sanitizeSubtitleStyleConfig({ ...prev, ...enrichedPatch });
         subtitleStyleRef.current = next;
         saveSubtitleStyleConfig(next);
         return next;
       });
     },
-    []
+    [syncSubtitleOverridesToActiveRecord]
   );
 
-  const handleSelectSubtitlePreset = useCallback((preset: SubtitlePresetId) => {
-    setSubtitleStyle((prev) => {
-      const next = applySubtitlePreset(prev, preset);
-      subtitleStyleRef.current = next;
-      saveSubtitleStyleConfig(next);
-      return next;
+  const handleSelectSubtitlePresetScoped = useCallback(
+    (preset: SubtitlePresetId, explicitSegmentId?: string | null) => {
+      const scope = subtitleEditScopeRef.current;
+      const targetId =
+        explicitSegmentId !== undefined
+          ? explicitSegmentId
+          : effectiveSelectedSubtitleSegmentIdRef.current;
+
+      if (scope === 'segment' && targetId) {
+        const visualPatch = buildSubtitlePresetOverridePatch(preset);
+        const nextLines = linesRef.current.map((line) => {
+          if (line.id !== targetId) return line;
+          return {
+            ...line,
+            subtitleStyleOverride: {
+              ...(line.subtitleStyleOverride ?? {}),
+              ...visualPatch,
+            },
+          };
+        });
+        linesRef.current = nextLines;
+        setLines(nextLines);
+        syncSubtitleOverridesToActiveRecord(nextLines);
+        return;
+      }
+
+      setSubtitleStyle((prev) => {
+        const next = applySubtitlePreset(prev, preset);
+        subtitleStyleRef.current = next;
+        saveSubtitleStyleConfig(next);
+        return next;
+      });
+    },
+    [syncSubtitleOverridesToActiveRecord]
+  );
+
+  const handleResetSegmentSubtitleStyle = useCallback(
+    (segmentId: string) => {
+      let changed = false;
+      const nextLines = linesRef.current.map((line) => {
+        if (line.id !== segmentId) return line;
+        if (!line.subtitleStyleOverride) return line;
+        changed = true;
+        const { subtitleStyleOverride: _removed, ...rest } = line;
+        return rest;
+      });
+      if (!changed) return;
+      linesRef.current = nextLines;
+      setLines(nextLines);
+      syncSubtitleOverridesToActiveRecord(nextLines);
+    },
+    [syncSubtitleOverridesToActiveRecord]
+  );
+
+  const handleApplySegmentStyleToAll = useCallback(
+    (segmentId: string) => {
+      const seg = linesRef.current.find((l) => l.id === segmentId);
+      const resolvedGlobal = resolveSubtitleStyleForSegment(
+        subtitleStyleRef.current,
+        seg?.subtitleStyleOverride
+      );
+      setSubtitleStyle(resolvedGlobal);
+      subtitleStyleRef.current = resolvedGlobal;
+      saveSubtitleStyleConfig(resolvedGlobal);
+      const nextLines = linesRef.current.map((line) => {
+        if (!line.subtitleStyleOverride) return line;
+        const { subtitleStyleOverride: _removed, ...rest } = line;
+        return rest;
+      });
+      linesRef.current = nextLines;
+      setLines(nextLines);
+      syncSubtitleOverridesToActiveRecord(nextLines);
+      setSubtitleEditScope('global');
+      pushToast(
+        'success',
+        'Đã đồng bộ kiểu phụ đề cho toàn bộ video',
+        'Tất cả các câu thoại đã được áp dụng chung kiểu phụ đề này.'
+      );
+    },
+    [pushToast, syncSubtitleOverridesToActiveRecord]
+  );
+
+  const handleResetAllSegmentSubtitleOverrides = useCallback(() => {
+    const nextLines = linesRef.current.map((line) => {
+      if (!line.subtitleStyleOverride) return line;
+      const { subtitleStyleOverride: _removed, ...rest } = line;
+      return rest;
     });
-  }, []);
+    linesRef.current = nextLines;
+    setLines(nextLines);
+    syncSubtitleOverridesToActiveRecord(nextLines);
+    setSubtitleEditScope('global');
+    pushToast(
+      'info',
+      'Đã đặt lại tất cả câu về đồng bộ chung',
+      'Mọi câu thoại hiện đang sử dụng chung cấu hình phụ đề mặc định.'
+    );
+  }, [pushToast, syncSubtitleOverridesToActiveRecord]);
+
+  const handleEditSegmentSubtitle = useCallback(
+    (segmentId: string) => {
+      setSelectedSubtitleSegmentId(segmentId);
+      setSubtitleEditScope('segment');
+      if (!subtitleStyleRef.current.enabled) {
+        setSubtitleStyle((prev) => {
+          const next = sanitizeSubtitleStyleConfig({ ...prev, enabled: true });
+          subtitleStyleRef.current = next;
+          saveSubtitleStyleConfig(next);
+          return next;
+        });
+      }
+      const cues = buildHardsubCues({
+        lines: linesRef.current,
+        lineTimingMetrics,
+        defaultPauseSec: mixerSettings.linePauseSec,
+      });
+      const targetCue = cues.find((c) => c.lineId === segmentId);
+      if (targetCue) {
+        setPreviewSeekRequest({
+          timeSec: targetCue.startSec + 0.05,
+          nonce: Date.now(),
+        });
+      }
+    },
+    [lineTimingMetrics, mixerSettings.linePauseSec]
+  );
 
   // Persisted Export Aspect Ratio (default 9:16 Reels/TikTok) & Fit Mode (default blur_pad)
   const [exportAspectRatio, setExportAspectRatio] = useState<ExportAspectRatio>(() => {
@@ -846,8 +1124,6 @@ export default function App() {
   exportedVideoUrlRef.current = exportedVideo?.url ?? null;
   const videoExportAbortRef = useRef<AbortController | null>(null);
 
-  const toastTimersRef = useRef<number[]>([]);
-
   const synthesizedLineCacheRef = useRef<TtsSegmentCache<AudioBuffer>>(
     new TtsSegmentCache<AudioBuffer>(300)
   );
@@ -929,7 +1205,9 @@ export default function App() {
             },
             onUserUpdated: (profile) => {
               if (!active) return;
-              setCurrentUser(profile);
+              setCurrentUser((prev) =>
+                shouldAcceptIncomingProfileUpdate(prev, profile) ? profile : prev
+              );
             },
           });
         } catch {
@@ -938,7 +1216,13 @@ export default function App() {
 
         const profile = await getCurrentUserProfile();
         if (!active) return;
-        setCurrentUser(profile);
+        setCurrentUser((prev) =>
+          profile
+            ? shouldAcceptIncomingProfileUpdate(prev, profile)
+              ? profile
+              : prev
+            : null
+        );
       } catch {
         if (!active) return;
         setCurrentUser(null);
@@ -1201,39 +1485,6 @@ export default function App() {
     void refreshZeroConfigStatus();
   }, [currentUser?.id, hasSystemEnvKey, apiKeyState.keys.length, refreshZeroConfigStatus]);
 
-  // Toast helper
-  const pushToast = useCallback(
-    (
-      tone: ToastTone,
-      title: string,
-      description?: string,
-      action?: { label: string; onClick: () => void }
-    ) => {
-      const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      setToasts((prev) => [
-        ...prev.slice(-3),
-        {
-          id,
-          tone,
-          title,
-          description,
-          actionLabel: action?.label,
-          onAction: action?.onClick,
-        },
-      ]);
-      const timerId = window.setTimeout(() => {
-        setToasts((prev) => prev.filter((t) => t.id !== id));
-        toastTimersRef.current = toastTimersRef.current.filter((t) => t !== timerId);
-      }, 5200);
-      toastTimersRef.current.push(timerId);
-    },
-    []
-  );
-
-  const dismissToast = useCallback((id: string) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
-  }, []);
-
   // Register live API Key Pool & Pro-First Auto-Failover context with studioApi
   useEffect(() => {
     registerApiKeyExecutionContext({
@@ -1486,6 +1737,7 @@ export default function App() {
     () => history.find((t) => t.id === activeTakeId) ?? history[0] ?? null,
     [history, activeTakeId]
   );
+  activeRecordRef.current = activeRecord;
 
   // Lazy-load audio Blobs from IndexedDB strictly for the single currently active take
   const activeRecordId = activeRecord?.id ?? null;
@@ -2701,6 +2953,7 @@ export default function App() {
     setActiveTakeUrls(null);
     setCharacters(INITIAL_CHARACTERS);
     setLines(INITIAL_LINES);
+    resetSubtitleEditScope();
     setVietnameseInput(SAMPLE_IDEAS[0].vietnameseScript);
     setScriptTitle('Quán cà phê sáng Phnom Penh');
     setContextSummary('Dùng cặp xưng hô បង / អូន thân mật kèm từ đệm khẩu ngữ ហ្នឹង, ណា, តើ tự nhiên.');
@@ -2733,7 +2986,7 @@ export default function App() {
     purgeLegacyUnscopedStorage();
     await signOutAccount();
     setCurrentUser(null);
-  }, [resolveBatchPauseWaiters]);
+  }, [resetSubtitleEditScope, resolveBatchPauseWaiters]);
 
   const handleForceSignOut = useCallback(
     async (noticeMessage?: string) => {
@@ -2763,14 +3016,19 @@ export default function App() {
         return false;
       }
 
-      const latestProfile = sessionCheck.refreshedProfile ?? activeUser;
+      const candidateProfile = sessionCheck.refreshedProfile ?? activeUser;
+      const latestProfile = shouldAcceptIncomingProfileUpdate(activeUser, candidateProfile)
+        ? candidateProfile
+        : activeUser;
       if (
         latestProfile.plan !== activeUser.plan ||
         latestProfile.status !== activeUser.status ||
         latestProfile.expiresAt !== activeUser.expiresAt ||
         latestProfile.role !== activeUser.role
       ) {
-        setCurrentUser(latestProfile);
+        setCurrentUser((prev) =>
+          shouldAcceptIncomingProfileUpdate(prev, latestProfile) ? latestProfile : prev
+        );
       }
 
       const access = evaluateCommercialAccess(latestProfile);
@@ -2853,12 +3111,15 @@ export default function App() {
         if ('refreshedProfile' in sessionRes && sessionRes.refreshedProfile) {
           const next = sessionRes.refreshedProfile;
           if (
-            next.plan !== activeUser.plan ||
-            next.status !== activeUser.status ||
-            next.expiresAt !== activeUser.expiresAt ||
-            next.role !== activeUser.role
+            shouldAcceptIncomingProfileUpdate(activeUser, next) &&
+            (next.plan !== activeUser.plan ||
+              next.status !== activeUser.status ||
+              next.expiresAt !== activeUser.expiresAt ||
+              next.role !== activeUser.role)
           ) {
-            setCurrentUser(next);
+            setCurrentUser((prev) =>
+              shouldAcceptIncomingProfileUpdate(prev, next) ? next : prev
+            );
           }
         }
 
@@ -3009,6 +3270,7 @@ export default function App() {
       setRelationshipSummary(nextRel || '');
       setCharacters(nextChars);
       setLines(nextLines);
+      resetSubtitleEditScope();
       setLineTimingMetrics({});
       setMixerSettings((prev) =>
         prev.videoTimeSync ? { ...prev, videoTimeSync: false } : prev
@@ -3262,6 +3524,7 @@ export default function App() {
     setMediaFile(file);
     setMediaPreviewUrl(nextUrl);
     setMediaDurationSec(null);
+    resetSubtitleEditScope();
 
     if (autoPilotEnabledRef.current && !isAnalyzingMediaRef.current) {
       // Auto-Pilot 1-Click Mode: chain Step 1 -> Step 2/3 -> Step 4 automatically
@@ -3296,6 +3559,7 @@ export default function App() {
     setMediaFile(null);
     setMediaPreviewUrl(null);
     setMediaDurationSec(null);
+    resetSubtitleEditScope();
     setIsSyncPreviewOpen(false);
     setMediaError(null);
     setMediaRawError(null);
@@ -4274,6 +4538,7 @@ export default function App() {
         activePayloadUsed = step1Payload;
 
         try {
+          analysisApiCallsUsed += 1;
           const resRescue1 = await sendPreparedPayload(step1Payload, {
             responseFormat: 'plain_text',
             clientManagedRescue: true,
@@ -4353,6 +4618,7 @@ export default function App() {
 
         const allowFilesApiRescue = apiKeyStateRef.current.keys.length > 0;
         try {
+          analysisApiCallsUsed += 1;
           const resRescue2 = await sendPreparedPayload(step2Payload, {
             responseFormat: 'plain_text',
             clientManagedRescue: true,
@@ -4542,6 +4808,7 @@ export default function App() {
       setCharacters(built.characters);
       setRelationshipSummary(built.relationshipSummary || '');
       setLines(built.lines);
+      resetSubtitleEditScope();
       setAiSpeakerBadge(forcedSpeakerMode ? null : built.detectionBadge);
       setLineTimingMetrics({});
       setScriptTitle(built.title);
@@ -4874,7 +5141,7 @@ export default function App() {
         },
         excludeVoiceIds,
         {
-          forceReselectVoice: true,
+          forceReselectVoice: patch.voiceId === undefined,
           refreshSuggestedTone: true,
         }
       );
@@ -7220,6 +7487,7 @@ export default function App() {
           } finally {
             URL.revokeObjectURL(tempPreviewUrl);
             clearInstrumentalTrackCache(item.file);
+            clearDecodedAudioCache(item.file);
             if (preparedMediaCacheRef.current?.file === item.file) {
               preparedMediaCacheRef.current = null;
             }
@@ -7439,6 +7707,7 @@ export default function App() {
       snapshot.relationshipSummary || restoredChars[0]?.relationship || ''
     );
     setLines(snapshot.lines);
+    resetSubtitleEditScope();
     setAiSpeakerBadge(null);
     setScriptTitle(snapshot.scriptTitle || record.title);
     setContextSummary(snapshot.contextSummary || '');
@@ -7530,6 +7799,7 @@ export default function App() {
           project.relationshipSummary || project.characters[0]?.relationship || ''
         );
         setLines(project.lines);
+        resetSubtitleEditScope();
         setScriptTitle(project.scriptTitle);
         setContextSummary(project.contextSummary);
         setMixerSettings(project.mixerSettings);
@@ -8291,6 +8561,13 @@ export default function App() {
                   playingLineId={playingLineId}
                   cachedLineIds={cachedLineIds}
                   activeVideoLineId={activeVideoLineId}
+                  selectedSubtitleSegmentId={
+                    subtitleEditScope === 'segment'
+                      ? effectiveSelectedSubtitleSegmentId
+                      : null
+                  }
+                  onEditSegmentSubtitle={handleEditSegmentSubtitle}
+                  onResetSegmentSubtitleStyle={handleResetSegmentSubtitleStyle}
                   isCreationLocked={isCreationLocked}
                   isAdmin={commercialAccess.isAdmin}
                   scriptTitle={scriptTitle}
@@ -8339,8 +8616,15 @@ export default function App() {
                   isAdmin={commercialAccess.isAdmin}
                   customBgmName={selectedCustomBgmName}
                   subtitleStyle={subtitleStyle}
-                  onChangeSubtitleStyle={handleChangeSubtitleStyle}
-                  onSelectSubtitlePreset={handleSelectSubtitlePreset}
+                  onChangeSubtitleStyle={handlePatchSubtitleStyle}
+                  onSelectSubtitlePreset={handleSelectSubtitlePresetScoped}
+                  subtitleEditScope={subtitleEditScope}
+                  onChangeSubtitleEditScope={setSubtitleEditScope}
+                  selectedSubtitleSegmentId={effectiveSelectedSubtitleSegmentId}
+                  onSelectSubtitleSegmentId={setSelectedSubtitleSegmentId}
+                  onResetSegmentSubtitleStyle={handleResetSegmentSubtitleStyle}
+                  onApplySegmentStyleToAll={handleApplySegmentStyleToAll}
+                  externalSeekRequest={previewSeekRequest}
                   lineTimingMetrics={lineTimingMetrics}
                   exportAspectRatio={exportAspectRatio}
                   onChangeExportAspectRatio={handleChangeExportAspectRatio}
@@ -8419,8 +8703,15 @@ export default function App() {
                   isAdmin={commercialAccess.isAdmin}
                   onNotify={(tone, title, desc) => pushToast(tone, title, desc)}
                   subtitleStyle={subtitleStyle}
-                  onChangeSubtitleStyle={handleChangeSubtitleStyle}
-                  onSelectSubtitlePreset={handleSelectSubtitlePreset}
+                  onChangeSubtitleStyle={handlePatchSubtitleStyle}
+                  onSelectSubtitlePreset={handleSelectSubtitlePresetScoped}
+                  subtitleEditScope={subtitleEditScope}
+                  onChangeSubtitleEditScope={setSubtitleEditScope}
+                  selectedSubtitleSegmentId={effectiveSelectedSubtitleSegmentId}
+                  customSubtitleOverrideCount={customSubtitleOverrideCount}
+                  onResetSegmentSubtitleStyle={handleResetSegmentSubtitleStyle}
+                  onApplySegmentStyleToAll={handleApplySegmentStyleToAll}
+                  onResetAllSegmentSubtitleOverrides={handleResetAllSegmentSubtitleOverrides}
                   exportAspectRatio={exportAspectRatio}
                   onChangeExportAspectRatio={handleChangeExportAspectRatio}
                   videoFitMode={videoFitMode}
@@ -8602,8 +8893,14 @@ export default function App() {
             onExportVideo={() => void handleExportDubbedVideo()}
             onOpenUpgradeModal={() => setIsLicenseModalOpen(true)}
             subtitleStyle={subtitleStyle}
-            onChangeSubtitleStyle={handleChangeSubtitleStyle}
-            onSelectSubtitlePreset={handleSelectSubtitlePreset}
+            onChangeSubtitleStyle={handlePatchSubtitleStyle}
+            onSelectSubtitlePreset={handleSelectSubtitlePresetScoped}
+            subtitleEditScope={subtitleEditScope}
+            onChangeSubtitleEditScope={setSubtitleEditScope}
+            selectedSubtitleSegmentId={effectiveSelectedSubtitleSegmentId}
+            onSelectSubtitleSegmentId={setSelectedSubtitleSegmentId}
+            onResetSegmentSubtitleStyle={handleResetSegmentSubtitleStyle}
+            onApplySegmentStyleToAll={handleApplySegmentStyleToAll}
             exportAspectRatio={exportAspectRatio}
             videoFitMode={videoFitMode}
           />

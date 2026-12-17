@@ -33,6 +33,7 @@
     { "source": "/api/auto-cast", "destination": "/api/ai?op=auto-cast" },
     { "source": "/api/tts/line", "destination": "/api/ai?op=tts-line" },
     { "source": "/api/tts/multispeaker", "destination": "/api/ai?op=tts-multispeaker" },
+    { "source": "/api/admin/user-details", "destination": "/api/admin-user-details" },
     {
       "source": "/((?!api(?:/|$)|ffmpeg-core(?:/|$)).*)",
       "destination": "/index.html"

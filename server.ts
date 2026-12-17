@@ -45,6 +45,7 @@ import {
 } from './server/adminAuthGuard.ts';
 import { processVietqrWebhookRequest } from './server/vietqrWebhookEngine.ts';
 import { handleVaultHttpRequest } from './server/vaultEngine.ts';
+import { handleAdminUserDetailsRequest } from './server/adminUserDetailsEngine.ts';
 import {
   enforceZeroConfigTrialAccess,
   getZeroConfigTrialStatus,
@@ -121,6 +122,7 @@ const LARGE_INLINE_MEDIA_JSON_PATHS = new Set([
   '/api/analyze-media',
   '/api/transcribe-media',
   '/api/detect-speakers',
+  '/api/remove-vocals',
 ]);
 const standardJsonParser = express.json({ limit: '1mb' });
 const largeInlineMediaJsonParser = express.json({ limit: '25mb' });
@@ -139,9 +141,11 @@ async function requireActiveAiUser(
   res: Response,
   next: NextFunction
 ): Promise<void> {
+  const isTestKeyRoute = req.path === '/api/test-key';
   const auth = await verifyActiveUserRequest(req.headers, process.env, {
     enforceRateLimit: false,
-    requireSessionToken: req.path !== '/api/test-key',
+    requireSessionToken: !isTestKeyRoute,
+    allowExpired: isTestKeyRoute,
   });
   if (auth.ok === false) {
     res.setHeader('Cache-Control', 'no-store');
@@ -266,6 +270,7 @@ app.post(
     res.locals.vocalRemovalAuth = auth;
     next();
   },
+  largeInlineMediaJsonParser,
   express.raw({ type: ['audio/*', 'application/octet-stream'], limit: '20mb' }),
   async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -488,6 +493,23 @@ app.get('/api/replicate-usage', async (req: Request, res: Response) => {
 
   res.json(summary);
 });
+
+// 0D-1. Admin-only User Details Endpoint (Videos Exported, AI Demucs Cost & Decrypted BYOK Vault)
+app.get(
+  ['/api/admin/user-details', '/api/admin-user-details'],
+  async (req: Request, res: Response) => {
+    const targetUserId = typeof req.query.userId === 'string' ? req.query.userId : '';
+    const result = await handleAdminUserDetailsRequest({
+      headers: req.headers,
+      targetUserId,
+      env: process.env,
+    });
+    for (const [k, v] of Object.entries(result.headers)) {
+      res.setHeader(k, v);
+    }
+    res.status(result.status).json(result.body);
+  }
+);
 
 // 0D-2. Server-side AES-256-GCM BYOK API Key Vault Endpoint (uses VAULT_MASTER_SECRET)
 app.all('/api/vault', async (req: Request, res: Response) => {
@@ -824,7 +846,14 @@ app.post(
   express.raw({ type: '*/*', limit: '65mb' }),
   async (req: Request, res: Response) => {
     const customApiKey = extractRequestApiKey(req);
-    if (!(await enforceZeroConfigRouteAccess(req, res, { customApiKey, consumeSlot: true }))) {
+    if (
+      !(await enforceZeroConfigRouteAccess(req, res, {
+        customApiKey,
+        consumeSlot: true,
+        isMediaRoute: true,
+        payloadBytes: Buffer.isBuffer(req.body) ? req.body.length : undefined,
+      }))
+    ) {
       return;
     }
     try {

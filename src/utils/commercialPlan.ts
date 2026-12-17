@@ -393,7 +393,7 @@ export function evaluateCommercialAccess(
     !isLocked &&
     !isExpired &&
     (profile.plan === 'pro' || profile.plan === 'agency') &&
-    isLifetimeExpiry(profile.expiresAt, undefined, nowMs);
+    (profile.expiresAt === null || isLifetimeExpiry(profile.expiresAt, undefined, nowMs));
 
   const daysRemaining =
     hasFiniteExpiry && !isAdmin && !isLifetime
@@ -412,14 +412,15 @@ export function evaluateCommercialAccess(
   const isPaidActive =
     isAdmin || (!isLocked && !isExpired && (profile.plan === 'pro' || profile.plan === 'agency'));
 
-  const canCreateNewContent = !isLocked && !isExpired;
-  const canExportMp4 = !isLocked && !isExpired && (isPaidActive || isTrialActive);
-  const canUseAutoSaveFolder = !isLocked && !isExpired && (isPaidActive || isTrialActive);
+  const canCreateNewContent = isAdmin || (!isLocked && !isExpired);
+  const canExportMp4 = isAdmin || (!isLocked && !isExpired && (isPaidActive || isTrialActive));
+  const canUseAutoSaveFolder =
+    isAdmin || (!isLocked && !isExpired && (isPaidActive || isTrialActive));
   const maxVideoDurationSec = null;
 
   let planDisplayLabel: string;
   if (isAdmin) {
-    planDisplayLabel = 'Admin';
+    planDisplayLabel = 'Quản trị viên (Admin)';
   } else if (isLocked) {
     planDisplayLabel = 'Đã bị khóa';
   } else if (isExpired) {
@@ -446,7 +447,8 @@ export function evaluateCommercialAccess(
     isPaidActive,
     isExpiringSoon,
     daysRemaining,
-    expiresAtFormatted: isLifetime ? 'Vĩnh viễn' : formatDateDDMMYYYY(profile.expiresAt),
+    expiresAtFormatted:
+      isAdmin || isLifetime ? 'Vĩnh viễn' : formatDateDDMMYYYY(profile.expiresAt),
     maxVideoDurationSec,
     canCreateNewContent,
     canExportMp4,

@@ -142,6 +142,11 @@ export function cloneScriptSnapshot(
     relationshipSummary: snapshot.relationshipSummary || undefined,
     videoTimeSync: Boolean(snapshot.videoTimeSync),
     characters: (snapshot.characters || []).map((ch) => ({ ...ch })),
-    lines: (snapshot.lines || []).map((line) => ({ ...line })),
+    lines: (snapshot.lines || []).map((line) => ({
+      ...line,
+      ...(line.subtitleStyleOverride
+        ? { subtitleStyleOverride: { ...line.subtitleStyleOverride } }
+        : {}),
+    })),
   };
 }

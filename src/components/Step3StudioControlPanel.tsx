@@ -55,6 +55,8 @@ import {
   SUBTITLE_MIN_BOX_HEIGHT_PERCENT,
   SUBTITLE_MIN_MAX_WIDTH_PERCENT,
   SUBTITLE_PRESET_META,
+  hasSubtitleStyleOverride,
+  resolveSubtitleStyleForSegment,
   type KhmerSubtitleFontFamily,
   type SubtitleStyleConfig,
 } from '../utils/khmerSubtitleRenderer';
@@ -106,6 +108,13 @@ interface Step3StudioControlPanelProps {
   subtitleStyle?: SubtitleStyleConfig;
   onChangeSubtitleStyle?: (patch: Partial<SubtitleStyleConfig>) => void;
   onSelectSubtitlePreset?: (preset: SubtitleStyleConfig['preset']) => void;
+  subtitleEditScope?: 'global' | 'segment';
+  onChangeSubtitleEditScope?: (scope: 'global' | 'segment') => void;
+  selectedSubtitleSegmentId?: string | null;
+  customSubtitleOverrideCount?: number;
+  onResetSegmentSubtitleStyle?: (segmentId: string) => void;
+  onApplySegmentStyleToAll?: (segmentId: string) => void;
+  onResetAllSegmentSubtitleOverrides?: () => void;
   // Target Export Aspect Ratio & Fit Mode (defaults to 9:16 Reels/TikTok + blur_pad)
   exportAspectRatio?: ExportAspectRatio;
   onChangeExportAspectRatio?: (ratio: ExportAspectRatio) => void;
@@ -153,6 +162,13 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
   subtitleStyle,
   onChangeSubtitleStyle,
   onSelectSubtitlePreset,
+  subtitleEditScope = 'global',
+  onChangeSubtitleEditScope,
+  selectedSubtitleSegmentId = null,
+  customSubtitleOverrideCount = 0,
+  onResetSegmentSubtitleStyle,
+  onApplySegmentStyleToAll,
+  onResetAllSegmentSubtitleOverrides,
   exportAspectRatio = '9:16',
   onChangeExportAspectRatio,
   videoFitMode = 'blur_pad',
@@ -171,6 +187,30 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
     const builtIn = BUILTIN_BGM_LIST.find((b) => b.id === normalized);
     return builtIn ? builtIn.name : 'Nhạc nền đã chọn';
   }, [settings.bgmSelection, customBgmName]);
+
+  const selectedSegmentInfo = useMemo(() => {
+    if (!lines.length) return { line: null as DialogueLine | null, index: 1 };
+    const idx = selectedSubtitleSegmentId
+      ? lines.findIndex((l) => l.id === selectedSubtitleSegmentId)
+      : 0;
+    const safeIdx = idx >= 0 ? idx : 0;
+    return { line: lines[safeIdx] ?? null, index: safeIdx + 1 };
+  }, [lines, selectedSubtitleSegmentId]);
+
+  const activeSubtitleControls = useMemo(() => {
+    if (!subtitleStyle) return undefined;
+    if (subtitleEditScope === 'segment' && selectedSegmentInfo.line) {
+      return resolveSubtitleStyleForSegment(
+        subtitleStyle,
+        selectedSegmentInfo.line.subtitleStyleOverride
+      );
+    }
+    return subtitleStyle;
+  }, [subtitleStyle, subtitleEditScope, selectedSegmentInfo.line]);
+
+  const selectedSegmentHasOverride = hasSubtitleStyleOverride(
+    selectedSegmentInfo.line?.subtitleStyleOverride
+  );
 
   const handleExportSubtitle = (format: SubtitleFormat) => {
     const result = exportSubtitles({
@@ -845,11 +885,74 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                   </button>
                 </div>
 
-                {subtitleStyle.enabled ? (
+                {subtitleStyle.enabled && activeSubtitleControls ? (
                   <div
                     data-testid="hardsub-controls-body"
                     className="space-y-3 pt-2.5 border-t border-cyan-200/70 dark:border-white/10"
                   >
+                    {/* 0. Per-Segment Override Summary & Scope Status */}
+                    {customSubtitleOverrideCount > 0 ? (
+                      <div
+                        data-testid="export-custom-override-summary"
+                        className="rounded-lg bg-amber-500/12 border border-amber-500/40 px-2.5 py-2 flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <span className="text-[11px] font-semibold text-amber-800 dark:text-amber-200">
+                          Đang có <strong>{customSubtitleOverrideCount}</strong> câu dùng kiểu riêng · Các câu còn lại dùng kiểu chung
+                        </span>
+                        {onResetAllSegmentSubtitleOverrides ? (
+                          <button
+                            type="button"
+                            data-testid="reset-all-segment-overrides"
+                            onClick={onResetAllSegmentSubtitleOverrides}
+                            className="px-2 py-1 rounded-md bg-amber-500/20 hover:bg-amber-500/35 border border-amber-500/45 text-[10px] font-bold text-amber-900 dark:text-amber-100 transition-colors whitespace-nowrap"
+                          >
+                            Đặt lại tất cả về đồng bộ chung
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null}
+
+                    {subtitleEditScope === 'segment' && selectedSegmentInfo.line ? (
+                      <div className="rounded-lg bg-amber-50/70 dark:bg-amber-950/30 border border-amber-400/50 px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-1.5">
+                        <span className="text-[10px] font-extrabold text-amber-800 dark:text-amber-300">
+                          Đang chỉnh riêng: Câu #{selectedSegmentInfo.index}
+                        </span>
+                        <div className="flex items-center gap-1">
+                          {selectedSegmentHasOverride && onResetSegmentSubtitleStyle ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onResetSegmentSubtitleStyle(selectedSegmentInfo.line!.id)
+                              }
+                              className="px-1.5 py-0.5 rounded bg-amber-500/20 text-[9px] font-bold text-amber-900 dark:text-amber-200"
+                            >
+                              Đặt lại
+                            </button>
+                          ) : null}
+                          {onApplySegmentStyleToAll ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onApplySegmentStyleToAll(selectedSegmentInfo.line!.id)
+                              }
+                              className="px-1.5 py-0.5 rounded bg-cyan-500/20 text-[9px] font-bold text-cyan-800 dark:text-cyan-200"
+                            >
+                              Áp dụng cho tất cả
+                            </button>
+                          ) : null}
+                          {onChangeSubtitleEditScope ? (
+                            <button
+                              type="button"
+                              onClick={() => onChangeSubtitleEditScope('global')}
+                              className="px-1.5 py-0.5 rounded bg-white dark:bg-[#111A2E] border border-slate-200 dark:border-white/15 text-[9px] font-bold text-slate-700 dark:text-slate-200"
+                            >
+                              Về tất cả câu
+                            </button>
+                          ) : null}
+                        </div>
+                      </div>
+                    ) : null}
+
                     {/* 1. 6 One-Tap Cover & Highlight Presets */}
                     <div className="space-y-1.5">
                       <span className="text-[11px] font-bold text-slate-700 dark:text-slate-200">
@@ -858,7 +961,7 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                       <div className="grid grid-cols-2 gap-1.5">
                         {QUICK_SUBTITLE_PRESETS.map((presetId) => {
                           const meta = SUBTITLE_PRESET_META[presetId];
-                          const isActive = subtitleStyle.preset === presetId;
+                          const isActive = activeSubtitleControls.preset === presetId;
                           return (
                             <button
                               key={presetId}
@@ -875,7 +978,9 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                               }
                               className={`text-left px-2.5 py-1.5 rounded-lg border transition-all ${
                                 isActive
-                                  ? 'bg-cyan-500/15 border-cyan-500 dark:border-[#22D3EE] text-cyan-900 dark:text-white shadow-xs'
+                                  ? subtitleEditScope === 'segment'
+                                    ? 'bg-amber-500/15 border-amber-500 text-amber-900 dark:text-amber-100 shadow-xs'
+                                    : 'bg-cyan-500/15 border-cyan-500 dark:border-[#22D3EE] text-cyan-900 dark:text-white shadow-xs'
                                   : 'bg-white/80 dark:bg-[#111A2E] border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-300 hover:border-cyan-400/60'
                               }`}
                             >
@@ -898,7 +1003,7 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                           Hiện phụ đề tiếng Việt (Song ngữ)
                         </span>
                         <span className="text-[10px] text-slate-500 dark:text-slate-400 block truncate">
-                          {subtitleStyle.showVietnamese
+                          {activeSubtitleControls.showVietnamese
                             ? 'Đang hiện thêm dòng dịch Việt bên dưới chữ Khmer'
                             : 'Đang tắt — chỉ hiển thị phụ đề tiếng Khmer sạch đẹp'}
                         </span>
@@ -906,23 +1011,23 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                       <button
                         type="button"
                         role="switch"
-                        aria-checked={subtitleStyle.showVietnamese}
+                        aria-checked={activeSubtitleControls.showVietnamese}
                         aria-label="Hiện phụ đề tiếng Việt (Song ngữ)"
                         data-testid="hardsub-vietnamese-toggle"
                         onClick={() =>
                           onChangeSubtitleStyle({
-                            showVietnamese: !subtitleStyle.showVietnamese,
+                            showVietnamese: !activeSubtitleControls.showVietnamese,
                           })
                         }
                         className={`relative inline-flex h-4.5 w-8 shrink-0 items-center rounded-full border transition-colors ${
-                          subtitleStyle.showVietnamese
+                          activeSubtitleControls.showVietnamese
                             ? 'bg-[#06B6D4] border-cyan-400'
                             : 'bg-slate-300 dark:bg-slate-700 border-slate-300 dark:border-slate-600'
                         }`}
                       >
                         <span
                           className={`inline-block h-3 w-3 rounded-full bg-white shadow-xs transition-transform ${
-                            subtitleStyle.showVietnamese ? 'translate-x-3.5' : 'translate-x-0.5'
+                            activeSubtitleControls.showVietnamese ? 'translate-x-3.5' : 'translate-x-0.5'
                           }`}
                         />
                       </button>
@@ -935,10 +1040,10 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                           Vị trí nhanh
                         </span>
                         <span className="text-[10px] font-mono text-cyan-700 dark:text-[#22D3EE]">
-                          Y: {Math.round(subtitleStyle.posY * 100)}% ·{' '}
-                          {Math.abs(subtitleStyle.posX - 0.5) < 0.005
+                          Y: {Math.round(activeSubtitleControls.posY * 100)}% ·{' '}
+                          {Math.abs(activeSubtitleControls.posX - 0.5) < 0.005
                             ? 'Giữa'
-                            : `X: ${Math.round(subtitleStyle.posX * 100)}%`}
+                            : `X: ${Math.round(activeSubtitleControls.posX * 100)}%`}
                         </span>
                       </div>
 
@@ -948,7 +1053,7 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                           { label: 'Giữa', posY: 0.5, testId: 'hardsub-pos-middle' },
                           { label: 'Dưới', posY: 0.8, testId: 'hardsub-pos-bottom' },
                         ].map((btn) => {
-                          const active = Math.abs(subtitleStyle.posY - btn.posY) < 0.02;
+                          const active = Math.abs(activeSubtitleControls.posY - btn.posY) < 0.02;
                           return (
                             <button
                               key={btn.testId}
@@ -1015,7 +1120,7 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                         <select
                           id="hardsub-font-select"
                           data-testid="hardsub-font-select"
-                          value={subtitleStyle.fontFamily}
+                          value={activeSubtitleControls.fontFamily}
                           onChange={(e) =>
                             onChangeSubtitleStyle({
                               fontFamily: e.target.value as KhmerSubtitleFontFamily,
@@ -1038,7 +1143,7 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                               Cỡ chữ
                             </span>
                             <span className="font-mono tabular-nums text-cyan-700 dark:text-[#22D3EE] font-bold">
-                              {subtitleStyle.fontSizePercent.toFixed(1)}%
+                              {activeSubtitleControls.fontSizePercent.toFixed(1)}%
                             </span>
                           </div>
                           <input
@@ -1048,7 +1153,7 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                             min={2.2}
                             max={8.5}
                             step={0.1}
-                            value={subtitleStyle.fontSizePercent}
+                            value={activeSubtitleControls.fontSizePercent}
                             onChange={(e) =>
                               onChangeSubtitleStyle({
                                 fontSizePercent: Number(e.target.value),
@@ -1064,7 +1169,7 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                               Vị trí dọc (Y%)
                             </span>
                             <span className="font-mono tabular-nums text-cyan-700 dark:text-[#22D3EE] font-bold">
-                              {Math.round(subtitleStyle.posY * 100)}%
+                              {Math.round(activeSubtitleControls.posY * 100)}%
                             </span>
                           </div>
                           <input
@@ -1074,7 +1179,7 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                             min={8}
                             max={92}
                             step={1}
-                            value={Math.round(subtitleStyle.posY * 100)}
+                            value={Math.round(activeSubtitleControls.posY * 100)}
                             onChange={(e) =>
                               onChangeSubtitleStyle({
                                 posY: Number(e.target.value) / 100,
@@ -1090,9 +1195,9 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                               Độ rộng khung
                             </span>
                             <span className="font-mono tabular-nums text-cyan-700 dark:text-[#22D3EE] font-bold">
-                              {subtitleStyle.preset === 'full_band'
+                              {activeSubtitleControls.preset === 'full_band'
                                 ? '100% (Tràn)'
-                                : `${Math.round(subtitleStyle.maxWidthPercent)}%`}
+                                : `${Math.round(activeSubtitleControls.maxWidthPercent)}%`}
                             </span>
                           </div>
                           <input
@@ -1102,11 +1207,11 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                             min={SUBTITLE_MIN_MAX_WIDTH_PERCENT}
                             max={SUBTITLE_MAX_MAX_WIDTH_PERCENT}
                             step={1}
-                            disabled={subtitleStyle.preset === 'full_band'}
+                            disabled={activeSubtitleControls.preset === 'full_band'}
                             value={
-                              subtitleStyle.preset === 'full_band'
+                              activeSubtitleControls.preset === 'full_band'
                                 ? 100
-                                : Math.round(subtitleStyle.maxWidthPercent)
+                                : Math.round(activeSubtitleControls.maxWidthPercent)
                             }
                             onChange={(e) =>
                               onChangeSubtitleStyle({
@@ -1123,7 +1228,7 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                               Chiều cao khung
                             </span>
                             <div className="flex items-center gap-1.5">
-                              {subtitleStyle.boxHeightPercent > 0 ? (
+                              {activeSubtitleControls.boxHeightPercent > 0 ? (
                                 <button
                                   type="button"
                                   data-testid="hardsub-box-height-reset"
@@ -1136,8 +1241,8 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                                 </button>
                               ) : null}
                               <span className="font-mono tabular-nums text-cyan-700 dark:text-[#22D3EE] font-bold">
-                                {subtitleStyle.boxHeightPercent > 0
-                                  ? `${Math.round(subtitleStyle.boxHeightPercent)}%`
+                                {activeSubtitleControls.boxHeightPercent > 0
+                                  ? `${Math.round(activeSubtitleControls.boxHeightPercent)}%`
                                   : 'Khít chữ'}
                               </span>
                             </div>
@@ -1149,7 +1254,7 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                             min={0}
                             max={SUBTITLE_MAX_BOX_HEIGHT_PERCENT}
                             step={1}
-                            value={Math.round(subtitleStyle.boxHeightPercent)}
+                            value={Math.round(activeSubtitleControls.boxHeightPercent)}
                             onChange={(e) => {
                               const raw = Number(e.target.value);
                               if (raw <= 0) {
@@ -1157,7 +1262,7 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                               } else if (raw < SUBTITLE_MIN_BOX_HEIGHT_PERCENT) {
                                 onChangeSubtitleStyle({
                                   boxHeightPercent:
-                                    subtitleStyle.boxHeightPercent === 0
+                                    activeSubtitleControls.boxHeightPercent === 0
                                       ? SUBTITLE_MIN_BOX_HEIGHT_PERCENT
                                       : 0,
                                 });
@@ -1169,24 +1274,25 @@ export const Step3StudioControlPanel: React.FC<Step3StudioControlPanelProps> = (
                           />
                         </div>
 
-                        {SUBTITLE_PRESET_META[subtitleStyle.preset].usesBackgroundBox ? (
+                        {SUBTITLE_PRESET_META[activeSubtitleControls.preset]
+                          .usesBackgroundBox || activeSubtitleControls.bgOpacity > 0.01 ? (
                           <div className="space-y-0.5">
                             <div className="flex items-center justify-between text-[11px]">
                               <span className="font-semibold text-slate-700 dark:text-slate-200">
                                 Độ đục nền
                               </span>
                               <span className="font-mono tabular-nums text-cyan-700 dark:text-[#22D3EE] font-bold">
-                                {Math.round(subtitleStyle.bgOpacity * 100)}%
+                                {Math.round(activeSubtitleControls.bgOpacity * 100)}%
                               </span>
                             </div>
                             <input
                               type="range"
                               data-testid="hardsub-bg-opacity-slider"
-                              aria-label="Độ đục nền khung phụ đề"
+                              aria-label="Độ đục nền phụ đề"
                               min={0}
                               max={100}
                               step={5}
-                              value={Math.round(subtitleStyle.bgOpacity * 100)}
+                              value={Math.round(activeSubtitleControls.bgOpacity * 100)}
                               onChange={(e) =>
                                 onChangeSubtitleStyle({
                                   bgOpacity: Number(e.target.value) / 100,

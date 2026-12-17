@@ -5,6 +5,7 @@ import {
   Copy,
   Cpu,
   Download,
+  Eye,
   KeyRound,
   LayoutDashboard,
   Loader2,
@@ -62,6 +63,7 @@ import {
 } from '../services/paymentService';
 import { AdminVietQrTab } from './AdminVietQrTab';
 import { AdminReplicateUsageTab } from './AdminReplicateUsageTab';
+import { AdminUserDetailDrawer } from './AdminUserDetailDrawer';
 
 type AdminTabId = 'overview' | 'accounts' | 'licenses' | 'logs' | 'payments' | 'replicate';
 
@@ -121,9 +123,10 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   const [annActive, setAnnActive] = useState(false);
   const [isSavingAnn, setIsSavingAnn] = useState(false);
 
-  // Tab 2: Accounts search & filter
+  // Tab 2: Accounts search, filter & per-account detail drawer
   const [accountQuery, setAccountQuery] = useState('');
   const [accountFilter, setAccountFilter] = useState<AdminAccountFilter>('all');
+  const [detailTargetUser, setDetailTargetUser] = useState<UserProfile | null>(null);
 
   // Tab 3: License Key generator & filter
   const [genPlan, setGenPlan] = useState<LicensePlanType>('pro');
@@ -177,10 +180,19 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setDetailTargetUser(null);
+      return;
+    }
     void loadData();
     const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onCloseRef.current();
+      if (e.key === 'Escape') {
+        setDetailTargetUser((prev) => {
+          if (prev) return null;
+          onCloseRef.current();
+          return null;
+        });
+      }
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
@@ -776,17 +788,23 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                             className="hover:bg-slate-50/70 dark:hover:bg-slate-800/35 transition-colors"
                           >
                             <td className="py-3 px-3.5">
-                              <div className="font-semibold text-slate-900 dark:text-slate-100">
-                                {user.email}
-                                {user.role === 'admin' ? (
-                                  <span className="ml-1.5 text-[11px] font-semibold text-cyan-700 dark:text-cyan-400">
-                                    · Admin
-                                  </span>
-                                ) : null}
-                              </div>
-                              <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                                {user.fullName} · Tạo {formatDateDDMMYYYY(user.createdAt) || '—'}
-                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setDetailTargetUser(user)}
+                                className="text-left group focus:outline-none"
+                              >
+                                <div className="font-semibold text-slate-900 dark:text-slate-100 group-hover:text-cyan-600 dark:group-hover:text-cyan-400 transition-colors">
+                                  {user.email}
+                                  {user.role === 'admin' ? (
+                                    <span className="ml-1.5 text-[11px] font-semibold text-cyan-700 dark:text-cyan-400">
+                                      · Admin
+                                    </span>
+                                  ) : null}
+                                </div>
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                  {user.fullName} · Tạo {formatDateDDMMYYYY(user.createdAt) || '—'}
+                                </div>
+                              </button>
                             </td>
 
                             <td className="py-3 px-3.5">
@@ -861,6 +879,15 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
 
                             <td className="py-3 px-3.5">
                               <div className="flex flex-wrap items-center justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  data-testid={`admin-view-user-details-${user.email}`}
+                                  onClick={() => setDetailTargetUser(user)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-violet-500/15 hover:bg-violet-500/25 text-violet-800 dark:text-violet-300 font-bold whitespace-nowrap transition-colors"
+                                >
+                                  <Eye className="w-3 h-3" aria-hidden="true" />
+                                  <span>Chi tiết</span>
+                                </button>
                                 <button
                                   type="button"
                                   disabled={rowBusy}
@@ -1347,6 +1374,15 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
           ) : null}
         </div>
       </div>
+
+      <AdminUserDetailDrawer
+        open={Boolean(detailTargetUser)}
+        onClose={() => setDetailTargetUser(null)}
+        adminUser={adminUser}
+        targetUser={detailTargetUser}
+        localUsageLogs={usageLogs}
+        onNotify={onNotify}
+      />
     </div>
   );
 };

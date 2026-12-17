@@ -795,3 +795,99 @@ test('verifyActiveUserRequest allows lifetime pro/agency accounts with expires_a
   }
 });
 
+test('verifyActiveUserRequest with allowExpired: true allows expired users (for test-key) while still blocking locked and unauthenticated callers', async () => {
+  resetVocalRemovalRateLimitForTesting();
+  const prevFetch = globalThis.fetch;
+
+  const mockProfiles: Record<
+    string,
+    { role: string; status: string; plan: string; expires_at: string | null }
+  > = {
+    'expired-user': {
+      role: 'user',
+      status: 'active',
+      plan: 'free',
+      expires_at: '2026-01-01T00:00:00.000Z',
+    },
+    'locked-user': {
+      role: 'user',
+      status: 'locked',
+      plan: 'pro',
+      expires_at: '2027-01-01T00:00:00.000Z',
+    },
+  };
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const headers = (init?.headers || {}) as Record<string, string>;
+    if (url.endsWith('/auth/v1/user')) {
+      const uid = (headers.Authorization || '').replace(/^Bearer\s+/i, '');
+      if (uid in mockProfiles) {
+        return new Response(JSON.stringify({ id: uid, email: `${uid}@studio.vn` }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ msg: 'Invalid' }), { status: 401 });
+    }
+    if (url.includes('/rest/v1/profiles')) {
+      const m = url.match(/id=eq\.([^&]+)/);
+      const uid = m ? decodeURIComponent(m[1]) : '';
+      return new Response(JSON.stringify(mockProfiles[uid] ? [mockProfiles[uid]] : []), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    // 1. Expired user allowed when allowExpired: true
+    const allowedExpired = await verifyActiveUserRequest(
+      { authorization: 'Bearer expired-user' },
+      SUPA_ENV,
+      { nowMs: T_BASE, enforceRateLimit: false, allowExpired: true }
+    );
+    assert.equal(allowedExpired.ok, true);
+
+    // 2. Expired user still rejected when allowExpired is false/omitted
+    const blockedExpired = await verifyActiveUserRequest(
+      { authorization: 'Bearer expired-user' },
+      SUPA_ENV,
+      { nowMs: T_BASE, enforceRateLimit: false }
+    );
+    assert.equal(blockedExpired.ok, false);
+    if (!blockedExpired.ok) {
+      assert.equal(blockedExpired.status, 403);
+      assert.equal(blockedExpired.code, 'PLAN_EXPIRED');
+    }
+
+    // 3. Locked user STILL rejected even when allowExpired: true
+    const blockedLocked = await verifyActiveUserRequest(
+      { authorization: 'Bearer locked-user' },
+      SUPA_ENV,
+      { nowMs: T_BASE, enforceRateLimit: false, allowExpired: true }
+    );
+    assert.equal(blockedLocked.ok, false);
+    if (!blockedLocked.ok) {
+      assert.equal(blockedLocked.status, 403);
+      assert.equal(blockedLocked.code, 'ACCOUNT_LOCKED');
+    }
+
+    // 4. Unauthenticated STILL rejected with 401
+    const unauth = await verifyActiveUserRequest({}, SUPA_ENV, {
+      nowMs: T_BASE,
+      enforceRateLimit: false,
+      allowExpired: true,
+    });
+    assert.equal(unauth.ok, false);
+    if (!unauth.ok) {
+      assert.equal(unauth.status, 401);
+    }
+  } finally {
+    globalThis.fetch = prevFetch;
+    resetVocalRemovalRateLimitForTesting();
+  }
+});
+
+

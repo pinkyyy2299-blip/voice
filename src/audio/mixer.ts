@@ -135,7 +135,13 @@ export function getDecodedAudioCacheSize(): number {
   return decodedAudioFileCache.size;
 }
 
-export function clearDecodedAudioCache(): void {
+export function clearDecodedAudioCache(
+  file?: Pick<File, 'name' | 'size' | 'lastModified'> | null
+): void {
+  if (file) {
+    decodedAudioFileCache.delete(buildAudioFileCacheKey(file));
+    return;
+  }
   decodedAudioFileCache.clear();
 }
 

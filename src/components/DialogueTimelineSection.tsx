@@ -9,7 +9,9 @@ import {
   FolderOpen,
   Layers,
   Loader2,
+  Palette,
   Plus,
+  RotateCcw,
   Save,
   Search,
   Sparkles,
@@ -40,6 +42,7 @@ import {
   buildSubtitleFilename,
   exportSubtitles,
 } from '../utils/subtitleExporter';
+import { hasSubtitleStyleOverride } from '../utils/khmerSubtitleRenderer';
 
 interface DialogueTimelineSectionProps {
   voiceMode: VoiceMode;
@@ -59,6 +62,10 @@ interface DialogueTimelineSectionProps {
   cachedLineIds?: Set<string>;
   /** Currently active line from the live Step 3 Video Preview playhead */
   activeVideoLineId?: string | null;
+  /** Currently selected segment when editing per-segment Hardsub style */
+  selectedSubtitleSegmentId?: string | null;
+  onEditSegmentSubtitle?: (lineId: string) => void;
+  onResetSegmentSubtitleStyle?: (lineId: string) => void;
   isCreationLocked?: boolean;
   isAdmin?: boolean;
   scriptTitle?: string;
@@ -89,6 +96,9 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = R
   playingLineId = null,
   cachedLineIds,
   activeVideoLineId = null,
+  selectedSubtitleSegmentId = null,
+  onEditSegmentSubtitle,
+  onResetSegmentSubtitleStyle,
   isCreationLocked = false,
   isAdmin = false,
   scriptTitle = 'khmer_studio',
@@ -618,7 +628,11 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = R
               const isPreviewingThis = previewingLineId === line.id;
               const isPlayingThis = playingLineId === line.id;
               const isVideoActiveThis = activeVideoLineId === line.id;
+              const isSubtitleSelectedThis = selectedSubtitleSegmentId === line.id;
               const isHighlighted = isPlayingThis || isVideoActiveThis;
+              const hasCustomSubtitleStyle = hasSubtitleStyleOverride(
+                line.subtitleStyleOverride
+              );
               const isCachedThis = Boolean(cachedLineIds?.has(line.id));
               const hasKhmerContent = line.khmerText.trim().length > 0;
 
@@ -629,9 +643,11 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = R
                   key={line.id}
                   data-testid="dialogue-card"
                   className={`rounded-xl border p-3.5 sm:p-4 space-y-2.5 transition-all ${
-                    isHighlighted
-                      ? 'border-cyan-500 dark:border-cyan-400/80 bg-cyan-50/70 dark:bg-[#142744] shadow-[0_0_22px_rgba(34,211,238,0.16)]'
-                      : 'border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-[#16213A]/65 hover:border-slate-300 dark:hover:border-white/20'
+                    isSubtitleSelectedThis
+                      ? 'border-amber-500 dark:border-amber-400/85 bg-amber-50/50 dark:bg-amber-950/20 shadow-[0_0_20px_rgba(245,158,11,0.16)]'
+                      : isHighlighted
+                        ? 'border-cyan-500 dark:border-cyan-400/80 bg-cyan-50/70 dark:bg-[#142744] shadow-[0_0_22px_rgba(34,211,238,0.16)]'
+                        : 'border-slate-200 dark:border-white/10 bg-slate-50/70 dark:bg-[#16213A]/65 hover:border-slate-300 dark:hover:border-white/20'
                   }`}
                 >
                   {/* TOP ROW: Monospace Timestamp + Speaker Label + Preview Line CTA */}
@@ -750,9 +766,49 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = R
                           ))}
                         </select>
                       ) : null}
+                      {hasCustomSubtitleStyle ? (
+                        <span
+                          data-testid="segment-custom-style-badge"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/18 border border-amber-500/45 text-[10px] font-extrabold text-amber-800 dark:text-amber-300 whitespace-nowrap"
+                        >
+                          <Palette className="w-3 h-3 shrink-0" aria-hidden="true" />
+                          <span>Kiểu riêng</span>
+                        </span>
+                      ) : null}
                     </div>
 
-                    {onPreviewLine ? (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {onEditSegmentSubtitle ? (
+                        <button
+                          type="button"
+                          data-testid={`edit-segment-subtitle-${index + 1}`}
+                          onClick={() => onEditSegmentSubtitle(line.id)}
+                          title={`Tùy chỉnh phụ đề cứng riêng cho câu #${index + 1}`}
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-bold border transition-colors whitespace-nowrap ${
+                            isSubtitleSelectedThis || hasCustomSubtitleStyle
+                              ? 'bg-amber-500/18 border-amber-500/50 text-amber-800 dark:text-amber-300 hover:bg-amber-500/30'
+                              : 'bg-white dark:bg-[#0B1120] border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:border-amber-400/60 hover:text-amber-700 dark:hover:text-amber-300'
+                          }`}
+                        >
+                          <Subtitles className="w-3 h-3 shrink-0" aria-hidden="true" />
+                          <span>Chỉnh riêng</span>
+                        </button>
+                      ) : null}
+
+                      {hasCustomSubtitleStyle && onResetSegmentSubtitleStyle ? (
+                        <button
+                          type="button"
+                          data-testid={`reset-segment-subtitle-${index + 1}`}
+                          onClick={() => onResetSegmentSubtitleStyle(line.id)}
+                          aria-label={`Đặt lại phụ đề câu ${index + 1} theo kiểu chung`}
+                          title="Đặt lại câu này về đồng bộ kiểu chung"
+                          className="p-1.5 rounded-lg bg-amber-500/12 hover:bg-amber-500/25 border border-amber-500/35 text-amber-700 dark:text-amber-300 transition-colors"
+                        >
+                          <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                        </button>
+                      ) : null}
+
+                      {onPreviewLine ? (
                       <button
                         type="button"
                         data-testid="preview-line-button"
@@ -788,7 +844,8 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = R
                               : 'Nghe thử câu'}
                         </span>
                       </button>
-                    ) : null}
+                      ) : null}
+                    </div>
                   </div>
 
                   {/* MIDDLE: Large Crisp Editable Khmer Text */}

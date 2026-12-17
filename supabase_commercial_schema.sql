@@ -236,6 +236,14 @@ values
   ('pro_lifetime', 'Key Vĩnh Viễn', 'pro', 36500, 1499000, 'Mua 1 lần', 'Thanh toán 1 lần duy nhất, sử dụng trọn đời không cần gia hạn — mở khóa toàn bộ tính năng Pro', true, 5)
 on conflict (id) do nothing;
 
+-- (Tùy chọn chạy thủ công trên SQL Editor nếu muốn đồng bộ lại bảng giá Phương án A 69k/179k/299k/499k/1.499k
+--  cho các database đã khởi tạo từ phiên bản cũ mà không ghi đè giá tùy chỉnh của Admin khi chạy tự động):
+-- update public.pricing_plans set price_vnd = 69000,   badge = '',                  updated_at = now() where id = 'pro_30';
+-- update public.pricing_plans set price_vnd = 179000,  badge = 'Tiết kiệm 13%',     updated_at = now() where id = 'pro_90';
+-- update public.pricing_plans set price_vnd = 299000,  badge = 'Bán chạy · -28%',   updated_at = now() where id = 'pro_180';
+-- update public.pricing_plans set price_vnd = 499000,  badge = 'Tiết kiệm 40%',     updated_at = now() where id = 'pro_365';
+-- update public.pricing_plans set price_vnd = 1499000, badge = 'Mua 1 lần',         updated_at = now() where id = 'pro_lifetime';
+
 -- 8. VietQR Payment Orders Table
 create table if not exists public.payment_orders (
   id uuid primary key default gen_random_uuid(),
@@ -500,7 +508,9 @@ begin
     return jsonb_build_object('ok', false, 'error', 'Mã kích hoạt này đã được sử dụng trước đó.');
   end if;
 
-  if v_key.duration_days >= 36500 or (v_profile.expires_at is not null and v_profile.expires_at > now() + interval '50 years') then
+  if v_key.duration_days >= 36500
+    or (v_profile.plan in ('pro', 'agency') and v_profile.expires_at is null)
+    or (v_profile.expires_at is not null and v_profile.expires_at > now() + interval '50 years') then
     v_next_expiry := now() + interval '36500 days';
   else
     v_base_time := greatest(coalesce(v_profile.expires_at, now()), now());
@@ -509,7 +519,7 @@ begin
 
   v_next_plan := case
     when v_key.plan = 'agency' then 'agency'
-    when v_profile.plan = 'agency' and v_profile.expires_at > now() then 'agency'
+    when v_profile.plan = 'agency' and (v_profile.expires_at is null or v_profile.expires_at > now()) then 'agency'
     else v_key.plan
   end;
 
@@ -696,7 +706,9 @@ begin
     return jsonb_build_object('ok', false, 'error', 'Không tìm thấy tài khoản khách hàng.');
   end if;
 
-  if v_order.duration_days >= 36500 or (v_profile.expires_at is not null and v_profile.expires_at > now() + interval '50 years') then
+  if v_order.duration_days >= 36500
+    or (v_profile.plan in ('pro', 'agency') and v_profile.expires_at is null)
+    or (v_profile.expires_at is not null and v_profile.expires_at > now() + interval '50 years') then
     v_next_expiry := now() + interval '36500 days';
   else
     v_base_time := greatest(coalesce(v_profile.expires_at, now()), now());
@@ -705,7 +717,7 @@ begin
 
   v_next_plan := case
     when v_order.plan = 'agency' then 'agency'
-    when v_profile.plan = 'agency' and v_profile.expires_at > now() then 'agency'
+    when v_profile.plan = 'agency' and (v_profile.expires_at is null or v_profile.expires_at > now()) then 'agency'
     else v_order.plan
   end;
 
@@ -842,7 +854,9 @@ begin
     return jsonb_build_object('ok', false, 'code', 'PROFILE_NOT_FOUND', 'error', 'Không tìm thấy tài khoản khách hàng.');
   end if;
 
-  if v_order.duration_days >= 36500 or (v_profile.expires_at is not null and v_profile.expires_at > now() + interval '50 years') then
+  if v_order.duration_days >= 36500
+    or (v_profile.plan in ('pro', 'agency') and v_profile.expires_at is null)
+    or (v_profile.expires_at is not null and v_profile.expires_at > now() + interval '50 years') then
     v_next_expiry := now() + interval '36500 days';
   else
     v_base_time := greatest(coalesce(v_profile.expires_at, now()), now());
@@ -851,7 +865,7 @@ begin
 
   v_next_plan := case
     when v_order.plan = 'agency' then 'agency'
-    when v_profile.plan = 'agency' and v_profile.expires_at > now() then 'agency'
+    when v_profile.plan = 'agency' and (v_profile.expires_at is null or v_profile.expires_at > now()) then 'agency'
     else v_order.plan
   end;
 

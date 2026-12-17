@@ -1905,7 +1905,8 @@ async function executeServerMediaAnalysisPipeline(params: {
       params.clientManagedOverload,
       [],
       Boolean(params.strictModel),
-      keyframeParts
+      keyframeParts,
+      params.glossary
     );
     const meta1 = extractResponseMeta(rescue1.response);
     const rescued1 = parsePlainTextDialogueFallback(meta1.rawModelText);
@@ -1964,7 +1965,9 @@ async function executeServerMediaAnalysisPipeline(params: {
           params.forcedSpeakerMode,
           params.clientManagedOverload,
           triedSoFar,
-          false
+          false,
+          keyframeParts,
+          params.glossary
         );
         const meta2 = extractResponseMeta(rescue2.response);
         const rescued2 = parsePlainTextDialogueFallback(meta2.rawModelText);

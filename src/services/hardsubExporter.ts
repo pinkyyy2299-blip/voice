@@ -16,7 +16,9 @@ import {
   drawSubtitleOnCanvas,
   ensureKhmerFontsReady,
   findActiveHardsubCue,
+  resolveSubtitleStyleForSegment,
   type HardsubCue,
+  type KhmerSubtitleFontFamily,
   type SubtitleStyleConfig,
 } from '../utils/khmerSubtitleRenderer';
 
@@ -189,6 +191,50 @@ export function canUseOnePassWebCodecsMux(params: {
     Boolean(params.audioConfigSupported) &&
     clampOriginalVolumeRatio(params.originalVolume) <= 0.001
   );
+}
+
+/**
+ * Resolves the effective SubtitleStyleConfig for each cue by merging global subtitleStyle
+ * with any optional per-segment `styleOverride`.
+ */
+export function resolveHardsubExportCueStyles(
+  cues: readonly HardsubCue[],
+  globalStyle: SubtitleStyleConfig
+): Array<{ cue: HardsubCue; style: SubtitleStyleConfig }> {
+  return cues.map((cue) => ({
+    cue,
+    style: resolveSubtitleStyleForSegment(globalStyle, cue.styleOverride),
+  }));
+}
+
+/**
+ * Returns true if either the global style or any cue's per-segment override uses `blur_bar`,
+ * so WebCodecs allocates the frosted-glass scratch canvas whenever needed.
+ */
+export function doesExportNeedBlurScratchCanvas(
+  cues: readonly HardsubCue[],
+  globalStyle: SubtitleStyleConfig
+): boolean {
+  if (globalStyle.preset === 'blur_bar') return true;
+  return cues.some(
+    (cue) => resolveSubtitleStyleForSegment(globalStyle, cue.styleOverride).preset === 'blur_bar'
+  );
+}
+
+/**
+ * Collects all unique Khmer font families referenced by the global subtitle style
+ * and any per-segment overrides so they are preloaded before rendering frames.
+ */
+export function collectHardsubExportFonts(
+  cues: readonly HardsubCue[],
+  globalStyle: SubtitleStyleConfig
+): KhmerSubtitleFontFamily[] {
+  const fonts = new Set<KhmerSubtitleFontFamily>([globalStyle.fontFamily]);
+  for (const cue of cues) {
+    const resolved = resolveSubtitleStyleForSegment(globalStyle, cue.styleOverride);
+    fonts.add(resolved.fontFamily);
+  }
+  return Array.from(fonts);
 }
 
 /**
@@ -733,7 +779,9 @@ async function exportHardsubViaWebCodecs(
 
   checkAbort(signal);
   onProgress?.(3, 'Đang nạp font Khmer & chuẩn bị bộ mã hóa GPU...');
-  await ensureKhmerFontsReady(subtitleStyle.fontFamily);
+  await Promise.all(
+    collectHardsubExportFonts(cues, subtitleStyle).map((font) => ensureKhmerFontsReady(font))
+  );
 
   const video = await loadVideoElement(videoUrl, signal);
   const srcWidth = video.videoWidth || 1280;
@@ -856,8 +904,9 @@ async function exportHardsubViaWebCodecs(
 
   const totalFrames = Math.max(1, Math.ceil(durationSec * fps));
   const frameDurationUs = Math.round(1_000_000 / fps);
-  const blurScratchCanvas =
-    subtitleStyle.preset === 'blur_bar' ? document.createElement('canvas') : null;
+  const blurScratchCanvas = doesExportNeedBlurScratchCanvas(cues, subtitleStyle)
+    ? document.createElement('canvas')
+    : null;
 
   try {
     onProgress?.(
@@ -890,10 +939,21 @@ async function exportHardsubViaWebCodecs(
 
       const activeCue = findActiveHardsubCue(cues, tSec);
       if (activeCue) {
-        drawSubtitleOnCanvas(ctx, width, height, activeCue, subtitleStyle, {
-          hasVideoBackground: true,
-          blurScratchCanvas,
-        });
+        const effectiveStyle = resolveSubtitleStyleForSegment(
+          subtitleStyle,
+          activeCue.styleOverride
+        );
+        drawSubtitleOnCanvas(
+          ctx,
+          width,
+          height,
+          { ...activeCue, styleOverride: undefined },
+          effectiveStyle,
+          {
+            hasVideoBackground: true,
+            blurScratchCanvas,
+          }
+        );
       }
 
       const timestampUs = Math.round((frameIdx * 1_000_000) / fps);
@@ -1068,7 +1128,9 @@ async function exportHardsubViaFfmpegPngFallback(
     'Trình duyệt không hỗ trợ WebCodecs H.264 GPU — đang chuyển sang chế độ tương thích FFmpeg PNG Overlay.'
   );
   onProgress?.(5, 'Đang chạy chế độ tương thích (FFmpeg PNG Overlay)...');
-  await ensureKhmerFontsReady(subtitleStyle.fontFamily);
+  await Promise.all(
+    collectHardsubExportFonts(cues, subtitleStyle).map((font) => ensureKhmerFontsReady(font))
+  );
 
   const video = await loadVideoElement(videoUrl, signal);
   const srcWidth = video.videoWidth || 1280;
@@ -1136,7 +1198,14 @@ async function exportHardsubViaFfmpegPngFallback(
       checkAbort(signal);
       const cue = activeCues[i];
       ctx.clearRect(0, 0, width, height);
-      const drawn = drawSubtitleOnCanvas(ctx, width, height, cue, subtitleStyle);
+      const effectiveStyle = resolveSubtitleStyleForSegment(subtitleStyle, cue.styleOverride);
+      const drawn = drawSubtitleOnCanvas(
+        ctx,
+        width,
+        height,
+        { ...cue, styleOverride: undefined },
+        effectiveStyle
+      );
       if (!drawn) continue;
 
       const pngBytes = await canvasToPngUint8Array(canvas);

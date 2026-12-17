@@ -6,6 +6,7 @@ import {
   computeOriginalAudioGainEnvelope,
   computeUnionSpeechMasks,
   computeVocalCutFilterEnvelope,
+  getDecodedAudioCacheSize,
   getOrDecodeCachedAudioBuffer,
   renderStudioMix,
   resolveBgmBuffer,
@@ -724,23 +725,43 @@ test('computeInstrumentalGainEnvelope uses 90%/25% for demucs & stereo_cancel wh
   assert.ok(Math.abs(sampleEnvelopeAtTime(vadEnv, 5.0) - 0.9) < 0.0001);
 });
 
-test('getOrDecodeCachedAudioBuffer returns seeded buffer in 0ms without re-decoding', async () => {
+test('getOrDecodeCachedAudioBuffer returns seeded buffer in 0ms without re-decoding and clearDecodedAudioCache(file) evicts only that file', async () => {
   clearDecodedAudioCache();
-  const fakeFile = {
-    name: 'demo_clip.mp4',
+  const fakeFileA = {
+    name: 'demo_clip_a.mp4',
     size: 4096,
     lastModified: 1700000000000,
     arrayBuffer: async () => {
       throw new Error('Should not call arrayBuffer when cache is seeded');
     },
   } as unknown as File;
+  const fakeFileB = {
+    name: 'demo_clip_b.mp4',
+    size: 8192,
+    lastModified: 1700000005000,
+    arrayBuffer: async () => {
+      throw new Error('Should not call arrayBuffer when cache is seeded');
+    },
+  } as unknown as File;
 
-  const seeded = makeFakeAudioBuffer(44100, 2.5, () => 0.1, 2);
-  seedDecodedAudioCache(fakeFile, seeded);
+  const seededA = makeFakeAudioBuffer(44100, 2.5, () => 0.1, 2);
+  const seededB = makeFakeAudioBuffer(44100, 3.0, () => 0.2, 2);
+  seedDecodedAudioCache(fakeFileA, seededA);
+  seedDecodedAudioCache(fakeFileB, seededB);
+  assert.equal(getDecodedAudioCacheSize(), 2);
 
-  const retrieved = await getOrDecodeCachedAudioBuffer(fakeFile);
-  assert.equal(retrieved, seeded);
+  const retrievedA = await getOrDecodeCachedAudioBuffer(fakeFileA);
+  assert.equal(retrievedA, seededA);
+
+  // Evict ONLY file A — file B MUST remain cached
+  clearDecodedAudioCache(fakeFileA);
+  assert.equal(getDecodedAudioCacheSize(), 1);
+  const retrievedB = await getOrDecodeCachedAudioBuffer(fakeFileB);
+  assert.equal(retrievedB, seededB);
+
+  // Calling without arguments clears everything
   clearDecodedAudioCache();
+  assert.equal(getDecodedAudioCacheSize(), 0);
 });
 
 test('renderStudioMix single-pass voice-only path outputs 44.1kHz WAV and preserves full videoDurationSec', async () => {

@@ -1,3 +1,5 @@
+import type { SubtitleStyleOverride } from './utils/khmerSubtitleRenderer';
+
 export type ScriptContextId =
   | 'daily_family'
   | 'market_sales'
@@ -124,6 +126,8 @@ export interface DialogueLine {
   startTime?: string; // e.g. '00:05'
   endTime?: string;   // e.g. '00:11'
   voiceOverride?: GeminiVoiceId | '';
+  /** Optional per-segment Hardsub style override (inherits global subtitleStyle when unset) */
+  subtitleStyleOverride?: SubtitleStyleOverride;
   /** @deprecated Legacy field kept optional for backward compatibility with old IndexedDB snapshots */
   sfxBefore?: string;
   /** @deprecated Legacy field kept optional for backward compatibility with old IndexedDB snapshots */
@@ -412,6 +416,8 @@ export interface UserProfile {
   createdAt: string;
   authMode: AuthBackendMode;
   activeSessionToken?: string | null;
+  /** True when synthesized from local cache or auth metadata due to a transient DB error. */
+  isFallbackProfile?: boolean;
 }
 
 export type AccountSyncState = 'idle' | 'syncing' | 'synced' | 'error';

@@ -200,6 +200,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     ready: number;
     cooldown: number;
     invalid: number;
+    skipped: number;
   } | null>(null);
   const batchAbortRef = useRef<AbortController | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -585,12 +586,14 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     let readyCount = 0;
     let cooldownCount = 0;
     let invalidCount = 0;
+    let skippedCount = 0;
     setBatchProgress({
       completed: 0,
       total: targets.length,
       ready: 0,
       cooldown: 0,
       invalid: 0,
+      skipped: 0,
     });
 
     try {
@@ -615,16 +618,18 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
               });
               return 'cooldown' as const;
             }
-            onUpdateKeyStatus(target.id, 'invalid', {
-              lastError: res.error || 'Key không hợp lệ (400/403)',
-            });
-            return 'invalid' as const;
-          } catch (err) {
+            if (res.isInvalidKey) {
+              onUpdateKeyStatus(target.id, 'invalid', {
+                lastError: res.error || 'Key không hợp lệ (400/403)',
+              });
+              return 'invalid' as const;
+            }
+            // Transient server/network failure (500/503/504/timeout): do NOT falsely mark a valid key as invalid
+            return 'skipped' as const;
+          } catch {
             if (controller.signal.aborted) return 'aborted' as const;
-            onUpdateKeyStatus(target.id, 'invalid', {
-              lastError: err instanceof Error ? err.message : 'Lỗi kết nối kiểm tra Key',
-            });
-            return 'invalid' as const;
+            // Connection error or aborted proxy request: preserve existing key status untouched
+            return 'skipped' as const;
           }
         },
         {
@@ -634,22 +639,25 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             if (outcome === 'ready') readyCount += 1;
             else if (outcome === 'cooldown') cooldownCount += 1;
             else if (outcome === 'invalid') invalidCount += 1;
+            else if (outcome === 'skipped') skippedCount += 1;
             setBatchProgress({
               completed,
               total,
               ready: readyCount,
               cooldown: cooldownCount,
               invalid: invalidCount,
+              skipped: skippedCount,
             });
           },
         }
       );
 
       if (!controller.signal.aborted) {
+        const skippedSuffix = skippedCount > 0 ? ` · Tạm lỗi/Bỏ qua: ${skippedCount}` : '';
         onNotify(
           readyCount > 0 ? 'success' : 'warning',
           `Đã kiểm tra xong ${targets.length} Key`,
-          `Sẵn sàng: ${readyCount} · Đang nghỉ 429: ${cooldownCount} · Key lỗi: ${invalidCount}`
+          `Sẵn sàng: ${readyCount} · Đang nghỉ 429: ${cooldownCount} · Key lỗi: ${invalidCount}${skippedSuffix}`
         );
       }
     } finally {
@@ -1625,6 +1633,11 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                   <span className="text-rose-600 dark:text-rose-400">
                     Lỗi: {batchProgress.invalid}
                   </span>
+                  {batchProgress.skipped > 0 ? (
+                    <span className="text-slate-600 dark:text-slate-300">
+                      Tạm lỗi/Bỏ qua: {batchProgress.skipped}
+                    </span>
+                  ) : null}
                   {isBatchTesting ? (
                     <button
                       type="button"

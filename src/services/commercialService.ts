@@ -362,7 +362,7 @@ export async function validateActiveSession(
 
   if (mode === 'supabase') {
     const supabase = getSupabaseClient();
-    if (!supabase) return { valid: true, refreshedProfile: profile };
+    if (!supabase) return { valid: true };
     try {
       const { data, error } = await supabase
         .from('profiles')
@@ -370,12 +370,12 @@ export async function validateActiveSession(
         .eq('id', profile.id)
         .maybeSingle();
       if (error || !data) {
-        // Transient network error or table not deployed -> fail-open so legitimate users aren't kicked offline
-        return { valid: true, refreshedProfile: profile };
+        // Transient network error or timeout -> fail-open WITHOUT overwriting/downgrading current profile
+        return { valid: true };
       }
       latestProfile = mapSupabaseProfileRow(data as Record<string, unknown>);
     } catch {
-      return { valid: true, refreshedProfile: profile };
+      return { valid: true };
     }
   } else {
     const { local } = getStorages(adapters);

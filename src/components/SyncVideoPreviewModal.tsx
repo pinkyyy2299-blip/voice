@@ -34,9 +34,13 @@ import {
 import { sanitizeWavDownloadFilename } from '../utils/recordingHistoryHelpers';
 import {
   QUICK_SUBTITLE_PRESETS,
+  SUBTITLE_BG_COLOR_SWATCHES,
   SUBTITLE_PRESET_META,
+  SUBTITLE_TEXT_COLOR_SWATCHES,
   buildHardsubCues,
   findActiveHardsubCue,
+  hasSubtitleStyleOverride,
+  resolveSubtitleStyleForSegment,
   type SubtitlePresetId,
   type SubtitleStyleConfig,
 } from '../utils/khmerSubtitleRenderer';
@@ -61,6 +65,12 @@ interface SyncVideoPreviewModalProps {
   subtitleStyle?: SubtitleStyleConfig;
   onChangeSubtitleStyle?: (patch: Partial<SubtitleStyleConfig>) => void;
   onSelectSubtitlePreset?: (preset: SubtitlePresetId) => void;
+  subtitleEditScope?: 'global' | 'segment';
+  onChangeSubtitleEditScope?: (scope: 'global' | 'segment') => void;
+  selectedSubtitleSegmentId?: string | null;
+  onSelectSubtitleSegmentId?: (segmentId: string | null) => void;
+  onResetSegmentSubtitleStyle?: (segmentId: string) => void;
+  onApplySegmentStyleToAll?: (segmentId: string) => void;
   exportAspectRatio?: ExportAspectRatio;
   videoFitMode?: VideoFitMode;
 }
@@ -90,6 +100,12 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
   subtitleStyle,
   onChangeSubtitleStyle,
   onSelectSubtitlePreset,
+  subtitleEditScope = 'global',
+  onChangeSubtitleEditScope,
+  selectedSubtitleSegmentId = null,
+  onSelectSubtitleSegmentId,
+  onResetSegmentSubtitleStyle,
+  onApplySegmentStyleToAll,
   exportAspectRatio = '9:16',
   videoFitMode = 'blur_pad',
 }) => {
@@ -235,6 +251,93 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
       }),
     [lines, lineTimingMetrics]
   );
+
+  const exactActiveCue = useMemo(
+    () => findActiveHardsubCue(hardsubCues, currentTime),
+    [hardsubCues, currentTime]
+  );
+
+  const selectedModalSegmentCue = useMemo(() => {
+    if (!selectedSubtitleSegmentId) return null;
+    const foundCue = hardsubCues.find((c) => c.lineId === selectedSubtitleSegmentId);
+    if (foundCue) return foundCue;
+    const idx = lines.findIndex((l) => l.id === selectedSubtitleSegmentId);
+    if (idx >= 0) {
+      const l = lines[idx];
+      return {
+        index: idx + 1,
+        lineId: l.id,
+        startSec: 0,
+        endSec: 2,
+        khmerText: l.khmerText,
+        vietnameseText: l.vietnameseMeaning,
+        styleOverride: l.subtitleStyleOverride,
+      };
+    }
+    return null;
+  }, [selectedSubtitleSegmentId, hardsubCues, lines]);
+
+  const modalActiveCue = useMemo(() => {
+    if (isPlaying) {
+      return exactActiveCue ?? hardsubCues[0] ?? null;
+    }
+    if (selectedModalSegmentCue) return selectedModalSegmentCue;
+    if (exactActiveCue) return exactActiveCue;
+    if (hardsubCues[0]) return hardsubCues[0];
+    if (activeLine) {
+      return {
+        index: Math.max(1, lines.findIndex((l) => l.id === activeLine.id) + 1),
+        lineId: activeLine.id,
+        startSec: 0,
+        endSec: 2,
+        khmerText: activeLine.khmerText,
+        vietnameseText: activeLine.vietnameseMeaning,
+        styleOverride: activeLine.subtitleStyleOverride,
+      };
+    }
+    if (lines[0]) {
+      return {
+        index: 1,
+        lineId: lines[0].id,
+        startSec: 0,
+        endSec: 2,
+        khmerText: lines[0].khmerText,
+        vietnameseText: lines[0].vietnameseMeaning,
+        styleOverride: lines[0].subtitleStyleOverride,
+      };
+    }
+    return null;
+  }, [isPlaying, exactActiveCue, selectedModalSegmentCue, hardsubCues, activeLine, lines]);
+
+  const modalDisplayedLine = useMemo(() => {
+    if (modalActiveCue?.lineId) {
+      const found = lines.find((l) => l.id === modalActiveCue.lineId);
+      if (found) return found;
+    }
+    return lines[0] ?? null;
+  }, [modalActiveCue, lines]);
+
+  const modalDisplayedSegmentIndex = useMemo(() => {
+    if (!modalDisplayedLine) return 1;
+    const idx = lines.findIndex((l) => l.id === modalDisplayedLine.id);
+    return idx >= 0 ? idx + 1 : 1;
+  }, [modalDisplayedLine, lines]);
+
+  const modalHasSegmentOverride = useMemo(
+    () => hasSubtitleStyleOverride(modalDisplayedLine?.subtitleStyleOverride),
+    [modalDisplayedLine?.subtitleStyleOverride]
+  );
+
+  const modalEffectiveControlsStyle = useMemo(() => {
+    if (!subtitleStyle) return undefined;
+    if (subtitleEditScope === 'segment' && modalDisplayedLine) {
+      return resolveSubtitleStyleForSegment(
+        subtitleStyle,
+        modalDisplayedLine.subtitleStyleOverride
+      );
+    }
+    return subtitleStyle;
+  }, [subtitleStyle, subtitleEditScope, modalDisplayedLine]);
 
   // Auto-scroll active transcript cue smoothly into view
   useEffect(() => {
@@ -584,71 +687,211 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
             </div>
           </div>
 
-          {/* NLE Hardsub Quick Cover Preset Strip (visible when Hardsub is ON) */}
-          {subtitleStyle?.enabled && onChangeSubtitleStyle ? (
+          {/* NLE Hardsub Quick Cover Preset & Per-Segment Scope Strip (visible when Hardsub is ON) */}
+          {subtitleStyle?.enabled && onChangeSubtitleStyle && modalEffectiveControlsStyle ? (
             <div
               data-testid="nle-hardsub-preset-bar"
-              className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/70 dark:border-white/10"
+              className="space-y-2 pt-2 border-t border-slate-200/70 dark:border-white/10"
             >
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[11px] font-bold text-cyan-700 dark:text-[#22D3EE] mr-0.5">
-                  Mẫu che sub:
-                </span>
-                {QUICK_SUBTITLE_PRESETS.map((presetId) => {
-                  const meta = SUBTITLE_PRESET_META[presetId];
-                  const active = subtitleStyle.preset === presetId;
-                  return (
-                    <button
-                      key={presetId}
-                      type="button"
-                      data-testid={`nle-hardsub-preset-${presetId}`}
-                      aria-pressed={active}
-                      onClick={() =>
-                        onSelectSubtitlePreset
-                          ? onSelectSubtitlePreset(presetId)
-                          : onChangeSubtitleStyle({
-                              preset: presetId,
-                              bgOpacity: meta.defaultBgOpacity,
-                              showVietnamese: meta.defaultShowVietnamese,
-                            })
-                      }
-                      className={`px-2 py-1 rounded-md text-[11px] font-bold border transition-colors whitespace-nowrap ${
-                        active
-                          ? 'bg-cyan-600 dark:bg-[#22D3EE] text-white dark:text-slate-950 border-cyan-600 dark:border-[#22D3EE]'
-                          : 'bg-white dark:bg-[#16213A] text-slate-700 dark:text-slate-200 border-slate-200 dark:border-white/10 hover:border-cyan-400/60'
-                      }`}
-                    >
-                      {meta.label}
-                    </button>
-                  );
-                })}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {onChangeSubtitleEditScope ? (
+                    <div className="inline-flex items-center gap-1 mr-1 pr-2 border-r border-slate-200 dark:border-white/10">
+                      <span
+                        className={`text-[10px] font-extrabold ${
+                          subtitleEditScope === 'segment'
+                            ? 'text-amber-700 dark:text-amber-300'
+                            : 'text-cyan-700 dark:text-[#22D3EE]'
+                        }`}
+                      >
+                        {subtitleEditScope === 'segment'
+                          ? `Áp dụng riêng: Câu #${modalDisplayedSegmentIndex}`
+                          : 'Áp dụng: Tất cả câu'}
+                      </span>
+                      <div className="inline-flex items-center rounded bg-slate-200/70 dark:bg-white/10 p-0.5">
+                        <button
+                          type="button"
+                          onClick={() => onChangeSubtitleEditScope('global')}
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold transition-colors ${
+                            subtitleEditScope === 'global'
+                              ? 'bg-cyan-600 dark:bg-[#22D3EE] text-white dark:text-slate-950'
+                              : 'text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          Tất cả
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onChangeSubtitleEditScope('segment')}
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold transition-colors ${
+                            subtitleEditScope === 'segment'
+                              ? 'bg-[#F59E0B] text-slate-950'
+                              : 'text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          Câu #{modalDisplayedSegmentIndex}
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
+
+                  <span className="text-[11px] font-bold text-cyan-700 dark:text-[#22D3EE] mr-0.5">
+                    Mẫu che sub:
+                  </span>
+                  {QUICK_SUBTITLE_PRESETS.map((presetId) => {
+                    const meta = SUBTITLE_PRESET_META[presetId];
+                    const active = modalEffectiveControlsStyle.preset === presetId;
+                    return (
+                      <button
+                        key={presetId}
+                        type="button"
+                        data-testid={`nle-hardsub-preset-${presetId}`}
+                        aria-pressed={active}
+                        onClick={() =>
+                          onSelectSubtitlePreset
+                            ? onSelectSubtitlePreset(presetId)
+                            : onChangeSubtitleStyle({
+                                preset: presetId,
+                                bgOpacity: meta.defaultBgOpacity,
+                                showVietnamese: meta.defaultShowVietnamese,
+                              })
+                        }
+                        className={`px-2 py-1 rounded-md text-[11px] font-bold border transition-colors whitespace-nowrap ${
+                          active
+                            ? subtitleEditScope === 'segment'
+                              ? 'bg-[#F59E0B] text-slate-950 border-[#F59E0B]'
+                              : 'bg-cyan-600 dark:bg-[#22D3EE] text-white dark:text-slate-950 border-cyan-600 dark:border-[#22D3EE]'
+                            : 'bg-white dark:bg-[#16213A] text-slate-700 dark:text-slate-200 border-slate-200 dark:border-white/10 hover:border-cyan-400/60'
+                        }`}
+                      >
+                        {meta.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {modalDisplayedLine &&
+                (subtitleEditScope === 'segment' || modalHasSegmentOverride) ? (
+                  <div className="flex items-center gap-1.5">
+                    {modalHasSegmentOverride && onResetSegmentSubtitleStyle ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onResetSegmentSubtitleStyle(modalDisplayedLine.id)
+                        }
+                        className="px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/35 border border-amber-500/40 text-[10px] font-bold text-amber-800 dark:text-amber-200 transition-colors"
+                      >
+                        Đặt lại theo chung
+                      </button>
+                    ) : null}
+                    {onApplySegmentStyleToAll ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onApplySegmentStyleToAll(modalDisplayedLine.id)
+                        }
+                        className="px-2 py-0.5 rounded bg-cyan-500/18 hover:bg-cyan-500/30 border border-cyan-500/40 text-[10px] font-bold text-cyan-800 dark:text-cyan-200 transition-colors"
+                      >
+                        Áp dụng cho tất cả
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
 
-              {SUBTITLE_PRESET_META[subtitleStyle.preset].usesBackgroundBox ? (
-                <div className="flex items-center gap-2 min-w-[165px]">
-                  <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                    Độ đục nền:
-                  </span>
-                  <input
-                    type="range"
-                    data-testid="nle-hardsub-opacity-slider"
-                    aria-label="Độ đục nền phụ đề trong NLE Studio"
-                    min={0}
-                    max={100}
-                    step={5}
-                    value={Math.round(subtitleStyle.bgOpacity * 100)}
-                    onChange={(e) =>
-                      onChangeSubtitleStyle({
-                        bgOpacity: Number(e.target.value) / 100,
-                      })
-                    }
-                    className="w-20 studio-slider"
-                  />
-                  <span className="text-[11px] font-mono font-bold text-cyan-700 dark:text-[#22D3EE] w-8 text-right">
-                    {Math.round(subtitleStyle.bgOpacity * 100)}%
-                  </span>
+              {/* Color Swatches + Opacity Slider Row */}
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-3">
+                  <div className="flex items-center gap-1">
+                    <span className="text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+                      Màu chữ:
+                    </span>
+                    {SUBTITLE_TEXT_COLOR_SWATCHES.map((hex) => (
+                      <button
+                        key={hex}
+                        type="button"
+                        aria-label={`Chọn màu chữ ${hex}`}
+                        onClick={() => onChangeSubtitleStyle({ textColor: hex })}
+                        style={{ backgroundColor: hex }}
+                        className={`w-4 h-4 rounded-full border ${
+                          modalEffectiveControlsStyle.textColor.toUpperCase() === hex
+                            ? 'ring-2 ring-cyan-400 border-white scale-110'
+                            : 'border-slate-400/70'
+                        }`}
+                      />
+                    ))}
+                    <input
+                      type="color"
+                      aria-label="Màu chữ tùy chỉnh trong NLE Studio"
+                      value={modalEffectiveControlsStyle.textColor}
+                      onChange={(e) =>
+                        onChangeSubtitleStyle({
+                          textColor: e.target.value.toUpperCase(),
+                        })
+                      }
+                      className="w-4.5 h-4.5 p-0 border border-slate-300 dark:border-white/20 rounded cursor-pointer bg-transparent"
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-1">
+                    <span className="text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+                      Màu nền:
+                    </span>
+                    {SUBTITLE_BG_COLOR_SWATCHES.map((hex) => (
+                      <button
+                        key={hex}
+                        type="button"
+                        aria-label={`Chọn màu nền ${hex}`}
+                        onClick={() => onChangeSubtitleStyle({ bgColor: hex })}
+                        style={{ backgroundColor: hex }}
+                        className={`w-4 h-4 rounded-full border ${
+                          modalEffectiveControlsStyle.bgColor.toUpperCase() === hex
+                            ? 'ring-2 ring-amber-400 border-white scale-110'
+                            : 'border-slate-400/70'
+                        }`}
+                      />
+                    ))}
+                    <input
+                      type="color"
+                      aria-label="Màu nền tùy chỉnh trong NLE Studio"
+                      value={modalEffectiveControlsStyle.bgColor}
+                      onChange={(e) =>
+                        onChangeSubtitleStyle({
+                          bgColor: e.target.value.toUpperCase(),
+                        })
+                      }
+                      className="w-4.5 h-4.5 p-0 border border-slate-300 dark:border-white/20 rounded cursor-pointer bg-transparent"
+                    />
+                  </div>
                 </div>
-              ) : null}
+
+                {SUBTITLE_PRESET_META[modalEffectiveControlsStyle.preset]
+                  .usesBackgroundBox || modalEffectiveControlsStyle.bgOpacity > 0.01 ? (
+                  <div className="flex items-center gap-2 min-w-[165px]">
+                    <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                      Độ đục nền:
+                    </span>
+                    <input
+                      type="range"
+                      data-testid="nle-hardsub-opacity-slider"
+                      aria-label="Độ đục nền phụ đề trong NLE Studio"
+                      min={0}
+                      max={100}
+                      step={5}
+                      value={Math.round(modalEffectiveControlsStyle.bgOpacity * 100)}
+                      onChange={(e) =>
+                        onChangeSubtitleStyle({
+                          bgOpacity: Number(e.target.value) / 100,
+                        })
+                      }
+                      className="w-20 studio-slider"
+                    />
+                    <span className="text-[11px] font-mono font-bold text-cyan-700 dark:text-[#22D3EE] w-8 text-right">
+                      {Math.round(modalEffectiveControlsStyle.bgOpacity * 100)}%
+                    </span>
+                  </div>
+                ) : null}
+              </div>
             </div>
           ) : null}
         </div>
@@ -687,22 +930,24 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
                           showVietnamese: showVietnameseSub,
                         }
                       : null;
-                  const exactActiveCue = findActiveHardsubCue(hardsubCues, currentTime);
-                  const fallbackModalCue =
-                    hardsubCues[0] ??
-                    (activeLine
-                      ? {
-                          khmerText: activeLine.khmerText,
-                          vietnameseText: activeLine.vietnameseMeaning,
-                        }
-                      : lines[0]
-                        ? {
-                            khmerText: lines[0].khmerText,
-                            vietnameseText: lines[0].vietnameseMeaning,
-                          }
-                        : null);
-                  const modalActiveCue = exactActiveCue ?? fallbackModalCue;
-                  const isModalPlaceholderCue = Boolean(!exactActiveCue && modalActiveCue);
+                  const isModalPlaceholderCue = Boolean(
+                    !exactActiveCue && !selectedModalSegmentCue && modalActiveCue
+                  );
+
+                  const handleModalNavigateSegment = (delta: -1 | 1) => {
+                    if (lines.length === 0) return;
+                    const currIdx = modalDisplayedLine
+                      ? Math.max(0, lines.findIndex((l) => l.id === modalDisplayedLine.id))
+                      : 0;
+                    const nextIdx = (currIdx + delta + lines.length) % lines.length;
+                    const nextLine = lines[nextIdx];
+                    if (!nextLine) return;
+                    onSelectSubtitleSegmentId?.(nextLine.id);
+                    const cue = hardsubCues.find((c) => c.lineId === nextLine.id);
+                    if (!isPlaying && cue) {
+                      seekBoth(cue.startSec + 0.05);
+                    }
+                  };
 
                   return (
                     <div
@@ -770,13 +1015,31 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
                           stageRef={modalStageRef}
                           videoDimensions={videoNaturalDimensions}
                           cue={{
+                            lineId: modalActiveCue.lineId,
                             khmerText: showKhmerSub ? modalActiveCue.khmerText : '',
                             vietnameseText: showVietnameseSub ? modalActiveCue.vietnameseText : '',
+                            styleOverride: modalActiveCue.styleOverride,
                           }}
                           styleConfig={effectiveModalStyle}
                           onChangeStyle={onChangeSubtitleStyle}
                           exportAspectRatio={exportAspectRatio}
                           isPreviewPlaceholder={isModalPlaceholderCue}
+                          activeSegmentIndex={modalDisplayedSegmentIndex}
+                          totalSegments={lines.length}
+                          editScope={subtitleEditScope}
+                          hasSegmentOverride={modalHasSegmentOverride}
+                          onChangeEditScope={onChangeSubtitleEditScope}
+                          onResetSegmentOverride={
+                            modalDisplayedLine && onResetSegmentSubtitleStyle
+                              ? () => onResetSegmentSubtitleStyle(modalDisplayedLine.id)
+                              : undefined
+                          }
+                          onApplySegmentStyleToAll={
+                            modalDisplayedLine && onApplySegmentStyleToAll
+                              ? () => onApplySegmentStyleToAll(modalDisplayedLine.id)
+                              : undefined
+                          }
+                          onNavigateSegment={handleModalNavigateSegment}
                         />
                       ) : activeLine && (showKhmerSub || showVietnameseSub) ? (
                         <div className="absolute bottom-3.5 left-4 right-4 z-20 pointer-events-none flex justify-center">
@@ -909,6 +1172,10 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
                 {timelineBlocks.map((block) => {
                   const isActive = activeLineId === block.lineId;
                   const metric = lineTimingMetrics[block.lineId];
+                  const lineObj = lines.find((l) => l.id === block.lineId);
+                  const hasCustomStyle = hasSubtitleStyleOverride(
+                    lineObj?.subtitleStyleOverride
+                  );
                   return (
                     <button
                       key={block.lineId}
@@ -916,7 +1183,10 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
                         cueRefs.current[block.lineId] = el;
                       }}
                       type="button"
-                      onClick={() => seekBoth(block.startSec)}
+                      onClick={() => {
+                        onSelectSubtitleSegmentId?.(block.lineId);
+                        seekBoth(block.startSec + 0.05);
+                      }}
                       className={`w-full text-left rounded-xl border p-2.5 transition-all space-y-1 ${
                         isActive
                           ? 'bg-cyan-50 dark:bg-cyan-500/15 border-cyan-500 dark:border-cyan-400 shadow-[0_0_16px_rgba(34,211,238,0.18)]'
@@ -934,16 +1204,23 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
                           #{block.index + 1} · {formatTimecode(block.startSec)} →{' '}
                           {formatTimecode(block.endSec)}
                         </span>
-                        {isActive ? (
-                          <span className="inline-flex items-center gap-1 text-cyan-600 dark:text-cyan-300 font-bold">
-                            <AudioWaveform className="w-3 h-3 animate-pulse" aria-hidden="true" />
-                            Đang phát
-                          </span>
-                        ) : metric && metric.playbackRate > 1.02 ? (
-                          <span className="text-amber-600 dark:text-amber-300 font-semibold">
-                            {metric.playbackRate.toFixed(2)}x
-                          </span>
-                        ) : null}
+                        <div className="flex items-center gap-1.5">
+                          {hasCustomStyle ? (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-[9px] font-extrabold text-amber-700 dark:text-amber-300">
+                              Kiểu riêng
+                            </span>
+                          ) : null}
+                          {isActive ? (
+                            <span className="inline-flex items-center gap-1 text-cyan-600 dark:text-cyan-300 font-bold">
+                              <AudioWaveform className="w-3 h-3 animate-pulse" aria-hidden="true" />
+                              Đang phát
+                            </span>
+                          ) : metric && metric.playbackRate > 1.02 ? (
+                            <span className="text-amber-600 dark:text-amber-300 font-semibold">
+                              {metric.playbackRate.toFixed(2)}x
+                            </span>
+                          ) : null}
+                        </div>
                       </div>
                       <p className="font-khmer text-xs sm:text-[13px] font-semibold text-slate-900 dark:text-white leading-relaxed line-clamp-2">
                         {block.khmerText}

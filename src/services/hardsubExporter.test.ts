@@ -3,10 +3,17 @@ import assert from 'node:assert/strict';
 import {
   buildFfmpegSubtitleOverlayArgs,
   canUseOnePassWebCodecsMux,
+  collectHardsubExportFonts,
   computeSafeHardsubDimensions,
   computeTargetExportDimensions,
+  doesExportNeedBlurScratchCanvas,
   pickHardsubEncoderBitrate,
+  resolveHardsubExportCueStyles,
 } from './hardsubExporter';
+import {
+  DEFAULT_SUBTITLE_STYLE_CONFIG,
+  type HardsubCue,
+} from '../utils/khmerSubtitleRenderer';
 
 describe('hardsubExporter pure helpers', () => {
   it('enables 1-pass WebCodecs mux only when AudioEncoder AAC is supported and originalVolume is muted', () => {
@@ -157,5 +164,92 @@ describe('hardsubExporter pure helpers', () => {
     });
     const cropFilter = cropArgs[cropArgs.indexOf('-filter_complex') + 1];
     assert.ok(cropFilter.includes('force_original_aspect_ratio=increase,crop=1080:1920'));
+  });
+
+  it('resolves independent per-cue styles, detects per-cue blur_bar scratch canvas needs, and collects all unique fonts', () => {
+    const globalStyle = {
+      ...DEFAULT_SUBTITLE_STYLE_CONFIG,
+      enabled: true,
+      preset: 'tiktok' as const,
+      fontFamily: 'Kantumruy Pro' as const,
+    };
+
+    const cuesNoBlur: HardsubCue[] = [
+      {
+        lineId: 'c1',
+        index: 0,
+        startSec: 0,
+        endSec: 2,
+        khmerText: 'សួស្តីទី១',
+        vietnameseText: '',
+      },
+      {
+        lineId: 'c2',
+        index: 1,
+        startSec: 2,
+        endSec: 4,
+        khmerText: 'សួស្តីទី២',
+        vietnameseText: '',
+        styleOverride: {
+          preset: 'solid_black',
+          posY: 0.25,
+          textColor: '#FFE600',
+          fontFamily: 'Noto Sans Khmer',
+        },
+      },
+    ];
+
+    assert.equal(doesExportNeedBlurScratchCanvas(cuesNoBlur, globalStyle), false);
+    assert.deepEqual(collectHardsubExportFonts(cuesNoBlur, globalStyle), [
+      'Kantumruy Pro',
+      'Noto Sans Khmer',
+    ]);
+
+    const cuesWithPerCueBlur: HardsubCue[] = [
+      ...cuesNoBlur,
+      {
+        lineId: 'c3',
+        index: 2,
+        startSec: 4,
+        endSec: 6,
+        khmerText: 'សួស្តីទី៣',
+        vietnameseText: '',
+        styleOverride: {
+          preset: 'blur_bar',
+          boxHeightPercent: 18,
+          fontFamily: 'Battambang',
+        },
+      },
+      {
+        lineId: 'c4',
+        index: 3,
+        startSec: 6,
+        endSec: 8,
+        khmerText: 'សួស្តីទី៤',
+        vietnameseText: '',
+        styleOverride: {
+          preset: 'full_band',
+          bgColor: '#1E293B',
+        },
+      },
+    ];
+
+    assert.equal(doesExportNeedBlurScratchCanvas(cuesWithPerCueBlur, globalStyle), true);
+    assert.deepEqual(collectHardsubExportFonts(cuesWithPerCueBlur, globalStyle), [
+      'Kantumruy Pro',
+      'Noto Sans Khmer',
+      'Battambang',
+    ]);
+
+    const resolved = resolveHardsubExportCueStyles(cuesWithPerCueBlur, globalStyle);
+    assert.equal(resolved[0].style.preset, 'tiktok');
+    assert.equal(resolved[0].style.posY, 0.8);
+    assert.equal(resolved[1].style.preset, 'solid_black');
+    assert.equal(resolved[1].style.posY, 0.25);
+    assert.equal(resolved[1].style.textColor, '#FFE600');
+    assert.equal(resolved[2].style.preset, 'blur_bar');
+    assert.equal(resolved[2].style.boxHeightPercent, 18);
+    assert.equal(resolved[3].style.preset, 'full_band');
+    assert.equal(resolved[3].style.bgColor, '#1E293B');
   });
 });
