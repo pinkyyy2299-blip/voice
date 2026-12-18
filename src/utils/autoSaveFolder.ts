@@ -75,7 +75,10 @@ export function formatExportTimestamp(date: Date = new Date()): string {
 export function sanitizeVideoBaseName(rawName: string | undefined): string {
   if (!rawName || !rawName.trim()) return 'video';
   const withoutExt = rawName.trim().replace(/\.[a-zA-Z0-9]{2,5}$/, '');
-  const ascii = withoutExt
+  const withoutDuplicateMarkers = withoutExt
+    .replace(/^(?:khmer_dubbed_)+/i, '')
+    .replace(/(?:_\d{8}_\d{6})+$/, '');
+  const ascii = withoutDuplicateMarkers
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/đ/g, 'd')

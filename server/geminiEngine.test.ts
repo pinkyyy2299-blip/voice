@@ -6,6 +6,8 @@ import {
   buildTrialTtsModelQueue,
   callGenerateContentWithThinkingFallback,
   formatServerGeminiError,
+  GEMINI_INLINE_ANALYSIS_TIMEOUT_MS,
+  GEMINI_REQUEST_TIMEOUT_MS,
   resetTrialTtsRoundRobinForTesting,
   sanitizeConfigForModel,
   SERVER_MAX_INLINE_BYTES,
@@ -1837,5 +1839,98 @@ test('serverTranscribeMediaAudioInline (Stage 1A Pro) embeds default single-spea
     setServerGeminiClientFactoryForTesting(null);
   }
 });
+
+test('serverAnalyzeMediaInline with analysisModel="auto" attaches MINIMAL thinking on gemini-3.8-flash and thinkingBudget=0 on gemini-2.5-flash, and exposes 25s inline vs 50s upload timeout', async () => {
+  assert.equal(GEMINI_INLINE_ANALYSIS_TIMEOUT_MS, 25_000);
+  assert.equal(GEMINI_REQUEST_TIMEOUT_MS, 50_000);
+
+  const prevEnvKeys = process.env.GEMINI_API_KEYS;
+  process.env.GEMINI_API_KEYS = 'AIzaSyAutoThinkTrialKey0001';
+  resetSystemKeyPoolStateForTesting();
+
+  const seenCalls: Array<{ model: string; thinkingConfig: unknown }> = [];
+
+  setServerGeminiClientFactoryForTesting(() => ({
+    models: {
+      generateContent: async (req: { model: string; config?: Record<string, unknown> }) => {
+        seenCalls.push({
+          model: req.model,
+          thinkingConfig: req.config?.thinkingConfig,
+        });
+        // For the BYOK fallback sub-case: make gemini-3.0-flash 404 so it falls through to gemini-2.5-flash
+        if (req.model === 'gemini-3.0-flash') {
+          const err = new Error('models/gemini-3.0-flash is not found') as Error & { status?: number };
+          err.status = 404;
+          throw err;
+        }
+        return {
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      detectedMode: 'single',
+                      speakerCount: 1,
+                      title: 'Fast Auto Thinking Test',
+                      characters: [
+                        { id: 'spk_1', name: 'MC', gender: 'female', ageGroup: 'young', voiceId: 'Kore' },
+                      ],
+                      segments: [
+                        {
+                          speakerId: 'spk_1',
+                          startTime: '00:00.0',
+                          endTime: '00:02.0',
+                          khmerText: 'សួស្តី!',
+                          vietnameseText: 'Xin chào!',
+                        },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      },
+    },
+  }) as never);
+
+  try {
+    // 1) Trial mode (customApiKey = null, analysisModel = 'auto') -> gemini-3.8-flash with thinkingLevel: 'MINIMAL'
+    const trialRes = await serverAnalyzeMediaInline(null, {
+      mediaBase64: Buffer.alloc(64, 3).toString('base64'),
+      mimeType: 'audio/wav',
+      analysisModel: 'auto',
+      purpose: 'analyze_short_combined',
+    });
+    assert.equal(trialRes.modelUsed, 'gemini-3.8-flash');
+    assert.deepEqual(seenCalls[0], {
+      model: 'gemini-3.8-flash',
+      thinkingConfig: { thinkingLevel: 'MINIMAL' },
+    });
+
+    // 2) BYOK mode (analysisModel = 'auto') -> gemini-3.0-flash (404) -> gemini-2.5-flash with thinkingBudget: 0
+    seenCalls.length = 0;
+    const byokRes = await serverAnalyzeMediaInline('AIzaSyAutoThinkByokKey0001', {
+      mediaBase64: Buffer.alloc(64, 4).toString('base64'),
+      mimeType: 'audio/wav',
+      analysisModel: 'auto',
+      purpose: 'analyze_short_combined',
+    });
+    assert.equal(byokRes.modelUsed, 'gemini-2.5-flash');
+    assert.deepEqual(seenCalls, [
+      { model: 'gemini-3.0-flash', thinkingConfig: { thinkingLevel: 'MINIMAL' } },
+      { model: 'gemini-2.5-flash', thinkingConfig: { thinkingBudget: 0 } },
+    ]);
+  } finally {
+    setServerGeminiClientFactoryForTesting(null);
+    if (prevEnvKeys === undefined) delete process.env.GEMINI_API_KEYS;
+    else process.env.GEMINI_API_KEYS = prevEnvKeys;
+    resetSystemKeyPoolStateForTesting();
+  }
+});
+
 
 

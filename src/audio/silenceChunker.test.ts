@@ -14,7 +14,7 @@ import {
 } from './silenceChunker';
 
 test('splitMonoSamplesIntoWavChunks linearly downsamples >12kHz mono slices to 12000 Hz WAV header & compact size', async () => {
-  assert.equal(LONG_MEDIA_CHUNK_THRESHOLD_SEC, 30);
+  assert.equal(LONG_MEDIA_CHUNK_THRESHOLD_SEC, 60);
   assert.equal(DEFAULT_MIN_CHUNK_SEC, 18);
   assert.equal(DEFAULT_MAX_CHUNK_SEC, 24);
   assert.equal(CHUNK_WAV_MAX_SAMPLE_RATE, 12000);

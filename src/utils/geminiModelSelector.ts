@@ -300,6 +300,64 @@ export function buildSafeThinkingConfig(
   return undefined;
 }
 
+const FAST_MINIMAL_THINKING_FLASH_MODELS = new Set<string>([
+  'gemini-3.8-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.6-flash',
+]);
+
+/**
+ * Per-candidate `thinkingConfig` resolver called inside `generateWithModelFallback` (both Server & Client BYOK).
+ * Fixes the `analysisModel === 'auto'` gap where skipping thinkingConfig allowed Gemini 3.8 Flash / 2.5 Flash
+ * to spend 25–45s on deep reasoning, while strictly omitting `thinkingConfig` on Pro, TTS, and
+ * `gemini-3.0-flash` fallback from `gemini-2.5-pro`.
+ */
+export function resolveCandidateThinkingConfig(
+  candidateModel: string,
+  preferredModel?: string,
+  purpose?: ModelTaskPurpose
+): SafeThinkingConfig | undefined {
+  const candLower = normalizeModelId(candidateModel).toLowerCase();
+  if (!candLower) return undefined;
+
+  if (
+    candLower.includes('tts') ||
+    candLower.includes('-pro') ||
+    candLower.endsWith('pro') ||
+    candLower.startsWith('gemini-2.0-') ||
+    candLower.startsWith('gemini-4')
+  ) {
+    return undefined;
+  }
+
+  const prefLower =
+    preferredModel && preferredModel !== 'auto'
+      ? normalizeModelId(preferredModel).toLowerCase()
+      : '';
+  const isProFallback = Boolean(
+    prefLower && (prefLower.includes('-pro') || prefLower.endsWith('pro'))
+  );
+
+  // Backward-compat invariant: never attach thinkingConfig when falling back from Pro (e.g. gemini-2.5-pro 404 -> gemini-3.0-flash)
+  if (candLower === 'gemini-3.0-flash' && isProFallback) {
+    return undefined;
+  }
+
+  if (
+    FAST_MINIMAL_THINKING_FLASH_MODELS.has(candLower) ||
+    (candLower.startsWith('gemini-3') && candLower.includes('flash'))
+  ) {
+    return { thinkingLevel: 'MINIMAL' };
+  }
+
+  if (candLower.startsWith('gemini-2.5-') && candLower.includes('flash')) {
+    return buildSafeThinkingConfig(candidateModel, purpose);
+  }
+
+  return undefined;
+}
+
 // =============================================================================
 // Tier Classification & Live Model Discovery Scoring (3.5 > 3.1 > 3.0 > 2.5)
 // =============================================================================

@@ -29,6 +29,7 @@ import {
   buildSafeThinkingConfig,
   rankProPriorityAnalysisModels,
   rankProPriorityTtsModels,
+  resolveCandidateThinkingConfig,
   type ModelTaskPurpose,
 } from '../utils/geminiModelSelector';
 import { sanitizeServerSpeakerDetectionJson } from '../utils/speakerDetection';
@@ -50,6 +51,8 @@ import {
 } from '../utils/ttsHelpers';
 
 export const CLIENT_MAX_INLINE_BYTES = 12 * 1024 * 1024; // 12 MB raw (~16 MB Base64, safely < 20 MB inlineData limit)
+export const GEMINI_REQUEST_TIMEOUT_MS = 50_000;
+export const GEMINI_INLINE_ANALYSIS_TIMEOUT_MS = 25_000;
 
 type GenerateContentFn = GoogleGenAI['models']['generateContent'];
 
@@ -797,8 +800,17 @@ export async function callGenerateContentWithThinkingFallback(
     model: string;
     contents: unknown;
     config?: Record<string, unknown>;
+  },
+  options?: {
+    timeoutMs?: number;
   }
 ): Promise<Awaited<ReturnType<GenerateContentFn>>> {
+  const effectiveTimeoutMs =
+    typeof options?.timeoutMs === 'number' &&
+    Number.isFinite(options.timeoutMs) &&
+    options.timeoutMs > 0
+      ? options.timeoutMs
+      : GEMINI_REQUEST_TIMEOUT_MS;
   const safeConfig = sanitizeConfigForModel(requestParams.model, requestParams.config);
   const firstPayload = {
     model: requestParams.model,
@@ -818,77 +830,138 @@ export async function callGenerateContentWithThinkingFallback(
   const invokeOnce = async (
     payload: Parameters<GenerateContentFn>[0]
   ): Promise<Awaited<ReturnType<GenerateContentFn>>> => {
-    if (!useStreaming) {
-      return await client.models.generateContent(payload);
+    const controller = new AbortController();
+    let timedOut = false;
+    const rawConfig = payload.config as Record<string, unknown> | undefined;
+    const externalSignal = rawConfig?.abortSignal as AbortSignal | undefined;
+    const onExternalAbort = () => {
+      controller.abort(externalSignal?.reason);
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort(externalSignal.reason);
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
     }
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error(`Gemini request timed out after ${effectiveTimeoutMs}ms`));
+    }, effectiveTimeoutMs);
 
-    const stream = await modelsApi.generateContentStream!(payload);
-    let fullText = '';
-    let lastFinishReason: string | undefined;
-    let lastBlockReason: string | undefined;
-    let lastPromptFeedback: unknown;
+    const payloadWithSignal = {
+      ...payload,
+      config: {
+        ...(rawConfig ?? {}),
+        abortSignal: controller.signal,
+      },
+    } as Parameters<GenerateContentFn>[0];
 
-    for await (const chunk of stream) {
-      if (!chunk || typeof chunk !== 'object') continue;
-      const chunkRec = chunk as {
-        text?: unknown;
-        candidates?: Array<{
-          finishReason?: string;
-          content?: { parts?: Array<{ text?: unknown; thought?: unknown }> };
-        }>;
-        promptFeedback?: { blockReason?: string } & Record<string, unknown>;
-      };
-
-      let chunkText = '';
-      try {
-        const piece = chunkRec.text;
-        if (typeof piece === 'string' && piece) {
-          chunkText = piece;
-        }
-      } catch {
-        // Ignore getter errors on safety-blocked or metadata-only stream chunks
+    try {
+      if (!useStreaming) {
+        return await client.models.generateContent(payloadWithSignal);
       }
 
-      if (!chunkText && Array.isArray(chunkRec.candidates?.[0]?.content?.parts)) {
-        for (const part of chunkRec.candidates[0].content.parts) {
-          if (part && typeof part.text === 'string' && !part.thought) {
-            chunkText += part.text;
+      const stream = await modelsApi.generateContentStream!(payloadWithSignal);
+      let fullText = '';
+      let lastFinishReason: string | undefined;
+      let lastBlockReason: string | undefined;
+      let lastPromptFeedback: unknown;
+
+      for await (const chunk of stream) {
+        if (controller.signal.aborted) {
+          throw controller.signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' });
+        }
+        if (!chunk || typeof chunk !== 'object') continue;
+        const chunkRec = chunk as {
+          text?: unknown;
+          candidates?: Array<{
+            finishReason?: string;
+            content?: { parts?: Array<{ text?: unknown; thought?: unknown }> };
+          }>;
+          promptFeedback?: { blockReason?: string } & Record<string, unknown>;
+        };
+
+        let chunkText = '';
+        try {
+          const piece = chunkRec.text;
+          if (typeof piece === 'string' && piece) {
+            chunkText = piece;
+          }
+        } catch {
+          // Ignore getter errors on safety-blocked or metadata-only stream chunks
+        }
+
+        if (!chunkText && Array.isArray(chunkRec.candidates?.[0]?.content?.parts)) {
+          for (const part of chunkRec.candidates[0].content.parts) {
+            if (part && typeof part.text === 'string' && !part.thought) {
+              chunkText += part.text;
+            }
+          }
+        }
+        if (chunkText) {
+          fullText += chunkText;
+        }
+
+        const finishReason = chunkRec.candidates?.[0]?.finishReason;
+        if (finishReason) {
+          lastFinishReason = finishReason;
+        }
+        if (chunkRec.promptFeedback !== undefined) {
+          lastPromptFeedback = chunkRec.promptFeedback;
+          if (
+            typeof chunkRec.promptFeedback?.blockReason === 'string' &&
+            chunkRec.promptFeedback.blockReason
+          ) {
+            lastBlockReason = chunkRec.promptFeedback.blockReason;
           }
         }
       }
-      if (chunkText) {
-        fullText += chunkText;
+
+      if (controller.signal.aborted) {
+        throw controller.signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' });
       }
 
-      const finishReason = chunkRec.candidates?.[0]?.finishReason;
-      if (finishReason) {
-        lastFinishReason = finishReason;
+      const resolvedPromptFeedback =
+        lastPromptFeedback !== undefined
+          ? lastPromptFeedback
+          : lastBlockReason
+            ? { blockReason: lastBlockReason }
+            : undefined;
+
+      return {
+        text: fullText,
+        candidates: [
+          {
+            content: { parts: [{ text: fullText }] },
+            ...(lastFinishReason ? { finishReason: lastFinishReason } : {}),
+          },
+        ],
+        ...(resolvedPromptFeedback !== undefined ? { promptFeedback: resolvedPromptFeedback } : {}),
+      } as unknown as Awaited<ReturnType<GenerateContentFn>>;
+    } catch (invokeErr: unknown) {
+      if (timedOut && !externalSignal?.aborted) {
+        throw new ClientGeminiEngineError({
+          status: 504,
+          message:
+            'Máy chủ Gemini phản hồi quá thời gian cho phép (504). Vui lòng thử lại sau giây lát.',
+          detail: `Yêu cầu tới model ${requestParams.model} đã quá hạn sau ${effectiveTimeoutMs / 1000} giây.`,
+          rawError: sanitizeRawApiError(
+            `[504 - ${requestParams.model}] (generateContent${useStreaming ? 'Stream' : ''}) Request aborted after ${effectiveTimeoutMs}ms timeout`
+          ),
+          isRateLimit: false,
+          isInvalidKey: false,
+          isTransientOverload: true,
+          modelAttempted: requestParams.model,
+        });
       }
-      if (chunkRec.promptFeedback !== undefined) {
-        lastPromptFeedback = chunkRec.promptFeedback;
-        if (typeof chunkRec.promptFeedback?.blockReason === 'string' && chunkRec.promptFeedback.blockReason) {
-          lastBlockReason = chunkRec.promptFeedback.blockReason;
-        }
+      throw invokeErr;
+    } finally {
+      clearTimeout(timeoutId);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
       }
     }
-
-    const resolvedPromptFeedback =
-      lastPromptFeedback !== undefined
-        ? lastPromptFeedback
-        : lastBlockReason
-          ? { blockReason: lastBlockReason }
-          : undefined;
-
-    return {
-      text: fullText,
-      candidates: [
-        {
-          content: { parts: [{ text: fullText }] },
-          ...(lastFinishReason ? { finishReason: lastFinishReason } : {}),
-        },
-      ],
-      ...(resolvedPromptFeedback !== undefined ? { promptFeedback: resolvedPromptFeedback } : {}),
-    } as unknown as Awaited<ReturnType<GenerateContentFn>>;
   };
 
   try {
@@ -926,7 +999,11 @@ async function generateWithModelFallback(
   preferredModel?: string,
   clientManagedOverload = true,
   excludeModels: string[] = [],
-  strictModel = false
+  strictModel = false,
+  fallbackOptions?: {
+    purpose?: ModelTaskPurpose;
+    timeoutMs?: number;
+  }
 ): Promise<ModelFallbackResult> {
   const normalizedStrict =
     strictModel && preferredModel && preferredModel !== 'auto'
@@ -959,15 +1036,35 @@ async function generateWithModelFallback(
     attempts++;
 
     try {
-      const safeConfig = sanitizeConfigForModel(
-        candidateModel,
-        params.config as Record<string, unknown> | undefined
+      const baseConfigObj =
+        params.config && typeof params.config === 'object'
+          ? { ...(params.config as Record<string, unknown>) }
+          : undefined;
+      const hasExplicitThinking = Boolean(
+        baseConfigObj &&
+          'thinkingConfig' in baseConfigObj &&
+          baseConfigObj.thinkingConfig !== undefined
       );
-      const response = await callGenerateContentWithThinkingFallback(client, {
-        model: candidateModel,
-        contents: params.contents,
-        config: safeConfig,
-      });
+      const candidateThinking = !hasExplicitThinking
+        ? resolveCandidateThinkingConfig(
+            candidateModel,
+            preferredModel,
+            fallbackOptions?.purpose
+          )
+        : undefined;
+      const mergedConfig = candidateThinking
+        ? { ...(baseConfigObj ?? {}), thinkingConfig: candidateThinking }
+        : baseConfigObj;
+      const safeConfig = sanitizeConfigForModel(candidateModel, mergedConfig);
+      const response = await callGenerateContentWithThinkingFallback(
+        client,
+        {
+          model: candidateModel,
+          contents: params.contents,
+          config: safeConfig,
+        },
+        fallbackOptions?.timeoutMs ? { timeoutMs: fallbackOptions.timeoutMs } : undefined
+      );
       const switched = candidateModel !== initialModel;
       return {
         response,
@@ -1336,7 +1433,8 @@ async function runPlainTextMediaRescueFallback(
   strictModel = false,
   signal?: AbortSignal,
   keyframeParts: Array<Record<string, unknown>> = [],
-  glossary?: GlossaryEntry[]
+  glossary?: GlossaryEntry[],
+  timeoutMs?: number
 ): Promise<ModelFallbackResult> {
   const contextDesc =
     CONTEXT_DESCRIPTIONS[context || 'daily_family'] || CONTEXT_DESCRIPTIONS.daily_family;
@@ -1379,7 +1477,11 @@ Hãy liệt kê ĐẦY ĐỦ mọi câu thoại từ đầu đến cuối file, 
     preferredModel,
     clientManagedOverload,
     excludeModels,
-    strictModel
+    strictModel,
+    {
+      purpose: 'analyze_short_combined',
+      ...(timeoutMs ? { timeoutMs } : {}),
+    }
   );
 }
 
@@ -1559,6 +1661,11 @@ async function executeClientMediaAnalysisPipeline(params: {
     }
   }
 
+  const analysisTimeoutMs =
+    params.sentPayload.transport === 'inline'
+      ? GEMINI_INLINE_ANALYSIS_TIMEOUT_MS
+      : GEMINI_REQUEST_TIMEOUT_MS;
+
   if (responseFormat === 'plain_text') {
     const stepLabel = params.preferStableFallbackModel
       ? `Bước cứu 2: Đổi Model ổn định (${params.sentPayload.transport === 'files_api' ? 'Files API' : 'Inline'} · Plain-Text)`
@@ -1575,7 +1682,8 @@ async function executeClientMediaAnalysisPipeline(params: {
       Boolean(params.strictModel),
       params.signal,
       keyframeParts,
-      params.glossary
+      params.glossary,
+      analysisTimeoutMs
     );
     const meta = extractResponseMeta(plainRun.response);
     const parsedFromPlain = parsePlainTextDialogueFallback(meta.rawModelText);
@@ -1676,14 +1784,9 @@ async function executeClientMediaAnalysisPipeline(params: {
     ? `${basePromptText}\n\nLƯU Ý NHẤT QUÁN NHÂN VẬT TỪ ĐOẠN TRƯỚC: ${params.speakerContextHint}`
     : basePromptText;
   const effectivePurpose: ModelTaskPurpose = params.purpose ?? 'analyze_short_combined';
-  const safeThinking =
-    effectivePreferredModel && effectivePreferredModel !== 'auto'
-      ? buildSafeThinkingConfig(effectivePreferredModel, effectivePurpose)
-      : undefined;
   const primaryConfig: Record<string, unknown> = {
     ...baseConfig,
     maxOutputTokens: 8192,
-    ...(safeThinking ? { thinkingConfig: safeThinking } : {}),
     ...(params.signal ? { abortSignal: params.signal } : {}),
   };
 
@@ -1701,7 +1804,11 @@ async function executeClientMediaAnalysisPipeline(params: {
     effectivePreferredModel,
     params.clientManagedOverload,
     excludedModels,
-    Boolean(params.strictModel)
+    Boolean(params.strictModel),
+    {
+      purpose: effectivePurpose,
+      timeoutMs: analysisTimeoutMs,
+    }
   );
 
   const primaryMeta = extractResponseMeta(primary.response);
@@ -2076,7 +2183,11 @@ CHỈ TRẢ VỀ 1 OBJECT JSON HỢP LỆ (không kèm lời giải thích ngoà
       preferredTranslateModel,
       clientManagedOverload,
       [],
-      Boolean(params.strictModel)
+      Boolean(params.strictModel),
+      {
+        purpose: 'translate_khmer',
+        timeoutMs: GEMINI_INLINE_ANALYSIS_TIMEOUT_MS,
+      }
     );
 
     const { response, modelUsed, autoFallbackUsed, fallbackReason } = translateResult;
@@ -3347,16 +3458,25 @@ Chỉ ghi lời người nói thật (bỏ qua nhạc nền/im lặng).`;
       ...(params.signal ? { abortSignal: params.signal } : {}),
     });
 
-    const response = await callGenerateContentWithThinkingFallback(client, {
-      model,
-      contents: [
-        {
-          role: 'user',
-          parts: [mediaPart, { text: prompt }],
-        },
-      ],
-      config: safeTranscribeConfig,
-    });
+    const response = await callGenerateContentWithThinkingFallback(
+      client,
+      {
+        model,
+        contents: [
+          {
+            role: 'user',
+            parts: [mediaPart, { text: prompt }],
+          },
+        ],
+        config: safeTranscribeConfig,
+      },
+      {
+        timeoutMs:
+          'inlineData' in mediaPart
+            ? GEMINI_INLINE_ANALYSIS_TIMEOUT_MS
+            : GEMINI_REQUEST_TIMEOUT_MS,
+      }
+    );
 
     const extracted = extractModelText(response);
     const rawText = extracted.text;
@@ -3522,11 +3642,15 @@ ${JSON.stringify(params.transcript.segments)}`;
       ...(params.signal ? { abortSignal: params.signal } : {}),
     });
 
-    const response = await callGenerateContentWithThinkingFallback(client, {
-      model,
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      config: safeTranslateConfig,
-    });
+    const response = await callGenerateContentWithThinkingFallback(
+      client,
+      {
+        model,
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        config: safeTranslateConfig,
+      },
+      { timeoutMs: GEMINI_INLINE_ANALYSIS_TIMEOUT_MS }
+    );
 
     const extracted = extractModelText(response);
     const rawText = extracted.text;

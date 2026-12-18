@@ -3,7 +3,7 @@ import { encodeWav16BitPcm } from './wavEncoder';
 import { encodeWav16BitPcmAsync } from './dspWorkerClient';
 import { normalizeMediaAnalysisPayload } from '../utils/mediaResponseParser';
 
-export const LONG_MEDIA_CHUNK_THRESHOLD_SEC = 30; // Auto-split videos & audio > 30 seconds into parallel 18–24s slices
+export const LONG_MEDIA_CHUNK_THRESHOLD_SEC = 60; // Auto-split videos & audio > 60 seconds into parallel 18–24s slices
 export const DEFAULT_MIN_CHUNK_SEC = 18;
 export const DEFAULT_MAX_CHUNK_SEC = 24;
 

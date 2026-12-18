@@ -98,8 +98,8 @@ test('mergeAdjacentLinesForTts merges consecutive same-speaker lines (<0.7s gap,
   );
 });
 
-test('silenceChunker splits >30s mono audio into 18-24s chunks at RMS silence points and stitches shifted timestamps cleanly', () => {
-  assert.equal(LONG_MEDIA_CHUNK_THRESHOLD_SEC, 30);
+test('silenceChunker splits >60s mono audio into 18-24s chunks at RMS silence points and stitches shifted timestamps cleanly', () => {
+  assert.equal(LONG_MEDIA_CHUNK_THRESHOLD_SEC, 60);
   assert.equal(DEFAULT_MIN_CHUNK_SEC, 18);
   assert.equal(DEFAULT_MAX_CHUNK_SEC, 24);
 

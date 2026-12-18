@@ -49,6 +49,23 @@ test('buildDubbedVideoFilename enforces collision-free timestamped format', () =
   assert.equal(webmName, 'khmer_dubbed_Hoi_thoai_ban_xoai_20261211_203510.webm');
 });
 
+test('buildDubbedVideoFilename strips duplicate khmer_dubbed_ prefixes and old trailing timestamps', () => {
+  const now = new Date(2026, 11, 18, 9, 15, 22);
+  const redubbed = buildDubbedVideoFilename({
+    originalVideoName: 'khmer_dubbed_Mop_cu_20261217_171854.mp4',
+    extension: 'mp4',
+    now,
+  });
+  assert.equal(redubbed, 'khmer_dubbed_Mop_cu_20261218_091522.mp4');
+
+  const multiPrefixed = buildDubbedVideoFilename({
+    originalVideoName: 'khmer_dubbed_khmer_dubbed_Mop_cu_20261217_171854_20261217_180000.mp4',
+    extension: 'mp4',
+    now,
+  });
+  assert.equal(multiPrefixed, 'khmer_dubbed_Mop_cu_20261218_091522.mp4');
+});
+
 test('detectVideoExportMimeSupport prefers MP4 when available and falls back cleanly to WebM', () => {
   const mp4Result = detectVideoExportMimeSupport((m) => m.startsWith('video/mp4'));
   assert.equal(mp4Result.extension, 'mp4');

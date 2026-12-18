@@ -33,6 +33,7 @@ import {
   buildSafeThinkingConfig,
   rankProPriorityAnalysisModels,
   rankProPriorityTtsModels,
+  resolveCandidateThinkingConfig,
   type ModelTaskPurpose,
 } from '../src/utils/geminiModelSelector.ts';
 import { sanitizeServerSpeakerDetectionJson } from '../src/utils/speakerDetection.ts';
@@ -66,7 +67,8 @@ export const AI_INPUT_LIMITS = {
   MAX_MULTISPEAKER_TOTAL_CHARS: 12_000,
 } as const;
 
-const GEMINI_REQUEST_TIMEOUT_MS = 50_000;
+export const GEMINI_REQUEST_TIMEOUT_MS = 50_000;
+export const GEMINI_INLINE_ANALYSIS_TIMEOUT_MS = 25_000;
 export const ZERO_CONFIG_DEFAULT_MODEL = 'gemini-3.8-flash';
 export const ZERO_CONFIG_DEFAULT_TTS_MODEL = 'gemini-3.8-flash-tts';
 
@@ -1317,8 +1319,17 @@ export async function callGenerateContentWithThinkingFallback(
     model: string;
     contents: unknown;
     config?: Record<string, unknown>;
+  },
+  options?: {
+    timeoutMs?: number;
   }
 ): Promise<Awaited<ReturnType<GenerateContentFn>>> {
+  const effectiveTimeoutMs =
+    typeof options?.timeoutMs === 'number' &&
+    Number.isFinite(options.timeoutMs) &&
+    options.timeoutMs > 0
+      ? options.timeoutMs
+      : GEMINI_REQUEST_TIMEOUT_MS;
   const safeConfig = sanitizeConfigForModel(requestParams.model, requestParams.config);
   const firstPayload = {
     model: requestParams.model,
@@ -1354,8 +1365,8 @@ export async function callGenerateContentWithThinkingFallback(
     }
     const timeoutId = setTimeout(() => {
       timedOut = true;
-      controller.abort(new Error(`Gemini request timed out after ${GEMINI_REQUEST_TIMEOUT_MS}ms`));
-    }, GEMINI_REQUEST_TIMEOUT_MS);
+      controller.abort(new Error(`Gemini request timed out after ${effectiveTimeoutMs}ms`));
+    }, effectiveTimeoutMs);
 
     const payloadWithSignal = {
       ...payload,
@@ -1468,12 +1479,12 @@ export async function callGenerateContentWithThinkingFallback(
           message:
             'Máy chủ Gemini phản hồi quá thời gian cho phép (504). Vui lòng thử lại sau giây lát.',
           detail: timedOut
-            ? `Yêu cầu tới model ${requestParams.model} đã quá hạn sau ${GEMINI_REQUEST_TIMEOUT_MS / 1000} giây.`
+            ? `Yêu cầu tới model ${requestParams.model} đã quá hạn sau ${effectiveTimeoutMs / 1000} giây.`
             : `Yêu cầu tới model ${requestParams.model} đã bị hủy trước khi hoàn tất.`,
           rawError: sanitizeRawApiError(
             `[504 - ${requestParams.model}] (generateContent${useStreaming ? 'Stream' : ''}) ${
               timedOut
-                ? `Request aborted after ${GEMINI_REQUEST_TIMEOUT_MS}ms timeout`
+                ? `Request aborted after ${effectiveTimeoutMs}ms timeout`
                 : 'Request aborted'
             }`
           ),
@@ -1528,6 +1539,8 @@ async function generateWithModelFallback(
   fallbackOptions?: {
     allowRateLimitFallback?: boolean;
     customQueue?: readonly string[];
+    purpose?: ModelTaskPurpose;
+    timeoutMs?: number;
   }
 ): Promise<ModelFallbackResult> {
   const normalizedStrict =
@@ -1567,17 +1580,37 @@ async function generateWithModelFallback(
     attempts++;
 
     try {
-      const safeConfig = sanitizeConfigForModel(
-        candidateModel,
-        params.config as Record<string, unknown> | undefined
+      const baseConfigObj =
+        params.config && typeof params.config === 'object'
+          ? { ...(params.config as Record<string, unknown>) }
+          : undefined;
+      const hasExplicitThinking = Boolean(
+        baseConfigObj &&
+          'thinkingConfig' in baseConfigObj &&
+          baseConfigObj.thinkingConfig !== undefined
       );
+      const candidateThinking = !hasExplicitThinking
+        ? resolveCandidateThinkingConfig(
+            candidateModel,
+            preferredModel,
+            fallbackOptions?.purpose
+          )
+        : undefined;
+      const mergedConfig = candidateThinking
+        ? { ...(baseConfigObj ?? {}), thinkingConfig: candidateThinking }
+        : baseConfigObj;
+      const safeConfig = sanitizeConfigForModel(candidateModel, mergedConfig);
       const response = await withServerRetry(
         () =>
-          callGenerateContentWithThinkingFallback(client, {
-            model: candidateModel,
-            contents: params.contents,
-            config: safeConfig,
-          }),
+          callGenerateContentWithThinkingFallback(
+            client,
+            {
+              model: candidateModel,
+              contents: params.contents,
+              config: safeConfig,
+            },
+            fallbackOptions?.timeoutMs ? { timeoutMs: fallbackOptions.timeoutMs } : undefined
+          ),
         clientManagedOverload || Boolean(normalizedStrict) ? 1 : 2,
         2000
       );
@@ -2012,7 +2045,8 @@ async function runPlainTextMediaRescueFallback(
   strictModel = false,
   keyframeParts: Array<Record<string, unknown>> = [],
   glossary?: GlossaryEntry[],
-  allowTrialModelFallback = false
+  allowTrialModelFallback = false,
+  timeoutMs?: number
 ): Promise<ModelFallbackResult> {
   const contextDesc =
     CONTEXT_DESCRIPTIONS[context || 'daily_family'] || CONTEXT_DESCRIPTIONS.daily_family;
@@ -2069,9 +2103,13 @@ Hãy liệt kê ĐẦY ĐỦ mọi câu thoại từ đầu đến cuối file, 
     clientManagedOverload,
     excludeModels,
     strictModel,
-    allowTrialModelFallback
-      ? { allowRateLimitFallback: true, customQueue: TRIAL_ANALYSIS_MODEL_QUEUE }
-      : undefined
+    {
+      ...(allowTrialModelFallback
+        ? { allowRateLimitFallback: true, customQueue: TRIAL_ANALYSIS_MODEL_QUEUE }
+        : {}),
+      purpose: 'analyze_short_combined',
+      ...(timeoutMs ? { timeoutMs } : {}),
+    }
   );
 }
 
@@ -2260,6 +2298,11 @@ async function executeServerMediaAnalysisPipeline(params: {
     }
   }
 
+  const analysisTimeoutMs =
+    params.sentPayload.transport === 'inline'
+      ? GEMINI_INLINE_ANALYSIS_TIMEOUT_MS
+      : GEMINI_REQUEST_TIMEOUT_MS;
+
   if (responseFormat === 'plain_text') {
     const stepLabel = params.preferStableFallbackModel
       ? `Bước cứu 2: Đổi Model ổn định (${params.sentPayload.transport === 'files_api' ? 'Files API' : 'Inline'} · Plain-Text)`
@@ -2276,7 +2319,8 @@ async function executeServerMediaAnalysisPipeline(params: {
       Boolean(params.strictModel),
       keyframeParts,
       params.glossary,
-      Boolean(params.allowTrialModelFallback)
+      Boolean(params.allowTrialModelFallback),
+      analysisTimeoutMs
     );
     const meta = extractResponseMeta(plainRun.response);
     const parsedFromPlain = parsePlainTextDialogueFallback(meta.rawModelText);
@@ -2366,7 +2410,7 @@ async function executeServerMediaAnalysisPipeline(params: {
     });
   }
 
-  // Primary Attempt: JSON output with maxOutputTokens: 8192 and safe thinkingConfig (only on gemini-2.5-flash)
+  // Primary Attempt: JSON output with maxOutputTokens: 8192; per-candidate thinkingConfig resolved inside generateWithModelFallback
   const { promptText: basePromptText, config: baseConfig } = buildMediaAnalysisPromptAndConfig(
     params.context,
     params.forcedSpeakerMode,
@@ -2378,14 +2422,9 @@ async function executeServerMediaAnalysisPipeline(params: {
     ? `${basePromptText}\n\nLƯU Ý NHẤT QUÁN NHÂN VẬT TỪ ĐOẠN TRƯỚC: ${params.speakerContextHint}`
     : basePromptText;
   const effectivePurpose: ModelTaskPurpose = params.purpose ?? 'analyze_short_combined';
-  const safeThinking =
-    effectivePreferredModel && effectivePreferredModel !== 'auto'
-      ? buildSafeThinkingConfig(effectivePreferredModel, effectivePurpose)
-      : undefined;
   const primaryConfig: Record<string, unknown> = {
     ...baseConfig,
     maxOutputTokens: 8192,
-    ...(safeThinking ? { thinkingConfig: safeThinking } : {}),
   };
 
   const primary = await generateWithModelFallback(
@@ -2403,9 +2442,13 @@ async function executeServerMediaAnalysisPipeline(params: {
     params.clientManagedOverload,
     excludedModels,
     Boolean(params.strictModel),
-    params.allowTrialModelFallback
-      ? { allowRateLimitFallback: true, customQueue: TRIAL_ANALYSIS_MODEL_QUEUE }
-      : undefined
+    {
+      ...(params.allowTrialModelFallback
+        ? { allowRateLimitFallback: true, customQueue: TRIAL_ANALYSIS_MODEL_QUEUE }
+        : {}),
+      purpose: effectivePurpose,
+      timeoutMs: analysisTimeoutMs,
+    }
   );
 
   const primaryMeta = extractResponseMeta(primary.response);
@@ -2856,7 +2899,11 @@ CHỈ TRẢ VỀ 1 OBJECT JSON HỢP LỆ (không kèm lời giải thích ngoà
                 candidateModel,
                 false,
                 [],
-                true
+                true,
+                {
+                  purpose: 'translate_khmer',
+                  timeoutMs: GEMINI_INLINE_ANALYSIS_TIMEOUT_MS,
+                }
               ),
           });
           return {
@@ -2885,7 +2932,11 @@ CHỈ TRẢ VỀ 1 OBJECT JSON HỢP LỆ (không kèm lời giải thích ngoà
               preferredTranslateModel,
               clientManagedOverload,
               [],
-              effectiveStrictModel
+              effectiveStrictModel,
+              {
+                purpose: 'translate_khmer',
+                timeoutMs: GEMINI_INLINE_ANALYSIS_TIMEOUT_MS,
+              }
             )
         );
 
@@ -4564,16 +4615,24 @@ Chỉ ghi lời người nói thật (bỏ qua nhạc nền/im lặng).`;
 
         const resp = await withServerRetry(
           () =>
-            callGenerateContentWithThinkingFallback(activeClient, {
-              model: targetModel,
-              contents: [
-                {
-                  role: 'user',
-                  parts: [mediaPart, { text: prompt }],
-                },
-              ],
-              config: candidateTranscribeConfig,
-            }),
+            callGenerateContentWithThinkingFallback(
+              activeClient,
+              {
+                model: targetModel,
+                contents: [
+                  {
+                    role: 'user',
+                    parts: [mediaPart, { text: prompt }],
+                  },
+                ],
+                config: candidateTranscribeConfig,
+              },
+              {
+                timeoutMs: attemptUploadedName
+                  ? GEMINI_REQUEST_TIMEOUT_MS
+                  : GEMINI_INLINE_ANALYSIS_TIMEOUT_MS,
+              }
+            ),
           !usedCustomKey || params.clientManagedOverload || effectiveStrictModel ? 1 : 2,
           2000
         );
@@ -4810,11 +4869,15 @@ ${JSON.stringify(params.transcript.segments)}`;
                 maxOutputTokens: 8192,
                 ...(candidateThinking ? { thinkingConfig: candidateThinking } : {}),
               });
-              const resp = await callGenerateContentWithThinkingFallback(client, {
-                model: candidateModel,
-                contents: [{ role: 'user', parts: [{ text: prompt }] }],
-                config: candidateConfig,
-              });
+              const resp = await callGenerateContentWithThinkingFallback(
+                client,
+                {
+                  model: candidateModel,
+                  contents: [{ role: 'user', parts: [{ text: prompt }] }],
+                  config: candidateConfig,
+                },
+                { timeoutMs: GEMINI_INLINE_ANALYSIS_TIMEOUT_MS }
+              );
               return { response: resp, modelUsed: candidateModel };
             },
           });
@@ -4830,11 +4893,15 @@ ${JSON.stringify(params.transcript.segments)}`;
           async (client) => {
             const resp = await withServerRetry(
               () =>
-                callGenerateContentWithThinkingFallback(client, {
-                  model,
-                  contents: [{ role: 'user', parts: [{ text: prompt }] }],
-                  config: safeTranslateConfig,
-                }),
+                callGenerateContentWithThinkingFallback(
+                  client,
+                  {
+                    model,
+                    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+                    config: safeTranslateConfig,
+                  },
+                  { timeoutMs: GEMINI_INLINE_ANALYSIS_TIMEOUT_MS }
+                ),
               params.clientManagedOverload || effectiveStrictModel ? 1 : 2,
               2000
             );

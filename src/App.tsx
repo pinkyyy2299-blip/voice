@@ -4082,6 +4082,12 @@ export default function App() {
 
       // Step 1 Persistent IndexedDB Cache Check (SHA-256 of extracted audio/media bytes + context + mode + quality)
       const activeTranslationQuality: TranslationQualityMode = translationQualityRef.current;
+      const effectiveVisualKeyframes =
+        activeTranslationQuality === 'fast' || forcedSpeakerMode === 'single'
+          ? visualKeyframes.length >= 2
+            ? visualKeyframes.slice(1, 2)
+            : visualKeyframes.slice(0, 1)
+          : visualKeyframes;
       let analysisCacheKey = '';
       let analysisCacheHit = false;
       let analysisApiCallsUsed = 0;
@@ -4343,7 +4349,7 @@ export default function App() {
               const chunk0Base64 = await blobToBase64(chunk0.wavBlob);
               if (signal.aborted) return { ok: false };
               let chunk0UsedVisualFrames =
-                activeTranslationQuality !== 'pro' && visualKeyframes.length > 0;
+                activeTranslationQuality !== 'pro' && effectiveVisualKeyframes.length > 0;
               let chunk0Res: MediaAnalysisApiResponse;
               if (activeTranslationQuality === 'pro') {
                 chunk0Res = await runProTwoTierInlineAnalysis({
@@ -4366,7 +4372,8 @@ export default function App() {
                     usedAudioExtraction: true,
                     responseFormat: 'json_markdown',
                     purpose: 'analyze_short_combined',
-                    visualKeyframes: visualKeyframes.length > 0 ? visualKeyframes : undefined,
+                    visualKeyframes:
+                      effectiveVisualKeyframes.length > 0 ? effectiveVisualKeyframes : undefined,
                     mediaDurationSec: chunk0.durationSeconds,
                     glossary: glossaryRef.current,
                     loadBalance: 'round_robin',
@@ -4379,18 +4386,18 @@ export default function App() {
                     !isAbortError(chunk0Err) &&
                     chunk0Err instanceof StudioApiError &&
                     chunk0Err.isTransientOverload &&
-                    visualKeyframes.length > 0
+                    effectiveVisualKeyframes.length > 0
                   ) {
                     chunk0UsedVisualFrames = false;
                     addDiagnosticLog({
                       level: 'warn',
                       category: 'media',
-                      message: `Đoạn 1/${chunks.length} gặp quá tải 503 khi kèm ${visualKeyframes.length} khung hình → tự động gỡ ảnh để cứu hộ thuần âm thanh`,
+                      message: `Đoạn 1/${chunks.length} gặp quá tải 503 khi kèm ${effectiveVisualKeyframes.length} khung hình → tự động gỡ ảnh để cứu hộ thuần âm thanh`,
                       detail: chunk0Err.rawError || chunk0Err.message,
                     });
                     setMediaStepLabel(
                       isAdminUser
-                        ? `2/3: Đoạn 1/${chunks.length} gặp 503 -> Tự gỡ ${visualKeyframes.length} khung hình, đang cứu hộ thuần âm thanh...`
+                        ? `2/3: Đoạn 1/${chunks.length} gặp 503 -> Tự gỡ ${effectiveVisualKeyframes.length} khung hình, đang cứu hộ thuần âm thanh...`
                         : `2/3: Đang tối ưu tốc độ nhận diện phần 1/${chunks.length}...`
                     );
                     setProgress({
@@ -4633,7 +4640,7 @@ export default function App() {
             res1 = await sendPreparedPayload(prepared, {
               responseFormat: 'json_markdown',
               clientManagedRescue: true,
-              visualKeyframes,
+              visualKeyframes: effectiveVisualKeyframes,
               mediaDurationSec:
                 resolvedDurationForStrategy > 0 ? resolvedDurationForStrategy : undefined,
             });
@@ -4665,17 +4672,17 @@ export default function App() {
             !isAbortError(err1) &&
             err1 instanceof StudioApiError &&
             err1.isTransientOverload &&
-            visualKeyframes.length > 0
+            effectiveVisualKeyframes.length > 0
           ) {
             addDiagnosticLog({
               level: 'warn',
               category: 'media',
-              message: `Video ngắn gặp quá tải 503 khi kèm ${visualKeyframes.length} khung hình → tự động cứu hộ thuần âm thanh trên gemini-2.5-flash-lite / gemini-2.5-flash`,
+              message: `Video ngắn gặp quá tải 503 khi kèm ${effectiveVisualKeyframes.length} khung hình → tự động cứu hộ thuần âm thanh trên gemini-2.5-flash-lite / gemini-2.5-flash`,
               detail: err1.rawError || err1.message,
             });
             setMediaStepLabel(
               isAdminUser
-                ? `2/3: Gặp quá tải 503 -> Tự gỡ ${visualKeyframes.length} khung hình, đang cứu hộ thuần âm thanh (gemini-2.5-flash-lite / gemini-2.5-flash)...`
+                ? `2/3: Gặp quá tải 503 -> Tự gỡ ${effectiveVisualKeyframes.length} khung hình, đang cứu hộ thuần âm thanh (gemini-2.5-flash-lite / gemini-2.5-flash)...`
                 : '2/3: Đang tối ưu tốc độ nhận diện lời thoại...'
             );
             setProgress({
@@ -4820,7 +4827,7 @@ export default function App() {
           const resRescue1 = await sendPreparedPayload(step1Payload, {
             responseFormat: 'plain_text',
             clientManagedRescue: true,
-            visualKeyframes,
+            visualKeyframes: effectiveVisualKeyframes,
             mediaDurationSec:
               resolvedDurationForStrategy > 0 ? resolvedDurationForStrategy : undefined,
           });
@@ -4906,7 +4913,7 @@ export default function App() {
             excludeModels: excludedList,
             preferStableFallbackModel: true,
             forceFilesApiUpload: allowFilesApiRescue,
-            visualKeyframes,
+            visualKeyframes: effectiveVisualKeyframes,
             mediaDurationSec:
               resolvedDurationForStrategy > 0 ? resolvedDurationForStrategy : undefined,
           });
