@@ -198,8 +198,10 @@ export interface ZeroConfigTrialStatus {
   poolKeyCount: number;
 }
 
-export const SYSTEM_TRIAL_MAX_SHORT_429_RETRIES = 2;
-export const SYSTEM_TRIAL_SHORT_429_MAX_RETRY_AFTER_SEC = 25;
+export const SYSTEM_TRIAL_MAX_SHORT_429_RETRIES = 4;
+export const SYSTEM_TRIAL_SHORT_429_MAX_RETRY_AFTER_SEC = 60;
+export const SYSTEM_TRIAL_SHORT_429_MAX_WAIT_PER_ATTEMPT_SEC = 30;
+export const SYSTEM_TRIAL_SHORT_429_TOTAL_BUDGET_SEC = 75;
 export const SYSTEM_TRIAL_SHORT_429_MIN_WAIT_SEC = 3;
 export const SYSTEM_TRIAL_SHORT_429_DEFAULT_WAIT_SEC = 6;
 export const SYSTEM_TRIAL_OVERLOAD_MESSAGE =
@@ -440,6 +442,167 @@ export const FAST_OVERLOAD_RETRY_DELAY_MS = 1400;
 export const MAX_OVERLOAD_KEYS_PER_MODEL = 3;
 export const MAX_NETWORK_FAILURES_PER_MODEL = 4;
 let activeAutoWaiters = 0;
+/**
+ * Shared cooldown gate across parallel `SYSTEM_KEY_ID` workers (0 personal BYOK keys).
+ * When any worker receives HTTP 429, it extends `systemKeyWaitUntilMs` so sibling workers
+ * pause cleanly until the shared window elapses instead of bursting more 429s.
+ */
+let systemKeyWaitUntilMs = 0;
+
+export function resetSystemKeyCooldownGateForTesting(): void {
+  systemKeyWaitUntilMs = 0;
+}
+
+export function getSystemKeyCooldownGateUntilMsForTesting(): number {
+  return systemKeyWaitUntilMs;
+}
+
+function extendSystemKeyCooldownGate(waitMs: number, nowMs: number): number {
+  const safeWaitMs = Number.isFinite(waitMs) && waitMs > 0 ? Math.ceil(waitMs) : 0;
+  const targetMs = nowMs + safeWaitMs;
+  if (targetMs > systemKeyWaitUntilMs) {
+    systemKeyWaitUntilMs = targetMs;
+  }
+  return systemKeyWaitUntilMs;
+}
+
+async function sleepAbortable(
+  sleepFn: (ms: number) => Promise<void>,
+  ms: number,
+  signal?: AbortSignal
+): Promise<void> {
+  if (signal?.aborted) {
+    throw createStudioAbortError();
+  }
+  if (!signal) {
+    await sleepFn(ms);
+    return;
+  }
+  let onAbort: (() => void) | null = null;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(createStudioAbortError());
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  abortPromise.catch(() => {});
+  try {
+    await Promise.race([sleepFn(ms), abortPromise]);
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+}
+
+async function runSystemTrialCountdownSleep(params: {
+  durationMs: number;
+  getNow: () => number;
+  sleepFn: (ms: number) => Promise<void>;
+  signal?: AbortSignal;
+  kind: 'analysis' | 'tts';
+  model: string;
+  attemptNumber?: number;
+  maxAttempts?: number;
+  onTransientStatus?: (event: TransientStatusEvent) => void;
+}): Promise<void> {
+  let remainingMs = Math.max(0, Math.ceil(params.durationMs));
+  let lastReportedSec = -1;
+  while (remainingMs > 0) {
+    if (params.signal?.aborted) {
+      throw createStudioAbortError();
+    }
+    const remSec = Math.max(1, Math.ceil(remainingMs / 1000));
+    if (remSec !== lastReportedSec) {
+      lastReportedSec = remSec;
+      const attemptSuffix =
+        typeof params.attemptNumber === 'number' && typeof params.maxAttempts === 'number'
+          ? ` (lần thử ${params.attemptNumber}/${params.maxAttempts})`
+          : '';
+      params.onTransientStatus?.({
+        kind: params.kind,
+        model: params.model,
+        status: 429,
+        message: `Kho dùng thử đang giãn nhịp để tránh quá tải, tự động tiếp tục sau ${remSec}s${attemptSuffix}...`,
+      });
+    }
+    const stepMs = Math.min(1000, remainingMs);
+    const beforeMs = params.getNow();
+    await sleepAbortable(params.sleepFn, stepMs, params.signal);
+    if (params.signal?.aborted) {
+      throw createStudioAbortError();
+    }
+    const afterMs = params.getNow();
+    const elapsedMs = Math.max(stepMs, afterMs > beforeMs ? afterMs - beforeMs : stepMs);
+    remainingMs -= elapsedMs;
+  }
+}
+
+async function waitForSharedSystemCooldownGate(params: {
+  getNow: () => number;
+  sleepFn: (ms: number) => Promise<void>;
+  signal?: AbortSignal;
+  kind: 'analysis' | 'tts';
+  model: string;
+  onTransientStatus?: (event: TransientStatusEvent) => void;
+  localSatisfiedUntilMs: number;
+}): Promise<number> {
+  let satisfiedUntilMs = params.localSatisfiedUntilMs;
+  while (true) {
+    if (params.signal?.aborted) {
+      throw createStudioAbortError();
+    }
+    const floorMs = Math.max(params.getNow(), satisfiedUntilMs);
+    const targetMs = systemKeyWaitUntilMs;
+    if (targetMs <= floorMs) {
+      return satisfiedUntilMs;
+    }
+    const waitMs = targetMs - floorMs;
+    await runSystemTrialCountdownSleep({
+      durationMs: waitMs,
+      getNow: params.getNow,
+      sleepFn: params.sleepFn,
+      signal: params.signal,
+      kind: params.kind,
+      model: params.model,
+      onTransientStatus: params.onTransientStatus,
+    });
+    satisfiedUntilMs = Math.max(satisfiedUntilMs, targetMs);
+  }
+}
+
+function computeProgressiveSystemTrialWait(params: {
+  retryAfterSec?: number;
+  nextAttemptNumber: number;
+  totalWaitedSec: number;
+}): { canRetry: boolean; waitSec: number } {
+  const baseRetrySec =
+    typeof params.retryAfterSec === 'number' &&
+    Number.isFinite(params.retryAfterSec) &&
+    params.retryAfterSec > 0
+      ? Math.ceil(params.retryAfterSec)
+      : SYSTEM_TRIAL_SHORT_429_DEFAULT_WAIT_SEC;
+  const progressiveSec = Math.max(
+    baseRetrySec,
+    params.nextAttemptNumber * SYSTEM_TRIAL_SHORT_429_DEFAULT_WAIT_SEC
+  );
+  const perAttemptWaitSec = Math.max(
+    SYSTEM_TRIAL_SHORT_429_MIN_WAIT_SEC,
+    Math.min(SYSTEM_TRIAL_SHORT_429_MAX_WAIT_PER_ATTEMPT_SEC, progressiveSec)
+  );
+  const remainingBudgetSec = Math.max(
+    0,
+    SYSTEM_TRIAL_SHORT_429_TOTAL_BUDGET_SEC - params.totalWaitedSec
+  );
+  if (
+    params.nextAttemptNumber > SYSTEM_TRIAL_MAX_SHORT_429_RETRIES ||
+    remainingBudgetSec <= 0
+  ) {
+    return { canRetry: false, waitSec: perAttemptWaitSec };
+  }
+  return {
+    canRetry: true,
+    waitSec: Math.min(perAttemptWaitSec, remainingBudgetSec),
+  };
+}
 
 export function createStudioAbortError(message = 'The operation was aborted.'): Error {
   if (typeof DOMException !== 'undefined') {
@@ -1138,10 +1301,27 @@ export async function executeWithKeyFailover<T>(
   const modelCap = Math.max(1, modelQueue.length * 2 + 3);
   const maxAttempts = keyCap * modelCap + 4 + SYSTEM_TRIAL_MAX_SHORT_429_RETRIES;
   let systemTrial429Retries = 0;
+  let systemTrialTotalWaitedSec = 0;
+  let localSystemGateSatisfiedUntilMs = 0;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (execOptions?.signal?.aborted) {
       throw createStudioAbortError();
+    }
+    const preLatestPoolState = ctx ? ctx.getKeyState() : workingState;
+    if (
+      currentCandidate.id === SYSTEM_KEY_ID &&
+      (!preLatestPoolState || preLatestPoolState.keys.length === 0)
+    ) {
+      localSystemGateSatisfiedUntilMs = await waitForSharedSystemCooldownGate({
+        getNow,
+        sleepFn,
+        signal: execOptions?.signal,
+        kind: modelFailover?.kind ?? 'analysis',
+        model: activeModel || 'Gemini',
+        onTransientStatus: ctx?.onTransientStatus,
+        localSatisfiedUntilMs: localSystemGateSatisfiedUntilMs,
+      });
     }
     triedIds.add(currentCandidate.id);
     if (activeModel && !triedModels.includes(activeModel)) {
@@ -1340,52 +1520,43 @@ export async function executeWithKeyFailover<T>(
             apiErr.retryAfterSec <= SYSTEM_TRIAL_SHORT_429_MAX_RETRY_AFTER_SEC);
 
         if (isShortSystemTrial429) {
-          const waitSec = Math.max(
-            SYSTEM_TRIAL_SHORT_429_MIN_WAIT_SEC,
-            Math.min(
-              SYSTEM_TRIAL_SHORT_429_MAX_RETRY_AFTER_SEC,
-              Math.ceil(apiErr.retryAfterSec ?? SYSTEM_TRIAL_SHORT_429_DEFAULT_WAIT_SEC)
-            )
-          );
-          if (systemTrial429Retries < SYSTEM_TRIAL_MAX_SHORT_429_RETRIES) {
-            systemTrial429Retries += 1;
+          const nextAttemptNumber = systemTrial429Retries + 1;
+          const waitPlan = computeProgressiveSystemTrialWait({
+            retryAfterSec: apiErr.retryAfterSec,
+            nextAttemptNumber,
+            totalWaitedSec: systemTrialTotalWaitedSec,
+          });
+          if (waitPlan.canRetry) {
+            systemTrial429Retries = nextAttemptNumber;
+            systemTrialTotalWaitedSec += waitPlan.waitSec;
+            const gateTargetMs = extendSystemKeyCooldownGate(waitPlan.waitSec * 1000, getNow());
             const taskKind = modelFailover?.kind ?? 'analysis';
-            let remainingMs = waitSec * 1000;
-            let lastReportedSec = -1;
-            while (remainingMs > 0) {
-              if (execOptions?.signal?.aborted) {
-                throw createStudioAbortError();
-              }
-              const remSec = Math.max(1, Math.ceil(remainingMs / 1000));
-              if (remSec !== lastReportedSec) {
-                lastReportedSec = remSec;
-                ctx?.onTransientStatus?.({
-                  kind: taskKind,
-                  model: activeModel || 'Gemini',
-                  status: 429,
-                  message: `Hệ thống đang bận nhẹ, tự động thử lại sau ${remSec}s...`,
-                });
-              }
-              const stepMs = Math.min(1000, remainingMs);
-              const beforeMs = getNow();
-              await sleepFn(stepMs);
-              if (execOptions?.signal?.aborted) {
-                throw createStudioAbortError();
-              }
-              const afterMs = getNow();
-              const elapsedMs = Math.max(stepMs, afterMs > beforeMs ? afterMs - beforeMs : stepMs);
-              remainingMs -= elapsedMs;
-            }
+            await runSystemTrialCountdownSleep({
+              durationMs: waitPlan.waitSec * 1000,
+              getNow,
+              sleepFn,
+              signal: execOptions?.signal,
+              kind: taskKind,
+              model: activeModel || 'Gemini',
+              attemptNumber: systemTrial429Retries,
+              maxAttempts: SYSTEM_TRIAL_MAX_SHORT_429_RETRIES,
+              onTransientStatus: ctx?.onTransientStatus,
+            });
+            localSystemGateSatisfiedUntilMs = Math.max(
+              localSystemGateSatisfiedUntilMs,
+              gateTargetMs
+            );
             continue;
           }
 
+          extendSystemKeyCooldownGate(waitPlan.waitSec * 1000, getNow());
           throw new StudioApiError({
             message: SYSTEM_TRIAL_OVERLOAD_MESSAGE,
             status: 429,
             detail: SYSTEM_TRIAL_OVERLOAD_MESSAGE,
             rawError: apiErr.rawError,
             isRateLimit: true,
-            retryAfterSec: waitSec,
+            retryAfterSec: waitPlan.waitSec,
             exhaustedPool: true,
             triedKeyCount: undefined,
             earliestRecoveryMs: undefined,
@@ -1397,6 +1568,10 @@ export async function executeWithKeyFailover<T>(
           const waitSec = Math.max(
             SYSTEM_TRIAL_SHORT_429_MIN_WAIT_SEC,
             Math.ceil(apiErr.retryAfterSec ?? SYSTEM_TRIAL_SHORT_429_DEFAULT_WAIT_SEC)
+          );
+          extendSystemKeyCooldownGate(
+            Math.min(SYSTEM_TRIAL_SHORT_429_MAX_WAIT_PER_ATTEMPT_SEC, waitSec) * 1000,
+            getNow()
           );
           throw new StudioApiError({
             message: SYSTEM_TRIAL_OVERLOAD_MESSAGE,
@@ -1864,9 +2039,27 @@ export async function executeWithProPriorityAcrossKeys<T>(
           kind: config.kind,
         });
 
+        let systemTrialTotalWaitedSecForTier = 0;
+        let localTierSystemGateSatisfiedUntilMs = 0;
+
         while (totalAttempts < maxTotalAttempts) {
           if (options?.signal?.aborted) {
             throw createStudioAbortError();
+          }
+          if (
+            candidate.id === SYSTEM_KEY_ID &&
+            (!workingState || workingState.keys.length === 0) &&
+            orderedCandidates.every((c) => c.id === SYSTEM_KEY_ID)
+          ) {
+            localTierSystemGateSatisfiedUntilMs = await waitForSharedSystemCooldownGate({
+              getNow,
+              sleepFn,
+              signal: options?.signal,
+              kind: config.kind,
+              model: candidateModel,
+              onTransientStatus: ctx?.onTransientStatus,
+              localSatisfiedUntilMs: localTierSystemGateSatisfiedUntilMs,
+            });
           }
           totalAttempts += 1;
           const attemptStartMs = getNow();
@@ -1964,60 +2157,51 @@ export async function executeWithProPriorityAcrossKeys<T>(
                   apiErr.retryAfterSec <= SYSTEM_TRIAL_SHORT_429_MAX_RETRY_AFTER_SEC);
 
               if (isShortSystemTrial429) {
-                const waitSec = Math.max(
-                  SYSTEM_TRIAL_SHORT_429_MIN_WAIT_SEC,
-                  Math.min(
-                    SYSTEM_TRIAL_SHORT_429_MAX_RETRY_AFTER_SEC,
-                    Math.ceil(apiErr.retryAfterSec ?? SYSTEM_TRIAL_SHORT_429_DEFAULT_WAIT_SEC)
-                  )
-                );
-                if (systemTrial429Retries < SYSTEM_TRIAL_MAX_SHORT_429_RETRIES) {
-                  systemTrial429Retries += 1;
+                const nextAttemptNumber = systemTrial429Retries + 1;
+                const waitPlan = computeProgressiveSystemTrialWait({
+                  retryAfterSec: apiErr.retryAfterSec,
+                  nextAttemptNumber,
+                  totalWaitedSec: systemTrialTotalWaitedSecForTier,
+                });
+                if (waitPlan.canRetry) {
+                  systemTrial429Retries = nextAttemptNumber;
+                  systemTrialTotalWaitedSecForTier += waitPlan.waitSec;
+                  const gateTargetMs = extendSystemKeyCooldownGate(
+                    waitPlan.waitSec * 1000,
+                    getNow()
+                  );
                   addDiagnosticLog({
                     level: 'warn',
                     category: 'rotation',
-                    message: `Kho dùng thử đang bận nhẹ (429) — tự động chờ ${waitSec}s rồi thử lại (${systemTrial429Retries}/${SYSTEM_TRIAL_MAX_SHORT_429_RETRIES})`,
+                    message: `Kho dùng thử đang giãn nhịp (429) — tự động chờ ${waitPlan.waitSec}s rồi thử lại (${systemTrial429Retries}/${SYSTEM_TRIAL_MAX_SHORT_429_RETRIES})`,
                     detail: apiErr.rawError || apiErr.message,
                   });
-                  let remainingMs = waitSec * 1000;
-                  let lastReportedSec = -1;
-                  while (remainingMs > 0) {
-                    if (options?.signal?.aborted) {
-                      throw createStudioAbortError();
-                    }
-                    const remSec = Math.max(1, Math.ceil(remainingMs / 1000));
-                    if (remSec !== lastReportedSec) {
-                      lastReportedSec = remSec;
-                      ctx?.onTransientStatus?.({
-                        kind: config.kind,
-                        model: candidateModel,
-                        status: 429,
-                        message: `Hệ thống đang bận nhẹ, tự động thử lại sau ${remSec}s...`,
-                      });
-                    }
-                    const stepMs = Math.min(1000, remainingMs);
-                    const beforeMs = getNow();
-                    await sleepFn(stepMs);
-                    if (options?.signal?.aborted) {
-                      throw createStudioAbortError();
-                    }
-                    const afterMs = getNow();
-                    const elapsedMs = Math.max(
-                      stepMs,
-                      afterMs > beforeMs ? afterMs - beforeMs : stepMs
-                    );
-                    remainingMs -= elapsedMs;
-                  }
+                  await runSystemTrialCountdownSleep({
+                    durationMs: waitPlan.waitSec * 1000,
+                    getNow,
+                    sleepFn,
+                    signal: options?.signal,
+                    kind: config.kind,
+                    model: candidateModel,
+                    attemptNumber: systemTrial429Retries,
+                    maxAttempts: SYSTEM_TRIAL_MAX_SHORT_429_RETRIES,
+                    onTransientStatus: ctx?.onTransientStatus,
+                  });
+                  localTierSystemGateSatisfiedUntilMs = Math.max(
+                    localTierSystemGateSatisfiedUntilMs,
+                    gateTargetMs
+                  );
                   continue;
                 }
 
+                extendSystemKeyCooldownGate(waitPlan.waitSec * 1000, getNow());
                 throw new StudioApiError({
                   message: SYSTEM_TRIAL_OVERLOAD_MESSAGE,
                   status: 429,
                   detail: SYSTEM_TRIAL_OVERLOAD_MESSAGE,
                   rawError: apiErr.rawError,
                   isRateLimit: true,
-                  retryAfterSec: waitSec,
+                  retryAfterSec: waitPlan.waitSec,
                   exhaustedPool: true,
                   triedKeyCount: undefined,
                   earliestRecoveryMs: undefined,
@@ -2030,6 +2214,10 @@ export async function executeWithProPriorityAcrossKeys<T>(
                 const waitSec = Math.max(
                   SYSTEM_TRIAL_SHORT_429_MIN_WAIT_SEC,
                   Math.ceil(apiErr.retryAfterSec ?? SYSTEM_TRIAL_SHORT_429_DEFAULT_WAIT_SEC)
+                );
+                extendSystemKeyCooldownGate(
+                  Math.min(SYSTEM_TRIAL_SHORT_429_MAX_WAIT_PER_ATTEMPT_SEC, waitSec) * 1000,
+                  getNow()
                 );
                 throw new StudioApiError({
                   message: SYSTEM_TRIAL_OVERLOAD_MESSAGE,

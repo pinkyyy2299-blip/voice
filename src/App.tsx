@@ -6361,8 +6361,11 @@ export default function App() {
             totalSteps: activeLineTotal,
           });
         } else {
-          // 2. Group remaining uncached lines into speaker batches (up to 8 lines / 550 chars) when enabled
-          const batchPlans: SpeakerBatchPlan<UncachedLineTtsTask>[] = mergeAdjacentTtsEnabled
+          // 2. Group remaining uncached lines into speaker batches (up to 4 lines / 340 chars) when enabled,
+          //    or automatically in 0-Key System Trial Pool mode to cut TTS request volume by up to 70%
+          const isSystemTrialPool = apiKeyStateRef.current.keys.length === 0;
+          const useSpeakerBatching = mergeAdjacentTtsEnabled || isSystemTrialPool;
+          const batchPlans: SpeakerBatchPlan<UncachedLineTtsTask>[] = useSpeakerBatching
             ? buildSpeakerBatchPlans(uncachedTasks)
             : uncachedTasks.map((task, idx) => ({
                 batchId: `tts_single_${idx + 1}_${task.lineId}`,
@@ -6376,7 +6379,6 @@ export default function App() {
 
           mergedTtsGroupsCount = batchPlans.length;
 
-          const isSystemTrialPool = apiKeyStateRef.current.keys.length === 0;
           const liveHealth = summarizePoolHealth(apiKeyStateRef.current, Date.now());
           const effectiveReadyCount = isSystemTrialPool
             ? Math.max(1, zeroConfigStatus?.poolKeyCount ?? liveHealth.ready)

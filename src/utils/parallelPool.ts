@@ -11,7 +11,9 @@
 
 export const SINGLE_KEY_LAUNCH_STAGGER_MS = 250;
 export const SYSTEM_TRIAL_MAX_CONCURRENCY = 2;
-export const SYSTEM_TRIAL_MIN_LAUNCH_STAGGER_MS = 600;
+export const SYSTEM_TRIAL_LOW_POOL_KEY_THRESHOLD = 2;
+export const SYSTEM_TRIAL_LOW_POOL_LAUNCH_STAGGER_MS = 1200;
+export const SYSTEM_TRIAL_MIN_LAUNCH_STAGGER_MS = 900;
 
 export function computeTtsConcurrency(readyKeyCount: number): number {
   const safeCount =
@@ -36,7 +38,7 @@ export function computeTrialAwareConcurrency(
   const safeCount =
     Number.isFinite(readyKeyCount) && readyKeyCount > 0 ? Math.floor(readyKeyCount) : 1;
   if (isSystemTrialPool) {
-    return Math.min(SYSTEM_TRIAL_MAX_CONCURRENCY, safeCount);
+    return safeCount <= SYSTEM_TRIAL_LOW_POOL_KEY_THRESHOLD ? 1 : SYSTEM_TRIAL_MAX_CONCURRENCY;
   }
   if (safeCount <= 1) {
     return 1;
@@ -51,12 +53,18 @@ export function computeTrialAwareLaunchStaggerMs(
   isSystemTrialPool: boolean,
   baseStaggerMs?: number
 ): number {
+  const safeCount =
+    Number.isFinite(readyKeyCount) && readyKeyCount > 0 ? Math.floor(readyKeyCount) : 1;
   const computedBase =
     typeof baseStaggerMs === 'number' && Number.isFinite(baseStaggerMs) && baseStaggerMs >= 0
       ? Math.floor(baseStaggerMs)
-      : computeTtsLaunchStaggerMs(readyKeyCount);
+      : computeTtsLaunchStaggerMs(safeCount);
   if (isSystemTrialPool) {
-    return Math.max(SYSTEM_TRIAL_MIN_LAUNCH_STAGGER_MS, computedBase);
+    const trialMinStagger =
+      safeCount <= SYSTEM_TRIAL_LOW_POOL_KEY_THRESHOLD
+        ? SYSTEM_TRIAL_LOW_POOL_LAUNCH_STAGGER_MS
+        : SYSTEM_TRIAL_MIN_LAUNCH_STAGGER_MS;
+    return Math.max(trialMinStagger, computedBase);
   }
   return computedBase;
 }

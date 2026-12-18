@@ -25,8 +25,10 @@ import {
   registerApiKeyExecutionContext,
   resetBrowserProxyFallbackForTesting,
   resetRoundRobinKeyCursor,
+  resetSystemKeyCooldownGateForTesting,
   setServerHasSystemApiKey,
   StudioApiError,
+  SYSTEM_TRIAL_MAX_SHORT_429_RETRIES,
   SYSTEM_TRIAL_OVERLOAD_MESSAGE,
   synthesizeSingleLineTts,
   TIMEOUT_LIST_TEST_MS,
@@ -3488,10 +3490,12 @@ test('executeWithProPriorityAcrossKeys preserves 502 / isEmptyModelResponse inst
   }
 });
 
-test('SYSTEM_KEY_ID short 429 auto-waits with live countdown (up to 2 retries, no 15m cooldown) and recovers cleanly', async () => {
+test('SYSTEM_KEY_ID 429 auto-waits up to 4 retries with progressive backoff, live countdown, and no 15m cooldown', async () => {
   clearAllKeyModelQuotas();
   resetKeyLoadTracker();
+  resetSystemKeyCooldownGateForTesting();
   setServerHasSystemApiKey(true);
+  assert.equal(SYSTEM_TRIAL_MAX_SHORT_429_RETRIES, 4);
 
   let state: ApiKeyState = {
     activeKeyId: 'system',
@@ -3505,57 +3509,73 @@ test('SYSTEM_KEY_ID short 429 auto-waits with live countdown (up to 2 retries, n
   const markedStatuses: Array<{ keyId: string; status: string }> = [];
   let calls = 0;
 
-  const res = await executeWithProPriorityAcrossKeys(
-    async () => {
-      calls += 1;
-      if (calls <= 2) {
-        throw new StudioApiError({
-          message: '429 RESOURCE_EXHAUSTED',
-          status: 429,
-          isRateLimit: true,
-          retryAfterSec: 4,
-        });
+  try {
+    const res = await executeWithProPriorityAcrossKeys(
+      async () => {
+        calls += 1;
+        if (calls <= 2) {
+          throw new StudioApiError({
+            message: '429 RESOURCE_EXHAUSTED',
+            status: 429,
+            isRateLimit: true,
+            retryAfterSec: 4,
+          });
+        }
+        return 'recovered-on-third-call';
+      },
+      { kind: 'analysis', purpose: 'translate_khmer', preferredModel: 'auto' },
+      {
+        getKeyState: () => state,
+        now: () => T0,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+        onMarkKeyStatus: (keyId, status, opts) => {
+          markedStatuses.push({ keyId, status });
+          state = updatePoolKeyStatus(state, keyId, status, opts);
+        },
+        onTransientStatus: (ev) => {
+          statusMessages.push(ev.message);
+        },
       }
-      return 'recovered-on-third-call';
-    },
-    { kind: 'analysis', purpose: 'translate_khmer', preferredModel: 'auto' },
-    {
-      getKeyState: () => state,
-      now: () => T0,
-      sleep: async (ms) => {
-        sleeps.push(ms);
-      },
-      onMarkKeyStatus: (keyId, status, opts) => {
-        markedStatuses.push({ keyId, status });
-        state = updatePoolKeyStatus(state, keyId, status, opts);
-      },
-      onTransientStatus: (ev) => {
-        statusMessages.push(ev.message);
-      },
-    }
-  );
+    );
 
-  assert.equal(res, 'recovered-on-third-call');
-  assert.equal(calls, 3);
-  assert.equal(
-    markedStatuses.some((m) => m.keyId === 'system' && m.status === 'cooldown'),
-    false,
-    'SYSTEM_KEY_ID must not be placed into 15-minute cooldown on short 429'
-  );
-  assert.ok(
-    statusMessages.includes('Hệ thống đang bận nhẹ, tự động thử lại sau 4s...'),
-    `Expected live countdown message, got: ${JSON.stringify(statusMessages)}`
-  );
-  assert.ok(
-    statusMessages.includes('Hệ thống đang bận nhẹ, tự động thử lại sau 1s...'),
-    `Expected countdown to reach 1s, got: ${JSON.stringify(statusMessages)}`
-  );
-  assert.equal(sleeps.length, 8); // 4s + 4s in 1s steps
+    assert.equal(res, 'recovered-on-third-call');
+    assert.equal(calls, 3);
+    assert.equal(
+      markedStatuses.some((m) => m.keyId === 'system' && m.status === 'cooldown'),
+      false,
+      'SYSTEM_KEY_ID must not be placed into 15-minute cooldown on short 429'
+    );
+    // Progressive backoff: attempt 1 -> max(4, 1*6) = 6s, attempt 2 -> max(4, 2*6) = 12s (total 18s in 1s steps)
+    assert.ok(
+      statusMessages.includes(
+        'Kho dùng thử đang giãn nhịp để tránh quá tải, tự động tiếp tục sau 6s (lần thử 1/4)...'
+      ),
+      `Expected attempt 1/4 live countdown message, got: ${JSON.stringify(statusMessages)}`
+    );
+    assert.ok(
+      statusMessages.includes(
+        'Kho dùng thử đang giãn nhịp để tránh quá tải, tự động tiếp tục sau 12s (lần thử 2/4)...'
+      ),
+      `Expected attempt 2/4 progressive 12s countdown message, got: ${JSON.stringify(statusMessages)}`
+    );
+    assert.ok(
+      statusMessages.includes(
+        'Kho dùng thử đang giãn nhịp để tránh quá tải, tự động tiếp tục sau 1s (lần thử 2/4)...'
+      ),
+      `Expected countdown to reach 1s, got: ${JSON.stringify(statusMessages)}`
+    );
+    assert.equal(sleeps.length, 18); // 6s + 12s in 1s steps
+  } finally {
+    resetSystemKeyCooldownGateForTesting();
+  }
 });
 
-test('SYSTEM_KEY_ID short 429 countdown is abortable and shows friendly trial overload copy without triedKeyCount after 2 retries', async () => {
+test('SYSTEM_KEY_ID 429 countdown is abortable, respects 4 retries / 75s budget, and shares systemKeyWaitUntilMs cooldown gate across parallel workers', async () => {
   clearAllKeyModelQuotas();
   resetKeyLoadTracker();
+  resetSystemKeyCooldownGateForTesting();
   setServerHasSystemApiKey(true);
 
   const emptyState: ApiKeyState = {
@@ -3565,66 +3585,167 @@ test('SYSTEM_KEY_ID short 429 countdown is abortable and shows friendly trial ov
     keys: [],
   };
 
-  // 1. Exhausts 2 auto-wait retries -> friendly trial overload message with triedKeyCount=undefined
-  let attempts = 0;
-  await assert.rejects(
-    () =>
-      executeWithKeyFailover(
-        async () => {
-          attempts += 1;
-          throw new StudioApiError({
-            message: '429 RESOURCE_EXHAUSTED',
-            status: 429,
-            isRateLimit: true,
-            retryAfterSec: 3,
-          });
-        },
-        {
-          getKeyState: () => emptyState,
-          now: () => T0,
-          sleep: async () => {},
-        }
-      ),
-    (err: unknown) => {
-      assert.ok(err instanceof StudioApiError);
-      assert.equal(err.status, 429);
-      assert.equal(err.message, SYSTEM_TRIAL_OVERLOAD_MESSAGE);
-      assert.equal(err.triedKeyCount, undefined);
-      assert.equal(attempts, 3); // initial + 2 retries
-      return true;
-    }
-  );
-
-  // 2. Abort mid-countdown exits immediately with AbortError
-  const controller = new AbortController();
-  let sleepSteps = 0;
-  await assert.rejects(
-    () =>
-      executeWithProPriorityAcrossKeys(
-        async () => {
-          throw new StudioApiError({
-            message: '429 RESOURCE_EXHAUSTED',
-            status: 429,
-            isRateLimit: true,
-            retryAfterSec: 10,
-          });
-        },
-        { kind: 'tts', preferredModel: 'auto' },
-        {
-          getKeyState: () => emptyState,
-          now: () => T0,
-          sleep: async () => {
-            sleepSteps += 1;
-            if (sleepSteps === 1) {
-              controller.abort();
-            }
+  try {
+    // 1. Exhausts 4 auto-wait retries (6s + 12s + 18s + 24s = 60s <= 75s budget) -> friendly trial overload copy
+    let attempts = 0;
+    const totalSleeps1: number[] = [];
+    await assert.rejects(
+      () =>
+        executeWithKeyFailover(
+          async () => {
+            attempts += 1;
+            throw new StudioApiError({
+              message: '429 RESOURCE_EXHAUSTED',
+              status: 429,
+              isRateLimit: true,
+              retryAfterSec: 3,
+            });
           },
+          {
+            getKeyState: () => emptyState,
+            now: () => T0,
+            sleep: async (ms) => {
+              totalSleeps1.push(ms);
+            },
+          }
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof StudioApiError);
+        assert.equal(err.status, 429);
+        assert.equal(err.message, SYSTEM_TRIAL_OVERLOAD_MESSAGE);
+        assert.equal(err.triedKeyCount, undefined);
+        assert.equal(attempts, 5); // initial + 4 retries
+        return true;
+      }
+    );
+    assert.equal(
+      totalSleeps1.reduce((sum, ms) => sum + ms, 0),
+      60_000
+    );
+
+    // 2. Caps per-attempt wait at 30s and total wait budget at 75s (30 + 30 + 15 = 75s -> 3 retries instead of exceeding budget)
+    resetSystemKeyCooldownGateForTesting();
+    let budgetAttempts = 0;
+    const budgetSleeps: number[] = [];
+    await assert.rejects(
+      () =>
+        executeWithKeyFailover(
+          async () => {
+            budgetAttempts += 1;
+            throw new StudioApiError({
+              message: '429 RESOURCE_EXHAUSTED',
+              status: 429,
+              isRateLimit: true,
+              retryAfterSec: 45,
+            });
+          },
+          {
+            getKeyState: () => emptyState,
+            now: () => T0,
+            sleep: async (ms) => {
+              budgetSleeps.push(ms);
+            },
+          }
+        ),
+      (err: unknown) => err instanceof StudioApiError && err.status === 429
+    );
+    assert.equal(budgetAttempts, 4); // initial + 3 retries (30s + 30s + 15s = 75s budget)
+    assert.equal(
+      budgetSleeps.reduce((sum, ms) => sum + ms, 0),
+      75_000
+    );
+
+    // 3. Abort mid-countdown exits immediately with AbortError
+    resetSystemKeyCooldownGateForTesting();
+    const controller = new AbortController();
+    let sleepSteps = 0;
+    await assert.rejects(
+      () =>
+        executeWithProPriorityAcrossKeys(
+          async () => {
+            throw new StudioApiError({
+              message: '429 RESOURCE_EXHAUSTED',
+              status: 429,
+              isRateLimit: true,
+              retryAfterSec: 10,
+            });
+          },
+          { kind: 'tts', preferredModel: 'auto' },
+          {
+            getKeyState: () => emptyState,
+            now: () => T0,
+            sleep: async () => {
+              sleepSteps += 1;
+              if (sleepSteps === 1) {
+                controller.abort();
+              }
+            },
+          },
+          { signal: controller.signal }
+        ),
+      (err: unknown) => isAbortError(err)
+    );
+    assert.equal(sleepSteps, 1);
+
+    // 4. Shared cooldown gate: when Worker 1 gets 429 (sets gate +6000ms), sibling Worker 2 pauses for the shared gate BEFORE invoking apiTask!
+    resetSystemKeyCooldownGateForTesting();
+    let worker1Calls = 0;
+    let worker2SleptMs = 0;
+    let worker2InvokedAfterGate = false;
+    let releaseWorker1Sleep!: () => void;
+    const worker1EnteredSleep = new Promise<void>((resolve) => {
+      releaseWorker1Sleep = resolve;
+    });
+
+    const pWorker1 = executeWithProPriorityAcrossKeys(
+      async () => {
+        worker1Calls += 1;
+        if (worker1Calls === 1) {
+          throw new StudioApiError({
+            message: '429 RESOURCE_EXHAUSTED',
+            status: 429,
+            isRateLimit: true,
+            retryAfterSec: 6,
+          });
+        }
+        return 'w1-ok';
+      },
+      { kind: 'tts', preferredModel: 'auto' },
+      {
+        getKeyState: () => emptyState,
+        now: () => T0,
+        sleep: async () => {
+          releaseWorker1Sleep();
         },
-        { signal: controller.signal }
-      ),
-    (err: unknown) => isAbortError(err)
-  );
-  assert.equal(sleepSteps, 1);
+      }
+    );
+
+    await worker1EnteredSleep;
+
+    // Sibling Worker 2 starts while shared gate is at T0 + 6000ms -> MUST wait 6000ms before calling apiTask!
+    const pWorker2 = executeWithProPriorityAcrossKeys(
+      async () => {
+        worker2InvokedAfterGate = worker2SleptMs >= 6000;
+        return 'w2-ok';
+      },
+      { kind: 'tts', preferredModel: 'auto' },
+      {
+        getKeyState: () => emptyState,
+        now: () => T0,
+        sleep: async (ms) => {
+          worker2SleptMs += ms;
+        },
+      }
+    );
+
+    const [r1, r2] = await Promise.all([pWorker1, pWorker2]);
+    assert.equal(r1, 'w1-ok');
+    assert.equal(r2, 'w2-ok');
+    assert.equal(worker2InvokedAfterGate, true);
+    assert.equal(worker2SleptMs, 6000);
+  } finally {
+    resetSystemKeyCooldownGateForTesting();
+  }
 });
 
 

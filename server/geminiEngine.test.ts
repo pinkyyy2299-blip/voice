@@ -17,7 +17,12 @@ import {
   serverTranslateTranscriptToKhmer,
   serverTranslateVietnameseToKhmer,
   setServerGeminiClientFactoryForTesting,
+  TRIAL_ANALYSIS_MODEL_QUEUE,
 } from './geminiEngine.ts';
+import {
+  countReadySystemPoolKeys,
+  resetSystemKeyPoolStateForTesting,
+} from './systemKeyPool.ts';
 
 test('formatServerGeminiError includes exact status, model, operation, redacts API keys, and preserves model-scoped 403', () => {
   const err404 = Object.assign(
@@ -1113,20 +1118,33 @@ test('serverTranslateVietnameseToKhmer rejects inputText exceeding AI_INPUT_LIMI
   }
 });
 
-test('Trial mode (empty customApiKey) automatically falls back gemini-2.5-flash -> gemini-2.5-flash-lite -> gemini-2.0-flash on 429/503 and TTS flash <-> pro on 429', async () => {
+test('Trial mode (empty customApiKey) runs Model-Outer Key-Inner: tries all keys on primary model before falling back, does not poison keys on secondary 429, and preserves retryAfterSec', async () => {
   const prevEnvKey = process.env.GEMINI_API_KEY;
-  process.env.GEMINI_API_KEY = 'AIzaSyTrialFallbackEnvKey00001';
+  const prevEnvKeys = process.env.GEMINI_API_KEYS;
+  resetSystemKeyPoolStateForTesting();
 
-  const seenAnalysisModels: string[] = [];
-  const seenTtsModels: string[] = [];
+  assert.deepEqual([...TRIAL_ANALYSIS_MODEL_QUEUE], ['gemini-2.5-flash', 'gemini-2.5-flash-lite']);
 
-  setServerGeminiClientFactoryForTesting(() => ({
+  const k1 = 'AIzaSyTrialOuterKeyOne000001';
+  const k2 = 'AIzaSyTrialOuterKeyTwo000002';
+  const k3 = 'AIzaSyTrialOuterKeyThree0003';
+  delete process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEYS = `${k1},${k2},${k3}`;
+
+  const analysisCalls: Array<{ key: string; model: string }> = [];
+  const ttsCalls: Array<{ key: string; model: string }> = [];
+
+  setServerGeminiClientFactoryForTesting((apiKey) => ({
     models: {
       generateContent: async (req: { model: string }) => {
         if (req.model.includes('-tts')) {
-          seenTtsModels.push(req.model);
+          ttsCalls.push({ key: apiKey, model: req.model });
+          // All 3 keys hit 429 on primary TTS model -> only THEN should it switch to pro-preview-tts
           if (req.model === 'gemini-2.5-flash-preview-tts') {
-            throw Object.assign(new Error('429 RESOURCE_EXHAUSTED'), { status: 429 });
+            throw Object.assign(new Error('429 RESOURCE_EXHAUSTED retry in 30s'), {
+              status: 429,
+              retryAfterSec: 30,
+            });
           }
           return {
             candidates: [
@@ -1147,12 +1165,13 @@ test('Trial mode (empty customApiKey) automatically falls back gemini-2.5-flash 
           };
         }
 
-        seenAnalysisModels.push(req.model);
+        analysisCalls.push({ key: apiKey, model: req.model });
+        // All 3 keys hit 429 on primary gemini-2.5-flash -> only THEN should it try gemini-2.5-flash-lite
         if (req.model === 'gemini-2.5-flash') {
-          throw Object.assign(new Error('429 RESOURCE_EXHAUSTED'), { status: 429 });
-        }
-        if (req.model === 'gemini-2.5-flash-lite') {
-          throw Object.assign(new Error('503 UNAVAILABLE'), { status: 503 });
+          throw Object.assign(new Error('429 RESOURCE_EXHAUSTED retry in 30s'), {
+            status: 429,
+            retryAfterSec: 30,
+          });
         }
         return {
           candidates: [
@@ -1162,7 +1181,7 @@ test('Trial mode (empty customApiKey) automatically falls back gemini-2.5-flash 
                 parts: [
                   {
                     text: JSON.stringify({
-                      title: 'Trial Fallback OK',
+                      title: 'Model-Outer Key-Inner OK',
                       detectedLanguage: 'Tiếng Việt',
                       characters: [
                         { id: 'spk_1', name: 'MC', gender: 'female', ageGroup: 'young', voiceId: 'Kore' },
@@ -1188,23 +1207,26 @@ test('Trial mode (empty customApiKey) automatically falls back gemini-2.5-flash 
   }) as never);
 
   try {
-    // 1. Analysis in trial mode (customApiKey = null) ignores strictModel lock and falls back across 2.5-flash -> 2.5-flash-lite -> 2.0-flash
+    // 1. Analysis tries ALL 3 keys on gemini-2.5-flash BEFORE ever calling gemini-2.5-flash-lite
     const analysisRes = await serverAnalyzeMediaInline(null, {
       mediaBase64: Buffer.alloc(64, 1).toString('base64'),
       mimeType: 'audio/wav',
       analysisModel: 'gemini-2.5-flash',
       strictModel: true,
     });
-    assert.equal(analysisRes.modelUsed, 'gemini-2.0-flash');
+    assert.equal(analysisRes.modelUsed, 'gemini-2.5-flash-lite');
     assert.equal(analysisRes.autoFallbackUsed, true);
-    assert.deepEqual(seenAnalysisModels, [
-      'gemini-2.5-flash',
-      'gemini-2.5-flash-lite',
-      'gemini-2.5-flash-lite',
-      'gemini-2.0-flash',
-    ]);
+    assert.equal(analysisCalls.length, 4);
+    assert.deepEqual(
+      analysisCalls.slice(0, 3).map((c) => c.model),
+      ['gemini-2.5-flash', 'gemini-2.5-flash', 'gemini-2.5-flash']
+    );
+    assert.equal(new Set(analysisCalls.slice(0, 3).map((c) => c.key)).size, 3);
+    assert.equal(analysisCalls[3].model, 'gemini-2.5-flash-lite');
 
-    // 2. TTS in trial mode (customApiKey = null) falls back flash-preview-tts -> pro-preview-tts on 429
+    // 2. TTS tries ALL 3 keys on gemini-2.5-flash-preview-tts BEFORE calling gemini-2.5-pro-preview-tts
+    //    AND because text & tts buckets are isolated, all 3 keys are still ready for TTS!
+    assert.equal(countReadySystemPoolKeys([{ key: k1 }, { key: k2 }, { key: k3 }], Date.now(), 'tts').ready, 3);
     const ttsRes = await serverSynthesizeSingleLineTts(null, {
       text: 'សួស្តីបងប្អូន',
       voiceName: 'Kore',
@@ -1213,16 +1235,67 @@ test('Trial mode (empty customApiKey) automatically falls back gemini-2.5-flash 
     });
     assert.equal(ttsRes.modelUsed, 'gemini-2.5-pro-preview-tts');
     assert.equal(ttsRes.autoFallbackUsed, true);
-    assert.deepEqual(seenTtsModels, [
-      'gemini-2.5-flash-preview-tts',
-      'gemini-2.5-pro-preview-tts',
-    ]);
+    assert.equal(ttsCalls.length, 4);
+    assert.deepEqual(
+      ttsCalls.slice(0, 3).map((c) => c.model),
+      [
+        'gemini-2.5-flash-preview-tts',
+        'gemini-2.5-flash-preview-tts',
+        'gemini-2.5-flash-preview-tts',
+      ]
+    );
+    assert.equal(new Set(ttsCalls.slice(0, 3).map((c) => c.key)).size, 3);
+    assert.equal(ttsCalls[3].model, 'gemini-2.5-pro-preview-tts');
+
+    // 3. Secondary model 429 (limit: 0) MUST NOT poison healthy keys' cooldowns when primary fails with 404
+    resetSystemKeyPoolStateForTesting();
+    setServerGeminiClientFactoryForTesting(() => ({
+      models: {
+        generateContent: async (req: { model: string }) => {
+          if (req.model === 'gemini-2.5-flash') {
+            throw Object.assign(new Error('404 NOT_FOUND'), { status: 404 });
+          }
+          throw Object.assign(new Error('429 RESOURCE_EXHAUSTED limit: 0'), { status: 429 });
+        },
+      },
+    }) as never);
+
+    await assert.rejects(() =>
+      serverTranslateVietnameseToKhmer(null, { inputText: 'Xin chào cả nhà' })
+    );
+    assert.equal(
+      countReadySystemPoolKeys([{ key: k1 }, { key: k2 }, { key: k3 }], Date.now(), 'text').ready,
+      3,
+      'Secondary model 429 limit:0 must NEVER poison primary text bucket cooldowns'
+    );
+
+    // 4. formatServerGeminiError preserves retryAfterSec from SYSTEM_POOL_RATE_LIMITED
+    const pool429 = Object.assign(new Error('Kho API dùng thử đang bận'), {
+      code: 'SYSTEM_POOL_RATE_LIMITED',
+      status: 429,
+      isRateLimit: true,
+      retryAfterSec: 19,
+    });
+    const formatted = formatServerGeminiError(pool429, {
+      operation: 'synthesizeSingleLineTts',
+      contextKind: 'tts',
+      usedCustomKey: false,
+    });
+    assert.equal(formatted.status, 429);
+    assert.equal(formatted.isRateLimit, true);
+    assert.equal(formatted.retryAfterSec, 19);
   } finally {
+    resetSystemKeyPoolStateForTesting();
     setServerGeminiClientFactoryForTesting(null);
     if (prevEnvKey === undefined) {
       delete process.env.GEMINI_API_KEY;
     } else {
       process.env.GEMINI_API_KEY = prevEnvKey;
+    }
+    if (prevEnvKeys === undefined) {
+      delete process.env.GEMINI_API_KEYS;
+    } else {
+      process.env.GEMINI_API_KEYS = prevEnvKeys;
     }
   }
 });

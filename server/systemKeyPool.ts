@@ -35,7 +35,11 @@ import { buildSupabaseServiceHeaders } from './supabaseServerAuth.ts';
 export const TRIAL_POOL_SETTING_ID = 'trial_key_pool';
 export const SYSTEM_TRIAL_POOL_VAULT_SCOPE = 'system_trial_pool';
 export const SYSTEM_POOL_CACHE_TTL_MS = 3 * 60 * 1000; // 3 minutes
-export const DEFAULT_429_COOLDOWN_MS = 15 * 60 * 1000; // 15 minutes
+export const DEFAULT_429_COOLDOWN_MS = 60 * 1000; // 60 seconds (never poison healthy keys for 15 minutes)
+export const MIN_429_COOLDOWN_MS = 5 * 1000; // 5 seconds
+export const MAX_429_COOLDOWN_MS = 120 * 1000; // 120 seconds
+export const SHORT_COOLDOWN_WAIT_THRESHOLD_MS = 8 * 1000; // auto-wait on server if earliest key recovers in <= 8s
+export const SHORT_COOLDOWN_WAIT_BUFFER_MS = 300;
 export const DEFAULT_FORBIDDEN_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes
 export const DEFAULT_INVALID_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes
 export const MAX_POOL_KEYS_PER_REQUEST = 6;
@@ -50,6 +54,7 @@ export const DEFAULT_TRIAL_MAX_VIDEO_DURATION_SEC = 0; // 0 = no duration cap
 export const DEFAULT_TRIAL_MAX_DEMUCS_PER_DAY = 3;
 
 export type TrialPoolSource = 'admin_vault' | 'system_pool';
+export type SystemKeyPoolBucket = 'text' | 'tts';
 
 export interface TrialKeyPoolConfig {
   enabled: boolean;
@@ -100,6 +105,7 @@ export interface SystemKeyPoolUnavailableError extends Error {
   isRateLimit: boolean;
   isInvalidKey: boolean;
   isTransientOverload: boolean;
+  retryAfterSec?: number;
   detail: string;
   rawError: string;
 }
@@ -492,49 +498,19 @@ async function fetchTrialKeyPoolConfigFromSupabase(
   }
 }
 
-async function fetchAdminVaultKeysFromSupabase(params: {
+async function fetchSingleAdminVaultKeys(params: {
   baseUrl: string;
-  serviceRoleKey: string;
+  headers: Record<string, string>;
   masterSecret: string;
-  adminUserId: string | null;
+  adminId: string;
   fetchImpl: typeof fetch;
 }): Promise<SystemPoolKeyEntry[]> {
-  const { baseUrl, serviceRoleKey, masterSecret, adminUserId, fetchImpl } = params;
-  const headers = buildSupabaseServiceHeaders(serviceRoleKey);
-
-  let targetAdminId = adminUserId?.trim() || '';
-  if (!targetAdminId) {
-    try {
-      const adminQuery = `${baseUrl}/rest/v1/profiles?role=eq.admin&status=eq.active&select=id&order=created_at.asc&limit=1`;
-      const adminRes = await fetchWithTimeout(fetchImpl, adminQuery, {
-        method: 'GET',
-        headers,
-      });
-      if (adminRes.ok) {
-        const rows = (await adminRes.json().catch(() => [])) as Array<{ id?: unknown }>;
-        const firstId = Array.isArray(rows) && typeof rows[0]?.id === 'string' ? rows[0].id.trim() : '';
-        targetAdminId = firstId;
-      } else {
-        console.warn(
-          `[systemKeyPool] Không thể truy vấn danh sách Admin hoạt động (HTTP ${adminRes.status}). Kiểm tra SUPABASE_SERVICE_ROLE_KEY.`
-        );
-      }
-    } catch {
-      console.warn('[systemKeyPool] Lỗi kết nối khi tìm tài khoản Admin nguồn trên Supabase.');
-      return [];
-    }
-  }
-
-  if (!targetAdminId) {
-    console.warn('[systemKeyPool] Không tìm thấy tài khoản Admin hoạt động nào để đọc user_api_vault.');
-    return [];
-  }
-
-  const adminIdShort = targetAdminId.slice(0, 8);
+  const { baseUrl, headers, masterSecret, adminId, fetchImpl } = params;
+  const adminIdShort = adminId.slice(0, 8);
 
   try {
     const vaultQuery = `${baseUrl}/rest/v1/user_api_vault?user_id=eq.${encodeURIComponent(
-      targetAdminId
+      adminId
     )}&select=encrypted_keys&limit=1`;
     const vaultRes = await fetchWithTimeout(fetchImpl, vaultQuery, {
       method: 'GET',
@@ -567,7 +543,7 @@ async function fetchAdminVaultKeysFromSupabase(params: {
     }
 
     const activeKeys = await decryptUserVaultActiveKeys({
-      userId: targetAdminId,
+      userId: adminId,
       encryptedKeys,
       masterSecret,
     });
@@ -590,6 +566,83 @@ async function fetchAdminVaultKeysFromSupabase(params: {
     );
     return [];
   }
+}
+
+async function fetchAdminVaultKeysFromSupabase(params: {
+  baseUrl: string;
+  serviceRoleKey: string;
+  masterSecret: string;
+  adminUserId: string | null;
+  fetchImpl: typeof fetch;
+}): Promise<SystemPoolKeyEntry[]> {
+  const { baseUrl, serviceRoleKey, masterSecret, adminUserId, fetchImpl } = params;
+  const headers = buildSupabaseServiceHeaders(serviceRoleKey);
+
+  const explicitAdminId = adminUserId?.trim() || '';
+  if (explicitAdminId) {
+    return await fetchSingleAdminVaultKeys({
+      baseUrl,
+      headers,
+      masterSecret,
+      adminId: explicitAdminId,
+      fetchImpl,
+    });
+  }
+
+  let activeAdminIds: string[] = [];
+  try {
+    const adminQuery = `${baseUrl}/rest/v1/profiles?role=eq.admin&status=eq.active&select=id&order=created_at.asc`;
+    const adminRes = await fetchWithTimeout(fetchImpl, adminQuery, {
+      method: 'GET',
+      headers,
+    });
+    if (adminRes.ok) {
+      const rows = (await adminRes.json().catch(() => [])) as Array<{ id?: unknown }>;
+      if (Array.isArray(rows)) {
+        const seenAdminIds = new Set<string>();
+        for (const row of rows) {
+          const id = typeof row?.id === 'string' ? row.id.trim() : '';
+          if (id && !seenAdminIds.has(id)) {
+            seenAdminIds.add(id);
+            activeAdminIds.push(id);
+          }
+        }
+      }
+    } else {
+      console.warn(
+        `[systemKeyPool] Không thể truy vấn danh sách Admin hoạt động (HTTP ${adminRes.status}). Kiểm tra SUPABASE_SERVICE_ROLE_KEY.`
+      );
+    }
+  } catch {
+    console.warn('[systemKeyPool] Lỗi kết nối khi tìm tài khoản Admin nguồn trên Supabase.');
+    return [];
+  }
+
+  if (activeAdminIds.length === 0) {
+    console.warn('[systemKeyPool] Không tìm thấy tài khoản Admin hoạt động nào để đọc user_api_vault.');
+    return [];
+  }
+
+  const merged: SystemPoolKeyEntry[] = [];
+  const seenFingerprints = new Set<string>();
+  for (const candidateAdminId of activeAdminIds) {
+    if (merged.length >= MAX_SYSTEM_POOL_KEYS) break;
+    const adminKeys = await fetchSingleAdminVaultKeys({
+      baseUrl,
+      headers,
+      masterSecret,
+      adminId: candidateAdminId,
+      fetchImpl,
+    });
+    for (const entry of adminKeys) {
+      if (merged.length >= MAX_SYSTEM_POOL_KEYS) break;
+      if (seenFingerprints.has(entry.fingerprint)) continue;
+      seenFingerprints.add(entry.fingerprint);
+      merged.push(entry);
+    }
+  }
+
+  return merged;
 }
 
 function buildSnapshotCacheKey(env: Record<string, string | undefined>): string {
@@ -641,73 +694,74 @@ async function loadResolvedPoolSnapshot(
       ? { ...localDevConfigOverride }
       : { ...DEFAULT_TRIAL_KEY_POOL_CONFIG };
 
-  let keys: SystemPoolKeyEntry[] = [];
+  const keys: SystemPoolKeyEntry[] = [];
+  const seenFingerprints = new Set<string>();
   let activeSourceResolved: ResolvedTrialPoolSource = 'none';
 
-  const tryLoadSystemPool = (): boolean => {
-    if (!config.encryptedSystemKeys) return false;
+  const appendUniqueKeys = (
+    incoming: readonly SystemPoolKeyEntry[],
+    sourceTag: Exclude<ResolvedTrialPoolSource, 'none'>
+  ): number => {
+    let added = 0;
+    for (const entry of incoming) {
+      if (keys.length >= MAX_SYSTEM_POOL_KEYS) break;
+      if (seenFingerprints.has(entry.fingerprint)) continue;
+      seenFingerprints.add(entry.fingerprint);
+      keys.push(entry);
+      added += 1;
+    }
+    if (added > 0 && activeSourceResolved === 'none') {
+      activeSourceResolved = sourceTag;
+    }
+    return added;
+  };
+
+  const loadSystemPoolKeys = (): SystemPoolKeyEntry[] => {
+    if (!config.encryptedSystemKeys) return [];
     if (!masterSecret) {
       console.warn(
         '[systemKeyPool] Có encryptedSystemKeys trong trial_key_pool nhưng thiếu VAULT_MASTER_SECRET nên không thể giải mã.'
       );
-      return false;
+      return [];
     }
     const decrypted = decryptSystemPoolKeysBundle(masterSecret, config.encryptedSystemKeys);
     if (decrypted.length > 0) {
-      keys = decrypted.map((entry) => ({
+      return decrypted.map((entry) => ({
         fingerprint: hashKeyFingerprint(entry.key),
         label: entry.label,
         apiKey: entry.key,
         source: 'system_pool' as const,
       }));
-      activeSourceResolved = 'system_pool';
-      return true;
     }
     console.warn(
       '[systemKeyPool] Giải mã encryptedSystemKeys trong trial_key_pool trả về 0 Key khả dụng (kiểm tra VAULT_MASTER_SECRET).'
     );
-    return false;
+    return [];
   };
 
-  const tryLoadAdminVault = async (): Promise<boolean> => {
-    if (!hasSupabaseBackend) return false;
-    const adminKeys = await fetchAdminVaultKeysFromSupabase({
+  const loadAdminVaultKeys = async (): Promise<SystemPoolKeyEntry[]> => {
+    if (!hasSupabaseBackend) return [];
+    return await fetchAdminVaultKeysFromSupabase({
       baseUrl,
       serviceRoleKey,
       masterSecret,
       adminUserId: config.adminUserId,
       fetchImpl,
     });
-    if (adminKeys.length > 0) {
-      keys = adminKeys;
-      activeSourceResolved = 'admin_vault';
-      return true;
-    }
-    return false;
   };
 
   if (config.enabled) {
+    // Load primary source first, then merge remaining backup sources (deduplicated by fingerprint)
+    // at the tail of the list to maximize shared pool capacity.
     if (config.source === 'system_pool') {
-      // Priority: system_pool -> admin_vault -> env_fallback
-      if (!tryLoadSystemPool()) {
-        await tryLoadAdminVault();
-      }
+      appendUniqueKeys(loadSystemPoolKeys(), 'system_pool');
+      appendUniqueKeys(await loadAdminVaultKeys(), 'admin_vault');
     } else {
-      // Priority: admin_vault -> system_pool -> env_fallback
-      const loadedAdmin = await tryLoadAdminVault();
-      if (!loadedAdmin) {
-        tryLoadSystemPool();
-      }
+      appendUniqueKeys(await loadAdminVaultKeys(), 'admin_vault');
+      appendUniqueKeys(loadSystemPoolKeys(), 'system_pool');
     }
 
-    // Final fallback: Environment variables (`GEMINI_API_KEYS` + `GEMINI_API_KEY`)
-    if (keys.length === 0) {
-      const envKeys = extractEnvFallbackKeys(env);
-      if (envKeys.length > 0) {
-        keys = envKeys;
-        activeSourceResolved = 'env_fallback';
-      }
-    }
+    appendUniqueKeys(extractEnvFallbackKeys(env), 'env_fallback');
   }
 
   const snapshot: CachedPoolSnapshot = {
@@ -732,7 +786,11 @@ export async function getTrialPoolPublicPolicy(
 ): Promise<TrialPoolPublicPolicy> {
   const snapshot = await loadResolvedPoolSnapshot(env, fetchImpl, nowMs);
   const readyKeyCount = snapshot.keys.reduce(
-    (count, entry) => count + (isKeyReady(entry.fingerprint, nowMs) ? 1 : 0),
+    (count, entry) =>
+      count +
+      (isKeyReady(entry.fingerprint, 'text', nowMs) || isKeyReady(entry.fingerprint, 'tts', nowMs)
+        ? 1
+        : 0),
     0
   );
   return {
@@ -761,39 +819,84 @@ export async function hasAvailableSystemPoolKey(
   return policy.enabled && policy.availableKeyCount > 0;
 }
 
-function isKeyReady(fingerprint: string, nowMs: number): boolean {
-  const health = keyHealthMap.get(fingerprint);
+function healthBucketKey(fingerprint: string, bucket: SystemKeyPoolBucket): string {
+  return `${fingerprint}::${bucket}`;
+}
+
+function isKeyReady(fingerprint: string, bucket: SystemKeyPoolBucket, nowMs: number): boolean {
+  const health = keyHealthMap.get(healthBucketKey(fingerprint, bucket));
   if (!health) return true;
   if (health.invalidUntilMs > nowMs) return false;
   if (health.cooldownUntilMs > nowMs) return false;
   return true;
 }
 
-function isKeyInvalidNow(fingerprint: string, nowMs: number): boolean {
-  const health = keyHealthMap.get(fingerprint);
+function isKeyInvalidNow(fingerprint: string, bucket: SystemKeyPoolBucket, nowMs: number): boolean {
+  const health = keyHealthMap.get(healthBucketKey(fingerprint, bucket));
   return Boolean(health && health.invalidUntilMs > nowMs);
 }
 
-function markKeyCooldown(fingerprint: string, nowMs: number, retryAfterSec?: number): void {
+function getKeyCooldownRemainingMs(
+  fingerprint: string,
+  bucket: SystemKeyPoolBucket,
+  nowMs: number
+): number {
+  const health = keyHealthMap.get(healthBucketKey(fingerprint, bucket));
+  if (!health || health.invalidUntilMs > nowMs) return 0;
+  return Math.max(0, health.cooldownUntilMs - nowMs);
+}
+
+function getEarliestCooldownWaitMs(
+  entries: readonly SystemPoolKeyEntry[],
+  bucket: SystemKeyPoolBucket,
+  nowMs: number
+): number {
+  let minWaitMs = Infinity;
+  for (const entry of entries) {
+    if (isKeyInvalidNow(entry.fingerprint, bucket, nowMs)) continue;
+    const rem = getKeyCooldownRemainingMs(entry.fingerprint, bucket, nowMs);
+    if (rem > 0 && rem < minWaitMs) {
+      minWaitMs = rem;
+    }
+  }
+  return Number.isFinite(minWaitMs) ? minWaitMs : 0;
+}
+
+function markKeyCooldown(
+  fingerprint: string,
+  bucket: SystemKeyPoolBucket,
+  nowMs: number,
+  retryAfterSec?: number
+): void {
   const waitMs =
     typeof retryAfterSec === 'number' && Number.isFinite(retryAfterSec) && retryAfterSec > 0
-      ? Math.min(24 * 60 * 60 * 1000, Math.max(5_000, Math.ceil(retryAfterSec * 1000)))
+      ? Math.max(MIN_429_COOLDOWN_MS, Math.min(MAX_429_COOLDOWN_MS, Math.ceil(retryAfterSec * 1000)))
       : DEFAULT_429_COOLDOWN_MS;
-  const existing = keyHealthMap.get(fingerprint) ?? { cooldownUntilMs: 0, invalidUntilMs: 0 };
+  const mapKey = healthBucketKey(fingerprint, bucket);
+  const existing = keyHealthMap.get(mapKey) ?? { cooldownUntilMs: 0, invalidUntilMs: 0 };
   existing.cooldownUntilMs = Math.max(existing.cooldownUntilMs, nowMs + waitMs);
-  keyHealthMap.set(fingerprint, existing);
+  keyHealthMap.set(mapKey, existing);
 }
 
 function markKeyTemporaryInvalid(fingerprint: string, nowMs: number): void {
-  const existing = keyHealthMap.get(fingerprint) ?? { cooldownUntilMs: 0, invalidUntilMs: 0 };
-  existing.invalidUntilMs = Math.max(existing.invalidUntilMs, nowMs + DEFAULT_INVALID_COOLDOWN_MS);
-  keyHealthMap.set(fingerprint, existing);
+  const until = nowMs + DEFAULT_INVALID_COOLDOWN_MS;
+  for (const b of ['text', 'tts'] as const) {
+    const mapKey = healthBucketKey(fingerprint, b);
+    const existing = keyHealthMap.get(mapKey) ?? { cooldownUntilMs: 0, invalidUntilMs: 0 };
+    existing.invalidUntilMs = Math.max(existing.invalidUntilMs, until);
+    keyHealthMap.set(mapKey, existing);
+  }
 }
 
-function markKeyForbiddenCooldown(fingerprint: string, nowMs: number): void {
-  const existing = keyHealthMap.get(fingerprint) ?? { cooldownUntilMs: 0, invalidUntilMs: 0 };
+function markKeyForbiddenCooldown(
+  fingerprint: string,
+  bucket: SystemKeyPoolBucket,
+  nowMs: number
+): void {
+  const mapKey = healthBucketKey(fingerprint, bucket);
+  const existing = keyHealthMap.get(mapKey) ?? { cooldownUntilMs: 0, invalidUntilMs: 0 };
   existing.cooldownUntilMs = Math.max(existing.cooldownUntilMs, nowMs + DEFAULT_FORBIDDEN_COOLDOWN_MS);
-  keyHealthMap.set(fingerprint, existing);
+  keyHealthMap.set(mapKey, existing);
 }
 
 function classifyPoolRotatableError(err: unknown): {
@@ -868,11 +971,28 @@ function classifyPoolRotatableError(err: unknown): {
   return { kind: 'other' };
 }
 
-function createPoolUnavailableError(operation: string, reason: 'disabled_or_empty' | 'all_cooling'): SystemKeyPoolUnavailableError {
+function createPoolUnavailableError(
+  operation: string,
+  reason: 'disabled_or_empty' | 'all_cooling',
+  earliestWaitMs?: number
+): SystemKeyPoolUnavailableError {
   const isRateLimit = reason === 'all_cooling';
+  const retryAfterSec = isRateLimit
+    ? Math.max(
+        5,
+        Math.min(
+          60,
+          Math.ceil(
+            (typeof earliestWaitMs === 'number' && earliestWaitMs > 0
+              ? earliestWaitMs
+              : DEFAULT_429_COOLDOWN_MS) / 1000
+          )
+        )
+      )
+    : undefined;
   const err = new Error(
     isRateLimit
-      ? 'Kho API Key dùng chung trên máy chủ đang tạm quá tải (429). Vui lòng thử lại sau ít phút hoặc thêm API Key cá nhân.'
+      ? 'Kho API Key dùng chung trên máy chủ đang tạm quá tải (429). Vui lòng thử lại sau ít giây hoặc thêm API Key cá nhân.'
       : 'Kho API Key dùng thử trên máy chủ chưa sẵn sàng hoặc đang tạm tắt.'
   ) as SystemKeyPoolUnavailableError;
   err.name = 'SystemKeyPoolUnavailableError';
@@ -881,10 +1001,13 @@ function createPoolUnavailableError(operation: string, reason: 'disabled_or_empt
   err.isRateLimit = isRateLimit;
   err.isInvalidKey = !isRateLimit;
   err.isTransientOverload = false;
+  if (retryAfterSec !== undefined) {
+    err.retryAfterSec = retryAfterSec;
+  }
   err.detail = isRateLimit
-    ? 'Toàn bộ Key dùng chung đang nghỉ giải nhiệt (cooldown). Bạn có thể chờ ít phút hoặc thêm Gemini API Key cá nhân miễn phí.'
+    ? `Toàn bộ Key dùng chung đang nghỉ giải nhiệt (còn ~${retryAfterSec}s). Bạn có thể đợi vài giây hoặc thêm Gemini API Key cá nhân miễn phí.`
     : 'Vui lòng cấu hình Kho API dùng thử trong trang Admin, thiết lập GEMINI_API_KEY trên máy chủ, hoặc thêm API Key cá nhân.';
-  err.rawError = `[${err.status}] (${operation}) ${err.code}`;
+  err.rawError = `[${err.status}] (${operation}) ${err.code}${retryAfterSec ? ` retryAfterSec=${retryAfterSec}` : ''}`;
   return err;
 }
 
@@ -894,38 +1017,89 @@ function defaultPoolSleep(ms: number): Promise<void> {
 
 /**
  * Executes an async Gemini operation using the server-side System/Admin API Key Pool
- * with randomized starting index (prevents serverless cold-start herd on Key #0),
+ * with separate `text` vs `tts` cooldown buckets, randomized starting index,
  * automatic failover across up to 6 healthy keys on 429 / 403 / invalid-key errors,
- * and 1 gentle RPM backoff retry (1.5-3s) when all tried keys hit short RPM 429 (retryAfterSec <= 8).
+ * short-cooldown server wait-and-retry (`earliestWaitMs <= 8s`), and 1-beat RPM backoff.
  */
 export async function executeWithSystemKeyPool<T>(
   operationFn: (apiKey: string) => Promise<T>,
   options?: {
     operation?: string;
+    bucket?: SystemKeyPoolBucket;
     env?: Record<string, string | undefined>;
     fetchImpl?: typeof fetch;
     nowMs?: number;
     maxAttempts?: number;
     random?: () => number;
     sleep?: (ms: number) => Promise<void>;
+    /** When true (fallback model pass), tries non-invalid keys even if cooling on primary model. */
+    ignoreRateLimitCooldown?: boolean;
+    /** When true (fallback model pass), avoids poisoning primary-bucket cooldown on 429. */
+    skipRateLimitCooldownRecord?: boolean;
   }
 ): Promise<T> {
   const env = options?.env ?? process.env;
   const fetchImpl = options?.fetchImpl ?? fetch;
-  const nowMs = options?.nowMs ?? Date.now();
+  let effectiveNowMs = options?.nowMs ?? Date.now();
   const operation = options?.operation ?? 'gemini-pool';
+  const bucket: SystemKeyPoolBucket = options?.bucket === 'tts' ? 'tts' : 'text';
   const randomFn = options?.random ?? Math.random;
   const sleepFn = options?.sleep ?? defaultPoolSleep;
+  const ignoreCooldown = Boolean(options?.ignoreRateLimitCooldown);
+  const skipCooldownRecord = Boolean(options?.skipRateLimitCooldownRecord);
 
-  const snapshot = await loadResolvedPoolSnapshot(env, fetchImpl, nowMs);
+  const snapshot = await loadResolvedPoolSnapshot(env, fetchImpl, effectiveNowMs);
   if (!snapshot.config.enabled || snapshot.keys.length === 0) {
     throw createPoolUnavailableError(operation, 'disabled_or_empty');
   }
 
   const allKeys = snapshot.keys;
-  const readyKeys = allKeys.filter((entry) => isKeyReady(entry.fingerprint, nowMs));
+  let readyKeys = ignoreCooldown
+    ? allKeys.filter((entry) => !isKeyInvalidNow(entry.fingerprint, bucket, effectiveNowMs))
+    : allKeys.filter((entry) => isKeyReady(entry.fingerprint, bucket, effectiveNowMs));
+
   if (readyKeys.length === 0) {
-    throw createPoolUnavailableError(operation, 'all_cooling');
+    const earliestWaitMs = getEarliestCooldownWaitMs(allKeys, bucket, effectiveNowMs);
+    if (
+      !ignoreCooldown &&
+      earliestWaitMs > 0 &&
+      earliestWaitMs <= SHORT_COOLDOWN_WAIT_THRESHOLD_MS
+    ) {
+      const waitMs = earliestWaitMs + SHORT_COOLDOWN_WAIT_BUFFER_MS;
+      await sleepFn(waitMs);
+      effectiveNowMs += waitMs;
+      readyKeys = allKeys.filter((entry) => isKeyReady(entry.fingerprint, bucket, effectiveNowMs));
+      if (readyKeys.length > 0) {
+        // Try 1 recovered key cleanly
+        const recovered = readyKeys[0];
+        try {
+          return await operationFn(recovered.apiKey);
+        } catch (retryErr) {
+          const retryClass = classifyPoolRotatableError(retryErr);
+          if (retryClass.kind === 'rate_limit') {
+            if (!skipCooldownRecord) {
+              markKeyCooldown(recovered.fingerprint, bucket, effectiveNowMs, retryClass.retryAfterSec);
+            }
+            const nextWaitMs = getEarliestCooldownWaitMs(allKeys, bucket, effectiveNowMs);
+            if (retryErr && typeof retryErr === 'object' && !(retryErr as { retryAfterSec?: number }).retryAfterSec) {
+              (retryErr as { retryAfterSec?: number }).retryAfterSec = Math.max(
+                5,
+                Math.min(60, Math.ceil((nextWaitMs > 0 ? nextWaitMs : DEFAULT_429_COOLDOWN_MS) / 1000))
+              );
+            }
+            throw retryErr;
+          }
+          if (retryClass.kind === 'forbidden_rotate') {
+            markKeyForbiddenCooldown(recovered.fingerprint, bucket, effectiveNowMs);
+          } else if (retryClass.kind === 'invalid_key') {
+            markKeyTemporaryInvalid(recovered.fingerprint, effectiveNowMs);
+          }
+          throw retryErr;
+        }
+      }
+    }
+
+    throw createPoolUnavailableError(operation, 'all_cooling', earliestWaitMs);
   }
 
   // Randomized starting offset per request prevents parallel Vercel Serverless invocations
@@ -962,7 +1136,9 @@ export async function executeWithSystemKeyPool<T>(
       lastError = err;
       const classification = classifyPoolRotatableError(err);
       if (classification.kind === 'rate_limit') {
-        markKeyCooldown(candidate.fingerprint, nowMs, classification.retryAfterSec);
+        if (!skipCooldownRecord) {
+          markKeyCooldown(candidate.fingerprint, bucket, effectiveNowMs, classification.retryAfterSec);
+        }
         if (
           typeof classification.retryAfterSec === 'number' &&
           Number.isFinite(classification.retryAfterSec) &&
@@ -977,11 +1153,11 @@ export async function executeWithSystemKeyPool<T>(
       }
       allTriedWereRateLimit = false;
       if (classification.kind === 'forbidden_rotate') {
-        markKeyForbiddenCooldown(candidate.fingerprint, nowMs);
+        markKeyForbiddenCooldown(candidate.fingerprint, bucket, effectiveNowMs);
         continue;
       }
       if (classification.kind === 'invalid_key') {
-        markKeyTemporaryInvalid(candidate.fingerprint, nowMs);
+        markKeyTemporaryInvalid(candidate.fingerprint, effectiveNowMs);
         continue;
       }
       // Non-key error (e.g., invalid user input, model not found, content safety) -> propagate directly
@@ -1004,13 +1180,14 @@ export async function executeWithSystemKeyPool<T>(
       Math.floor(safeJitter * (SHORT_RPM_BACKOFF_MAX_MS - SHORT_RPM_BACKOFF_MIN_MS));
     await sleepFn(backoffMs);
 
-    const backoffNowMs = nowMs + backoffMs;
+    const backoffNowMs = effectiveNowMs + backoffMs;
     const untriedCandidate = allKeys.find(
       (entry) =>
-        !triedFingerprints.has(entry.fingerprint) && !isKeyInvalidNow(entry.fingerprint, backoffNowMs)
+        !triedFingerprints.has(entry.fingerprint) &&
+        !isKeyInvalidNow(entry.fingerprint, bucket, backoffNowMs)
     );
     const nonInvalidPool = allKeys.filter(
-      (entry) => !isKeyInvalidNow(entry.fingerprint, backoffNowMs)
+      (entry) => !isKeyInvalidNow(entry.fingerprint, bucket, backoffNowMs)
     );
     const fallbackCandidate =
       untriedCandidate ??
@@ -1027,9 +1204,16 @@ export async function executeWithSystemKeyPool<T>(
         lastError = retryErr;
         const retryClass = classifyPoolRotatableError(retryErr);
         if (retryClass.kind === 'rate_limit') {
-          markKeyCooldown(fallbackCandidate.fingerprint, backoffNowMs, retryClass.retryAfterSec);
+          if (!skipCooldownRecord) {
+            markKeyCooldown(
+              fallbackCandidate.fingerprint,
+              bucket,
+              backoffNowMs,
+              retryClass.retryAfterSec
+            );
+          }
         } else if (retryClass.kind === 'forbidden_rotate') {
-          markKeyForbiddenCooldown(fallbackCandidate.fingerprint, backoffNowMs);
+          markKeyForbiddenCooldown(fallbackCandidate.fingerprint, bucket, backoffNowMs);
         } else if (retryClass.kind === 'invalid_key') {
           markKeyTemporaryInvalid(fallbackCandidate.fingerprint, backoffNowMs);
         }
@@ -1037,7 +1221,21 @@ export async function executeWithSystemKeyPool<T>(
     }
   }
 
-  throw lastError ?? createPoolUnavailableError(operation, 'all_cooling');
+  const finalEarliestWaitMs = getEarliestCooldownWaitMs(allKeys, bucket, effectiveNowMs);
+  if (
+    allTriedWereRateLimit &&
+    lastError &&
+    typeof lastError === 'object' &&
+    !(lastError as { retryAfterSec?: number }).retryAfterSec &&
+    finalEarliestWaitMs > 0
+  ) {
+    (lastError as { retryAfterSec?: number }).retryAfterSec = Math.max(
+      5,
+      Math.min(60, Math.ceil(finalEarliestWaitMs / 1000))
+    );
+  }
+
+  throw lastError ?? createPoolUnavailableError(operation, 'all_cooling', finalEarliestWaitMs);
 }
 
 /**
@@ -1045,11 +1243,12 @@ export async function executeWithSystemKeyPool<T>(
  */
 export function countReadySystemPoolKeys(
   entries: readonly { key: string }[],
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  bucket: SystemKeyPoolBucket = 'text'
 ): { total: number; ready: number; coolingOrInvalid: number } {
   let ready = 0;
   for (const entry of entries) {
-    if (isKeyReady(hashKeyFingerprint(entry.key), nowMs)) {
+    if (isKeyReady(hashKeyFingerprint(entry.key), bucket, nowMs)) {
       ready += 1;
     }
   }

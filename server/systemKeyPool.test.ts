@@ -1,9 +1,11 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_429_COOLDOWN_MS,
   DEFAULT_TRIAL_KEY_POOL_CONFIG,
   MAX_POOL_KEYS_PER_REQUEST,
   TRIAL_POOL_SETTING_ID,
+  countReadySystemPoolKeys,
   decryptSystemPoolKeysBundle,
   decryptUserVaultActiveKeys,
   encryptSystemPoolKeysBundle,
@@ -161,10 +163,10 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
       return new Response('not found', { status: 404 });
     };
 
-    // 1. source === 'admin_vault' -> loads 2 admin vault keys (without any GEMINI_API_KEY env var)
+    // 1. source === 'admin_vault' -> loads 2 primary admin vault keys + appends 1 backup system_pool key (total 3)
     const p1 = await getTrialPoolPublicPolicy(SUPA_BASE_ENV, mockFetch);
     assert.equal(p1.activeSourceResolved, 'admin_vault');
-    assert.equal(p1.availableKeyCount, 2);
+    assert.equal(p1.availableKeyCount, 3);
     assert.equal('encryptedSystemKeys' in p1, false);
     assert.equal(await hasAvailableSystemPoolKey(SUPA_BASE_ENV, mockFetch), true);
 
@@ -178,7 +180,7 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
     );
     assert.equal(usedKey, 'AIzaSyAdminVaultKey111111111');
 
-    // 2. Switch config to 'system_pool' + invalidateSystemKeyPoolCache() -> picks up dedicated system pool immediately
+    // 2. Switch config to 'system_pool' + invalidateSystemKeyPoolCache() -> primary system_pool key first + 2 backup admin_vault keys merged (total 3)
     settingValue = {
       ...settingValue,
       source: 'system_pool',
@@ -187,14 +189,14 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
 
     const p2 = await getTrialPoolPublicPolicy(SUPA_BASE_ENV, mockFetch);
     assert.equal(p2.activeSourceResolved, 'system_pool');
-    assert.equal(p2.availableKeyCount, 1);
+    assert.equal(p2.availableKeyCount, 3);
 
     await executeWithSystemKeyPool(
       async (apiKey) => {
         usedKey = apiKey;
         return 'ok';
       },
-      { env: SUPA_BASE_ENV, fetchImpl: mockFetch }
+      { env: SUPA_BASE_ENV, fetchImpl: mockFetch, random: () => 0 }
     );
     assert.equal(usedKey, 'AIzaSyDedicatedSysKey1111111');
 
@@ -562,5 +564,177 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
     } finally {
       globalThis.fetch = prevFetch;
     }
+  });
+
+  it('isolates text vs tts cooldown buckets, uses 60s default cooldown (not 15m), auto-waits when earliestWaitMs <= 8s, and attaches retryAfterSec on SYSTEM_POOL_RATE_LIMITED', async () => {
+    assert.equal(DEFAULT_429_COOLDOWN_MS, 60_000);
+    const key1 = 'AIzaSyBucketKey111111111111';
+    const env = { GEMINI_API_KEYS: key1 };
+    const t0 = 1_770_000_000_000;
+
+    // 1. 429 without retryAfterSec on 'tts' bucket cools ONLY 'tts' for 60s, NOT 'text'!
+    await assert.rejects(() =>
+      executeWithSystemKeyPool(
+        async () => {
+          throw Object.assign(new Error('429 RESOURCE_EXHAUSTED'), { status: 429 });
+        },
+        { env, nowMs: t0, bucket: 'tts', random: () => 0, sleep: async () => {} }
+      )
+    );
+
+    assert.equal(countReadySystemPoolKeys([{ key: key1 }], t0 + 10_000, 'tts').ready, 0);
+    assert.equal(countReadySystemPoolKeys([{ key: key1 }], t0 + 10_000, 'text').ready, 1);
+
+    // 'text' bucket still executes immediately on the exact same key!
+    const textRes = await executeWithSystemKeyPool(async (k) => `text:${k}`, {
+      env,
+      nowMs: t0 + 10_000,
+      bucket: 'text',
+      random: () => 0,
+    });
+    assert.equal(textRes, `text:${key1}`);
+
+    // 'tts' bucket recovers automatically after 60s (NOT locked for 15 minutes!)
+    assert.equal(countReadySystemPoolKeys([{ key: key1 }], t0 + 61_000, 'tts').ready, 1);
+    const ttsRecovered = await executeWithSystemKeyPool(async (k) => `tts:${k}`, {
+      env,
+      nowMs: t0 + 61_000,
+      bucket: 'tts',
+      random: () => 0,
+    });
+    assert.equal(ttsRecovered, `tts:${key1}`);
+
+    // 2. When all keys are cooling with earliestWaitMs > 8s -> throws SYSTEM_POOL_RATE_LIMITED with clamped retryAfterSec
+    resetSystemKeyPoolStateForTesting();
+    await assert.rejects(() =>
+      executeWithSystemKeyPool(
+        async () => {
+          throw Object.assign(new Error('429 retry in 35s'), { status: 429, retryAfterSec: 35 });
+        },
+        { env, nowMs: t0, bucket: 'tts', random: () => 0, sleep: async () => {} }
+      )
+    );
+
+    await assert.rejects(
+      () =>
+        executeWithSystemKeyPool(async () => 'never', {
+          env,
+          nowMs: t0 + 5_000, // 30s remaining (> 8s)
+          bucket: 'tts',
+          sleep: async () => {},
+        }),
+      (err: unknown) => {
+        const rec = err as { code?: string; status?: number; retryAfterSec?: number };
+        assert.equal(rec.code, 'SYSTEM_POOL_RATE_LIMITED');
+        assert.equal(rec.status, 429);
+        assert.equal(rec.retryAfterSec, 30);
+        return true;
+      }
+    );
+
+    // 3. When earliestWaitMs <= 8s (e.g. 5s left) -> server auto-sleeps earliestWaitMs + 300ms and retries the recovered key!
+    const autoWaitSleeps: number[] = [];
+    const recoveredAfterAutoWait = await executeWithSystemKeyPool(
+      async (k) => `recovered-short-wait:${k}`,
+      {
+        env,
+        nowMs: t0 + 30_000, // 5s remaining <= 8s
+        bucket: 'tts',
+        sleep: async (ms) => {
+          autoWaitSleeps.push(ms);
+        },
+      }
+    );
+    assert.equal(recoveredAfterAutoWait, `recovered-short-wait:${key1}`);
+    assert.deepEqual(autoWaitSleeps, [5300]);
+  });
+
+  it('scans ALL active admin vaults (skipping empty Admin #1 to collect Admin #2 keys) and merges deduplicated backup sources', async () => {
+    const admin1Id = 'aaaaaaaa-1111-4111-8111-111111111111';
+    const admin2Id = 'bbbbbbbb-2222-4222-8222-222222222222';
+    const sharedKey = 'AIzaSySharedAcrossSources11111';
+    const admin2Key = 'AIzaSyAdminTwoUniqueKey2222222';
+    const sysBackupKey = 'AIzaSySystemBackupKey333333333';
+    const envBackupKey = 'AIzaSyEnvBackupKey444444444444';
+
+    const admin2VaultCipher = encryptServerVaultPayload(MASTER_SECRET, admin2Id, {
+      keys: [
+        { id: 'k1', label: 'Shared', key: sharedKey, status: 'active' },
+        { id: 'k2', label: 'Admin2 Unique', key: admin2Key, status: 'active' },
+      ],
+    });
+    const sysPoolCipher = encryptSystemPoolKeysBundle(MASTER_SECRET, [
+      { label: 'Dup Shared', key: sharedKey },
+      { label: 'Sys Backup', key: sysBackupKey },
+    ]);
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes(`/rest/v1/admin_settings?id=eq.${TRIAL_POOL_SETTING_ID}`)) {
+        return new Response(
+          JSON.stringify([
+            {
+              value: {
+                ...DEFAULT_TRIAL_KEY_POOL_CONFIG,
+                enabled: true,
+                source: 'admin_vault',
+                adminUserId: null,
+                encryptedSystemKeys: sysPoolCipher,
+              },
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/rest/v1/profiles?role=eq.admin&status=eq.active')) {
+        // Must NOT have &limit=1 so both admins are scanned!
+        assert.equal(url.includes('limit=1'), false);
+        return new Response(JSON.stringify([{ id: admin1Id }, { id: admin2Id }]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes(`/rest/v1/user_api_vault?user_id=eq.${admin1Id}`)) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes(`/rest/v1/user_api_vault?user_id=eq.${admin2Id}`)) {
+        return new Response(JSON.stringify([{ encrypted_keys: admin2VaultCipher }]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const envWithBackup = {
+      ...SUPA_BASE_ENV,
+      GEMINI_API_KEY: envBackupKey,
+    };
+
+    const policy = await getTrialPoolPublicPolicy(envWithBackup, mockFetch);
+    assert.equal(policy.activeSourceResolved, 'admin_vault');
+    // 2 unique from Admin #2 + 1 unique from system_pool + 1 unique from env = 4 deduplicated keys
+    assert.equal(policy.availableKeyCount, 4);
+
+    // Exhaust all 4 keys via 429 to confirm exact merged order (primary admin_vault -> system_pool -> env_fallback)
+    const triedKeys: string[] = [];
+    await assert.rejects(() =>
+      executeWithSystemKeyPool(
+        async (apiKey) => {
+          triedKeys.push(apiKey);
+          throw Object.assign(new Error('429 retry in 30s'), { status: 429, retryAfterSec: 30 });
+        },
+        {
+          env: envWithBackup,
+          fetchImpl: mockFetch,
+          random: () => 0,
+          sleep: async () => {},
+        }
+      )
+    );
+    assert.deepEqual(triedKeys, [sharedKey, admin2Key, sysBackupKey, envBackupKey]);
   });
 });

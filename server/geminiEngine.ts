@@ -70,7 +70,6 @@ const ZERO_CONFIG_DEFAULT_TTS_MODEL = 'gemini-2.5-flash-preview-tts';
 export const TRIAL_ANALYSIS_MODEL_QUEUE = [
   'gemini-2.5-flash',
   'gemini-2.5-flash-lite',
-  'gemini-2.0-flash',
 ] as const;
 
 export const TRIAL_TTS_MODEL_QUEUE = [
@@ -283,7 +282,11 @@ async function runWithGeminiClient<T>(
   customApiKey: string | null,
   mode: 'text' | 'tts',
   operation: string,
-  fn: (client: GoogleGenAI) => Promise<T>
+  fn: (client: GoogleGenAI) => Promise<T>,
+  poolOptions?: {
+    ignoreRateLimitCooldown?: boolean;
+    skipRateLimitCooldownRecord?: boolean;
+  }
 ): Promise<T> {
   const trimmedCustom = customApiKey?.trim() || '';
   if (trimmedCustom) {
@@ -299,8 +302,137 @@ async function runWithGeminiClient<T>(
       const client = getPoolClientForKey(poolApiKey, mode);
       return await fn(client);
     },
-    { operation }
+    {
+      operation,
+      bucket: mode,
+      ignoreRateLimitCooldown: poolOptions?.ignoreRateLimitCooldown,
+      skipRateLimitCooldownRecord: poolOptions?.skipRateLimitCooldownRecord,
+    }
   );
+}
+
+function isTrialModelFallbackEligibleError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    return (
+      isServerRateLimitError(err) ||
+      isTransientUnavailableError(err) ||
+      isModelNotFoundError(err)
+    );
+  }
+  const rec = err as Record<string, unknown>;
+  if (rec.code === 'SYSTEM_POOL_UNAVAILABLE') {
+    return false;
+  }
+  if (rec.code === 'SYSTEM_POOL_RATE_LIMITED') {
+    return true;
+  }
+  if (rec.isInvalidKey === true) {
+    return false;
+  }
+  if (
+    isServerRateLimitError(err) ||
+    isTransientUnavailableError(err) ||
+    isModelNotFoundError(err)
+  ) {
+    return true;
+  }
+  if (
+    rec.status === 404 ||
+    rec.status === 429 ||
+    rec.status === 503 ||
+    rec.status === 500 ||
+    rec.status === 504 ||
+    rec.status === 502
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Trial-mode Model-Outer / Key-Inner failover:
+ * - Tries ALL healthy keys in the system pool on Model[0] first (strict single model per pass).
+ * - Only if every key fails with 429/503/404 on Model[0] does it advance to Model[1].
+ * - Fallback model passes run with `ignoreRateLimitCooldown: true` and `skipRateLimitCooldownRecord: true`
+ *   so keys cooled on Model[0] can still be tested on Model[1] AND a secondary-model `limit: 0`
+ *   error NEVER poisons healthy keys' cooldowns in the shared pool.
+ */
+async function runTrialModelOuterKeyInner<T>(params: {
+  mode: 'text' | 'tts';
+  operation: string;
+  modelQueue: readonly string[];
+  fn: (client: GoogleGenAI, candidateModel: string) => Promise<T>;
+}): Promise<{
+  value: T;
+  modelUsed: string;
+  autoFallbackUsed: boolean;
+  fallbackReason?: 'not_found' | 'overload';
+}> {
+  const queue = params.modelQueue.filter(Boolean);
+  let sawNotFound = false;
+  let sawOverload = false;
+  let primaryRetryAfterSec: number | undefined;
+  let lastError: unknown;
+
+  for (let modelIdx = 0; modelIdx < queue.length; modelIdx++) {
+    const candidateModel = queue[modelIdx];
+    try {
+      const value = await runWithGeminiClient(
+        null,
+        params.mode,
+        params.operation,
+        (client) => params.fn(client, candidateModel),
+        modelIdx > 0
+          ? {
+              ignoreRateLimitCooldown: true,
+              skipRateLimitCooldownRecord: true,
+            }
+          : undefined
+      );
+      const switched = modelIdx > 0;
+      return {
+        value,
+        modelUsed: candidateModel,
+        autoFallbackUsed: switched,
+        fallbackReason: switched
+          ? sawNotFound
+            ? 'not_found'
+            : sawOverload
+              ? 'overload'
+              : 'overload'
+          : undefined,
+      };
+    } catch (err) {
+      lastError = attachModelAttempted(err, candidateModel);
+      const errRetryAfter =
+        err && typeof err === 'object' && typeof (err as { retryAfterSec?: unknown }).retryAfterSec === 'number'
+          ? (err as { retryAfterSec: number }).retryAfterSec
+          : undefined;
+      if (modelIdx === 0 && typeof errRetryAfter === 'number' && Number.isFinite(errRetryAfter) && errRetryAfter > 0) {
+        primaryRetryAfterSec = errRetryAfter;
+      } else if (
+        modelIdx > 0 &&
+        primaryRetryAfterSec !== undefined &&
+        lastError &&
+        typeof lastError === 'object' &&
+        !(lastError as { retryAfterSec?: number }).retryAfterSec
+      ) {
+        (lastError as { retryAfterSec?: number }).retryAfterSec = primaryRetryAfterSec;
+      }
+
+      if (isModelNotFoundError(err)) {
+        sawNotFound = true;
+      } else if (isServerRateLimitError(err) || isTransientUnavailableError(err)) {
+        sawOverload = true;
+      }
+      if (modelIdx < queue.length - 1 && isTrialModelFallbackEligibleError(err)) {
+        continue;
+      }
+      throw lastError;
+    }
+  }
+
+  throw lastError ?? new Error('Không tìm thấy Model Gemini khả dụng cho yêu cầu này.');
 }
 
 function isAllowedTtsModelId(modelId: string | undefined): boolean {
@@ -564,7 +696,15 @@ export function formatServerGeminiError(
     (typeof (err as { modelAttempted?: unknown })?.modelAttempted === 'string'
       ? (err as { modelAttempted: string }).modelAttempted
       : undefined) || options.modelAttempted;
-  const retryAfterSec = extractRetryAfterSec(fullRawApiMessage);
+  const directRetryAfterSec =
+    err &&
+    typeof err === 'object' &&
+    typeof (err as { retryAfterSec?: unknown }).retryAfterSec === 'number' &&
+    Number.isFinite((err as { retryAfterSec: number }).retryAfterSec) &&
+    (err as { retryAfterSec: number }).retryAfterSec > 0
+      ? Math.ceil((err as { retryAfterSec: number }).retryAfterSec)
+      : undefined;
+  const retryAfterSec = directRetryAfterSec ?? extractRetryAfterSec(fullRawApiMessage);
   const cleanOriginalMsg = fullRawApiMessage;
 
   const inferredStatus =
@@ -598,7 +738,14 @@ export function formatServerGeminiError(
       rawError?: string;
       isRateLimit?: boolean;
       isInvalidKey?: boolean;
+      retryAfterSec?: number;
     };
+    const poolRetryAfterSec =
+      typeof poolErr.retryAfterSec === 'number' &&
+      Number.isFinite(poolErr.retryAfterSec) &&
+      poolErr.retryAfterSec > 0
+        ? Math.ceil(poolErr.retryAfterSec)
+        : retryAfterSec;
     return {
       status: typeof poolErr.status === 'number' ? poolErr.status : rawErrCode === 'SYSTEM_POOL_RATE_LIMITED' ? 429 : 401,
       message: poolErr.message || 'Kho API Key dùng thử trên máy chủ chưa sẵn sàng.',
@@ -610,6 +757,7 @@ export function formatServerGeminiError(
       isInvalidKey: Boolean(poolErr.isInvalidKey),
       isTransientOverload: false,
       modelAttempted,
+      ...(poolRetryAfterSec !== undefined ? { retryAfterSec: poolRetryAfterSec } : {}),
     };
   }
 
@@ -2496,31 +2644,59 @@ CHỈ TRẢ VỀ 1 OBJECT JSON HỢP LỆ (không kèm lời giải thích ngoà
   ]
 }`;
 
-    const translateResult = await runWithGeminiClient(
-      customApiKey,
-      'text',
-      'translateVietnameseToKhmer',
-      async (client) =>
-        generateWithModelFallback(
-          client,
-          {
-            contents: translatePrompt,
-            config: {
-              systemInstruction,
-              responseMimeType: 'application/json',
-              temperature: 0.2,
-              maxOutputTokens: 8192,
-            },
-          },
-          preferredTranslateModel,
-          usedCustomKey ? clientManagedOverload : false,
-          [],
-          effectiveStrictModel,
-          !usedCustomKey
-            ? { allowRateLimitFallback: true, customQueue: TRIAL_ANALYSIS_MODEL_QUEUE }
-            : undefined
-        )
-    );
+    const translateResult = !usedCustomKey
+      ? await (async () => {
+          const outer = await runTrialModelOuterKeyInner({
+            mode: 'text',
+            operation: 'translateVietnameseToKhmer',
+            modelQueue: TRIAL_ANALYSIS_MODEL_QUEUE,
+            fn: (client, candidateModel) =>
+              generateWithModelFallback(
+                client,
+                {
+                  contents: translatePrompt,
+                  config: {
+                    systemInstruction,
+                    responseMimeType: 'application/json',
+                    temperature: 0.2,
+                    maxOutputTokens: 8192,
+                  },
+                },
+                candidateModel,
+                false,
+                [],
+                true
+              ),
+          });
+          return {
+            response: outer.value.response,
+            modelUsed: outer.modelUsed,
+            autoFallbackUsed: outer.autoFallbackUsed,
+            fallbackReason: outer.fallbackReason,
+          };
+        })()
+      : await runWithGeminiClient(
+          customApiKey,
+          'text',
+          'translateVietnameseToKhmer',
+          async (client) =>
+            generateWithModelFallback(
+              client,
+              {
+                contents: translatePrompt,
+                config: {
+                  systemInstruction,
+                  responseMimeType: 'application/json',
+                  temperature: 0.2,
+                  maxOutputTokens: 8192,
+                },
+              },
+              preferredTranslateModel,
+              clientManagedOverload,
+              [],
+              effectiveStrictModel
+            )
+        );
 
     const { response, modelUsed, autoFallbackUsed, fallbackReason } = translateResult;
     const translateMeta = extractResponseMeta(response);
@@ -2675,26 +2851,61 @@ CHỈ TRẢ VỀ 1 OBJECT JSON HỢP LỆ gồm đúng các trường:
       maxOutputTokens: 8192,
       ...(autoCastThinkingConfig ? { thinkingConfig: autoCastThinkingConfig } : {}),
     };
-    const { response, modelUsed, autoFallbackUsed, fallbackReason } = await runWithGeminiClient(
-      customApiKey,
-      'text',
-      'autoCastCharacters',
-      async (client) =>
-        generateWithModelFallback(
-          client,
-          {
-            contents: autoCastPrompt,
-            config: autoCastConfig,
-          },
-          preferredModel,
-          usedCustomKey ? clientManagedOverload : false,
-          [],
-          effectiveStrictModel,
-          !usedCustomKey
-            ? { allowRateLimitFallback: true, customQueue: TRIAL_ANALYSIS_MODEL_QUEUE }
-            : undefined
-        )
-    );
+    const { response, modelUsed, autoFallbackUsed, fallbackReason } = !usedCustomKey
+      ? await (async () => {
+          const outer = await runTrialModelOuterKeyInner({
+            mode: 'text',
+            operation: 'autoCastCharacters',
+            modelQueue: TRIAL_ANALYSIS_MODEL_QUEUE,
+            fn: (client, candidateModel) => {
+              const thinkingForCandidate = buildSafeThinkingConfig(
+                candidateModel,
+                'general_analysis'
+              );
+              const candidateConfig: Record<string, unknown> = {
+                systemInstruction,
+                responseMimeType: 'application/json',
+                temperature: 0.2,
+                maxOutputTokens: 8192,
+                ...(thinkingForCandidate ? { thinkingConfig: thinkingForCandidate } : {}),
+              };
+              return generateWithModelFallback(
+                client,
+                {
+                  contents: autoCastPrompt,
+                  config: candidateConfig,
+                },
+                candidateModel,
+                false,
+                [],
+                true
+              );
+            },
+          });
+          return {
+            response: outer.value.response,
+            modelUsed: outer.modelUsed,
+            autoFallbackUsed: outer.autoFallbackUsed,
+            fallbackReason: outer.fallbackReason,
+          };
+        })()
+      : await runWithGeminiClient(
+          customApiKey,
+          'text',
+          'autoCastCharacters',
+          async (client) =>
+            generateWithModelFallback(
+              client,
+              {
+                contents: autoCastPrompt,
+                config: autoCastConfig,
+              },
+              preferredModel,
+              clientManagedOverload,
+              [],
+              effectiveStrictModel
+            )
+        );
 
     const parsed = safeParseGeminiJson<Record<string, unknown>>(response.text, 'phân vai tự động', {
       modelUsed,
@@ -2773,40 +2984,77 @@ export async function serverDetectMediaSpeakersInline(
 
     const keyframeParts = buildKeyframeInlineParts(params.visualKeyframes);
     const { promptText, config } = buildSpeakerDetectionPromptAndConfig(keyframeParts.length > 0);
-    const { response, modelUsed, autoFallbackUsed, fallbackReason } = await runWithGeminiClient(
-      customApiKey,
-      'text',
-      'detectMediaSpeakersInline',
-      async (client) =>
-        generateWithModelFallback(
-          client,
-          {
-            contents: [
-              {
-                role: 'user',
-                parts: [
-                  {
-                    inlineData: {
-                      mimeType: mimeInfo.mimeType,
-                      data: cleanBase64,
+    const { response, modelUsed, autoFallbackUsed, fallbackReason } = !usedCustomKey
+      ? await (async () => {
+          const outer = await runTrialModelOuterKeyInner({
+            mode: 'text',
+            operation: 'detectMediaSpeakersInline',
+            modelQueue: TRIAL_ANALYSIS_MODEL_QUEUE,
+            fn: (client, candidateModel) =>
+              generateWithModelFallback(
+                client,
+                {
+                  contents: [
+                    {
+                      role: 'user',
+                      parts: [
+                        {
+                          inlineData: {
+                            mimeType: mimeInfo.mimeType,
+                            data: cleanBase64,
+                          },
+                        },
+                        ...keyframeParts,
+                        { text: promptText },
+                      ],
                     },
+                  ],
+                  config,
+                },
+                candidateModel,
+                false,
+                [],
+                true
+              ),
+          });
+          return {
+            response: outer.value.response,
+            modelUsed: outer.modelUsed,
+            autoFallbackUsed: outer.autoFallbackUsed,
+            fallbackReason: outer.fallbackReason,
+          };
+        })()
+      : await runWithGeminiClient(
+          customApiKey,
+          'text',
+          'detectMediaSpeakersInline',
+          async (client) =>
+            generateWithModelFallback(
+              client,
+              {
+                contents: [
+                  {
+                    role: 'user',
+                    parts: [
+                      {
+                        inlineData: {
+                          mimeType: mimeInfo.mimeType,
+                          data: cleanBase64,
+                        },
+                      },
+                      ...keyframeParts,
+                      { text: promptText },
+                    ],
                   },
-                  ...keyframeParts,
-                  { text: promptText },
                 ],
+                config,
               },
-            ],
-            config,
-          },
-          preferredModel,
-          usedCustomKey ? (params.clientManagedOverload ?? true) : false,
-          [],
-          effectiveStrictModel,
-          !usedCustomKey
-            ? { allowRateLimitFallback: true, customQueue: TRIAL_ANALYSIS_MODEL_QUEUE }
-            : undefined
-        )
-    );
+              preferredModel,
+              params.clientManagedOverload ?? true,
+              [],
+              effectiveStrictModel
+            )
+        );
 
     const detectMeta = extractResponseMeta(response);
     const parsed = safeParseGeminiJson<Record<string, unknown>>(
@@ -2868,75 +3116,101 @@ export async function serverDetectMediaSpeakersFileUpload(
     const keyframeParts = buildKeyframeInlineParts(params.visualKeyframes);
     const { promptText, config } = buildSpeakerDetectionPromptAndConfig(keyframeParts.length > 0);
 
-    const { response, modelUsed, autoFallbackUsed, fallbackReason } = await runWithGeminiClient(
-      customApiKey,
-      'text',
-      'detectMediaSpeakersFileUpload',
-      async (activeClient) => {
-        let attemptUploadedName: string | null = null;
-        let attemptTempPath: string | null = null;
-        let attemptFailed = false;
-        try {
-          const uploaded = await uploadBufferToGeminiFilesApi(
-            activeClient,
-            params.buffer,
-            params.mimeInfo,
-            'khmer-studio-scan',
-            'detectMediaSpeakersFileUpload',
-            undefined,
-            preferredModel
-          );
-          attemptUploadedName = uploaded.fileName;
-          attemptTempPath = uploaded.tempFilePath;
+    const runDetectUploadForClient = async (
+      activeClient: GoogleGenAI,
+      targetModel: string | undefined,
+      strictForRun: boolean,
+      managedOverload: boolean
+    ) => {
+      let attemptUploadedName: string | null = null;
+      let attemptTempPath: string | null = null;
+      let attemptFailed = false;
+      try {
+        const uploaded = await uploadBufferToGeminiFilesApi(
+          activeClient,
+          params.buffer,
+          params.mimeInfo,
+          'khmer-studio-scan',
+          'detectMediaSpeakersFileUpload',
+          undefined,
+          targetModel
+        );
+        attemptUploadedName = uploaded.fileName;
+        attemptTempPath = uploaded.tempFilePath;
 
-          return await generateWithModelFallback(
-            activeClient,
-            {
-              contents: [
-                {
-                  role: 'user',
-                  parts: [
-                    {
-                      fileData: {
-                        fileUri: uploaded.fileUri,
-                        mimeType: uploaded.resolvedMimeType,
-                      },
+        return await generateWithModelFallback(
+          activeClient,
+          {
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    fileData: {
+                      fileUri: uploaded.fileUri,
+                      mimeType: uploaded.resolvedMimeType,
                     },
-                    ...keyframeParts,
-                    { text: promptText },
-                  ],
-                },
-              ],
-              config,
-            },
-            preferredModel,
-            usedCustomKey ? (params.clientManagedOverload ?? true) : false,
-            [],
-            effectiveStrictModel,
-            !usedCustomKey
-              ? { allowRateLimitFallback: true, customQueue: TRIAL_ANALYSIS_MODEL_QUEUE }
-              : undefined
-          );
-        } catch (attemptErr) {
-          attemptFailed = true;
-          throw attemptErr;
-        } finally {
-          if (attemptTempPath) {
-            await fs.unlink(attemptTempPath).catch(() => {});
-          }
-          if (attemptUploadedName) {
-            const cleanupPromise = activeClient.files
-              .delete({ name: attemptUploadedName })
-              .catch(() => {});
-            if (attemptFailed) {
-              void cleanupPromise;
-            } else {
-              await cleanupPromise;
-            }
+                  },
+                  ...keyframeParts,
+                  { text: promptText },
+                ],
+              },
+            ],
+            config,
+          },
+          targetModel,
+          managedOverload,
+          [],
+          strictForRun
+        );
+      } catch (attemptErr) {
+        attemptFailed = true;
+        throw attemptErr;
+      } finally {
+        if (attemptTempPath) {
+          await fs.unlink(attemptTempPath).catch(() => {});
+        }
+        if (attemptUploadedName) {
+          const cleanupPromise = activeClient.files
+            .delete({ name: attemptUploadedName })
+            .catch(() => {});
+          if (attemptFailed) {
+            void cleanupPromise;
+          } else {
+            await cleanupPromise;
           }
         }
       }
-    );
+    };
+
+    const { response, modelUsed, autoFallbackUsed, fallbackReason } = !usedCustomKey
+      ? await (async () => {
+          const outer = await runTrialModelOuterKeyInner({
+            mode: 'text',
+            operation: 'detectMediaSpeakersFileUpload',
+            modelQueue: TRIAL_ANALYSIS_MODEL_QUEUE,
+            fn: (activeClient, candidateModel) =>
+              runDetectUploadForClient(activeClient, candidateModel, true, false),
+          });
+          return {
+            response: outer.value.response,
+            modelUsed: outer.modelUsed,
+            autoFallbackUsed: outer.autoFallbackUsed,
+            fallbackReason: outer.fallbackReason,
+          };
+        })()
+      : await runWithGeminiClient(
+          customApiKey,
+          'text',
+          'detectMediaSpeakersFileUpload',
+          (activeClient) =>
+            runDetectUploadForClient(
+              activeClient,
+              preferredModel,
+              effectiveStrictModel,
+              params.clientManagedOverload ?? true
+            )
+        );
 
     const detectMeta = extractResponseMeta(response);
     const parsed = safeParseGeminiJson<Record<string, unknown>>(
@@ -3065,6 +3339,49 @@ export async function serverAnalyzeMediaInline(
       transport: 'inline',
     };
 
+    if (!usedCustomKey) {
+      const outer = await runTrialModelOuterKeyInner({
+        mode: 'text',
+        operation: 'analyzeMediaInline',
+        modelQueue: TRIAL_ANALYSIS_MODEL_QUEUE,
+        fn: (client, candidateModel) =>
+          executeServerMediaAnalysisPipeline({
+            client,
+            mediaPart: {
+              inlineData: {
+                mimeType: mimeInfo.mimeType,
+                data: cleanBase64,
+              },
+            },
+            context: params.context,
+            preferredModel: candidateModel,
+            forcedSpeakerMode:
+              params.forcedSpeakerMode === 'single' || params.forcedSpeakerMode === 'duo'
+                ? params.forcedSpeakerMode
+                : undefined,
+            clientManagedOverload: false,
+            sentPayload: sentPayloadMeta,
+            responseFormat: params.responseFormat === 'plain_text' ? 'plain_text' : 'json_markdown',
+            clientManagedRescue: Boolean(params.clientManagedRescue),
+            excludeModels: params.excludeModels,
+            preferStableFallbackModel: Boolean(params.preferStableFallbackModel),
+            strictModel: true,
+            purpose: params.purpose,
+            speakerContextHint: params.speakerContextHint,
+            visualKeyframes: params.visualKeyframes,
+            mediaDurationSec: params.mediaDurationSec,
+            glossary: params.glossary,
+            allowTrialModelFallback: false,
+          }),
+      });
+      return {
+        ...outer.value,
+        modelUsed: outer.value.modelUsed || outer.modelUsed,
+        autoFallbackUsed: Boolean(outer.value.autoFallbackUsed || outer.autoFallbackUsed),
+        fallbackReason: outer.value.fallbackReason ?? outer.fallbackReason,
+      };
+    }
+
     return await runWithGeminiClient(
       customApiKey,
       'text',
@@ -3084,7 +3401,7 @@ export async function serverAnalyzeMediaInline(
             params.forcedSpeakerMode === 'single' || params.forcedSpeakerMode === 'duo'
               ? params.forcedSpeakerMode
               : undefined,
-          clientManagedOverload: usedCustomKey ? (params.clientManagedOverload ?? true) : false,
+          clientManagedOverload: params.clientManagedOverload ?? true,
           sentPayload: sentPayloadMeta,
           responseFormat: params.responseFormat === 'plain_text' ? 'plain_text' : 'json_markdown',
           clientManagedRescue: Boolean(params.clientManagedRescue),
@@ -3096,7 +3413,7 @@ export async function serverAnalyzeMediaInline(
           visualKeyframes: params.visualKeyframes,
           mediaDurationSec: params.mediaDurationSec,
           glossary: params.glossary,
-          allowTrialModelFallback: !usedCustomKey,
+          allowTrialModelFallback: false,
         })
     );
   } catch (err) {
@@ -3182,74 +3499,103 @@ export async function serverAnalyzeMediaFileUpload(
       transport: 'files_api',
     };
 
+    const runAnalyzeUploadForClient = async (
+      activeClient: GoogleGenAI,
+      targetModel: string | undefined,
+      strictForRun: boolean,
+      managedOverload: boolean
+    ) => {
+      let attemptUploadedName: string | null = null;
+      let attemptTempPath: string | null = null;
+      let attemptFailed = false;
+      try {
+        const uploaded = await uploadBufferToGeminiFilesApi(
+          activeClient,
+          params.buffer,
+          params.mimeInfo,
+          'khmer-studio-media',
+          'analyzeMediaFileUpload',
+          sentPayloadMeta,
+          targetModel
+        );
+        attemptUploadedName = uploaded.fileName;
+        attemptTempPath = uploaded.tempFilePath;
+
+        return await executeServerMediaAnalysisPipeline({
+          client: activeClient,
+          mediaPart: {
+            fileData: {
+              fileUri: uploaded.fileUri,
+              mimeType: uploaded.resolvedMimeType,
+            },
+          },
+          context: params.context,
+          preferredModel: targetModel,
+          forcedSpeakerMode:
+            params.forcedSpeakerMode === 'single' || params.forcedSpeakerMode === 'duo'
+              ? params.forcedSpeakerMode
+              : undefined,
+          clientManagedOverload: managedOverload,
+          sentPayload: sentPayloadMeta,
+          responseFormat: params.responseFormat === 'plain_text' ? 'plain_text' : 'json_markdown',
+          clientManagedRescue: Boolean(params.clientManagedRescue),
+          excludeModels: params.excludeModels,
+          preferStableFallbackModel: Boolean(params.preferStableFallbackModel),
+          strictModel: strictForRun,
+          purpose: params.purpose,
+          speakerContextHint: params.speakerContextHint,
+          visualKeyframes: params.visualKeyframes,
+          mediaDurationSec: params.mediaDurationSec,
+          glossary: params.glossary,
+          allowTrialModelFallback: false,
+        });
+      } catch (attemptErr) {
+        attemptFailed = true;
+        throw attemptErr;
+      } finally {
+        if (attemptTempPath) {
+          await fs.unlink(attemptTempPath).catch(() => {});
+        }
+        if (attemptUploadedName) {
+          const cleanupPromise = activeClient.files
+            .delete({ name: attemptUploadedName })
+            .catch(() => {});
+          if (attemptFailed) {
+            void cleanupPromise;
+          } else {
+            await cleanupPromise;
+          }
+        }
+      }
+    };
+
+    if (!usedCustomKey) {
+      const outer = await runTrialModelOuterKeyInner({
+        mode: 'text',
+        operation: 'analyzeMediaFileUpload',
+        modelQueue: TRIAL_ANALYSIS_MODEL_QUEUE,
+        fn: (activeClient, candidateModel) =>
+          runAnalyzeUploadForClient(activeClient, candidateModel, true, false),
+      });
+      return {
+        ...outer.value,
+        modelUsed: outer.value.modelUsed || outer.modelUsed,
+        autoFallbackUsed: Boolean(outer.value.autoFallbackUsed || outer.autoFallbackUsed),
+        fallbackReason: outer.value.fallbackReason ?? outer.fallbackReason,
+      };
+    }
+
     return await runWithGeminiClient(
       customApiKey,
       'text',
       'analyzeMediaFileUpload',
-      async (activeClient) => {
-        let attemptUploadedName: string | null = null;
-        let attemptTempPath: string | null = null;
-        let attemptFailed = false;
-        try {
-          const uploaded = await uploadBufferToGeminiFilesApi(
-            activeClient,
-            params.buffer,
-            params.mimeInfo,
-            'khmer-studio-media',
-            'analyzeMediaFileUpload',
-            sentPayloadMeta,
-            preferredModel
-          );
-          attemptUploadedName = uploaded.fileName;
-          attemptTempPath = uploaded.tempFilePath;
-
-          return await executeServerMediaAnalysisPipeline({
-            client: activeClient,
-            mediaPart: {
-              fileData: {
-                fileUri: uploaded.fileUri,
-                mimeType: uploaded.resolvedMimeType,
-              },
-            },
-            context: params.context,
-            preferredModel,
-            forcedSpeakerMode:
-              params.forcedSpeakerMode === 'single' || params.forcedSpeakerMode === 'duo'
-                ? params.forcedSpeakerMode
-                : undefined,
-            clientManagedOverload: usedCustomKey ? (params.clientManagedOverload ?? true) : false,
-            sentPayload: sentPayloadMeta,
-            responseFormat: params.responseFormat === 'plain_text' ? 'plain_text' : 'json_markdown',
-            clientManagedRescue: Boolean(params.clientManagedRescue),
-            excludeModels: params.excludeModels,
-            preferStableFallbackModel: Boolean(params.preferStableFallbackModel),
-            strictModel: effectiveStrictModel,
-            purpose: params.purpose,
-            speakerContextHint: params.speakerContextHint,
-            visualKeyframes: params.visualKeyframes,
-            mediaDurationSec: params.mediaDurationSec,
-            glossary: params.glossary,
-            allowTrialModelFallback: !usedCustomKey,
-          });
-        } catch (attemptErr) {
-          attemptFailed = true;
-          throw attemptErr;
-        } finally {
-          if (attemptTempPath) {
-            await fs.unlink(attemptTempPath).catch(() => {});
-          }
-          if (attemptUploadedName) {
-            const cleanupPromise = activeClient.files
-              .delete({ name: attemptUploadedName })
-              .catch(() => {});
-            if (attemptFailed) {
-              void cleanupPromise;
-            } else {
-              await cleanupPromise;
-            }
-          }
-        }
-      }
+      (activeClient) =>
+        runAnalyzeUploadForClient(
+          activeClient,
+          preferredModel,
+          effectiveStrictModel,
+          params.clientManagedOverload ?? true
+        )
     );
   } catch (err) {
     if (err instanceof ServerGeminiEngineError) {
@@ -3372,63 +3718,86 @@ export async function serverSynthesizeSingleLineTts(
       };
     };
 
-    const ttsAttempt = await runWithGeminiClient(
-      customApiKey,
-      'tts',
-      'synthesizeSingleLineTts',
-      async (client) => {
-        const firstResult = await generateTtsWithModelFallback(
-          client,
-          requestedModel,
-          fallbackModel,
-          (candidateModel) => buildSingleTtsRequest(candidateModel, cleanedText),
-          usedCustomKey ? (params.clientManagedOverload ?? true) : false,
-          effectiveStrictModel,
-          !usedCustomKey
-            ? {
-                allowRateLimitFallback: true,
-                customQueue: buildTrialTtsModelQueue(params.ttsModel),
-              }
-            : undefined
-        );
+    const executeSingleTtsForClient = async (
+      client: GoogleGenAI,
+      targetModel: string | undefined,
+      strictForRun: boolean,
+      managedOverload: boolean
+    ) => {
+      const firstResult = await generateTtsWithModelFallback(
+        client,
+        targetModel,
+        fallbackModel,
+        (candidateModel) => buildSingleTtsRequest(candidateModel, cleanedText),
+        managedOverload,
+        strictForRun
+      );
 
-        let activeResponse = firstResult.response;
-        const { modelUsed, autoFallbackUsed, fallbackReason } = firstResult;
+      let activeResponse = firstResult.response;
+      const { modelUsed, autoFallbackUsed, fallbackReason } = firstResult;
 
-        let part = activeResponse.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
-        let base64Audio = part?.inlineData?.data;
+      let part = activeResponse.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+      let base64Audio = part?.inlineData?.data;
 
-        // Tier 2: If Gemini TTS returns empty audio / finishReason: "OTHER", immediately retry ONCE
-        // on the same model with ultra-pure Khmer text (all quotes/symbols stripped, zero metadata).
-        if (!base64Audio) {
-          const ultraPureText =
-            cleanedText
-              .replace(/["""''«»`~—–\-:;!?()[\]{}]+/g, ' ')
-              .replace(/\s+/g, ' ')
-              .trim() || cleanedText;
+      // Tier 2: If Gemini TTS returns empty audio / finishReason: "OTHER", immediately retry ONCE
+      // on the same model with ultra-pure Khmer text (all quotes/symbols stripped, zero metadata).
+      if (!base64Audio) {
+        const ultraPureText =
+          cleanedText
+            .replace(/["""''«»`~—–\-:;!?()[\]{}]+/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim() || cleanedText;
 
-          activeResponse = await callGenerateContentWithThinkingFallback(client, {
-            model: modelUsed,
-            contents: [{ role: 'user', parts: [{ text: ultraPureText }] }],
-            config: {
-              responseModalities: ['AUDIO'],
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: {
-                    voiceName: safeVoice,
-                  },
+        activeResponse = await callGenerateContentWithThinkingFallback(client, {
+          model: modelUsed,
+          contents: [{ role: 'user', parts: [{ text: ultraPureText }] }],
+          config: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: {
+                  voiceName: safeVoice,
                 },
               },
             },
-          });
+          },
+        });
 
-          part = activeResponse.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
-          base64Audio = part?.inlineData?.data;
-        }
-
-        return { activeResponse, modelUsed, autoFallbackUsed, fallbackReason, part, base64Audio };
+        part = activeResponse.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+        base64Audio = part?.inlineData?.data;
       }
-    );
+
+      return { activeResponse, modelUsed, autoFallbackUsed, fallbackReason, part, base64Audio };
+    };
+
+    const ttsAttempt = !usedCustomKey
+      ? await (async () => {
+          const outer = await runTrialModelOuterKeyInner({
+            mode: 'tts',
+            operation: 'synthesizeSingleLineTts',
+            modelQueue: buildTrialTtsModelQueue(params.ttsModel),
+            fn: (client, candidateModel) =>
+              executeSingleTtsForClient(client, candidateModel, true, false),
+          });
+          return {
+            ...outer.value,
+            modelUsed: outer.value.modelUsed || outer.modelUsed,
+            autoFallbackUsed: Boolean(outer.value.autoFallbackUsed || outer.autoFallbackUsed),
+            fallbackReason: outer.value.fallbackReason ?? outer.fallbackReason,
+          };
+        })()
+      : await runWithGeminiClient(
+          customApiKey,
+          'tts',
+          'synthesizeSingleLineTts',
+          (client) =>
+            executeSingleTtsForClient(
+              client,
+              requestedModel,
+              effectiveStrictModel,
+              params.clientManagedOverload ?? true
+            )
+        );
 
     const { activeResponse, modelUsed, autoFallbackUsed, fallbackReason, part, base64Audio } =
       ttsAttempt;
@@ -3701,83 +4070,44 @@ export async function serverSynthesizeMultiSpeakerTts(
       .map((line) => `${line.speaker}: ${line.text}`)
       .join('\n');
 
-    const multiTtsAttempt = await runWithGeminiClient(
-      customApiKey,
-      'tts',
-      'synthesizeMultiSpeakerTts',
-      async (client) => {
-        const firstResult = await generateTtsWithModelFallback(
-          client,
-          requestedModel,
-          fallbackModel,
-          (candidateModel) => {
-            const isGemini38 = candidateModel.startsWith('gemini-3.8-');
-            const contents = isGemini38
-              ? [
-                  {
-                    role: 'user',
-                    parts: normalizedLines.map((line) => ({
-                      text: `${line.speaker}: ${line.text}`,
-                      speechMetadata: {
-                        speaker: line.speaker,
-                        ...(line.style && !params.pureTextOnly ? { style: line.style } : {}),
-                      },
-                    })),
-                  },
-                ]
-              : [
-                  {
-                    role: 'user',
-                    parts: [
-                      {
-                        text: pureDialogueScript,
-                      },
-                    ],
-                  },
-                ];
-
-            return {
-              contents,
-              config: {
-                responseModalities: ['AUDIO'],
-                speechConfig: {
-                  multiSpeakerVoiceConfig: {
-                    speakerVoiceConfigs,
-                  },
+    const executeMultiTtsForClient = async (
+      client: GoogleGenAI,
+      targetModel: string | undefined,
+      strictForRun: boolean,
+      managedOverload: boolean
+    ) => {
+      const firstResult = await generateTtsWithModelFallback(
+        client,
+        targetModel,
+        fallbackModel,
+        (candidateModel) => {
+          const isGemini38 = candidateModel.startsWith('gemini-3.8-');
+          const contents = isGemini38
+            ? [
+                {
+                  role: 'user',
+                  parts: normalizedLines.map((line) => ({
+                    text: `${line.speaker}: ${line.text}`,
+                    speechMetadata: {
+                      speaker: line.speaker,
+                      ...(line.style && !params.pureTextOnly ? { style: line.style } : {}),
+                    },
+                  })),
                 },
-              },
-            };
-          },
-          usedCustomKey ? (params.clientManagedOverload ?? true) : false,
-          effectiveStrictModel,
-          !usedCustomKey
-            ? {
-                allowRateLimitFallback: true,
-                customQueue: buildTrialTtsModelQueue(params.ttsModel),
-              }
-            : undefined
-        );
+              ]
+            : [
+                {
+                  role: 'user',
+                  parts: [
+                    {
+                      text: pureDialogueScript,
+                    },
+                  ],
+                },
+              ];
 
-        let activeResponse = firstResult.response;
-        const { modelUsed, autoFallbackUsed, fallbackReason } = firstResult;
-
-        let part = activeResponse.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
-        let base64Audio = part?.inlineData?.data;
-
-        // Tier 2 retry with cleaned speaker lines if Tier 1 returned finishReason: "OTHER" / empty audio
-        if (!base64Audio) {
-          const strippedScript = normalizedLines
-            .map(
-              (line) =>
-                `${line.speaker}: ${
-                  line.text.replace(/["""''«»`~—–\-]+/g, ' ').replace(/\s+/g, ' ').trim() || line.text
-                }`
-            )
-            .join('\n');
-
-          activeResponse = await callGenerateContentWithThinkingFallback(client, {
-            model: modelUsed,
-            contents: [{ role: 'user', parts: [{ text: strippedScript }] }],
+          return {
+            contents,
             config: {
               responseModalities: ['AUDIO'],
               speechConfig: {
@@ -3786,15 +4116,77 @@ export async function serverSynthesizeMultiSpeakerTts(
                 },
               },
             },
-          });
+          };
+        },
+        managedOverload,
+        strictForRun
+      );
 
-          part = activeResponse.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
-          base64Audio = part?.inlineData?.data;
-        }
+      let activeResponse = firstResult.response;
+      const { modelUsed, autoFallbackUsed, fallbackReason } = firstResult;
 
-        return { activeResponse, modelUsed, autoFallbackUsed, fallbackReason, part, base64Audio };
+      let part = activeResponse.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+      let base64Audio = part?.inlineData?.data;
+
+      // Tier 2 retry with cleaned speaker lines if Tier 1 returned finishReason: "OTHER" / empty audio
+      if (!base64Audio) {
+        const strippedScript = normalizedLines
+          .map(
+            (line) =>
+              `${line.speaker}: ${
+                line.text.replace(/["""''«»`~—–\-]+/g, ' ').replace(/\s+/g, ' ').trim() || line.text
+              }`
+          )
+          .join('\n');
+
+        activeResponse = await callGenerateContentWithThinkingFallback(client, {
+          model: modelUsed,
+          contents: [{ role: 'user', parts: [{ text: strippedScript }] }],
+          config: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              multiSpeakerVoiceConfig: {
+                speakerVoiceConfigs,
+              },
+            },
+          },
+        });
+
+        part = activeResponse.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+        base64Audio = part?.inlineData?.data;
       }
-    );
+
+      return { activeResponse, modelUsed, autoFallbackUsed, fallbackReason, part, base64Audio };
+    };
+
+    const multiTtsAttempt = !usedCustomKey
+      ? await (async () => {
+          const outer = await runTrialModelOuterKeyInner({
+            mode: 'tts',
+            operation: 'synthesizeMultiSpeakerTts',
+            modelQueue: buildTrialTtsModelQueue(params.ttsModel),
+            fn: (client, candidateModel) =>
+              executeMultiTtsForClient(client, candidateModel, true, false),
+          });
+          return {
+            ...outer.value,
+            modelUsed: outer.value.modelUsed || outer.modelUsed,
+            autoFallbackUsed: Boolean(outer.value.autoFallbackUsed || outer.autoFallbackUsed),
+            fallbackReason: outer.value.fallbackReason ?? outer.fallbackReason,
+          };
+        })()
+      : await runWithGeminiClient(
+          customApiKey,
+          'tts',
+          'synthesizeMultiSpeakerTts',
+          (client) =>
+            executeMultiTtsForClient(
+              client,
+              requestedModel,
+              effectiveStrictModel,
+              params.clientManagedOverload ?? true
+            )
+        );
 
     const { activeResponse, modelUsed, autoFallbackUsed, fallbackReason, part, base64Audio } =
       multiTtsAttempt;
@@ -3955,101 +4347,97 @@ Trả về DUY NHẤT 1 JSON Object \`{...}\` siêu gọn ở cấp ngoài cùng
 }
 Chỉ ghi lời người nói thật (bỏ qua nhạc nền/im lặng).`;
 
-    const safeThinking = buildSafeThinkingConfig(model, 'transcribe_diarize');
-    const safeTranscribeConfig = sanitizeConfigForModel(model, {
-      temperature: 0.15,
-      responseMimeType: 'application/json',
-      maxOutputTokens: 8192,
-      ...(safeThinking ? { thinkingConfig: safeThinking } : {}),
-    });
-
-    const transcribeRun = await runWithGeminiClient(
-      customApiKey,
-      'text',
-      'transcribeMediaAudioInline',
-      async (activeClient) => {
-        let attemptUploadedName: string | null = null;
-        let attemptTempPath: string | null = null;
-        try {
-          let mediaPart: Record<string, unknown>;
-          if (transportUsed === 'files_api') {
-            const uploaded = await uploadBufferToGeminiFilesApi(
-              activeClient,
-              decodedBuffer,
-              mimeInfo,
-              'khmer-studio-transcribe',
-              'transcribeMediaAudioInline',
-              {
-                mimeType: mimeInfo.mimeType,
-                fileSizeMB: decodedBuffer.length / (1024 * 1024),
-                usedAudioExtraction: true,
-                transport: 'files_api',
-              },
-              model
-            );
-            attemptUploadedName = uploaded.fileName;
-            attemptTempPath = uploaded.tempFilePath;
-            mediaPart = {
-              fileData: {
-                fileUri: uploaded.fileUri,
-                mimeType: uploaded.resolvedMimeType,
-              },
-            };
-          } else {
-            mediaPart = {
-              inlineData: {
-                mimeType: mimeInfo.mimeType,
-                data: cleanBase64,
-              },
-            };
-          }
-
-          if (!usedCustomKey) {
-            return await generateWithModelFallback(
-              activeClient,
-              {
-                contents: [
-                  {
-                    role: 'user',
-                    parts: [mediaPart, { text: prompt }],
-                  },
-                ],
-                config: safeTranscribeConfig,
-              },
-              model,
-              false,
-              [],
-              false,
-              { allowRateLimitFallback: true, customQueue: TRIAL_ANALYSIS_MODEL_QUEUE }
-            );
-          }
-
-          const resp = await withServerRetry(
-            () =>
-              callGenerateContentWithThinkingFallback(activeClient, {
-                model,
-                contents: [
-                  {
-                    role: 'user',
-                    parts: [mediaPart, { text: prompt }],
-                  },
-                ],
-                config: safeTranscribeConfig,
-              }),
-            params.clientManagedOverload || effectiveStrictModel ? 1 : 2,
-            2000
+    const runTranscribeForClient = async (activeClient: GoogleGenAI, targetModel: string) => {
+      let attemptUploadedName: string | null = null;
+      let attemptTempPath: string | null = null;
+      try {
+        let mediaPart: Record<string, unknown>;
+        if (transportUsed === 'files_api') {
+          const uploaded = await uploadBufferToGeminiFilesApi(
+            activeClient,
+            decodedBuffer,
+            mimeInfo,
+            'khmer-studio-transcribe',
+            'transcribeMediaAudioInline',
+            {
+              mimeType: mimeInfo.mimeType,
+              fileSizeMB: decodedBuffer.length / (1024 * 1024),
+              usedAudioExtraction: true,
+              transport: 'files_api',
+            },
+            targetModel
           );
-          return { response: resp, modelUsed: model };
-        } finally {
-          if (attemptTempPath) {
-            await fs.unlink(attemptTempPath).catch(() => {});
-          }
-          if (attemptUploadedName) {
-            void activeClient.files.delete({ name: attemptUploadedName }).catch(() => {});
-          }
+          attemptUploadedName = uploaded.fileName;
+          attemptTempPath = uploaded.tempFilePath;
+          mediaPart = {
+            fileData: {
+              fileUri: uploaded.fileUri,
+              mimeType: uploaded.resolvedMimeType,
+            },
+          };
+        } else {
+          mediaPart = {
+            inlineData: {
+              mimeType: mimeInfo.mimeType,
+              data: cleanBase64,
+            },
+          };
+        }
+
+        const candidateThinking = buildSafeThinkingConfig(targetModel, 'transcribe_diarize');
+        const candidateTranscribeConfig = sanitizeConfigForModel(targetModel, {
+          temperature: 0.15,
+          responseMimeType: 'application/json',
+          maxOutputTokens: 8192,
+          ...(candidateThinking ? { thinkingConfig: candidateThinking } : {}),
+        });
+
+        const resp = await withServerRetry(
+          () =>
+            callGenerateContentWithThinkingFallback(activeClient, {
+              model: targetModel,
+              contents: [
+                {
+                  role: 'user',
+                  parts: [mediaPart, { text: prompt }],
+                },
+              ],
+              config: candidateTranscribeConfig,
+            }),
+          !usedCustomKey || params.clientManagedOverload || effectiveStrictModel ? 1 : 2,
+          2000
+        );
+        return { response: resp, modelUsed: targetModel };
+      } finally {
+        if (attemptTempPath) {
+          await fs.unlink(attemptTempPath).catch(() => {});
+        }
+        if (attemptUploadedName) {
+          void activeClient.files.delete({ name: attemptUploadedName }).catch(() => {});
         }
       }
-    );
+    };
+
+    const transcribeRun = !usedCustomKey
+      ? await (async () => {
+          const outer = await runTrialModelOuterKeyInner({
+            mode: 'text',
+            operation: 'transcribeMediaAudioInline',
+            modelQueue: TRIAL_ANALYSIS_MODEL_QUEUE,
+            fn: (activeClient, candidateModel) =>
+              runTranscribeForClient(activeClient, candidateModel),
+          });
+          return {
+            response: outer.value.response,
+            modelUsed: outer.modelUsed,
+          };
+        })()
+      : await runWithGeminiClient(
+          customApiKey,
+          'text',
+          'transcribeMediaAudioInline',
+          (activeClient) => runTranscribeForClient(activeClient, model)
+        );
     const response = transcribeRun.response;
     const transcribeModelUsed = transcribeRun.modelUsed || model;
 
@@ -4238,38 +4626,51 @@ ${JSON.stringify(params.transcript.segments)}`;
       maxOutputTokens: 8192,
       ...(safeThinking ? { thinkingConfig: safeThinking } : {}),
     });
-    const translateTranscriptRun = await runWithGeminiClient(
-      customApiKey,
-      'text',
-      'translateTranscriptToKhmer',
-      async (client) => {
-        if (!usedCustomKey) {
-          return await generateWithModelFallback(
-            client,
-            {
-              contents: [{ role: 'user', parts: [{ text: prompt }] }],
-              config: safeTranslateConfig,
+    const translateTranscriptRun = !usedCustomKey
+      ? await (async () => {
+          const outer = await runTrialModelOuterKeyInner({
+            mode: 'text',
+            operation: 'translateTranscriptToKhmer',
+            modelQueue: TRIAL_ANALYSIS_MODEL_QUEUE,
+            fn: async (client, candidateModel) => {
+              const candidateThinking = buildSafeThinkingConfig(candidateModel, 'translate_khmer');
+              const candidateConfig = sanitizeConfigForModel(candidateModel, {
+                temperature: 0.35,
+                responseMimeType: 'application/json',
+                maxOutputTokens: 8192,
+                ...(candidateThinking ? { thinkingConfig: candidateThinking } : {}),
+              });
+              const resp = await callGenerateContentWithThinkingFallback(client, {
+                model: candidateModel,
+                contents: [{ role: 'user', parts: [{ text: prompt }] }],
+                config: candidateConfig,
+              });
+              return { response: resp, modelUsed: candidateModel };
             },
-            model,
-            false,
-            [],
-            false,
-            { allowRateLimitFallback: true, customQueue: TRIAL_ANALYSIS_MODEL_QUEUE }
-          );
-        }
-        const resp = await withServerRetry(
-          () =>
-            callGenerateContentWithThinkingFallback(client, {
-              model,
-              contents: [{ role: 'user', parts: [{ text: prompt }] }],
-              config: safeTranslateConfig,
-            }),
-          params.clientManagedOverload || effectiveStrictModel ? 1 : 2,
-          2000
+          });
+          return {
+            response: outer.value.response,
+            modelUsed: outer.modelUsed,
+          };
+        })()
+      : await runWithGeminiClient(
+          customApiKey,
+          'text',
+          'translateTranscriptToKhmer',
+          async (client) => {
+            const resp = await withServerRetry(
+              () =>
+                callGenerateContentWithThinkingFallback(client, {
+                  model,
+                  contents: [{ role: 'user', parts: [{ text: prompt }] }],
+                  config: safeTranslateConfig,
+                }),
+              params.clientManagedOverload || effectiveStrictModel ? 1 : 2,
+              2000
+            );
+            return { response: resp, modelUsed: model };
+          }
         );
-        return { response: resp, modelUsed: model };
-      }
-    );
     const response = translateTranscriptRun.response;
     const translateModelUsed = translateTranscriptRun.modelUsed || model;
 
