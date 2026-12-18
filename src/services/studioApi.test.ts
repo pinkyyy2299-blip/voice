@@ -27,6 +27,7 @@ import {
   resetRoundRobinKeyCursor,
   setServerHasSystemApiKey,
   StudioApiError,
+  SYSTEM_TRIAL_OVERLOAD_MESSAGE,
   synthesizeSingleLineTts,
   TIMEOUT_LIST_TEST_MS,
   TIMEOUT_MEDIA_ANALYSIS_MS,
@@ -3485,6 +3486,145 @@ test('executeWithProPriorityAcrossKeys preserves 502 / isEmptyModelResponse inst
   } finally {
     clearAllKeyModelQuotas();
   }
+});
+
+test('SYSTEM_KEY_ID short 429 auto-waits with live countdown (up to 2 retries, no 15m cooldown) and recovers cleanly', async () => {
+  clearAllKeyModelQuotas();
+  resetKeyLoadTracker();
+  setServerHasSystemApiKey(true);
+
+  let state: ApiKeyState = {
+    activeKeyId: 'system',
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [],
+  };
+
+  const statusMessages: string[] = [];
+  const sleeps: number[] = [];
+  const markedStatuses: Array<{ keyId: string; status: string }> = [];
+  let calls = 0;
+
+  const res = await executeWithProPriorityAcrossKeys(
+    async () => {
+      calls += 1;
+      if (calls <= 2) {
+        throw new StudioApiError({
+          message: '429 RESOURCE_EXHAUSTED',
+          status: 429,
+          isRateLimit: true,
+          retryAfterSec: 4,
+        });
+      }
+      return 'recovered-on-third-call';
+    },
+    { kind: 'analysis', purpose: 'translate_khmer', preferredModel: 'auto' },
+    {
+      getKeyState: () => state,
+      now: () => T0,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      onMarkKeyStatus: (keyId, status, opts) => {
+        markedStatuses.push({ keyId, status });
+        state = updatePoolKeyStatus(state, keyId, status, opts);
+      },
+      onTransientStatus: (ev) => {
+        statusMessages.push(ev.message);
+      },
+    }
+  );
+
+  assert.equal(res, 'recovered-on-third-call');
+  assert.equal(calls, 3);
+  assert.equal(
+    markedStatuses.some((m) => m.keyId === 'system' && m.status === 'cooldown'),
+    false,
+    'SYSTEM_KEY_ID must not be placed into 15-minute cooldown on short 429'
+  );
+  assert.ok(
+    statusMessages.includes('Hệ thống đang bận nhẹ, tự động thử lại sau 4s...'),
+    `Expected live countdown message, got: ${JSON.stringify(statusMessages)}`
+  );
+  assert.ok(
+    statusMessages.includes('Hệ thống đang bận nhẹ, tự động thử lại sau 1s...'),
+    `Expected countdown to reach 1s, got: ${JSON.stringify(statusMessages)}`
+  );
+  assert.equal(sleeps.length, 8); // 4s + 4s in 1s steps
+});
+
+test('SYSTEM_KEY_ID short 429 countdown is abortable and shows friendly trial overload copy without triedKeyCount after 2 retries', async () => {
+  clearAllKeyModelQuotas();
+  resetKeyLoadTracker();
+  setServerHasSystemApiKey(true);
+
+  const emptyState: ApiKeyState = {
+    activeKeyId: 'system',
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [],
+  };
+
+  // 1. Exhausts 2 auto-wait retries -> friendly trial overload message with triedKeyCount=undefined
+  let attempts = 0;
+  await assert.rejects(
+    () =>
+      executeWithKeyFailover(
+        async () => {
+          attempts += 1;
+          throw new StudioApiError({
+            message: '429 RESOURCE_EXHAUSTED',
+            status: 429,
+            isRateLimit: true,
+            retryAfterSec: 3,
+          });
+        },
+        {
+          getKeyState: () => emptyState,
+          now: () => T0,
+          sleep: async () => {},
+        }
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof StudioApiError);
+      assert.equal(err.status, 429);
+      assert.equal(err.message, SYSTEM_TRIAL_OVERLOAD_MESSAGE);
+      assert.equal(err.triedKeyCount, undefined);
+      assert.equal(attempts, 3); // initial + 2 retries
+      return true;
+    }
+  );
+
+  // 2. Abort mid-countdown exits immediately with AbortError
+  const controller = new AbortController();
+  let sleepSteps = 0;
+  await assert.rejects(
+    () =>
+      executeWithProPriorityAcrossKeys(
+        async () => {
+          throw new StudioApiError({
+            message: '429 RESOURCE_EXHAUSTED',
+            status: 429,
+            isRateLimit: true,
+            retryAfterSec: 10,
+          });
+        },
+        { kind: 'tts', preferredModel: 'auto' },
+        {
+          getKeyState: () => emptyState,
+          now: () => T0,
+          sleep: async () => {
+            sleepSteps += 1;
+            if (sleepSteps === 1) {
+              controller.abort();
+            }
+          },
+        },
+        { signal: controller.signal }
+      ),
+    (err: unknown) => isAbortError(err)
+  );
+  assert.equal(sleepSteps, 1);
 });
 
 

@@ -174,7 +174,7 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
         usedKey = apiKey;
         return 'ok';
       },
-      { env: SUPA_BASE_ENV, fetchImpl: mockFetch }
+      { env: SUPA_BASE_ENV, fetchImpl: mockFetch, random: () => 0 }
     );
     assert.equal(usedKey, 'AIzaSyAdminVaultKey111111111');
 
@@ -228,7 +228,7 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
     );
   });
 
-  it('rotates round-robin across healthy keys, cools down 429 and blocks invalid keys, caps attempts at 5, and does not rotate on non-key errors', async () => {
+  it('rotates across healthy keys, cools down 429 and blocks invalid keys, caps attempts at 6, and does not rotate on non-key errors', async () => {
     const env = {
       GEMINI_API_KEYS: [
         'AIzaSyRotKey111111111111',
@@ -237,9 +237,11 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
         'AIzaSyRotKey444444444444',
         'AIzaSyRotKey555555555555',
         'AIzaSyRotKey666666666666',
+        'AIzaSyRotKey777777777777',
       ].join(','),
     };
     const t0 = 1_750_000_000_000;
+    assert.equal(MAX_POOL_KEYS_PER_REQUEST, 6);
 
     // 1. Key #1 hits 429, Key #2 hits 400 API_KEY_INVALID, Key #3 succeeds
     const attempted: string[] = [];
@@ -258,7 +260,7 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
         }
         return `served-by:${apiKey}`;
       },
-      { env, nowMs: t0 }
+      { env, nowMs: t0, random: () => 0 }
     );
     assert.equal(result, 'served-by:AIzaSyRotKey333333333333');
     assert.deepEqual(attempted, [
@@ -297,31 +299,39 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
     );
     assert.equal(nonKeyAttempts, 1);
 
-    // 4. Fresh 6-key pool where all fail with 429 -> capped strictly at MAX_POOL_KEYS_PER_REQUEST (5)
+    // 4. Fresh 7-key pool where all fail with 429 (long retryAfter > 8s) -> capped strictly at MAX_POOL_KEYS_PER_REQUEST (6)
     resetSystemKeyPoolStateForTesting();
     let maxAttemptsHit = 0;
     await assert.rejects(() =>
       executeWithSystemKeyPool(
         async () => {
           maxAttemptsHit += 1;
-          const e = new Error('429 RESOURCE_EXHAUSTED') as Error & { status?: number };
+          const e = new Error('429 RESOURCE_EXHAUSTED retry in 30s') as Error & {
+            status?: number;
+            retryAfterSec?: number;
+          };
           e.status = 429;
+          e.retryAfterSec = 30;
           throw e;
         },
-        { env, nowMs: t0 + 30_000 }
+        { env, nowMs: t0 + 30_000, random: () => 0, sleep: async () => {} }
       )
     );
     assert.equal(maxAttemptsHit, MAX_POOL_KEYS_PER_REQUEST);
 
-    // 5. After cooling the 6th key too, next call immediately returns 429 SYSTEM_POOL_RATE_LIMITED
+    // 5. After cooling the 7th key too, next call immediately returns 429 SYSTEM_POOL_RATE_LIMITED
     await assert.rejects(() =>
       executeWithSystemKeyPool(
         async () => {
-          const e = new Error('429 RESOURCE_EXHAUSTED') as Error & { status?: number };
+          const e = new Error('429 RESOURCE_EXHAUSTED retry in 30s') as Error & {
+            status?: number;
+            retryAfterSec?: number;
+          };
           e.status = 429;
+          e.retryAfterSec = 30;
           throw e;
         },
-        { env, nowMs: t0 + 31_000 }
+        { env, nowMs: t0 + 31_000, random: () => 0, sleep: async () => {} }
       )
     );
     await assert.rejects(
@@ -337,6 +347,84 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
         return true;
       }
     );
+  });
+
+  it('randomizes starting key per request, rotates on 403, and performs 1.5-3s backoff retry on short RPM 429 (<=8s)', async () => {
+    const env = {
+      GEMINI_API_KEYS: [
+        'AIzaSyRandKey11111111111',
+        'AIzaSyRandKey22222222222',
+        'AIzaSyRandKey33333333333',
+        'AIzaSyRandKey44444444444',
+      ].join(','),
+    };
+    const t0 = 1_760_000_000_000;
+
+    // 1. Policy reports env_fallback & exact readyKeyCount
+    const policy = await getTrialPoolPublicPolicy(env);
+    assert.equal(policy.activeSourceResolved, 'env_fallback');
+    assert.equal(policy.availableKeyCount, 4);
+    assert.equal(policy.readyKeyCount, 4);
+
+    // 2. Random start index 0.5 picks key index 2 (not always index 0!)
+    let firstPicked = '';
+    await executeWithSystemKeyPool(
+      async (apiKey) => {
+        firstPicked = apiKey;
+        return 'ok';
+      },
+      { env, nowMs: t0, random: () => 0.5 }
+    );
+    assert.equal(firstPicked, 'AIzaSyRandKey33333333333');
+
+    // 3. 403 permission error rotates cleanly to the next key in the same request
+    const seen403: string[] = [];
+    const recovered403 = await executeWithSystemKeyPool(
+      async (apiKey) => {
+        seen403.push(apiKey);
+        if (seen403.length === 1) {
+          const e = new Error('PERMISSION_DENIED 403') as Error & { status?: number };
+          e.status = 403;
+          throw e;
+        }
+        return `ok-after-403:${apiKey}`;
+      },
+      { env, nowMs: t0 + 1000, random: () => 0 }
+    );
+    assert.equal(seen403.length, 2);
+    assert.equal(recovered403, 'ok-after-403:AIzaSyRandKey22222222222');
+
+    // 4. All tried keys hit short RPM 429 (retryAfterSec <= 8) -> sleeps 1.5-3s and retries 1 more key
+    resetSystemKeyPoolStateForTesting();
+    const sleeps: number[] = [];
+    let shortRpmCalls = 0;
+    const recoveredAfterBackoff = await executeWithSystemKeyPool(
+      async (apiKey) => {
+        shortRpmCalls += 1;
+        if (shortRpmCalls <= 4) {
+          const e = new Error('429 RESOURCE_EXHAUSTED retry in 5s') as Error & {
+            status?: number;
+            retryAfterSec?: number;
+          };
+          e.status = 429;
+          e.retryAfterSec = 5;
+          throw e;
+        }
+        return `recovered-after-backoff:${apiKey}`;
+      },
+      {
+        env,
+        nowMs: t0 + 5000,
+        random: () => 0.25,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      }
+    );
+    assert.equal(shortRpmCalls, 5);
+    assert.equal(sleeps.length, 1);
+    assert.ok(sleeps[0] >= 1500 && sleeps[0] <= 3000, `Expected 1500-3000ms sleep, got ${sleeps[0]}`);
+    assert.ok(recoveredAfterBackoff.startsWith('recovered-after-backoff:AIzaSyRandKey'));
   });
 
   it('handleAdminTrialPoolRequest rejects non-admins and NEVER leaks plaintext or encrypted keys on GET/POST', async () => {

@@ -67,6 +67,39 @@ const GEMINI_REQUEST_TIMEOUT_MS = 50_000;
 const ZERO_CONFIG_DEFAULT_MODEL = 'gemini-2.5-flash';
 const ZERO_CONFIG_DEFAULT_TTS_MODEL = 'gemini-2.5-flash-preview-tts';
 
+export const TRIAL_ANALYSIS_MODEL_QUEUE = [
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-2.0-flash',
+] as const;
+
+export const TRIAL_TTS_MODEL_QUEUE = [
+  'gemini-2.5-flash-preview-tts',
+  'gemini-2.5-pro-preview-tts',
+] as const;
+
+function buildTrialTtsModelQueue(requestedModel?: string): string[] {
+  const normalized = requestedModel ? normalizeModelId(requestedModel).toLowerCase() : '';
+  if (normalized === 'gemini-2.5-pro-preview-tts') {
+    return ['gemini-2.5-pro-preview-tts', 'gemini-2.5-flash-preview-tts'];
+  }
+  return [...TRIAL_TTS_MODEL_QUEUE];
+}
+
+function isServerRateLimitError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    return /\b429\b|RESOURCE_EXHAUSTED|rate limit|quota/i.test(String(err ?? ''));
+  }
+  const rec = err as Record<string, unknown>;
+  if (rec.isRateLimit === true || rec.status === 429 || rec.code === 429) {
+    return true;
+  }
+  const combined = `${typeof rec.message === 'string' ? rec.message : ''} ${
+    typeof rec.detail === 'string' ? rec.detail : ''
+  } ${typeof rec.rawError === 'string' ? rec.rawError : ''}`;
+  return /\b429\b|RESOURCE_EXHAUSTED|rate limit|quota exceeded/i.test(combined);
+}
+
 type GenerateContentFn = GoogleGenAI['models']['generateContent'];
 
 export const AISTUDIO_BUILD_HTTP_OPTIONS = {
@@ -1190,7 +1223,11 @@ async function generateWithModelFallback(
   preferredModel?: string,
   clientManagedOverload = true,
   excludeModels: string[] = [],
-  strictModel = false
+  strictModel = false,
+  fallbackOptions?: {
+    allowRateLimitFallback?: boolean;
+    customQueue?: readonly string[];
+  }
 ): Promise<ModelFallbackResult> {
   const normalizedStrict =
     strictModel && preferredModel && preferredModel !== 'auto'
@@ -1199,16 +1236,21 @@ async function generateWithModelFallback(
   const excludedSet = new Set(
     excludeModels.map((m) => normalizeModelId(m).toLowerCase()).filter(Boolean)
   );
+  const baseQueue =
+    !normalizedStrict && fallbackOptions?.customQueue && fallbackOptions.customQueue.length > 0
+      ? [...fallbackOptions.customQueue]
+      : buildInitialModelQueue(preferredModel);
   const queue = normalizedStrict
     ? [normalizedStrict]
-    : buildInitialModelQueue(preferredModel).filter((m) => !excludedSet.has(m.toLowerCase()));
+    : baseQueue.filter((m) => !excludedSet.has(m.toLowerCase()));
   if (queue.length === 0) {
-    queue.push(...buildInitialModelQueue(preferredModel));
+    queue.push(...baseQueue);
   }
   const initialModel = queue[0];
   const tried = new Set<string>(
     normalizedStrict ? [] : excludeModels.map((m) => normalizeModelId(m)).filter(Boolean)
   );
+  const allowRateLimitFallback = Boolean(fallbackOptions?.allowRateLimitFallback);
   let discoveredOnce = normalizedStrict ? true : false;
   let sawNotFound = false;
   let sawOverload = false;
@@ -1292,9 +1334,21 @@ async function generateWithModelFallback(
         throw lastError;
       }
 
+      if (isServerRateLimitError(err)) {
+        sawOverload = true;
+        if (allowRateLimitFallback && queue.length > 0 && attempts < MAX_MODEL_ATTEMPTS) {
+          continue;
+        }
+        throw lastError;
+      }
+
       if (isTransientUnavailableError(err)) {
         sawOverload = true;
-        if (!clientManagedOverload && queue.length > 0 && attempts < MAX_MODEL_ATTEMPTS) {
+        if (
+          (!clientManagedOverload || allowRateLimitFallback) &&
+          queue.length > 0 &&
+          attempts < MAX_MODEL_ATTEMPTS
+        ) {
           continue;
         }
         throw lastError;
@@ -1315,7 +1369,11 @@ async function generateTtsWithModelFallback(
     modelId: string
   ) => Omit<Parameters<GenerateContentFn>[0], 'model'>,
   clientManagedOverload = true,
-  strictModel = false
+  strictModel = false,
+  fallbackOptions?: {
+    allowRateLimitFallback?: boolean;
+    customQueue?: readonly string[];
+  }
 ): Promise<ModelFallbackResult> {
   const safeRequested =
     requestedModel && requestedModel !== 'auto' && isAllowedTtsModelId(requestedModel)
@@ -1327,9 +1385,12 @@ async function generateTtsWithModelFallback(
       : '';
   const queue = normalizedStrict
     ? [normalizedStrict]
-    : buildInitialTtsModelQueue(safeRequested, fallbackModel);
+    : fallbackOptions?.customQueue && fallbackOptions.customQueue.length > 0
+      ? [...fallbackOptions.customQueue]
+      : buildInitialTtsModelQueue(safeRequested, fallbackModel);
   const initialModel = queue[0];
   const tried = new Set<string>();
+  const allowRateLimitFallback = Boolean(fallbackOptions?.allowRateLimitFallback);
   let discoveredOnce = normalizedStrict ? true : false;
   let sawNotFound = false;
   let sawOverload = false;
@@ -1414,9 +1475,21 @@ async function generateTtsWithModelFallback(
         throw lastError;
       }
 
+      if (isServerRateLimitError(err)) {
+        sawOverload = true;
+        if (allowRateLimitFallback && queue.length > 0 && attempts < MAX_MODEL_ATTEMPTS) {
+          continue;
+        }
+        throw lastError;
+      }
+
       if (isTransientUnavailableError(err)) {
         sawOverload = true;
-        if (!clientManagedOverload && queue.length > 0 && attempts < MAX_MODEL_ATTEMPTS) {
+        if (
+          (!clientManagedOverload || allowRateLimitFallback) &&
+          queue.length > 0 &&
+          attempts < MAX_MODEL_ATTEMPTS
+        ) {
           continue;
         }
         throw lastError;
@@ -1605,7 +1678,8 @@ async function runPlainTextMediaRescueFallback(
   excludeModels: string[] = [],
   strictModel = false,
   keyframeParts: Array<Record<string, unknown>> = [],
-  glossary?: GlossaryEntry[]
+  glossary?: GlossaryEntry[],
+  allowTrialModelFallback = false
 ): Promise<ModelFallbackResult> {
   const contextDesc =
     CONTEXT_DESCRIPTIONS[context || 'daily_family'] || CONTEXT_DESCRIPTIONS.daily_family;
@@ -1655,7 +1729,10 @@ Hãy liệt kê ĐẦY ĐỦ mọi câu thoại từ đầu đến cuối file, 
     preferredModel,
     clientManagedOverload,
     excludeModels,
-    strictModel
+    strictModel,
+    allowTrialModelFallback
+      ? { allowRateLimitFallback: true, customQueue: TRIAL_ANALYSIS_MODEL_QUEUE }
+      : undefined
   );
 }
 
@@ -1825,6 +1902,7 @@ async function executeServerMediaAnalysisPipeline(params: {
   visualKeyframes?: VisualKeyframe[];
   mediaDurationSec?: number;
   glossary?: GlossaryEntry[];
+  allowTrialModelFallback?: boolean;
 }): Promise<MediaAnalysisApiResponse> {
   const attempts: MediaAnalysisAttemptDiagnostic[] = [];
   const excludedModels = [...(params.excludeModels ?? [])];
@@ -1858,7 +1936,8 @@ async function executeServerMediaAnalysisPipeline(params: {
       excludedModels,
       Boolean(params.strictModel),
       keyframeParts,
-      params.glossary
+      params.glossary,
+      Boolean(params.allowTrialModelFallback)
     );
     const meta = extractResponseMeta(plainRun.response);
     const parsedFromPlain = parsePlainTextDialogueFallback(meta.rawModelText);
@@ -1984,7 +2063,10 @@ async function executeServerMediaAnalysisPipeline(params: {
     effectivePreferredModel,
     params.clientManagedOverload,
     excludedModels,
-    Boolean(params.strictModel)
+    Boolean(params.strictModel),
+    params.allowTrialModelFallback
+      ? { allowRateLimitFallback: true, customQueue: TRIAL_ANALYSIS_MODEL_QUEUE }
+      : undefined
   );
 
   const primaryMeta = extractResponseMeta(primary.response);
@@ -2431,9 +2513,12 @@ CHỈ TRẢ VỀ 1 OBJECT JSON HỢP LỆ (không kèm lời giải thích ngoà
             },
           },
           preferredTranslateModel,
-          clientManagedOverload,
+          usedCustomKey ? clientManagedOverload : false,
           [],
-          effectiveStrictModel
+          effectiveStrictModel,
+          !usedCustomKey
+            ? { allowRateLimitFallback: true, customQueue: TRIAL_ANALYSIS_MODEL_QUEUE }
+            : undefined
         )
     );
 
@@ -2602,9 +2687,12 @@ CHỈ TRẢ VỀ 1 OBJECT JSON HỢP LỆ gồm đúng các trường:
             config: autoCastConfig,
           },
           preferredModel,
-          clientManagedOverload,
+          usedCustomKey ? clientManagedOverload : false,
           [],
-          effectiveStrictModel
+          effectiveStrictModel,
+          !usedCustomKey
+            ? { allowRateLimitFallback: true, customQueue: TRIAL_ANALYSIS_MODEL_QUEUE }
+            : undefined
         )
     );
 
@@ -2711,9 +2799,12 @@ export async function serverDetectMediaSpeakersInline(
             config,
           },
           preferredModel,
-          params.clientManagedOverload ?? true,
+          usedCustomKey ? (params.clientManagedOverload ?? true) : false,
           [],
-          effectiveStrictModel
+          effectiveStrictModel,
+          !usedCustomKey
+            ? { allowRateLimitFallback: true, customQueue: TRIAL_ANALYSIS_MODEL_QUEUE }
+            : undefined
         )
     );
 
@@ -2819,9 +2910,12 @@ export async function serverDetectMediaSpeakersFileUpload(
               config,
             },
             preferredModel,
-            params.clientManagedOverload ?? true,
+            usedCustomKey ? (params.clientManagedOverload ?? true) : false,
             [],
-            effectiveStrictModel
+            effectiveStrictModel,
+            !usedCustomKey
+              ? { allowRateLimitFallback: true, customQueue: TRIAL_ANALYSIS_MODEL_QUEUE }
+              : undefined
           );
         } catch (attemptErr) {
           attemptFailed = true;
@@ -2990,7 +3084,7 @@ export async function serverAnalyzeMediaInline(
             params.forcedSpeakerMode === 'single' || params.forcedSpeakerMode === 'duo'
               ? params.forcedSpeakerMode
               : undefined,
-          clientManagedOverload: params.clientManagedOverload ?? true,
+          clientManagedOverload: usedCustomKey ? (params.clientManagedOverload ?? true) : false,
           sentPayload: sentPayloadMeta,
           responseFormat: params.responseFormat === 'plain_text' ? 'plain_text' : 'json_markdown',
           clientManagedRescue: Boolean(params.clientManagedRescue),
@@ -3002,6 +3096,7 @@ export async function serverAnalyzeMediaInline(
           visualKeyframes: params.visualKeyframes,
           mediaDurationSec: params.mediaDurationSec,
           glossary: params.glossary,
+          allowTrialModelFallback: !usedCustomKey,
         })
     );
   } catch (err) {
@@ -3122,7 +3217,7 @@ export async function serverAnalyzeMediaFileUpload(
               params.forcedSpeakerMode === 'single' || params.forcedSpeakerMode === 'duo'
                 ? params.forcedSpeakerMode
                 : undefined,
-            clientManagedOverload: params.clientManagedOverload ?? true,
+            clientManagedOverload: usedCustomKey ? (params.clientManagedOverload ?? true) : false,
             sentPayload: sentPayloadMeta,
             responseFormat: params.responseFormat === 'plain_text' ? 'plain_text' : 'json_markdown',
             clientManagedRescue: Boolean(params.clientManagedRescue),
@@ -3134,6 +3229,7 @@ export async function serverAnalyzeMediaFileUpload(
             visualKeyframes: params.visualKeyframes,
             mediaDurationSec: params.mediaDurationSec,
             glossary: params.glossary,
+            allowTrialModelFallback: !usedCustomKey,
           });
         } catch (attemptErr) {
           attemptFailed = true;
@@ -3286,8 +3382,14 @@ export async function serverSynthesizeSingleLineTts(
           requestedModel,
           fallbackModel,
           (candidateModel) => buildSingleTtsRequest(candidateModel, cleanedText),
-          params.clientManagedOverload ?? true,
-          effectiveStrictModel
+          usedCustomKey ? (params.clientManagedOverload ?? true) : false,
+          effectiveStrictModel,
+          !usedCustomKey
+            ? {
+                allowRateLimitFallback: true,
+                customQueue: buildTrialTtsModelQueue(params.ttsModel),
+              }
+            : undefined
         );
 
         let activeResponse = firstResult.response;
@@ -3646,8 +3748,14 @@ export async function serverSynthesizeMultiSpeakerTts(
               },
             };
           },
-          params.clientManagedOverload ?? true,
-          effectiveStrictModel
+          usedCustomKey ? (params.clientManagedOverload ?? true) : false,
+          effectiveStrictModel,
+          !usedCustomKey
+            ? {
+                allowRateLimitFallback: true,
+                customQueue: buildTrialTtsModelQueue(params.ttsModel),
+              }
+            : undefined
         );
 
         let activeResponse = firstResult.response;
@@ -3855,7 +3963,7 @@ Chỉ ghi lời người nói thật (bỏ qua nhạc nền/im lặng).`;
       ...(safeThinking ? { thinkingConfig: safeThinking } : {}),
     });
 
-    const response = await runWithGeminiClient(
+    const transcribeRun = await runWithGeminiClient(
       customApiKey,
       'text',
       'transcribeMediaAudioInline',
@@ -3896,7 +4004,27 @@ Chỉ ghi lời người nói thật (bỏ qua nhạc nền/im lặng).`;
             };
           }
 
-          return await withServerRetry(
+          if (!usedCustomKey) {
+            return await generateWithModelFallback(
+              activeClient,
+              {
+                contents: [
+                  {
+                    role: 'user',
+                    parts: [mediaPart, { text: prompt }],
+                  },
+                ],
+                config: safeTranscribeConfig,
+              },
+              model,
+              false,
+              [],
+              false,
+              { allowRateLimitFallback: true, customQueue: TRIAL_ANALYSIS_MODEL_QUEUE }
+            );
+          }
+
+          const resp = await withServerRetry(
             () =>
               callGenerateContentWithThinkingFallback(activeClient, {
                 model,
@@ -3911,6 +4039,7 @@ Chỉ ghi lời người nói thật (bỏ qua nhạc nền/im lặng).`;
             params.clientManagedOverload || effectiveStrictModel ? 1 : 2,
             2000
           );
+          return { response: resp, modelUsed: model };
         } finally {
           if (attemptTempPath) {
             await fs.unlink(attemptTempPath).catch(() => {});
@@ -3921,6 +4050,8 @@ Chỉ ghi lời người nói thật (bỏ qua nhạc nền/im lặng).`;
         }
       }
     );
+    const response = transcribeRun.response;
+    const transcribeModelUsed = transcribeRun.modelUsed || model;
 
     const extracted = extractModelText(response);
     const rawText = extracted.text;
@@ -3985,7 +4116,7 @@ Chỉ ghi lời người nói thật (bỏ qua nhạc nền/im lặng).`;
       relationship: norm.relationship,
       characters: norm.characters,
       segments,
-      modelUsed: model,
+      modelUsed: transcribeModelUsed,
     };
   } catch (err) {
     if (err instanceof ServerGeminiEngineError) {
@@ -4107,12 +4238,26 @@ ${JSON.stringify(params.transcript.segments)}`;
       maxOutputTokens: 8192,
       ...(safeThinking ? { thinkingConfig: safeThinking } : {}),
     });
-    const response = await runWithGeminiClient(
+    const translateTranscriptRun = await runWithGeminiClient(
       customApiKey,
       'text',
       'translateTranscriptToKhmer',
-      async (client) =>
-        withServerRetry(
+      async (client) => {
+        if (!usedCustomKey) {
+          return await generateWithModelFallback(
+            client,
+            {
+              contents: [{ role: 'user', parts: [{ text: prompt }] }],
+              config: safeTranslateConfig,
+            },
+            model,
+            false,
+            [],
+            false,
+            { allowRateLimitFallback: true, customQueue: TRIAL_ANALYSIS_MODEL_QUEUE }
+          );
+        }
+        const resp = await withServerRetry(
           () =>
             callGenerateContentWithThinkingFallback(client, {
               model,
@@ -4121,8 +4266,12 @@ ${JSON.stringify(params.transcript.segments)}`;
             }),
           params.clientManagedOverload || effectiveStrictModel ? 1 : 2,
           2000
-        )
+        );
+        return { response: resp, modelUsed: model };
+      }
     );
+    const response = translateTranscriptRun.response;
+    const translateModelUsed = translateTranscriptRun.modelUsed || model;
 
     const extracted = extractModelText(response);
     const rawText = extracted.text;
@@ -4175,7 +4324,7 @@ ${JSON.stringify(params.transcript.segments)}`;
         params.transcript.characters && params.transcript.characters.length > 0
           ? params.transcript.characters
           : normalized.characters,
-      modelUsed: model,
+      modelUsed: translateModelUsed,
     };
   } catch (err) {
     if (err instanceof ServerGeminiEngineError) {

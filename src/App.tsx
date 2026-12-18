@@ -213,6 +213,7 @@ import {
   setActiveZeroConfigJobId,
   setServerHasSystemApiKey,
   StudioApiError,
+  SYSTEM_TRIAL_OVERLOAD_MESSAGE,
   synthesizeMultiSpeakerTts,
   synthesizeSingleLineTts,
   TIMEOUT_MEDIA_CHUNK_MS,
@@ -231,7 +232,8 @@ import {
   type MediaAnalysisAttemptDiagnostic,
 } from './utils/mediaResponseParser';
 import {
-  computeTtsConcurrency,
+  computeTrialAwareConcurrency,
+  computeTrialAwareLaunchStaggerMs,
   computeTtsLaunchStaggerMs,
   runAdaptiveParallelPool,
 } from './utils/parallelPool';
@@ -2611,6 +2613,41 @@ export default function App() {
           return;
         }
 
+        const isSystemTrialMode = apiKeyStateRef.current.keys.length === 0;
+        const isSystemTrialRateLimit =
+          isSystemTrialMode && Boolean(err.exhaustedPool || err.isRateLimit);
+
+        if (isSystemTrialRateLimit) {
+          setProgress({
+            stage: 'error',
+            message: SYSTEM_TRIAL_OVERLOAD_MESSAGE,
+            detail:
+              isAdminUser && err.detail && err.detail !== SYSTEM_TRIAL_OVERLOAD_MESSAGE
+                ? err.detail
+                : undefined,
+            rawError: isAdminUser
+              ? err.rawError || `[HTTP ${err.status}] ${err.detail || err.message}`
+              : undefined,
+            statusCode: isAdminUser ? err.status : undefined,
+            isRateLimit: true,
+            retryAfterSec: err.retryAfterSec,
+            exhaustedPool: true,
+            triedKeyCount: undefined,
+            earliestRecoveryMs: undefined,
+          });
+
+          pushToast(
+            'error',
+            'Kho API dùng thử đang quá tải tạm thời',
+            SYSTEM_TRIAL_OVERLOAD_MESSAGE,
+            {
+              label: 'Thêm Key cá nhân',
+              onClick: () => openApiKeyModal('bulk'),
+            }
+          );
+          return;
+        }
+
         setProgress({
           stage: 'error',
           message: err.exhaustedPool
@@ -4116,18 +4153,30 @@ export default function App() {
             prepared.sampleRate
           );
           if (chunks.length >= 2) {
+            const isSystemTrialPool = apiKeyStateRef.current.keys.length === 0;
             const livePool = summarizePoolHealth(apiKeyStateRef.current, Date.now());
-            const maxChunkWorkers =
-              livePool.ready >= 15 ? 5 : livePool.ready >= 4 ? 4 : Math.max(1, livePool.ready);
+            const effectiveChunkReady = isSystemTrialPool
+              ? Math.max(1, zeroConfigStatus?.poolKeyCount ?? livePool.ready)
+              : livePool.ready;
+            const maxChunkWorkers = isSystemTrialPool
+              ? computeTrialAwareConcurrency(effectiveChunkReady, true)
+              : livePool.ready >= 15
+                ? 5
+                : livePool.ready >= 4
+                  ? 4
+                  : Math.max(1, livePool.ready);
             const chunkConcurrency = Math.min(
               maxChunkWorkers,
               chunks.length - 1,
-              Math.max(1, livePool.ready)
+              Math.max(1, effectiveChunkReady)
             );
-            const chunkStaggerMs =
+            const chunkStaggerMs = computeTrialAwareLaunchStaggerMs(
+              effectiveChunkReady,
+              isSystemTrialPool,
               livePool.ready >= 10
                 ? 200
-                : Math.max(350, computeTtsLaunchStaggerMs(livePool.ready));
+                : Math.max(350, computeTtsLaunchStaggerMs(livePool.ready))
+            );
 
             setMediaStepLabel(
               isAdminUser
@@ -4315,8 +4364,16 @@ export default function App() {
                   initialConcurrency: chunkConcurrency,
                   launchStaggerMs: chunkStaggerMs,
                   signal,
-                  getDynamicConcurrencyCap: () =>
-                    summarizePoolHealth(apiKeyStateRef.current, Date.now()).ready,
+                  getDynamicConcurrencyCap: () => {
+                    const liveReady = summarizePoolHealth(apiKeyStateRef.current, Date.now()).ready;
+                    if (apiKeyStateRef.current.keys.length === 0) {
+                      return computeTrialAwareConcurrency(
+                        Math.max(1, zeroConfigStatus?.poolKeyCount ?? liveReady),
+                        true
+                      );
+                    }
+                    return liveReady;
+                  },
                   shouldThrottle: () => {
                     if (sawRateLimitInRenderRef.current) {
                       sawRateLimitInRenderRef.current = false;
@@ -6319,9 +6376,16 @@ export default function App() {
 
           mergedTtsGroupsCount = batchPlans.length;
 
+          const isSystemTrialPool = apiKeyStateRef.current.keys.length === 0;
           const liveHealth = summarizePoolHealth(apiKeyStateRef.current, Date.now());
-          const concurrency = computeTtsConcurrency(liveHealth.ready);
-          const launchStaggerMs = computeTtsLaunchStaggerMs(liveHealth.ready);
+          const effectiveReadyCount = isSystemTrialPool
+            ? Math.max(1, zeroConfigStatus?.poolKeyCount ?? liveHealth.ready)
+            : liveHealth.ready;
+          const concurrency = computeTrialAwareConcurrency(effectiveReadyCount, isSystemTrialPool);
+          const launchStaggerMs = computeTrialAwareLaunchStaggerMs(
+            effectiveReadyCount,
+            isSystemTrialPool
+          );
           concurrencyUsed = concurrency;
           sawRateLimitInRenderRef.current = false;
           let completedLines = reusedFromCache;
@@ -6570,8 +6634,16 @@ export default function App() {
               initialConcurrency: concurrency,
               launchStaggerMs,
               signal: renderSignal,
-              getDynamicConcurrencyCap: () =>
-                summarizePoolHealth(apiKeyStateRef.current, Date.now()).ready,
+              getDynamicConcurrencyCap: () => {
+                const liveReady = summarizePoolHealth(apiKeyStateRef.current, Date.now()).ready;
+                if (apiKeyStateRef.current.keys.length === 0) {
+                  return computeTrialAwareConcurrency(
+                    Math.max(1, zeroConfigStatus?.poolKeyCount ?? liveReady),
+                    true
+                  );
+                }
+                return liveReady;
+              },
               shouldThrottle: () => {
                 if (sawRateLimitInRenderRef.current) {
                   sawRateLimitInRenderRef.current = false;

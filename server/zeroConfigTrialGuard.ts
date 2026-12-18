@@ -32,6 +32,7 @@ import {
   getTrialPoolPublicPolicy,
   getVietnamDateString,
   getVietnamDayStartIso,
+  type ResolvedTrialPoolSource,
 } from './systemKeyPool.ts';
 
 export const ZERO_CONFIG_MAX_VIDEOS = DEFAULT_TRIAL_MAX_VIDEOS_PER_DAY;
@@ -53,7 +54,7 @@ export interface ZeroConfigTrialStatus {
   dailyLimit: number;
   demucsUsedToday: number;
   demucsDailyLimit: number;
-  poolSource: 'system_pool' | 'admin_vault' | 'env' | 'none';
+  poolSource: ResolvedTrialPoolSource;
   poolKeyCount: number;
 }
 
@@ -285,7 +286,7 @@ export async function getZeroConfigTrialStatus(
       demucsUsedToday: 0,
       demucsDailyLimit,
       poolSource: policy.activeSourceResolved,
-      poolKeyCount: policy.availableKeyCount,
+      poolKeyCount: policy.readyKeyCount,
     };
   }
 
@@ -303,7 +304,7 @@ export async function getZeroConfigTrialStatus(
       demucsUsedToday: 0,
       demucsDailyLimit,
       poolSource: policy.activeSourceResolved,
-      poolKeyCount: policy.availableKeyCount,
+      poolKeyCount: policy.readyKeyCount,
     };
   }
 
@@ -324,7 +325,7 @@ export async function getZeroConfigTrialStatus(
       demucsUsedToday: 0,
       demucsDailyLimit,
       poolSource: policy.activeSourceResolved,
-      poolKeyCount: policy.availableKeyCount,
+      poolKeyCount: policy.readyKeyCount,
     };
   }
 
@@ -351,7 +352,7 @@ export async function getZeroConfigTrialStatus(
       demucsUsedToday: 0,
       demucsDailyLimit,
       poolSource: policy.activeSourceResolved,
-      poolKeyCount: policy.availableKeyCount,
+      poolKeyCount: policy.readyKeyCount,
     };
   }
 
@@ -447,7 +448,7 @@ export async function getZeroConfigTrialStatus(
         demucsUsedToday,
         demucsDailyLimit,
         poolSource: policy.activeSourceResolved,
-        poolKeyCount: policy.availableKeyCount,
+        poolKeyCount: policy.readyKeyCount,
       };
     }
   } catch {
@@ -471,7 +472,7 @@ export async function getZeroConfigTrialStatus(
     demucsUsedToday,
     demucsDailyLimit,
     poolSource: policy.activeSourceResolved,
-    poolKeyCount: policy.availableKeyCount,
+    poolKeyCount: policy.readyKeyCount,
   };
 }
 

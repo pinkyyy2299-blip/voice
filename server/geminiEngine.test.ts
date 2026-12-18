@@ -1112,3 +1112,117 @@ test('serverTranslateVietnameseToKhmer rejects inputText exceeding AI_INPUT_LIMI
     setServerGeminiClientFactoryForTesting(null);
   }
 });
+
+test('Trial mode (empty customApiKey) automatically falls back gemini-2.5-flash -> gemini-2.5-flash-lite -> gemini-2.0-flash on 429/503 and TTS flash <-> pro on 429', async () => {
+  const prevEnvKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'AIzaSyTrialFallbackEnvKey00001';
+
+  const seenAnalysisModels: string[] = [];
+  const seenTtsModels: string[] = [];
+
+  setServerGeminiClientFactoryForTesting(() => ({
+    models: {
+      generateContent: async (req: { model: string }) => {
+        if (req.model.includes('-tts')) {
+          seenTtsModels.push(req.model);
+          if (req.model === 'gemini-2.5-flash-preview-tts') {
+            throw Object.assign(new Error('429 RESOURCE_EXHAUSTED'), { status: 429 });
+          }
+          return {
+            candidates: [
+              {
+                finishReason: 'STOP',
+                content: {
+                  parts: [
+                    {
+                      inlineData: {
+                        mimeType: 'audio/L16;codec=pcm;rate=24000',
+                        data: Buffer.alloc(64, 0).toString('base64'),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          };
+        }
+
+        seenAnalysisModels.push(req.model);
+        if (req.model === 'gemini-2.5-flash') {
+          throw Object.assign(new Error('429 RESOURCE_EXHAUSTED'), { status: 429 });
+        }
+        if (req.model === 'gemini-2.5-flash-lite') {
+          throw Object.assign(new Error('503 UNAVAILABLE'), { status: 503 });
+        }
+        return {
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      title: 'Trial Fallback OK',
+                      detectedLanguage: 'Tiếng Việt',
+                      characters: [
+                        { id: 'spk_1', name: 'MC', gender: 'female', ageGroup: 'young', voiceId: 'Kore' },
+                      ],
+                      segments: [
+                        {
+                          speakerId: 'spk_1',
+                          startTime: '00:00.0',
+                          endTime: '00:02.0',
+                          khmerText: 'សួស្តី!',
+                          vietnameseText: 'Xin chào!',
+                        },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      },
+    },
+  }) as never);
+
+  try {
+    // 1. Analysis in trial mode (customApiKey = null) ignores strictModel lock and falls back across 2.5-flash -> 2.5-flash-lite -> 2.0-flash
+    const analysisRes = await serverAnalyzeMediaInline(null, {
+      mediaBase64: Buffer.alloc(64, 1).toString('base64'),
+      mimeType: 'audio/wav',
+      analysisModel: 'gemini-2.5-flash',
+      strictModel: true,
+    });
+    assert.equal(analysisRes.modelUsed, 'gemini-2.0-flash');
+    assert.equal(analysisRes.autoFallbackUsed, true);
+    assert.deepEqual(seenAnalysisModels, [
+      'gemini-2.5-flash',
+      'gemini-2.5-flash-lite',
+      'gemini-2.5-flash-lite',
+      'gemini-2.0-flash',
+    ]);
+
+    // 2. TTS in trial mode (customApiKey = null) falls back flash-preview-tts -> pro-preview-tts on 429
+    const ttsRes = await serverSynthesizeSingleLineTts(null, {
+      text: 'សួស្តីបងប្អូន',
+      voiceName: 'Kore',
+      ttsModel: 'gemini-2.5-flash-preview-tts',
+      strictModel: true,
+    });
+    assert.equal(ttsRes.modelUsed, 'gemini-2.5-pro-preview-tts');
+    assert.equal(ttsRes.autoFallbackUsed, true);
+    assert.deepEqual(seenTtsModels, [
+      'gemini-2.5-flash-preview-tts',
+      'gemini-2.5-pro-preview-tts',
+    ]);
+  } finally {
+    setServerGeminiClientFactoryForTesting(null);
+    if (prevEnvKey === undefined) {
+      delete process.env.GEMINI_API_KEY;
+    } else {
+      process.env.GEMINI_API_KEY = prevEnvKey;
+    }
+  }
+});

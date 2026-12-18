@@ -36,7 +36,7 @@ export interface AdminTrialPoolConfigDto {
 export interface AdminTrialPoolResponse {
   config: AdminTrialPoolConfigDto;
   admins: AdminTrialPoolCandidate[];
-  activeSourceResolved: 'system_pool' | 'admin_vault' | 'env' | 'none';
+  activeSourceResolved: 'system_pool' | 'admin_vault' | 'env_fallback' | 'none';
   activeSourceKeyCount: number;
   envFallbackKeyCount: number;
   systemPoolMaskedKeys: AdminTrialPoolMaskedKey[];

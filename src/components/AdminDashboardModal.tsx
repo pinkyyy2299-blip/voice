@@ -142,7 +142,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   const [trialPoolAdmins, setTrialPoolAdmins] = useState<AdminTrialPoolCandidate[]>([]);
   const [trialPoolMaskedKeys, setTrialPoolMaskedKeys] = useState<AdminTrialPoolMaskedKey[]>([]);
   const [trialPoolActiveResolved, setTrialPoolActiveResolved] = useState<
-    'system_pool' | 'admin_vault' | 'env' | 'none'
+    'system_pool' | 'admin_vault' | 'env_fallback' | 'none'
   >('none');
   const [trialPoolActiveKeyCount, setTrialPoolActiveKeyCount] = useState<number>(0);
   const [trialPoolEnvKeyCount, setTrialPoolEnvKeyCount] = useState<number>(0);

@@ -470,4 +470,16 @@ describe('zeroConfigTrialGuard', () => {
     });
     assert.equal(smallAllowed.allowed, true);
   });
+
+  it('reports exact ready poolKeyCount and env_fallback poolSource in zero-config status without leaking plaintext keys', async () => {
+    const env = {
+      GEMINI_API_KEYS:
+        'AIzaSyDiagEnvKey1111111111,AIzaSyDiagEnvKey2222222222,AIzaSyDiagEnvKey3333333333',
+    };
+    const status = await getZeroConfigTrialStatus(LOCAL_USER, env);
+    assert.equal(status.enabled, true);
+    assert.equal(status.poolSource, 'env_fallback');
+    assert.equal(status.poolKeyCount, 3);
+    assert.equal(JSON.stringify(status).includes('AIzaSyDiagEnvKey'), false);
+  });
 });

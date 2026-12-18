@@ -194,9 +194,16 @@ export interface ZeroConfigTrialStatus {
   dailyLimit: number;
   demucsUsedToday: number;
   demucsDailyLimit: number;
-  poolSource: 'system_pool' | 'admin_vault' | 'env' | 'none';
+  poolSource: 'system_pool' | 'admin_vault' | 'env_fallback' | 'none';
   poolKeyCount: number;
 }
+
+export const SYSTEM_TRIAL_MAX_SHORT_429_RETRIES = 2;
+export const SYSTEM_TRIAL_SHORT_429_MAX_RETRY_AFTER_SEC = 25;
+export const SYSTEM_TRIAL_SHORT_429_MIN_WAIT_SEC = 3;
+export const SYSTEM_TRIAL_SHORT_429_DEFAULT_WAIT_SEC = 6;
+export const SYSTEM_TRIAL_OVERLOAD_MESSAGE =
+  'Kho API dùng thử đang quá tải tạm thời. Vui lòng đợi vài giây rồi bấm Thử lại ngay, hoặc thêm Gemini API Key cá nhân miễn phí để chạy tốc độ cao.';
 
 export class StudioApiError extends Error {
   status: number;
@@ -803,12 +810,15 @@ export async function fetchZeroConfigStatus(): Promise<ZeroConfigTrialStatus | n
     const used = typeof data.used === 'number' ? data.used : 0;
     const remaining =
       typeof data.remaining === 'number' ? data.remaining : Math.max(0, limit - used);
-    const poolSource =
-      data.poolSource === 'system_pool' ||
-      data.poolSource === 'admin_vault' ||
-      data.poolSource === 'env'
-        ? data.poolSource
-        : 'none';
+    const rawPoolSource = data.poolSource as string | undefined;
+    const poolSource: ZeroConfigTrialStatus['poolSource'] =
+      rawPoolSource === 'system_pool' ||
+      rawPoolSource === 'admin_vault' ||
+      rawPoolSource === 'env_fallback'
+        ? rawPoolSource
+        : rawPoolSource === 'env'
+          ? 'env_fallback'
+          : 'none';
     return {
       enabled: data.enabled,
       limit,
@@ -1126,7 +1136,8 @@ export async function executeWithKeyFailover<T>(
   const triedIds = new Set<string>();
   const keyCap = workingState ? workingState.keys.length + 2 : 1;
   const modelCap = Math.max(1, modelQueue.length * 2 + 3);
-  const maxAttempts = keyCap * modelCap + 4;
+  const maxAttempts = keyCap * modelCap + 4 + SYSTEM_TRIAL_MAX_SHORT_429_RETRIES;
+  let systemTrial429Retries = 0;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (execOptions?.signal?.aborted) {
@@ -1321,6 +1332,86 @@ export async function executeWithKeyFailover<T>(
 
       if (workingState && apiErr.isRateLimit) {
         const latestPoolState = ctx ? ctx.getKeyState() : workingState;
+        const isSystemOnlyPool =
+          currentCandidate.id === SYSTEM_KEY_ID && latestPoolState.keys.length === 0;
+        const isShortSystemTrial429 =
+          isSystemOnlyPool &&
+          (apiErr.retryAfterSec === undefined ||
+            apiErr.retryAfterSec <= SYSTEM_TRIAL_SHORT_429_MAX_RETRY_AFTER_SEC);
+
+        if (isShortSystemTrial429) {
+          const waitSec = Math.max(
+            SYSTEM_TRIAL_SHORT_429_MIN_WAIT_SEC,
+            Math.min(
+              SYSTEM_TRIAL_SHORT_429_MAX_RETRY_AFTER_SEC,
+              Math.ceil(apiErr.retryAfterSec ?? SYSTEM_TRIAL_SHORT_429_DEFAULT_WAIT_SEC)
+            )
+          );
+          if (systemTrial429Retries < SYSTEM_TRIAL_MAX_SHORT_429_RETRIES) {
+            systemTrial429Retries += 1;
+            const taskKind = modelFailover?.kind ?? 'analysis';
+            let remainingMs = waitSec * 1000;
+            let lastReportedSec = -1;
+            while (remainingMs > 0) {
+              if (execOptions?.signal?.aborted) {
+                throw createStudioAbortError();
+              }
+              const remSec = Math.max(1, Math.ceil(remainingMs / 1000));
+              if (remSec !== lastReportedSec) {
+                lastReportedSec = remSec;
+                ctx?.onTransientStatus?.({
+                  kind: taskKind,
+                  model: activeModel || 'Gemini',
+                  status: 429,
+                  message: `Hệ thống đang bận nhẹ, tự động thử lại sau ${remSec}s...`,
+                });
+              }
+              const stepMs = Math.min(1000, remainingMs);
+              const beforeMs = getNow();
+              await sleepFn(stepMs);
+              if (execOptions?.signal?.aborted) {
+                throw createStudioAbortError();
+              }
+              const afterMs = getNow();
+              const elapsedMs = Math.max(stepMs, afterMs > beforeMs ? afterMs - beforeMs : stepMs);
+              remainingMs -= elapsedMs;
+            }
+            continue;
+          }
+
+          throw new StudioApiError({
+            message: SYSTEM_TRIAL_OVERLOAD_MESSAGE,
+            status: 429,
+            detail: SYSTEM_TRIAL_OVERLOAD_MESSAGE,
+            rawError: apiErr.rawError,
+            isRateLimit: true,
+            retryAfterSec: waitSec,
+            exhaustedPool: true,
+            triedKeyCount: undefined,
+            earliestRecoveryMs: undefined,
+            modelAttempted: activeModel,
+          });
+        }
+
+        if (isSystemOnlyPool) {
+          const waitSec = Math.max(
+            SYSTEM_TRIAL_SHORT_429_MIN_WAIT_SEC,
+            Math.ceil(apiErr.retryAfterSec ?? SYSTEM_TRIAL_SHORT_429_DEFAULT_WAIT_SEC)
+          );
+          throw new StudioApiError({
+            message: SYSTEM_TRIAL_OVERLOAD_MESSAGE,
+            status: 429,
+            detail: SYSTEM_TRIAL_OVERLOAD_MESSAGE,
+            rawError: apiErr.rawError,
+            isRateLimit: true,
+            retryAfterSec: waitSec,
+            exhaustedPool: true,
+            triedKeyCount: undefined,
+            earliestRecoveryMs: undefined,
+            modelAttempted: activeModel,
+          });
+        }
+
         const cooldownSec = apiErr.retryAfterSec ?? DEFAULT_COOLDOWN_SEC;
         const cooldownUntil = nowMs + cooldownSec * 1000;
 
@@ -1605,6 +1696,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
   let passive404Rescued = false;
   let waitCycle = 0;
   let startTierIdx = 0;
+  let systemTrial429Retries = 0;
 
   while (true) {
     tierLoop: for (let tierIdx = startTierIdx; tierIdx < tierPlan.length; tierIdx++) {
@@ -1861,6 +1953,99 @@ export async function executeWithProPriorityAcrossKeys<T>(
             if (apiErr.isRateLimit || apiErr.status === 429) {
               sawRateLimit = true;
               lastRateLimitError = apiErr;
+
+              const isSystemOnlyPool =
+                candidate.id === SYSTEM_KEY_ID &&
+                (!workingState || workingState.keys.length === 0) &&
+                orderedCandidates.every((c) => c.id === SYSTEM_KEY_ID);
+              const isShortSystemTrial429 =
+                isSystemOnlyPool &&
+                (apiErr.retryAfterSec === undefined ||
+                  apiErr.retryAfterSec <= SYSTEM_TRIAL_SHORT_429_MAX_RETRY_AFTER_SEC);
+
+              if (isShortSystemTrial429) {
+                const waitSec = Math.max(
+                  SYSTEM_TRIAL_SHORT_429_MIN_WAIT_SEC,
+                  Math.min(
+                    SYSTEM_TRIAL_SHORT_429_MAX_RETRY_AFTER_SEC,
+                    Math.ceil(apiErr.retryAfterSec ?? SYSTEM_TRIAL_SHORT_429_DEFAULT_WAIT_SEC)
+                  )
+                );
+                if (systemTrial429Retries < SYSTEM_TRIAL_MAX_SHORT_429_RETRIES) {
+                  systemTrial429Retries += 1;
+                  addDiagnosticLog({
+                    level: 'warn',
+                    category: 'rotation',
+                    message: `Kho dùng thử đang bận nhẹ (429) — tự động chờ ${waitSec}s rồi thử lại (${systemTrial429Retries}/${SYSTEM_TRIAL_MAX_SHORT_429_RETRIES})`,
+                    detail: apiErr.rawError || apiErr.message,
+                  });
+                  let remainingMs = waitSec * 1000;
+                  let lastReportedSec = -1;
+                  while (remainingMs > 0) {
+                    if (options?.signal?.aborted) {
+                      throw createStudioAbortError();
+                    }
+                    const remSec = Math.max(1, Math.ceil(remainingMs / 1000));
+                    if (remSec !== lastReportedSec) {
+                      lastReportedSec = remSec;
+                      ctx?.onTransientStatus?.({
+                        kind: config.kind,
+                        model: candidateModel,
+                        status: 429,
+                        message: `Hệ thống đang bận nhẹ, tự động thử lại sau ${remSec}s...`,
+                      });
+                    }
+                    const stepMs = Math.min(1000, remainingMs);
+                    const beforeMs = getNow();
+                    await sleepFn(stepMs);
+                    if (options?.signal?.aborted) {
+                      throw createStudioAbortError();
+                    }
+                    const afterMs = getNow();
+                    const elapsedMs = Math.max(
+                      stepMs,
+                      afterMs > beforeMs ? afterMs - beforeMs : stepMs
+                    );
+                    remainingMs -= elapsedMs;
+                  }
+                  continue;
+                }
+
+                throw new StudioApiError({
+                  message: SYSTEM_TRIAL_OVERLOAD_MESSAGE,
+                  status: 429,
+                  detail: SYSTEM_TRIAL_OVERLOAD_MESSAGE,
+                  rawError: apiErr.rawError,
+                  isRateLimit: true,
+                  retryAfterSec: waitSec,
+                  exhaustedPool: true,
+                  triedKeyCount: undefined,
+                  earliestRecoveryMs: undefined,
+                  triedModels,
+                  modelAttempted: candidateModel,
+                });
+              }
+
+              if (isSystemOnlyPool) {
+                const waitSec = Math.max(
+                  SYSTEM_TRIAL_SHORT_429_MIN_WAIT_SEC,
+                  Math.ceil(apiErr.retryAfterSec ?? SYSTEM_TRIAL_SHORT_429_DEFAULT_WAIT_SEC)
+                );
+                throw new StudioApiError({
+                  message: SYSTEM_TRIAL_OVERLOAD_MESSAGE,
+                  status: 429,
+                  detail: SYSTEM_TRIAL_OVERLOAD_MESSAGE,
+                  rawError: apiErr.rawError,
+                  isRateLimit: true,
+                  retryAfterSec: waitSec,
+                  exhaustedPool: true,
+                  triedKeyCount: undefined,
+                  earliestRecoveryMs: undefined,
+                  triedModels,
+                  modelAttempted: candidateModel,
+                });
+              }
+
               rateLimitKeysForModel += 1;
 
               if (isZeroQuotaFreeTierModelError(apiErr)) {
@@ -2494,6 +2679,9 @@ export async function executeWithProPriorityAcrossKeys<T>(
 
   if (sawRateLimit) {
     const primaryRateErr = lastRateLimitError ?? lastError;
+    const isSystemOnlyPool =
+      (!workingState || workingState.keys.length === 0) &&
+      orderedCandidates.every((c) => c.id === SYSTEM_KEY_ID);
     const shortestRemainingMs = getEarliestTierRecoveryMs(
       validCandidateIds.length > 0 ? validCandidateIds : orderedCandidates.map((c) => c.id),
       allPlannedModels,
@@ -2503,6 +2691,26 @@ export async function executeWithProPriorityAcrossKeys<T>(
       shortestRemainingMs && shortestRemainingMs > 0
         ? Math.max(1, Math.ceil(shortestRemainingMs / 1000))
         : RPM_COOLDOWN_SEC;
+
+    if (isSystemOnlyPool) {
+      throw new StudioApiError({
+        message: SYSTEM_TRIAL_OVERLOAD_MESSAGE,
+        status: 429,
+        detail: SYSTEM_TRIAL_OVERLOAD_MESSAGE,
+        rawError: primaryRateErr?.rawError,
+        isRateLimit: true,
+        retryAfterSec: Math.max(
+          SYSTEM_TRIAL_SHORT_429_MIN_WAIT_SEC,
+          Math.min(60, primaryRateErr?.retryAfterSec ?? waitSec)
+        ),
+        exhaustedPool: true,
+        triedKeyCount: undefined,
+        earliestRecoveryMs: undefined,
+        triedModels,
+        modelAttempted: primaryRateErr?.modelAttempted || allPlannedModels[0],
+      });
+    }
+
     const keyCount = Math.max(1, triedKeyIds.size || orderedCandidates.length);
     const waitLabel = formatCountdownMs(waitSec * 1000);
 

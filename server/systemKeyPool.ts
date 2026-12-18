@@ -36,8 +36,12 @@ export const TRIAL_POOL_SETTING_ID = 'trial_key_pool';
 export const SYSTEM_TRIAL_POOL_VAULT_SCOPE = 'system_trial_pool';
 export const SYSTEM_POOL_CACHE_TTL_MS = 3 * 60 * 1000; // 3 minutes
 export const DEFAULT_429_COOLDOWN_MS = 15 * 60 * 1000; // 15 minutes
+export const DEFAULT_FORBIDDEN_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes
 export const DEFAULT_INVALID_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes
-export const MAX_POOL_KEYS_PER_REQUEST = 5;
+export const MAX_POOL_KEYS_PER_REQUEST = 6;
+export const SHORT_RPM_BACKOFF_MAX_RETRY_AFTER_SEC = 8;
+export const SHORT_RPM_BACKOFF_MIN_MS = 1500;
+export const SHORT_RPM_BACKOFF_MAX_MS = 3000;
 export const MAX_SYSTEM_POOL_KEYS = 200;
 
 export const DEFAULT_TRIAL_MAX_VIDEOS_PER_DAY = 10;
@@ -58,6 +62,8 @@ export interface TrialKeyPoolConfig {
   maxDemucsPerDay: number;
 }
 
+export type ResolvedTrialPoolSource = 'system_pool' | 'admin_vault' | 'env_fallback' | 'none';
+
 export interface TrialPoolPublicPolicy {
   enabled: boolean;
   source: TrialPoolSource;
@@ -67,7 +73,8 @@ export interface TrialPoolPublicPolicy {
   maxVideoDurationSec: number;
   maxDemucsPerDay: number;
   availableKeyCount: number;
-  activeSourceResolved: 'system_pool' | 'admin_vault' | 'env' | 'none';
+  readyKeyCount: number;
+  activeSourceResolved: ResolvedTrialPoolSource;
 }
 
 export interface StoredSystemPoolKey {
@@ -79,7 +86,7 @@ export interface SystemPoolKeyEntry {
   fingerprint: string;
   label: string;
   apiKey: string;
-  source: 'system_pool' | 'admin_vault' | 'env';
+  source: 'system_pool' | 'admin_vault' | 'env_fallback';
 }
 
 export interface MaskedSystemPoolKey {
@@ -113,7 +120,7 @@ interface CachedPoolSnapshot {
   cacheKey: string;
   config: TrialKeyPoolConfig;
   keys: SystemPoolKeyEntry[];
-  activeSourceResolved: 'system_pool' | 'admin_vault' | 'env' | 'none';
+  activeSourceResolved: ResolvedTrialPoolSource;
 }
 
 interface KeyHealthEntry {
@@ -390,7 +397,7 @@ export function extractEnvFallbackKeys(
       fingerprint: hashKeyFingerprint(clean),
       label: `Env Key #${out.length + 1}`,
       apiKey: clean,
-      source: 'env',
+      source: 'env_fallback',
     });
   }
   return out;
@@ -507,13 +514,23 @@ async function fetchAdminVaultKeysFromSupabase(params: {
         const rows = (await adminRes.json().catch(() => [])) as Array<{ id?: unknown }>;
         const firstId = Array.isArray(rows) && typeof rows[0]?.id === 'string' ? rows[0].id.trim() : '';
         targetAdminId = firstId;
+      } else {
+        console.warn(
+          `[systemKeyPool] Không thể truy vấn danh sách Admin hoạt động (HTTP ${adminRes.status}). Kiểm tra SUPABASE_SERVICE_ROLE_KEY.`
+        );
       }
     } catch {
+      console.warn('[systemKeyPool] Lỗi kết nối khi tìm tài khoản Admin nguồn trên Supabase.');
       return [];
     }
   }
 
-  if (!targetAdminId) return [];
+  if (!targetAdminId) {
+    console.warn('[systemKeyPool] Không tìm thấy tài khoản Admin hoạt động nào để đọc user_api_vault.');
+    return [];
+  }
+
+  const adminIdShort = targetAdminId.slice(0, 8);
 
   try {
     const vaultQuery = `${baseUrl}/rest/v1/user_api_vault?user_id=eq.${encodeURIComponent(
@@ -523,19 +540,44 @@ async function fetchAdminVaultKeysFromSupabase(params: {
       method: 'GET',
       headers,
     });
-    if (!vaultRes.ok) return [];
+    if (!vaultRes.ok) {
+      console.warn(
+        `[systemKeyPool] Không thể đọc user_api_vault của Admin (${adminIdShort}...) — HTTP ${vaultRes.status}. Kiểm tra SUPABASE_SERVICE_ROLE_KEY.`
+      );
+      return [];
+    }
     const rows = (await vaultRes.json().catch(() => [])) as Array<{ encrypted_keys?: unknown }>;
     const encryptedKeys =
       Array.isArray(rows) && typeof rows[0]?.encrypted_keys === 'string'
         ? rows[0].encrypted_keys.trim()
         : '';
-    if (!encryptedKeys) return [];
+    if (!encryptedKeys) {
+      console.warn(
+        `[systemKeyPool] Tài khoản Admin (${adminIdShort}...) chưa có dữ liệu trong bảng user_api_vault.`
+      );
+      return [];
+    }
+
+    const version = detectVaultEnvelopeVersion(encryptedKeys);
+    if (version === 'v2' && !masterSecret?.trim()) {
+      console.warn(
+        `[systemKeyPool] Không thể giải mã user_api_vault v2 của Admin (${adminIdShort}...): thiếu biến môi trường VAULT_MASTER_SECRET trên máy chủ.`
+      );
+      return [];
+    }
 
     const activeKeys = await decryptUserVaultActiveKeys({
       userId: targetAdminId,
       encryptedKeys,
       masterSecret,
     });
+    if (activeKeys.length === 0) {
+      console.warn(
+        `[systemKeyPool] Giải mã user_api_vault (${version}) của Admin (${adminIdShort}...) trả về 0 Key khả dụng (sai VAULT_MASTER_SECRET hoặc toàn bộ Key bị đánh dấu invalid).`
+      );
+      return [];
+    }
+
     return activeKeys.map((entry) => ({
       fingerprint: hashKeyFingerprint(entry.key),
       label: entry.label,
@@ -543,6 +585,9 @@ async function fetchAdminVaultKeysFromSupabase(params: {
       source: 'admin_vault' as const,
     }));
   } catch {
+    console.warn(
+      `[systemKeyPool] Ngoại lệ khi đọc hoặc giải mã user_api_vault của Admin (${adminIdShort}...).`
+    );
     return [];
   }
 }
@@ -584,6 +629,12 @@ async function loadResolvedPoolSnapshot(
   const hasSupabaseBackend = Boolean(supaConfig.valid && serviceRoleKey);
   const baseUrl = hasSupabaseBackend ? supaConfig.url.replace(/\/+$/, '') : '';
 
+  if (supaConfig.valid && !serviceRoleKey) {
+    console.warn(
+      '[systemKeyPool] Đã cấu hình SUPABASE_URL nhưng thiếu SUPABASE_SERVICE_ROLE_KEY — không thể đọc admin_settings/user_api_vault của Admin.'
+    );
+  }
+
   const config: TrialKeyPoolConfig = hasSupabaseBackend
     ? await fetchTrialKeyPoolConfigFromSupabase(baseUrl, serviceRoleKey, fetchImpl)
     : localDevConfigOverride
@@ -591,44 +642,70 @@ async function loadResolvedPoolSnapshot(
       : { ...DEFAULT_TRIAL_KEY_POOL_CONFIG };
 
   let keys: SystemPoolKeyEntry[] = [];
-  let activeSourceResolved: 'system_pool' | 'admin_vault' | 'env' | 'none' = 'none';
+  let activeSourceResolved: ResolvedTrialPoolSource = 'none';
+
+  const tryLoadSystemPool = (): boolean => {
+    if (!config.encryptedSystemKeys) return false;
+    if (!masterSecret) {
+      console.warn(
+        '[systemKeyPool] Có encryptedSystemKeys trong trial_key_pool nhưng thiếu VAULT_MASTER_SECRET nên không thể giải mã.'
+      );
+      return false;
+    }
+    const decrypted = decryptSystemPoolKeysBundle(masterSecret, config.encryptedSystemKeys);
+    if (decrypted.length > 0) {
+      keys = decrypted.map((entry) => ({
+        fingerprint: hashKeyFingerprint(entry.key),
+        label: entry.label,
+        apiKey: entry.key,
+        source: 'system_pool' as const,
+      }));
+      activeSourceResolved = 'system_pool';
+      return true;
+    }
+    console.warn(
+      '[systemKeyPool] Giải mã encryptedSystemKeys trong trial_key_pool trả về 0 Key khả dụng (kiểm tra VAULT_MASTER_SECRET).'
+    );
+    return false;
+  };
+
+  const tryLoadAdminVault = async (): Promise<boolean> => {
+    if (!hasSupabaseBackend) return false;
+    const adminKeys = await fetchAdminVaultKeysFromSupabase({
+      baseUrl,
+      serviceRoleKey,
+      masterSecret,
+      adminUserId: config.adminUserId,
+      fetchImpl,
+    });
+    if (adminKeys.length > 0) {
+      keys = adminKeys;
+      activeSourceResolved = 'admin_vault';
+      return true;
+    }
+    return false;
+  };
 
   if (config.enabled) {
-    // Priority a): `system_pool` with `encryptedSystemKeys`
-    if (config.source === 'system_pool' && config.encryptedSystemKeys && masterSecret) {
-      const decrypted = decryptSystemPoolKeysBundle(masterSecret, config.encryptedSystemKeys);
-      if (decrypted.length > 0) {
-        keys = decrypted.map((entry) => ({
-          fingerprint: hashKeyFingerprint(entry.key),
-          label: entry.label,
-          apiKey: entry.key,
-          source: 'system_pool' as const,
-        }));
-        activeSourceResolved = 'system_pool';
+    if (config.source === 'system_pool') {
+      // Priority: system_pool -> admin_vault -> env_fallback
+      if (!tryLoadSystemPool()) {
+        await tryLoadAdminVault();
+      }
+    } else {
+      // Priority: admin_vault -> system_pool -> env_fallback
+      const loadedAdmin = await tryLoadAdminVault();
+      if (!loadedAdmin) {
+        tryLoadSystemPool();
       }
     }
 
-    // Priority b): `admin_vault` from Supabase `user_api_vault`
-    if (keys.length === 0 && config.source === 'admin_vault' && hasSupabaseBackend) {
-      const adminKeys = await fetchAdminVaultKeysFromSupabase({
-        baseUrl,
-        serviceRoleKey,
-        masterSecret,
-        adminUserId: config.adminUserId,
-        fetchImpl,
-      });
-      if (adminKeys.length > 0) {
-        keys = adminKeys;
-        activeSourceResolved = 'admin_vault';
-      }
-    }
-
-    // Priority c): Environment variable fallback (`GEMINI_API_KEYS` + `GEMINI_API_KEY`)
+    // Final fallback: Environment variables (`GEMINI_API_KEYS` + `GEMINI_API_KEY`)
     if (keys.length === 0) {
       const envKeys = extractEnvFallbackKeys(env);
       if (envKeys.length > 0) {
         keys = envKeys;
-        activeSourceResolved = 'env';
+        activeSourceResolved = 'env_fallback';
       }
     }
   }
@@ -654,6 +731,10 @@ export async function getTrialPoolPublicPolicy(
   nowMs: number = Date.now()
 ): Promise<TrialPoolPublicPolicy> {
   const snapshot = await loadResolvedPoolSnapshot(env, fetchImpl, nowMs);
+  const readyKeyCount = snapshot.keys.reduce(
+    (count, entry) => count + (isKeyReady(entry.fingerprint, nowMs) ? 1 : 0),
+    0
+  );
   return {
     enabled: snapshot.config.enabled,
     source: snapshot.config.source,
@@ -663,6 +744,7 @@ export async function getTrialPoolPublicPolicy(
     maxVideoDurationSec: snapshot.config.maxVideoDurationSec,
     maxDemucsPerDay: snapshot.config.maxDemucsPerDay,
     availableKeyCount: snapshot.keys.length,
+    readyKeyCount,
     activeSourceResolved: snapshot.activeSourceResolved,
   };
 }
@@ -687,10 +769,15 @@ function isKeyReady(fingerprint: string, nowMs: number): boolean {
   return true;
 }
 
+function isKeyInvalidNow(fingerprint: string, nowMs: number): boolean {
+  const health = keyHealthMap.get(fingerprint);
+  return Boolean(health && health.invalidUntilMs > nowMs);
+}
+
 function markKeyCooldown(fingerprint: string, nowMs: number, retryAfterSec?: number): void {
   const waitMs =
     typeof retryAfterSec === 'number' && Number.isFinite(retryAfterSec) && retryAfterSec > 0
-      ? Math.min(24 * 60 * 60 * 1000, Math.max(15_000, Math.ceil(retryAfterSec * 1000)))
+      ? Math.min(24 * 60 * 60 * 1000, Math.max(5_000, Math.ceil(retryAfterSec * 1000)))
       : DEFAULT_429_COOLDOWN_MS;
   const existing = keyHealthMap.get(fingerprint) ?? { cooldownUntilMs: 0, invalidUntilMs: 0 };
   existing.cooldownUntilMs = Math.max(existing.cooldownUntilMs, nowMs + waitMs);
@@ -703,8 +790,14 @@ function markKeyTemporaryInvalid(fingerprint: string, nowMs: number): void {
   keyHealthMap.set(fingerprint, existing);
 }
 
+function markKeyForbiddenCooldown(fingerprint: string, nowMs: number): void {
+  const existing = keyHealthMap.get(fingerprint) ?? { cooldownUntilMs: 0, invalidUntilMs: 0 };
+  existing.cooldownUntilMs = Math.max(existing.cooldownUntilMs, nowMs + DEFAULT_FORBIDDEN_COOLDOWN_MS);
+  keyHealthMap.set(fingerprint, existing);
+}
+
 function classifyPoolRotatableError(err: unknown): {
-  kind: 'rate_limit' | 'invalid_key' | 'other';
+  kind: 'rate_limit' | 'invalid_key' | 'forbidden_rotate' | 'other';
   retryAfterSec?: number;
 } {
   if (!err || typeof err !== 'object') {
@@ -768,6 +861,8 @@ function classifyPoolRotatableError(err: unknown): {
     if (!isModelOnlyDenied) {
       return { kind: 'invalid_key' };
     }
+    // Model/tier-scoped 403 on this pool key -> rotate to another pool key without permanently marking invalid
+    return { kind: 'forbidden_rotate' };
   }
 
   return { kind: 'other' };
@@ -793,9 +888,15 @@ function createPoolUnavailableError(operation: string, reason: 'disabled_or_empt
   return err;
 }
 
+function defaultPoolSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /**
  * Executes an async Gemini operation using the server-side System/Admin API Key Pool
- * with round-robin selection and automatic failover across up to 5 healthy keys on 429 / invalid-key errors.
+ * with randomized starting index (prevents serverless cold-start herd on Key #0),
+ * automatic failover across up to 6 healthy keys on 429 / 403 / invalid-key errors,
+ * and 1 gentle RPM backoff retry (1.5-3s) when all tried keys hit short RPM 429 (retryAfterSec <= 8).
  */
 export async function executeWithSystemKeyPool<T>(
   operationFn: (apiKey: string) => Promise<T>,
@@ -805,12 +906,16 @@ export async function executeWithSystemKeyPool<T>(
     fetchImpl?: typeof fetch;
     nowMs?: number;
     maxAttempts?: number;
+    random?: () => number;
+    sleep?: (ms: number) => Promise<void>;
   }
 ): Promise<T> {
   const env = options?.env ?? process.env;
   const fetchImpl = options?.fetchImpl ?? fetch;
   const nowMs = options?.nowMs ?? Date.now();
   const operation = options?.operation ?? 'gemini-pool';
+  const randomFn = options?.random ?? Math.random;
+  const sleepFn = options?.sleep ?? defaultPoolSleep;
 
   const snapshot = await loadResolvedPoolSnapshot(env, fetchImpl, nowMs);
   if (!snapshot.config.enabled || snapshot.keys.length === 0) {
@@ -823,8 +928,12 @@ export async function executeWithSystemKeyPool<T>(
     throw createPoolUnavailableError(operation, 'all_cooling');
   }
 
-  const startIdx = ((roundRobinCursor % readyKeys.length) + readyKeys.length) % readyKeys.length;
-  roundRobinCursor = (roundRobinCursor + 1) % Math.max(1, readyKeys.length);
+  // Randomized starting offset per request prevents parallel Vercel Serverless invocations
+  // from slamming Key #0 simultaneously.
+  const rawRand = randomFn();
+  const safeRand = Number.isFinite(rawRand) && rawRand >= 0 ? rawRand % 1 : 0;
+  const startIdx = Math.floor(safeRand * readyKeys.length) % readyKeys.length;
+  roundRobinCursor = (startIdx + 1) % Math.max(1, readyKeys.length);
 
   const orderedCandidates = [
     ...readyKeys.slice(startIdx),
@@ -840,9 +949,13 @@ export async function executeWithSystemKeyPool<T>(
   );
 
   let lastError: unknown = null;
+  let allTriedWereRateLimit = true;
+  let minShortRetryAfterSec: number | undefined;
+  const triedFingerprints = new Set<string>();
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const candidate = orderedCandidates[attempt];
+    triedFingerprints.add(candidate.fingerprint);
     try {
       return await operationFn(candidate.apiKey);
     } catch (err) {
@@ -850,6 +963,21 @@ export async function executeWithSystemKeyPool<T>(
       const classification = classifyPoolRotatableError(err);
       if (classification.kind === 'rate_limit') {
         markKeyCooldown(candidate.fingerprint, nowMs, classification.retryAfterSec);
+        if (
+          typeof classification.retryAfterSec === 'number' &&
+          Number.isFinite(classification.retryAfterSec) &&
+          classification.retryAfterSec > 0
+        ) {
+          minShortRetryAfterSec =
+            minShortRetryAfterSec === undefined
+              ? classification.retryAfterSec
+              : Math.min(minShortRetryAfterSec, classification.retryAfterSec);
+        }
+        continue;
+      }
+      allTriedWereRateLimit = false;
+      if (classification.kind === 'forbidden_rotate') {
+        markKeyForbiddenCooldown(candidate.fingerprint, nowMs);
         continue;
       }
       if (classification.kind === 'invalid_key') {
@@ -858,6 +986,54 @@ export async function executeWithSystemKeyPool<T>(
       }
       // Non-key error (e.g., invalid user input, model not found, content safety) -> propagate directly
       throw err;
+    }
+  }
+
+  // Gentle 1-beat RPM backoff (1.5-3.0s) if every tried key hit a short RPM 429 (`retryAfterSec <= 8`):
+  // pause briefly then try 1 more key before returning 429 to the client.
+  if (
+    allTriedWereRateLimit &&
+    typeof minShortRetryAfterSec === 'number' &&
+    minShortRetryAfterSec > 0 &&
+    minShortRetryAfterSec <= SHORT_RPM_BACKOFF_MAX_RETRY_AFTER_SEC
+  ) {
+    const jitterRand = randomFn();
+    const safeJitter = Number.isFinite(jitterRand) && jitterRand >= 0 ? jitterRand % 1 : 0.5;
+    const backoffMs =
+      SHORT_RPM_BACKOFF_MIN_MS +
+      Math.floor(safeJitter * (SHORT_RPM_BACKOFF_MAX_MS - SHORT_RPM_BACKOFF_MIN_MS));
+    await sleepFn(backoffMs);
+
+    const backoffNowMs = nowMs + backoffMs;
+    const untriedCandidate = allKeys.find(
+      (entry) =>
+        !triedFingerprints.has(entry.fingerprint) && !isKeyInvalidNow(entry.fingerprint, backoffNowMs)
+    );
+    const nonInvalidPool = allKeys.filter(
+      (entry) => !isKeyInvalidNow(entry.fingerprint, backoffNowMs)
+    );
+    const fallbackCandidate =
+      untriedCandidate ??
+      (nonInvalidPool.length > 1
+        ? nonInvalidPool.find(
+            (entry) => entry.fingerprint !== orderedCandidates[maxAttempts - 1]?.fingerprint
+          ) ?? nonInvalidPool[0]
+        : nonInvalidPool[0]);
+
+    if (fallbackCandidate) {
+      try {
+        return await operationFn(fallbackCandidate.apiKey);
+      } catch (retryErr) {
+        lastError = retryErr;
+        const retryClass = classifyPoolRotatableError(retryErr);
+        if (retryClass.kind === 'rate_limit') {
+          markKeyCooldown(fallbackCandidate.fingerprint, backoffNowMs, retryClass.retryAfterSec);
+        } else if (retryClass.kind === 'forbidden_rotate') {
+          markKeyForbiddenCooldown(fallbackCandidate.fingerprint, backoffNowMs);
+        } else if (retryClass.kind === 'invalid_key') {
+          markKeyTemporaryInvalid(fallbackCandidate.fingerprint, backoffNowMs);
+        }
+      }
     }
   }
 

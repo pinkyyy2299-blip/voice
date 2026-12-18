@@ -34,6 +34,7 @@ import {
   parseRawSystemKeyLines,
   setLocalTrialPoolConfigOverride,
   type MaskedSystemPoolKey,
+  type ResolvedTrialPoolSource,
   type TrialKeyPoolConfig,
 } from './systemKeyPool.ts';
 
@@ -178,7 +179,7 @@ function buildPublicConfigResponse(params: {
   config: TrialKeyPoolConfig;
   systemPoolMaskedKeys: MaskedSystemPoolKey[];
   admins: AdminPoolCandidateSummary[];
-  activeSourceResolved: 'system_pool' | 'admin_vault' | 'env' | 'none';
+  activeSourceResolved: ResolvedTrialPoolSource;
   activeSourceKeyCount: number;
   envFallbackKeyCount: number;
   hasVaultMasterSecret: boolean;
