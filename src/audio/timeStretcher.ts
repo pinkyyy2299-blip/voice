@@ -1,7 +1,7 @@
 /**
  * Pure TypeScript WSOLA (Waveform Similarity Overlap-Add) Pitch-Preserving Time-Stretcher.
  *
- * Compresses or expands speech AudioBuffer duration (0.85x .. 1.45x) while preserving
+ * Compresses or expands speech AudioBuffer duration (0.85x .. 1.50x) while preserving
  * 100% of the speaker's original vocal pitch and timbre — completely eliminating the
  * chipmunk / high-pitch distortion caused by raw `AudioBufferSourceNode.playbackRate`.
  *
@@ -13,7 +13,7 @@
  */
 
 export const TIME_STRETCH_MIN_RATE = 0.85;
-export const TIME_STRETCH_MAX_RATE = 1.45;
+export const TIME_STRETCH_MAX_RATE = 1.5;
 export const TIME_STRETCH_PASSTHROUGH_EPSILON = 0.02;
 
 const WSOLA_WINDOW_MS = 28;

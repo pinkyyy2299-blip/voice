@@ -1,5 +1,6 @@
 import type {
   DialogueLine,
+  LineTimingMetrics,
   RecordingScriptSnapshot,
 } from '../types';
 
@@ -128,6 +129,21 @@ export function enforceHistoryLimit<T extends { id: string; createdAtMs: number 
   return { kept, evictedIds };
 }
 
+export function cloneLineTimingMetrics(
+  metrics?: Record<string, LineTimingMetrics>
+): Record<string, LineTimingMetrics> | undefined {
+  if (!metrics || typeof metrics !== 'object') return undefined;
+  const entries = Object.entries(metrics);
+  if (entries.length === 0) return undefined;
+  const cloned: Record<string, LineTimingMetrics> = {};
+  for (const [id, metric] of entries) {
+    if (metric && typeof metric === 'object') {
+      cloned[id] = { ...metric };
+    }
+  }
+  return Object.keys(cloned).length > 0 ? cloned : undefined;
+}
+
 /**
  * Deeply clones a RecordingScriptSnapshot so editing current characters/lines never mutates
  * archived history snapshots and restoring a snapshot stays completely isolated.
@@ -135,12 +151,14 @@ export function enforceHistoryLimit<T extends { id: string; createdAtMs: number 
 export function cloneScriptSnapshot(
   snapshot: RecordingScriptSnapshot
 ): RecordingScriptSnapshot {
+  const clonedMetrics = cloneLineTimingMetrics(snapshot.lineTimingMetrics);
   return {
     voiceMode: snapshot.voiceMode === 'single' ? 'single' : 'dual',
     scriptTitle: snapshot.scriptTitle || '',
     contextSummary: snapshot.contextSummary || '',
     relationshipSummary: snapshot.relationshipSummary || undefined,
     videoTimeSync: Boolean(snapshot.videoTimeSync),
+    ...(clonedMetrics ? { lineTimingMetrics: clonedMetrics } : {}),
     characters: (snapshot.characters || []).map((ch) => ({ ...ch })),
     lines: (snapshot.lines || []).map((line) => ({
       ...line,

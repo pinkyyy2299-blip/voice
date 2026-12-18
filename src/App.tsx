@@ -92,6 +92,7 @@ import {
   type BatchQueueItem,
 } from './utils/batchQueue';
 import {
+  cloneLineTimingMetrics,
   cloneScriptSnapshot,
   enforceHistoryLimit,
   formatRecordingDurationMMSS,
@@ -2190,8 +2191,14 @@ export default function App() {
         (isExportingActiveWorkspaceTake
           ? lines
           : targetRecord.scriptSnapshot?.lines ?? lines);
+      const savedTakeMetrics = cloneLineTimingMetrics(
+        targetRecord.lineTimingMetrics ?? targetRecord.scriptSnapshot?.lineTimingMetrics
+      );
       const targetMetricsForHardsub =
-        overrides?.lineTimingMetricsOverride ?? lineTimingMetrics;
+        overrides?.lineTimingMetricsOverride ??
+        (isExportingActiveWorkspaceTake && Object.keys(lineTimingMetrics).length > 0
+          ? lineTimingMetrics
+          : savedTakeMetrics ?? lineTimingMetrics);
       const hardsubCues = activeSubtitleStyle.enabled
         ? buildHardsubCues({
             lines: targetLinesForHardsub,
@@ -2513,22 +2520,24 @@ export default function App() {
       if (err instanceof StudioApiError) {
         if (isZeroConfigTerminalError(err)) {
           void refreshZeroConfigStatus();
+          const limitNum = err.trialLimit ?? 10;
+          const durSec = err.maxDurationSec ?? 0;
           setProgress({
             stage: 'error',
             message: err.message,
             detail:
               err.code === 'ZERO_CONFIG_DURATION_EXCEEDED'
-                ? `Chế độ dùng thử 0-Config chỉ áp dụng cho video ngắn tối đa ${err.maxDurationSec ?? 60} giây. Thêm API Key miễn phí để xử lý video dài hơn.`
-                : 'Nhấn nút bên dưới để xem hướng dẫn 60 giây lấy Gemini API Key miễn phí từ Google AI Studio.',
+                ? `Chế độ dùng thử đang giới hạn tối đa ${durSec > 0 ? durSec : 60} giây/video. Thêm API Key miễn phí để xử lý video dài hơn.`
+                : 'Bạn có thể chờ làm mới hạn mức lúc 00:00 giờ Việt Nam, hoặc thêm Gemini API Key cá nhân miễn phí để tiếp tục ngay.',
           });
           pushToast(
             'warning',
             err.code === 'ZERO_CONFIG_DURATION_EXCEEDED'
-              ? 'Video vượt quá giới hạn 60s của gói dùng thử 0-Config'
-              : 'Đã dùng hết 3 lượt trải nghiệm 0-Config',
+              ? `Video vượt quá giới hạn ${durSec > 0 ? durSec : 60}s của gói dùng thử`
+              : `Đã dùng hết ${limitNum} lượt dùng thử hôm nay`,
             err.message,
             {
-              label: 'Thêm Key miễn phí (60s)',
+              label: 'Thêm Key riêng',
               onClick: () => openApiKeyModal('single'),
             }
           );
@@ -3395,6 +3404,9 @@ export default function App() {
             originalSizeBytes: targetFile.size,
             payloadSizeBytes: extracted.sizeBytes,
             durationSec: extracted.durationSec,
+            sampleRate: extracted.sampleRate,
+            monoSamples: extracted.monoSamples,
+            extractionMethod: 'webaudio_wav',
           }
         : {
             transport: 'files_api',
@@ -3405,6 +3417,9 @@ export default function App() {
             originalSizeBytes: targetFile.size,
             payloadSizeBytes: extracted.sizeBytes,
             durationSec: extracted.durationSec,
+            sampleRate: extracted.sampleRate,
+            monoSamples: extracted.monoSamples,
+            extractionMethod: 'webaudio_wav',
           };
     preparedMediaCacheRef.current = {
       file: targetFile,
@@ -3913,22 +3928,15 @@ export default function App() {
         durationMs: Math.max(0, performance.now() - prepStartedAt),
       });
 
-      // Verify commercial video duration allowance AND always probe duration in 0-Config mode when missing
+      // ALWAYS resolve accurate mediaDurationSec for ALL accounts (Free, Pro, Admin, BYOK)
+      // before calling Gemini so the prompt always has an exact absolute duration anchor.
       let detectedSec = prepared.durationSec ?? (fileOverride ? null : mediaDurationSec);
-      const isZeroConfigClientMode = apiKeyStateRef.current.keys.length === 0;
-      const needsDurationProbe =
-        (!detectedSec || !Number.isFinite(detectedSec) || detectedSec <= 0) &&
-        (isZeroConfigClientMode ||
-          Boolean(
-            currentUserRef.current &&
-              evaluateCommercialAccess(currentUserRef.current).maxVideoDurationSec !== null
-          ));
-      if (needsDurationProbe) {
+      if (!detectedSec || !Number.isFinite(detectedSec) || detectedSec <= 0) {
         detectedSec = await probeMediaFileDurationSec(targetFile);
         if (signal.aborted) return { ok: false };
-        if (detectedSec && detectedSec > 0) {
-          setMediaDurationSec(detectedSec);
-        }
+      }
+      if (detectedSec && Number.isFinite(detectedSec) && detectedSec > 0) {
+        setMediaDurationSec(detectedSec);
       }
       if (detectedSec && detectedSec > 0 && currentUserRef.current) {
         const durCheck = checkVideoDurationAllowance(
@@ -5844,6 +5852,7 @@ export default function App() {
       rawOriginalAudioBufferForVad: AudioBuffer | null;
       instrumentalMode?: InstrumentalMode;
       speechOnlySkipped?: boolean;
+      demucsRateLimited?: boolean;
       fallbackReason?: string;
       effectiveVocalRemovalMode?: 'auto' | 'demucs' | 'browser';
       error?: unknown;
@@ -5896,6 +5905,7 @@ export default function App() {
                 rawOriginalAudioBufferForVad: decodedOriginal,
                 instrumentalMode: extracted.mode,
                 speechOnlySkipped: extracted.speechOnlySkipped,
+                demucsRateLimited: extracted.demucsRateLimited,
                 fallbackReason: extracted.fallbackReason,
                 effectiveVocalRemovalMode,
               };
@@ -6708,7 +6718,17 @@ export default function App() {
             detail: vocalOutcome.fallbackReason || undefined,
           });
 
-          if (isAdminMixUser && !isIntentionalLocalMode) {
+          if (vocalOutcome.instrumentalMode === 'demucs' || vocalOutcome.demucsRateLimited) {
+            void refreshZeroConfigStatus();
+          }
+
+          if (vocalOutcome.demucsRateLimited) {
+            pushToast(
+              'info',
+              'Đã dùng hết lượt tách giọng AI Demucs hôm nay',
+              'Hệ thống đã tự động chuyển sang chế độ Nhanh trình duyệt để xử lý mượt mà, không gián đoạn.'
+            );
+          } else if (isAdminMixUser && !isIntentionalLocalMode) {
             pushToast(
               'warning',
               'Tách giọng AI Demucs chưa chạy — đang dùng lọc thoại trình duyệt',
@@ -6777,12 +6797,14 @@ export default function App() {
         scriptTitle: effectiveScriptTitle,
       });
 
+      const savedLineTimingMetrics = cloneLineTimingMetrics(resolvedLineTimingMetrics);
       const scriptSnapshot = cloneScriptSnapshot({
         voiceMode: effectiveVoiceMode,
         scriptTitle: effectiveScriptTitle,
         contextSummary: effectiveContextSummary,
         relationshipSummary: effectiveRelationshipSummary || undefined,
         videoTimeSync: effectiveMixerSettings.videoTimeSync,
+        ...(savedLineTimingMetrics ? { lineTimingMetrics: savedLineTimingMetrics } : {}),
         characters: effectiveAllChars,
         lines: effectiveAllLines,
       });
@@ -6809,6 +6831,7 @@ export default function App() {
         hasOriginalVideoAudioMixed: Boolean(
           originalVideoAudioBuffer && effectiveMixerSettings.keepOriginalVideoAudio
         ),
+        ...(savedLineTimingMetrics ? { lineTimingMetrics: savedLineTimingMetrics } : {}),
         scriptSnapshot,
       };
 
@@ -7716,6 +7739,12 @@ export default function App() {
       });
     } else {
       setActiveTakeId(record.id);
+      const restoredMetrics = cloneLineTimingMetrics(
+        record.lineTimingMetrics ?? record.scriptSnapshot?.lineTimingMetrics
+      );
+      if (restoredMetrics) {
+        setLineTimingMetrics(restoredMetrics);
+      }
       setWaveformPlaySignal({
         takeId: record.id,
         seq,
@@ -7802,7 +7831,9 @@ export default function App() {
     setAiSpeakerBadge(null);
     setScriptTitle(snapshot.scriptTitle || record.title);
     setContextSummary(snapshot.contextSummary || '');
-    setLineTimingMetrics({});
+    setLineTimingMetrics(
+      cloneLineTimingMetrics(record.lineTimingMetrics ?? snapshot.lineTimingMetrics) ?? {}
+    );
     setCastingRationale('');
     setMixerSettings((prev) => ({
       ...prev,
@@ -8490,7 +8521,15 @@ export default function App() {
                 playingHistoryTakeId={playingHistoryTakeId}
                 waveformPlaySignal={waveformPlaySignal}
                 onWaveformPlaybackChange={handleWaveformPlaybackChange}
-                onSelectTake={(take) => setActiveTakeId(take.id)}
+                onSelectTake={(take) => {
+                  setActiveTakeId(take.id);
+                  const restoredMetrics = cloneLineTimingMetrics(
+                    take.lineTimingMetrics ?? take.scriptSnapshot?.lineTimingMetrics
+                  );
+                  if (restoredMetrics) {
+                    setLineTimingMetrics(restoredMetrics);
+                  }
+                }}
                 onPlayPauseTake={handlePlayPauseTake}
                 onDownloadTake={handleDownloadTake}
                 onRestoreScript={handleRestoreScript}

@@ -293,7 +293,32 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
     onActiveLineChange?.(isPlaying || currentTime > 0 ? activeLineId : null);
   }, [activeLineId, isPlaying, currentTime, onActiveLineChange]);
 
-  const AV_SYNC_DRIFT_THRESHOLD_SEC = 0.08;
+  const AV_SYNC_DRIFT_THRESHOLD_SEC = 0.06;
+
+  const waitForMediaReady = (
+    media: HTMLMediaElement | null | undefined,
+    timeoutMs = 1500
+  ): Promise<void> => {
+    if (!media || media.readyState >= 2) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        media.removeEventListener('canplay', done);
+        media.removeEventListener('loadeddata', done);
+        media.removeEventListener('error', done);
+        resolve();
+      };
+      const timer = window.setTimeout(done, timeoutMs);
+      media.addEventListener('canplay', done, { once: true });
+      media.addEventListener('loadeddata', done, { once: true });
+      media.addEventListener('error', done, { once: true });
+    });
+  };
 
   const syncDubAudioToVideo = (forceResume = false) => {
     const vid = videoRef.current;
@@ -302,21 +327,25 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
     if (!hasVideoSource || !vid) return;
     const t = vid.currentTime;
     setCurrentTime(t);
-    if (bgVid && Math.abs(bgVid.currentTime - t) > 0.15) {
+    if (bgVid && Math.abs(bgVid.currentTime - t) > 0.12) {
       bgVid.currentTime = t;
     }
     if (effectiveAudioSource === 'dub' && aud && activeTake) {
+      if (vid.seeking || vid.readyState < 2) {
+        if (!aud.paused) aud.pause();
+        return;
+      }
       const audDur = Number.isFinite(aud.duration) && aud.duration > 0 ? aud.duration : Infinity;
       if (t < audDur && Math.abs(aud.currentTime - t) > AV_SYNC_DRIFT_THRESHOLD_SEC) {
         aud.currentTime = t;
       }
-      if (forceResume && !vid.paused && aud.paused && t < audDur - 0.05) {
+      if (forceResume && !vid.paused && !vid.seeking && vid.readyState >= 3 && aud.paused && t < audDur - 0.05) {
         void aud.play().catch(() => {});
       }
     }
   };
 
-  // Smooth RAF sync loop while playing (locked to 0.08s drift tolerance)
+  // Smooth RAF sync loop while playing (locked to 0.06s drift tolerance)
   useEffect(() => {
     if (!isPlaying) return;
     let rafId = 0;
@@ -328,16 +357,20 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
       if (hasVideoSource && vid) {
         const t = vid.currentTime;
         setCurrentTime(t);
-        if (bgVid && Math.abs(bgVid.currentTime - t) > 0.15) {
+        if (bgVid && Math.abs(bgVid.currentTime - t) > 0.12) {
           bgVid.currentTime = t;
         }
         if (effectiveAudioSource === 'dub' && aud && activeTake) {
           const audDur = Number.isFinite(aud.duration) && aud.duration > 0 ? aud.duration : Infinity;
-          if (Math.abs(aud.currentTime - t) > AV_SYNC_DRIFT_THRESHOLD_SEC && t < audDur) {
-            aud.currentTime = t;
-          }
-          if (!vid.paused && vid.readyState >= 3 && aud.paused && t < audDur - 0.05) {
-            void aud.play().catch(() => {});
+          if (vid.seeking || vid.readyState < 3) {
+            if (!aud.paused) aud.pause();
+          } else {
+            if (Math.abs(aud.currentTime - t) > AV_SYNC_DRIFT_THRESHOLD_SEC && t < audDur) {
+              aud.currentTime = t;
+            }
+            if (!vid.paused && aud.paused && t < audDur - 0.05) {
+              void aud.play().catch(() => {});
+            }
           }
         }
       } else if (aud) {
@@ -371,12 +404,18 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
           if (bgVid) bgVid.currentTime = 0;
           if (aud) aud.currentTime = 0;
         }
+        await Promise.all([
+          waitForMediaReady(vid),
+          aud && activeTake ? waitForMediaReady(aud) : Promise.resolve(),
+        ]);
+        const targetStartSec = vid.currentTime;
         if (bgVid) {
-          bgVid.currentTime = vid.currentTime;
+          bgVid.currentTime = targetStartSec;
           void bgVid.play().catch(() => {});
         }
         if (aud && activeTake) {
-          aud.currentTime = Math.min(vid.currentTime, aud.duration || vid.currentTime);
+          const maxAud = Number.isFinite(aud.duration) && aud.duration > 0 ? aud.duration : targetStartSec;
+          aud.currentTime = Math.min(targetStartSec, maxAud);
           await Promise.allSettled([vid.play(), aud.play()]);
         } else {
           await vid.play();
@@ -386,6 +425,7 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
         if (aud.ended || aud.currentTime >= (aud.duration || effectiveDuration) - 0.08) {
           aud.currentTime = 0;
         }
+        await waitForMediaReady(aud);
         await aud.play();
         setIsPlaying(true);
       }
@@ -706,7 +746,7 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
                       src={videoUrl}
                       playsInline
                       muted={effectiveAudioSource === 'dub'}
-                      preload="metadata"
+                      preload="auto"
                       onLoadedMetadata={(e) => {
                         const dur = e.currentTarget.duration;
                         if (Number.isFinite(dur) && dur > 0) setDuration(dur);
@@ -720,7 +760,11 @@ export const Step3VideoPreviewStage: React.FC<Step3VideoPreviewStageProps> = ({
                       }}
                       onTimeUpdate={() => syncDubAudioToVideo(false)}
                       onPlaying={() => syncDubAudioToVideo(true)}
-                      onSeeked={() => syncDubAudioToVideo(false)}
+                      onSeeking={() => {
+                        bgVideoRef.current?.pause();
+                        dubAudioRef.current?.pause();
+                      }}
+                      onSeeked={() => syncDubAudioToVideo(true)}
                       onWaiting={() => {
                         bgVideoRef.current?.pause();
                         dubAudioRef.current?.pause();

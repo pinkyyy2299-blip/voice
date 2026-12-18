@@ -680,6 +680,84 @@ export interface SnapSpeechOnsetOptions {
  * for the nearest sustained real speech onset (RMS >= 0.015) and smoothly snaps `startTime`
  * (and shifts `endTime` proportionally while preserving non-overlap and minimum 0.25s span).
  */
+/**
+ * Applies a zero-dependency 2nd-order Butterworth vocal band-pass cascade (300Hz HPF -> 3200Hz LPF)
+ * to isolate human speech formants while rejecting low-frequency BGM kick/sub-bass (<250Hz)
+ * and high-frequency percussion/hiss (>3500Hz).
+ */
+export function applyVocalBandpassFilter(
+  samples: Float32Array,
+  sampleRate: number,
+  lowCutHz = 300,
+  highCutHz = 3200
+): Float32Array {
+  const len = samples.length;
+  if (len === 0 || !Number.isFinite(sampleRate) || sampleRate <= 0) {
+    return samples;
+  }
+
+  const nyquist = sampleRate * 0.5;
+  const safeLow = Math.max(20, Math.min(lowCutHz, nyquist * 0.45));
+  const safeHigh = Math.max(safeLow + 200, Math.min(highCutHz, nyquist * 0.92));
+
+  // 1. 2nd-order Butterworth High-Pass Filter at safeLow (300Hz)
+  const runBiquad = (
+    input: Float32Array,
+    b0: number,
+    b1: number,
+    b2: number,
+    a1: number,
+    a2: number
+  ): Float32Array => {
+    const out = new Float32Array(input.length);
+    let x1 = 0;
+    let x2 = 0;
+    let y1 = 0;
+    let y2 = 0;
+    for (let i = 0; i < input.length; i++) {
+      const x0 = input[i];
+      const y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+      out[i] = y0;
+      x2 = x1;
+      x1 = x0;
+      y2 = y1;
+      y1 = y0;
+    }
+    return out;
+  };
+
+  const q = Math.SQRT1_2; // Butterworth Q = 0.7071
+  const w0Hp = (2 * Math.PI * safeLow) / sampleRate;
+  const cosHp = Math.cos(w0Hp);
+  const alphaHp = Math.sin(w0Hp) / (2 * q);
+  const a0Hp = 1 + alphaHp;
+  const hpOut = runBiquad(
+    samples,
+    ((1 + cosHp) / 2) / a0Hp,
+    -(1 + cosHp) / a0Hp,
+    ((1 + cosHp) / 2) / a0Hp,
+    (-2 * cosHp) / a0Hp,
+    (1 - alphaHp) / a0Hp
+  );
+
+  // 2. 2nd-order Butterworth Low-Pass Filter at safeHigh (3200Hz)
+  if (safeHigh >= nyquist * 0.9) {
+    return hpOut;
+  }
+  const w0Lp = (2 * Math.PI * safeHigh) / sampleRate;
+  const cosLp = Math.cos(w0Lp);
+  const alphaLp = Math.sin(w0Lp) / (2 * q);
+  const a0Lp = 1 + alphaLp;
+  return runBiquad(
+    hpOut,
+    ((1 - cosLp) / 2) / a0Lp,
+    (1 - cosLp) / a0Lp,
+    ((1 - cosLp) / 2) / a0Lp,
+    (-2 * cosLp) / a0Lp,
+    (1 - alphaLp) / a0Lp
+  );
+}
+
 export function snapSegmentsToSpeechOnset<
   T extends { startTime?: string; endTime?: string }
 >(
@@ -725,14 +803,18 @@ export function snapSegmentsToSpeechOnset<
   const numFrames = Math.floor(monoSamples.length / frameSamples);
   if (numFrames <= 0) return segments;
 
-  const totalAudioSec = monoSamples.length / sampleRate;
+  // Isolate vocal speech formants (300–3200Hz) so low-end BGM kick/bass & high-end shimmer
+  // cannot mask or trigger false speech onset detection.
+  const vocalSamples = applyVocalBandpassFilter(monoSamples, sampleRate, 300, 3200);
+
+  const totalAudioSec = vocalSamples.length / sampleRate;
   const frameRms = new Float32Array(numFrames);
   for (let f = 0; f < numFrames; f++) {
     const startIdx = f * frameSamples;
-    const endIdx = Math.min(monoSamples.length, startIdx + frameSamples);
+    const endIdx = Math.min(vocalSamples.length, startIdx + frameSamples);
     let sumSq = 0;
     for (let i = startIdx; i < endIdx; i++) {
-      const v = monoSamples[i];
+      const v = vocalSamples[i];
       sumSq += v * v;
     }
     frameRms[f] = Math.sqrt(sumSq / Math.max(1, endIdx - startIdx));
@@ -740,14 +822,33 @@ export function snapSegmentsToSpeechOnset<
 
   const measureWindowRms = (startSec: number, durationSec: number): number => {
     const s0 = Math.max(0, Math.floor(startSec * sampleRate));
-    const s1 = Math.min(monoSamples.length, Math.max(s0 + 1, Math.ceil((startSec + durationSec) * sampleRate)));
+    const s1 = Math.min(
+      vocalSamples.length,
+      Math.max(s0 + 1, Math.ceil((startSec + durationSec) * sampleRate))
+    );
     if (s1 <= s0) return 0;
     let sumSq = 0;
     for (let i = s0; i < s1; i++) {
-      const v = monoSamples[i];
+      const v = vocalSamples[i];
       sumSq += v * v;
     }
     return Math.sqrt(sumSq / (s1 - s0));
+  };
+
+  // Estimate local BGM floor (20th percentile vocal-band RMS in ±2.5s window) so steady
+  // mid-band background music does not fool onset detection.
+  const estimateLocalBgmFloor = (centerSec: number): number => {
+    const winLo = Math.max(0, Math.floor((centerSec - 2.5) / frameSec));
+    const winHi = Math.min(numFrames - 1, Math.ceil((centerSec + 2.5) / frameSec));
+    const count = winHi - winLo + 1;
+    if (count < 10) return 0;
+    const slice = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+      slice[i] = frameRms[winLo + i];
+    }
+    slice.sort();
+    const p20Idx = Math.max(0, Math.min(count - 1, Math.floor(count * 0.2)));
+    return slice[p20Idx];
   };
 
   const sustainedFrames = Math.max(1, Math.ceil(sustainedSpeechSec / frameSec));
@@ -770,8 +871,12 @@ export function snapSegmentsToSpeechOnset<
       continue;
     }
 
+    const localFloorRms = estimateLocalBgmFloor(origStart);
+    const effectiveSilenceThreshold = Math.max(silenceRmsThreshold, localFloorRms * 1.45);
+    const effectiveSpeechThreshold = Math.max(speechRmsThreshold, localFloorRms * 2.15);
+
     const startRms = measureWindowRms(origStart, onsetCheckWindowSec);
-    if (startRms >= silenceRmsThreshold) {
+    if (startRms >= effectiveSilenceThreshold) {
       result.push(seg);
       prevResolvedEndSec = origEnd !== null ? Math.max(origStart + 0.25, origEnd) : origStart + 0.25;
       continue;
@@ -800,12 +905,12 @@ export function snapSegmentsToSpeechOnset<
 
     for (let f = loFrame; f <= hiFrame; f++) {
       // Must be a true speech onset transition (or the first active frame right at loFrame)
-      if (f > loFrame && frameRms[f - 1] >= speechRmsThreshold) {
+      if (f > loFrame && frameRms[f - 1] >= effectiveSpeechThreshold) {
         continue;
       }
       let isSustained = true;
       for (let k = 0; k < sustainedFrames; k++) {
-        if (frameRms[f + k] < speechRmsThreshold) {
+        if (frameRms[f + k] < effectiveSpeechThreshold) {
           isSustained = false;
           break;
         }

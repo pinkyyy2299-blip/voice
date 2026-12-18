@@ -40,7 +40,12 @@ export interface TimelineConfig {
  * and computes smooth ducking + fade-in/fade-out BGM gain curves.
  */
 export const MIN_SAFE_TTS_PLAYBACK_RATE = 0.85;
-export const MAX_SAFE_TTS_PLAYBACK_RATE = 1.4;
+export const NORMAL_AUTO_FIT_MAX_RATE = 1.35;
+export const ANTI_DOMINO_MAX_RATE = 1.5;
+export const ANTI_DOMINO_MIN_GAP_SEC = 0.04;
+export const DRIFT_RECOVERY_THRESHOLD_SEC = 0.35;
+export const DRIFT_RECOVERY_GAP_THRESHOLD_SEC = 0.3;
+export const MAX_SAFE_TTS_PLAYBACK_RATE = 1.5;
 export const LAST_LINE_VIDEO_FIT_MAX_RATE = 1.4;
 
 export function computeMixTimeline(
@@ -103,8 +108,10 @@ export interface VideoSyncedSegmentInput extends TimelineSegmentInput {
 export interface VideoSyncedTimelineConfig {
   playbackSpeed: number; // user baseline speed (typically 1.0)
   autoFitToSlot: boolean;
-  maxAutoFitRate?: number; // default 1.3x
-  minGapSec?: number; // anti-overlap minimum gap (default 0.08s)
+  maxAutoFitRate?: number; // normal auto-fit cap (default 1.35x)
+  antiDominoMaxRate?: number; // emergency pitch-preserving WSOLA cap when about to push next line (default 1.50x)
+  minGapSec?: number; // standard anti-overlap minimum gap (default 0.08s)
+  antiDominoMinGapSec?: number; // tightened anti-domino gap when locking next line to targetStartSec (default 0.04s)
   slotSafetyMarginSec?: number; // margin before next line start (default 0.1s)
   videoDurationSec?: number; // actual original video duration
   bgmBaseGain: number; // 0 - 1
@@ -116,12 +123,12 @@ export interface VideoSyncedTimelineConfig {
 /**
  * Exact Video Time-Sync Timeline Scheduler:
  * 1. Places each trimmed line at its exact targetStartSec from the source video.
- * 2. Computes available slot `maxSlot = nextStart - currentStart - 0.1s` (or `endTime - startTime`
- *    when the next line starts further away).
- * 3. When `autoFitToSlot` is enabled and speech exceeds `maxSlot`, smoothly speeds up
- *    `playbackRate = Math.min(voiceDuration / maxSlot, 1.3)`.
- * 4. Anti-overlap guard: if line `i-1` still finishes too close to line `i`, nudges line `i`
- *    forward so there is always at least `0.08s` separation and voices NEVER overlap.
+ * 2. Normally auto-fits overflow speech via WSOLA up to `1.35x`.
+ * 3. Anti-domino lock: if a line would push the next line past its original `targetStartSec`
+ *    (`wasPushed`), allows pitch-preserving WSOLA up to `1.50x` and/or tightens `minGapSec` down
+ *    to `0.04s` so the next line locks onto its exact lip-sync onset.
+ * 4. Drift recovery: if cumulative delay exceeds `0.35s`, disables Smart Gap Borrowing and compresses
+ *    into the next silence (`gap > 0.3s`) so accumulated drift is recovered cleanly instead of cascading.
  * 5. Guarantees `totalDurationSec = Math.max(videoDurationSec, lastVoiceEnd + 0.5)`.
  */
 export function computeVideoSyncedTimeline(
@@ -134,9 +141,25 @@ export function computeVideoSyncedTimeline(
   );
   const maxRate = Math.max(
     baseSpeed,
-    Math.min(MAX_SAFE_TTS_PLAYBACK_RATE, config.maxAutoFitRate ?? MAX_SAFE_TTS_PLAYBACK_RATE)
+    Math.min(MAX_SAFE_TTS_PLAYBACK_RATE, config.maxAutoFitRate ?? NORMAL_AUTO_FIT_MAX_RATE)
+  );
+  const antiDominoMaxRate = Math.max(
+    maxRate,
+    Math.min(
+      MAX_SAFE_TTS_PLAYBACK_RATE,
+      config.antiDominoMaxRate ??
+        (config.maxAutoFitRate === undefined ? ANTI_DOMINO_MAX_RATE : maxRate)
+    )
   );
   const minGapSec = Math.max(0.02, config.minGapSec ?? 0.08);
+  const antiDominoMinGapSec = Math.max(
+    0.02,
+    Math.min(
+      minGapSec,
+      config.antiDominoMinGapSec ??
+        (config.minGapSec === undefined ? ANTI_DOMINO_MIN_GAP_SEC : minGapSec)
+    )
+  );
   const slotSafetyMargin = Math.max(0.02, config.slotSafetyMarginSec ?? 0.1);
   const videoDurationSec = Math.max(0, config.videoDurationSec ?? 0);
 
@@ -161,10 +184,16 @@ export function computeVideoSyncedTimeline(
           : prevEndSec + minGapSec;
     desiredStarts.push(desiredStart);
 
-    // Anti-overlap guard: never allow two speakers to talk over each other
-    const minAllowedStart = i === 0 ? 0 : prevEndSec + minGapSec;
+    // Anti-overlap guard with anti-domino gap tightening:
+    // If keeping full `minGapSec` (0.08s) would push this line late past `desiredStart`,
+    // allow tightening separation down to `antiDominoMinGapSec` (0.04s) to lock onto lip-sync onset.
+    const normalMinStart = i === 0 ? 0 : prevEndSec + minGapSec;
+    const tightMinStart = i === 0 ? 0 : prevEndSec + antiDominoMinGapSec;
+    const minAllowedStart =
+      i > 0 && normalMinStart > desiredStart + 0.001 ? tightMinStart : normalMinStart;
     const actualStart = Math.max(desiredStart, minAllowedStart);
-    const wasPushed = i > 0 && actualStart > desiredStart + 0.001;
+    const currentDriftSec = i > 0 ? Math.max(0, actualStart - desiredStart) : 0;
+    const wasPushed = currentDriftSec > 0.001;
 
     // Compute available time slot `maxSlot` with Smart Gap Borrowing
     const hasNextStart =
@@ -183,14 +212,36 @@ export function computeVideoSyncedTimeline(
         ? seg.targetEndSec - actualStart
         : null;
 
+    const naturalSilenceAfterSec =
+      hasNextStart &&
+      seg.targetEndSec !== null &&
+      Number.isFinite(seg.targetEndSec) &&
+      nextSeg!.targetStartSec! > seg.targetEndSec
+        ? nextSeg!.targetStartSec! - seg.targetEndSec
+        : 0;
+
+    // Drift recovery mode: when cumulative drift exceeds 0.35s, do NOT borrow extra dead air;
+    // instead use the next silent gap (> 0.3s) to absorb the accumulated delay and snap the
+    // following line right back to its exact `targetStartSec`.
+    const isRecoveringDrift = currentDriftSec > DRIFT_RECOVERY_THRESHOLD_SEC;
+    const canRecoverAtUpcomingGap =
+      isRecoveringDrift &&
+      hasNextStart &&
+      naturalSilenceAfterSec > DRIFT_RECOVERY_GAP_THRESHOLD_SEC;
+
     let maxSlot: number | null = null;
     if (gapToNextSlot !== null && declaredSlot !== null) {
-      // Smart Gap Borrowing: when silence follows this line, allow borrowing up to +0.6s
-      // so speech flows naturally without unnecessary speedup followed by dead air.
-      maxSlot =
-        gapToNextSlot > declaredSlot
-          ? Math.min(gapToNextSlot, declaredSlot + 0.6)
-          : Math.min(gapToNextSlot, declaredSlot);
+      if (isRecoveringDrift) {
+        // Prioritize finishing cleanly before nextSeg.targetStartSec to eliminate cumulative drift
+        maxSlot = gapToNextSlot;
+      } else {
+        // Smart Gap Borrowing: when silence follows this line, allow borrowing up to +0.6s
+        // so speech flows naturally without unnecessary speedup followed by dead air.
+        maxSlot =
+          gapToNextSlot > declaredSlot
+            ? Math.min(gapToNextSlot, declaredSlot + 0.6)
+            : Math.min(gapToNextSlot, declaredSlot);
+      }
     } else if (gapToNextSlot !== null) {
       maxSlot = gapToNextSlot;
     } else if (declaredSlot !== null) {
@@ -202,6 +253,29 @@ export function computeVideoSyncedTimeline(
     if (config.autoFitToSlot && maxSlot !== null && maxSlot > 0.15 && baseDuration > maxSlot) {
       const neededRate = seg.voiceDurationSec / maxSlot;
       rate = Math.min(Math.max(baseSpeed, neededRate), maxRate);
+    }
+
+    // Anti-domino compression (up to 1.50x) & drift recovery:
+    // If the normal-fitted line would still push `nextSeg` past its original `targetStartSec`
+    // (or we are recovering >0.35s cumulative drift into an upcoming >0.3s gap), boost WSOLA
+    // rate up to `antiDominoMaxRate` (1.50x), optionally tightening gap down to `0.04s`,
+    // to lock the next line onto its exact lip-sync onset.
+    if (config.autoFitToSlot && hasNextStart && antiDominoMaxRate > rate) {
+      const nextTargetStart = nextSeg!.targetStartSec!;
+      const projectedEnd = actualStart + seg.voiceDurationSec / rate;
+      const wouldPushNextWithNormalGap = projectedEnd + minGapSec > nextTargetStart + 0.001;
+      if (wouldPushNextWithNormalGap || canRecoverAtUpcomingGap) {
+        const availNormalGap = nextTargetStart - actualStart - minGapSec;
+        const availTightGap = nextTargetStart - actualStart - antiDominoMinGapSec;
+        if (availNormalGap > 0.15 && seg.voiceDurationSec / availNormalGap <= antiDominoMaxRate) {
+          rate = Math.max(rate, seg.voiceDurationSec / availNormalGap);
+        } else if (availTightGap > 0.15) {
+          const neededTightRate = seg.voiceDurationSec / availTightGap;
+          rate = Math.max(rate, Math.min(antiDominoMaxRate, neededTightRate));
+        } else {
+          rate = Math.max(rate, antiDominoMaxRate);
+        }
+      }
     }
 
     // Last-line video-end protection: prevent FFmpeg `-shortest` from abruptly chopping the final
@@ -247,7 +321,7 @@ export function computeVideoSyncedTimeline(
       MAX_SAFE_TTS_PLAYBACK_RATE,
       Math.max(maxRate, baseSpeed, LAST_LINE_VIDEO_FIT_MAX_RATE)
     );
-    const tailMinGapSec = Math.max(0.05, Math.min(minGapSec, 0.05));
+    const tailMinGapSec = 0.05;
     const lastIdx = voiceEvents.length - 1;
     const lastEv = voiceEvents[lastIdx];
     const lastSeg = segments[lastIdx];

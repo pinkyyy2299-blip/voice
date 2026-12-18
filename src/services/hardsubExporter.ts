@@ -9,6 +9,7 @@ import {
 import {
   buildFfmpegAspectVideoFilter,
   clampOriginalVolumeRatio,
+  clampTargetFps,
   inferVideoInputExtension,
   resolveAspectExportDimensions,
 } from '../audio/ffmpegCommandBuilder';
@@ -237,8 +238,105 @@ export function collectHardsubExportFonts(
   return Array.from(fonts);
 }
 
+export interface HardsubFramePlan {
+  fps: number;
+  totalFrames: number;
+  frameDurationUs: number;
+  videoDurationSec: number;
+}
+
+/**
+ * Pure deterministic frame timing plan for WebCodecs Hardsub export.
+ * Uses `Math.round(durationSec * fps)` frames with exact integer microsecond timestamps.
+ */
+export function computeHardsubFramePlan(durationSec: number, fps: number): HardsubFramePlan {
+  const safeFps = clampTargetFps(fps);
+  const safeDuration = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 1 / safeFps;
+  const totalFrames = Math.max(1, Math.round(safeDuration * safeFps));
+  const frameDurationUs = Math.round(1_000_000 / safeFps);
+  return {
+    fps: safeFps,
+    totalFrames,
+    frameDurationUs,
+    videoDurationSec: totalFrames / safeFps,
+  };
+}
+
+export function computeHardsubFrameTimestampUs(frameIdx: number, fps: number): number {
+  const safeFps = clampTargetFps(fps);
+  return Math.round((Math.max(0, frameIdx) * 1_000_000) / safeFps);
+}
+
+export interface HardsubAudioTimingPlan {
+  sampleRate: number;
+  targetSamples: number;
+  targetDurationSec: number;
+  audioDurationDeltaSec: number;
+  trimmedSamples: number;
+  paddedSamples: number;
+}
+
+/**
+ * Computes exact PCM audio sample length to match WebCodecs video duration (`totalFrames / fps`),
+ * ensuring audio/video duration delta stays strictly < 40ms (typically < 1ms).
+ */
+export function computeHardsubAudioTimingPlan(params: {
+  audioLengthSamples: number;
+  sampleRate: number;
+  targetDurationSec: number;
+}): HardsubAudioTimingPlan {
+  const safeRate =
+    Number.isFinite(params.sampleRate) && params.sampleRate > 0 ? Math.round(params.sampleRate) : 44100;
+  const safeTargetDur =
+    Number.isFinite(params.targetDurationSec) && params.targetDurationSec > 0
+      ? params.targetDurationSec
+      : Math.max(1024, params.audioLengthSamples) / safeRate;
+  const targetSamples = Math.max(1, Math.round(safeTargetDur * safeRate));
+  const inputLen = Math.max(0, Math.floor(params.audioLengthSamples));
+  const trimmedSamples = Math.max(0, inputLen - targetSamples);
+  const paddedSamples = Math.max(0, targetSamples - inputLen);
+  const effectiveAudioDur = targetSamples / safeRate;
+  return {
+    sampleRate: safeRate,
+    targetSamples,
+    targetDurationSec: safeTargetDur,
+    audioDurationDeltaSec: Math.abs(effectiveAudioDur - safeTargetDur),
+    trimmedSamples,
+    paddedSamples,
+  };
+}
+
+export function computeHardsubAudioChunkTimestampUs(sampleOffset: number, sampleRate: number): number {
+  const safeRate = Number.isFinite(sampleRate) && sampleRate > 0 ? sampleRate : 44100;
+  return Math.round((Math.max(0, sampleOffset) / safeRate) * 1_000_000);
+}
+
+/**
+ * Trims or zero-pads stereo planar Float32Arrays to exact `targetSamples` length so
+ * WebCodecs 1-pass MP4 audio matches exact encoded video duration with zero tail drift.
+ */
+export function fitPlanarStereoToExactLength(
+  left: Float32Array,
+  right: Float32Array,
+  targetSamples: number
+): { left: Float32Array; right: Float32Array; length: number } {
+  const safeTarget = Math.max(1, Math.floor(targetSamples));
+  if (left.length === safeTarget && right.length === safeTarget) {
+    return { left, right, length: safeTarget };
+  }
+  const outLeft = new Float32Array(safeTarget);
+  const outRight = new Float32Array(safeTarget);
+  const copyL = Math.min(left.length, safeTarget);
+  const copyR = Math.min(right.length, safeTarget);
+  outLeft.set(left.subarray(0, copyL), 0);
+  outRight.set(right.subarray(0, copyR), 0);
+  return { left: outLeft, right: outRight, length: safeTarget };
+}
+
 /**
  * Pure FFmpeg argument builder for transparent PNG subtitle overlay fallback.
+ * Locks video to CFR (`-vsync cfr -r <targetFps>`) starting at `setpts=PTS-STARTPTS`
+ * alongside `aresample=async=1:first_pts=0` for guaranteed A/V synchronization.
  */
 export function buildFfmpegSubtitleOverlayArgs(params: {
   videoInputPath: string;
@@ -252,6 +350,7 @@ export function buildFfmpegSubtitleOverlayArgs(params: {
   hasOriginalAudio: boolean;
   exportAspectRatio?: ExportAspectRatio;
   videoFitMode?: VideoFitMode;
+  targetFps?: number;
 }): string[] {
   const {
     videoInputPath,
@@ -265,8 +364,10 @@ export function buildFfmpegSubtitleOverlayArgs(params: {
     hasOriginalAudio,
     exportAspectRatio = 'original',
     videoFitMode = 'blur_pad',
+    targetFps,
   } = params;
 
+  const safeFpsStr = String(clampTargetFps(targetFps));
   const args: string[] = ['-fflags', '+genpts', '-i', videoInputPath, '-i', audioInputPath];
   for (const item of overlayFiles) {
     args.push('-i', item.path);
@@ -275,7 +376,7 @@ export function buildFfmpegSubtitleOverlayArgs(params: {
   const baseVideoFilter =
     exportAspectRatio !== 'original'
       ? `[0:v]${buildFfmpegAspectVideoFilter(width, height, videoFitMode)},format=rgba[vbase]`
-      : `[0:v]scale=${width}:${height}:flags=lanczos,format=rgba[vbase]`;
+      : `[0:v]scale=${width}:${height}:flags=lanczos,setpts=PTS-STARTPTS,format=rgba[vbase]`;
 
   const filterParts: string[] = [baseVideoFilter];
 
@@ -317,6 +418,10 @@ export function buildFfmpegSubtitleOverlayArgs(params: {
     `[${finalVideoLabel}]`,
     '-map',
     '[aout]',
+    '-vsync',
+    'cfr',
+    '-r',
+    safeFpsStr,
     '-c:v',
     'libx264',
     '-preset',
@@ -390,37 +495,112 @@ async function loadVideoElement(
   return video;
 }
 
+type VideoWithRvfc = HTMLVideoElement & {
+  requestVideoFrameCallback?: (cb: () => void) => number;
+  cancelVideoFrameCallback?: (id: number) => void;
+};
+
+/**
+ * Seeks `<video>` to `targetSec` and waits for BOTH `seeked` AND decoded frame readiness
+ * (`requestVideoFrameCallback` raced safely with animation-frame paint fallback so paused
+ * same-frame seeks never deadlock) before returning for `ctx.drawImage`.
+ */
 async function seekVideoToTime(
   video: HTMLVideoElement,
   targetSec: number,
   signal?: AbortSignal
 ): Promise<void> {
   checkAbort(signal);
-  if (Math.abs(video.currentTime - targetSec) < 0.0005 && video.readyState >= 2) {
+  const clampedTarget = Math.max(0, targetSec);
+  if (Math.abs(video.currentTime - clampedTarget) < 0.0005 && video.readyState >= 2) {
     return;
   }
 
+  const rvfcVideo = video as VideoWithRvfc;
+  const hasRvfc = typeof rvfcVideo.requestVideoFrameCallback === 'function';
+
   await new Promise<void>((resolve, reject) => {
     let settled = false;
-    const done = () => {
+    let seekedFired = false;
+    let frameReady = false;
+    let rvfcId: number | null = null;
+    let postSeekTimer: number | null = null;
+
+    const cleanup = () => {
+      window.clearTimeout(hardTimer);
+      if (postSeekTimer !== null) {
+        window.clearTimeout(postSeekTimer);
+        postSeekTimer = null;
+      }
+      video.removeEventListener('seeked', onSeeked);
+      signal?.removeEventListener('abort', onAbort);
+      if (rvfcId !== null && typeof rvfcVideo.cancelVideoFrameCallback === 'function') {
+        try {
+          rvfcVideo.cancelVideoFrameCallback(rvfcId);
+        } catch {
+          // ignore
+        }
+        rvfcId = null;
+      }
+    };
+
+    const finish = () => {
       if (settled) return;
       settled = true;
-      window.clearTimeout(timer);
-      video.removeEventListener('seeked', done);
-      signal?.removeEventListener('abort', onAbort);
+      cleanup();
       resolve();
     };
+
+    const waitOnePaintThenFinish = () => {
+      if (settled) return;
+      if (typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(() => finish());
+      } else {
+        finish();
+      }
+    };
+
+    const onFramePresented = () => {
+      rvfcId = null;
+      frameReady = true;
+      if (seekedFired) {
+        finish();
+      }
+    };
+
+    const onSeeked = () => {
+      seekedFired = true;
+      if (!hasRvfc || frameReady) {
+        waitOnePaintThenFinish();
+        return;
+      }
+      // If browser decoded a new frame, rvfc fires within a few ms; if paused seek landed
+      // on the same decoded frame, fallback cleanly after 32ms + 1 paint without hanging.
+      postSeekTimer = window.setTimeout(() => {
+        waitOnePaintThenFinish();
+      }, 32);
+    };
+
     const onAbort = () => {
       if (settled) return;
       settled = true;
-      window.clearTimeout(timer);
-      video.removeEventListener('seeked', done);
+      cleanup();
       reject(new DOMException('Đã hủy quá trình xuất video phụ đề cứng.', 'AbortError'));
     };
-    const timer = window.setTimeout(done, 1500);
-    video.addEventListener('seeked', done, { once: true });
+
+    const hardTimer = window.setTimeout(finish, 1500);
+
+    if (hasRvfc) {
+      try {
+        rvfcId = rvfcVideo.requestVideoFrameCallback!(onFramePresented);
+      } catch {
+        rvfcId = null;
+      }
+    }
+
+    video.addEventListener('seeked', onSeeked, { once: true });
     signal?.addEventListener('abort', onAbort, { once: true });
-    video.currentTime = Math.max(0, targetSec);
+    video.currentTime = clampedTarget;
   });
 }
 
@@ -463,26 +643,34 @@ async function resolveSupportedAacAudioEncoderConfig(): Promise<AudioEncoderConf
   if (typeof AudioEncoder === 'undefined' || typeof AudioData === 'undefined') {
     return null;
   }
-  const candidate: AudioEncoderConfig = {
-    codec: 'mp4a.40.2',
-    sampleRate: 44100,
-    numberOfChannels: 2,
-    bitrate: 192_000,
-  };
-  try {
-    const support = await AudioEncoder.isConfigSupported(candidate);
-    if (support.supported && support.config) {
-      return support.config;
+  const sampleRates = [44100, 48000] as const;
+  for (const sampleRate of sampleRates) {
+    const candidate: AudioEncoderConfig = {
+      codec: 'mp4a.40.2',
+      sampleRate,
+      numberOfChannels: 2,
+      bitrate: 192_000,
+    };
+    try {
+      const support = await AudioEncoder.isConfigSupported(candidate);
+      if (support.supported && support.config) {
+        return {
+          ...support.config,
+          sampleRate: support.config.sampleRate || sampleRate,
+          numberOfChannels: support.config.numberOfChannels || 2,
+        };
+      }
+    } catch {
+      // Try next sample rate
     }
-  } catch {
-    // Fallback to FFmpeg audio muxing
   }
   return null;
 }
 
-async function decodeAudioBlobToStereo44100Planar(
+async function decodeAudioBlobToStereoPlanar(
   audioBlob: Blob,
   dubbedVolume: number,
+  targetSampleRate = 44100,
   signal?: AbortSignal
 ): Promise<{ left: Float32Array; right: Float32Array; sampleRate: number; length: number }> {
   checkAbort(signal);
@@ -505,12 +693,15 @@ async function decodeAudioBlobToStereo44100Planar(
   }
 
   checkAbort(signal);
-  const targetSampleRate = 44100;
-  const totalSamples = Math.max(1024, Math.ceil(decoded.duration * targetSampleRate));
+  const safeTargetSampleRate =
+    Number.isFinite(targetSampleRate) && targetSampleRate > 0
+      ? Math.round(targetSampleRate)
+      : 44100;
+  const totalSamples = Math.max(1024, Math.round(decoded.duration * safeTargetSampleRate));
   const safeDub = Number.isFinite(dubbedVolume) ? Math.max(0, Math.min(2, dubbedVolume)) : 1;
 
   if (
-    decoded.sampleRate === targetSampleRate &&
+    decoded.sampleRate === safeTargetSampleRate &&
     decoded.numberOfChannels >= 1 &&
     Math.abs(safeDub - 1) < 0.001
   ) {
@@ -519,12 +710,12 @@ async function decodeAudioBlobToStereo44100Planar(
     return {
       left: new Float32Array(leftSrc),
       right: new Float32Array(rightSrc),
-      sampleRate: targetSampleRate,
+      sampleRate: safeTargetSampleRate,
       length: leftSrc.length,
     };
   }
 
-  const offlineCtx = new OfflineAudioContext(2, totalSamples, targetSampleRate);
+  const offlineCtx = new OfflineAudioContext(2, totalSamples, safeTargetSampleRate);
   const src = offlineCtx.createBufferSource();
   src.buffer = decoded;
   const gain = offlineCtx.createGain();
@@ -552,7 +743,7 @@ async function decodeAudioBlobToStereo44100Planar(
   return {
     left,
     right,
-    sampleRate: targetSampleRate,
+    sampleRate: safeTargetSampleRate,
     length: left.length,
   };
 }
@@ -668,6 +859,8 @@ async function muxHardsubVideoWithAudioAndOriginal(params: {
     await ffmpeg.writeFile(audioPath, audioBytes);
 
     let exitCode = await ffmpeg.exec([
+      '-fflags',
+      '+genpts',
       '-i',
       hardsubPath,
       '-i',
@@ -699,6 +892,8 @@ async function muxHardsubVideoWithAudioAndOriginal(params: {
     if (exitCode !== 0) {
       // Original video likely had no audio track -> fallback cleanly to dubbed audio only
       exitCode = await ffmpeg.exec([
+        '-fflags',
+        '+genpts',
         '-i',
         hardsubPath,
         '-i',
@@ -826,6 +1021,7 @@ async function exportHardsubViaWebCodecs(
     originalVolume,
   });
 
+  const aacSampleRate = aacConfig?.sampleRate || 44100;
   let decodedPlanarAudio: {
     left: Float32Array;
     right: Float32Array;
@@ -835,10 +1031,14 @@ async function exportHardsubViaWebCodecs(
 
   if (useOnePass && aacConfig) {
     try {
-      onProgress?.(4, 'Đang giải mã âm thanh 44.1kHz Stereo cho chế độ GPU 1-Pass...');
-      decodedPlanarAudio = await decodeAudioBlobToStereo44100Planar(
+      onProgress?.(
+        4,
+        `Đang giải mã âm thanh ${(aacSampleRate / 1000).toFixed(1)}kHz Stereo cho chế độ GPU 1-Pass...`
+      );
+      decodedPlanarAudio = await decodeAudioBlobToStereoPlanar(
         audioBlob,
         dubbedVolume,
+        aacSampleRate,
         signal
       );
     } catch (audioDecodeErr) {
@@ -867,7 +1067,7 @@ async function exportHardsubViaWebCodecs(
           audio: {
             codec: 'aac' as const,
             numberOfChannels: 2,
-            sampleRate: 44100,
+            sampleRate: decodedPlanarAudio.sampleRate,
           },
         }
       : {}),
@@ -897,13 +1097,17 @@ async function exportHardsubViaWebCodecs(
         }
       },
     });
-    audioEncoder.configure(aacConfig);
+    audioEncoder.configure({
+      ...aacConfig,
+      sampleRate: decodedPlanarAudio.sampleRate,
+      numberOfChannels: 2,
+    });
   }
 
   encoder.configure(encoderConfig);
 
-  const totalFrames = Math.max(1, Math.ceil(durationSec * fps));
-  const frameDurationUs = Math.round(1_000_000 / fps);
+  const framePlan = computeHardsubFramePlan(durationSec, fps);
+  const { totalFrames, frameDurationUs, videoDurationSec: exactVideoDurationSec } = framePlan;
   const blurScratchCanvas = doesExportNeedBlurScratchCanvas(cues, subtitleStyle)
     ? document.createElement('canvas')
     : null;
@@ -956,7 +1160,7 @@ async function exportHardsubViaWebCodecs(
         );
       }
 
-      const timestampUs = Math.round((frameIdx * 1_000_000) / fps);
+      const timestampUs = computeHardsubFrameTimestampUs(frameIdx, fps);
       const frame = new VideoFrame(canvas, {
         timestamp: timestampUs,
         duration: frameDurationUs,
@@ -981,9 +1185,22 @@ async function exportHardsubViaWebCodecs(
     }
 
     if (audioEncoder && decodedPlanarAudio) {
-      onProgress?.(84, 'Đang mã hóa âm thanh AAC 44.1kHz trực tiếp (không qua FFmpeg)...');
-      const { left, right, sampleRate, length } = decodedPlanarAudio;
-      const maxSamples = Math.min(length, Math.ceil((durationSec + 0.25) * sampleRate));
+      const { sampleRate } = decodedPlanarAudio;
+      onProgress?.(
+        84,
+        `Đang mã hóa âm thanh AAC ${(sampleRate / 1000).toFixed(1)}kHz trực tiếp (không qua FFmpeg)...`
+      );
+      const audioPlan = computeHardsubAudioTimingPlan({
+        audioLengthSamples: decodedPlanarAudio.length,
+        sampleRate,
+        targetDurationSec: exactVideoDurationSec,
+      });
+      const fittedAudio = fitPlanarStereoToExactLength(
+        decodedPlanarAudio.left,
+        decodedPlanarAudio.right,
+        audioPlan.targetSamples
+      );
+      const { left, right, length: maxSamples } = fittedAudio;
       const chunkSize = 1024;
 
       for (let offset = 0; offset < maxSamples; offset += chunkSize) {
@@ -1003,7 +1220,7 @@ async function exportHardsubViaWebCodecs(
           sampleRate,
           numberOfFrames: frames,
           numberOfChannels: 2,
-          timestamp: Math.round((offset * 1_000_000) / sampleRate),
+          timestamp: computeHardsubAudioChunkTimestampUs(offset, sampleRate),
           data: planarBuffer,
         });
 

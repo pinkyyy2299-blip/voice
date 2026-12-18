@@ -190,6 +190,12 @@ export interface ZeroConfigTrialStatus {
   remaining: number;
   exhausted: boolean;
   exempt: boolean;
+  dailyUsed: number;
+  dailyLimit: number;
+  demucsUsedToday: number;
+  demucsDailyLimit: number;
+  poolSource: 'system_pool' | 'admin_vault' | 'env' | 'none';
+  poolKeyCount: number;
 }
 
 export class StudioApiError extends Error {
@@ -793,14 +799,32 @@ export async function fetchZeroConfigStatus(): Promise<ZeroConfigTrialStatus | n
       | (ZeroConfigTrialStatus & { ok?: boolean })
       | null;
     if (!data || typeof data.enabled !== 'boolean') return null;
+    const limit = typeof data.limit === 'number' ? data.limit : 10;
+    const used = typeof data.used === 'number' ? data.used : 0;
+    const remaining =
+      typeof data.remaining === 'number' ? data.remaining : Math.max(0, limit - used);
+    const poolSource =
+      data.poolSource === 'system_pool' ||
+      data.poolSource === 'admin_vault' ||
+      data.poolSource === 'env'
+        ? data.poolSource
+        : 'none';
     return {
       enabled: data.enabled,
-      limit: typeof data.limit === 'number' ? data.limit : 3,
-      maxDurationSec: typeof data.maxDurationSec === 'number' ? data.maxDurationSec : 60,
-      used: typeof data.used === 'number' ? data.used : 0,
-      remaining: typeof data.remaining === 'number' ? data.remaining : 0,
+      limit,
+      maxDurationSec: typeof data.maxDurationSec === 'number' ? data.maxDurationSec : 0,
+      used,
+      remaining,
       exhausted: Boolean(data.exhausted),
       exempt: Boolean(data.exempt),
+      dailyUsed: typeof data.dailyUsed === 'number' ? data.dailyUsed : used,
+      dailyLimit: typeof data.dailyLimit === 'number' ? data.dailyLimit : limit,
+      demucsUsedToday:
+        typeof data.demucsUsedToday === 'number' ? Math.max(0, data.demucsUsedToday) : 0,
+      demucsDailyLimit:
+        typeof data.demucsDailyLimit === 'number' ? Math.max(0, data.demucsDailyLimit) : 3,
+      poolSource,
+      poolKeyCount: typeof data.poolKeyCount === 'number' ? Math.max(0, data.poolKeyCount) : 0,
     };
   } catch {
     return null;

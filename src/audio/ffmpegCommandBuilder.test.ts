@@ -5,8 +5,10 @@ import {
   buildFfmpegRemuxArgs,
   buildFfmpegUltrafastTranscodeArgs,
   clampOriginalVolumeRatio,
+  clampTargetFps,
   inferVideoInputExtension,
   isMissingAudioStreamFfmpegLog,
+  parseTargetFpsFromFfmpegLog,
   shouldForceCfrTranscodeFromFfmpegLog,
   shouldKeepStreamCopyForAspectRatio,
 } from './ffmpegCommandBuilder';
@@ -216,6 +218,64 @@ test('buildFfmpegAspectVideoFilter builds valid blur_pad and crop_fill filters a
   assert.equal(transcodeArgs[transcodeArgs.indexOf('-c:v') + 1], 'libx264');
   assert.equal(transcodeArgs[transcodeArgs.indexOf('-preset') + 1], 'ultrafast');
   assert.equal(transcodeArgs[transcodeArgs.indexOf('-pix_fmt') + 1], 'yuv420p');
+  assert.equal(transcodeArgs[transcodeArgs.indexOf('-vsync') + 1], 'cfr');
+  assert.equal(transcodeArgs[transcodeArgs.indexOf('-r') + 1], '30');
+});
+
+test('shouldForceCfrTranscodeFromFfmpegLog detects VFR fps!=tbr (>1.5%), >0.03s Input/Output start_time, and parses targetFps', () => {
+  // TikTok/CapCut/iPhone VFR: 29.42 fps vs 30 tbr (1.93% diff > 1.5%) -> MUST force CFR
+  const vfrTikTokLog = `Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'tiktok.mp4':
+  Duration: 00:00:25.10, start: 0.000000, bitrate: 3200 kb/s
+  Stream #0:0[0x1](und): Video: h264 (High), yuv420p, 1080x1920, 29.42 fps, 30 tbr, 90k tbn
+Input #1, wav, from 'dub.wav':
+  Duration: 00:00:25.10, start: 0.000000`;
+  assert.equal(shouldForceCfrTranscodeFromFfmpegLog(vfrTikTokLog), true);
+  assert.equal(parseTargetFpsFromFfmpegLog(vfrTikTokLog), 30);
+
+  // Standard 29.97 fps vs 30 tbr (0.1% diff <= 1.5%) with start: 0.000 -> keep stream copy
+  const cleanNtscLog = `Input #0, mov,mp4, from 'clean.mp4':
+  Duration: 00:00:18.00, start: 0.000000, bitrate: 2800 kb/s
+  Stream #0:0: Video: h264, yuv420p, 1080x1920, 29.97 fps, 30 tbr, 30k tbn`;
+  assert.equal(shouldForceCfrTranscodeFromFfmpegLog(cleanNtscLog), false);
+
+  // Subtle start offset 0.05s (> 0.03s threshold) in Input #0 OR Output #0 -> MUST force CFR
+  assert.equal(
+    shouldForceCfrTranscodeFromFfmpegLog(
+      'Input #0, mov,mp4:\n  Duration: 00:00:15.00, start: 0.050000, bitrate: 2800 kb/s'
+    ),
+    true
+  );
+  assert.equal(
+    shouldForceCfrTranscodeFromFfmpegLog(
+      'Input #0, mov,mp4:\n  Duration: 00:00:15.00, start: 0.000000\nOutput #0, mp4, to "out.mp4":\n  Stream #0:0: Video: h264, start: 0.045000'
+    ),
+    true
+  );
+
+  // Target FPS parsing & clamping (24..60, default 30)
+  assert.equal(
+    parseTargetFpsFromFfmpegLog('Input #0:\n  Stream #0:0: Video: h264, 59.94 fps, 60 tbr'),
+    60
+  );
+  assert.equal(
+    parseTargetFpsFromFfmpegLog('Input #0:\n  Stream #0:0: Video: h264, 23.98 fps, 24 tbr'),
+    24
+  );
+  assert.equal(clampTargetFps(12), 24);
+  assert.equal(clampTargetFps(120), 60);
+  assert.equal(clampTargetFps(undefined), 30);
+
+  // Explicit targetFps propagates to `-vsync cfr -r <fps>`
+  const cfr60Args = buildFfmpegUltrafastTranscodeArgs({
+    videoInputPath: 'in.mp4',
+    audioInputPath: 'dub.wav',
+    outputPath: 'out.mp4',
+    originalVolume: 0,
+    hasOriginalAudioTrack: false,
+    targetFps: 60,
+  });
+  assert.equal(cfr60Args[cfr60Args.indexOf('-vsync') + 1], 'cfr');
+  assert.equal(cfr60Args[cfr60Args.indexOf('-r') + 1], '60');
 });
 
 

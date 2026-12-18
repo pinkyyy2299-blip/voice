@@ -23,6 +23,9 @@ alter table public.profiles add column if not exists zero_config_trial_used inte
 alter table public.profiles add column if not exists zero_config_followup_calls integer not null default 0;
 alter table public.profiles add column if not exists zero_config_active_job_id text;
 alter table public.profiles add column if not exists zero_config_active_job_expires_at timestamptz;
+alter table public.profiles add column if not exists zero_config_daily_date date;
+alter table public.profiles add column if not exists zero_config_daily_videos integer not null default 0;
+alter table public.profiles add column if not exists zero_config_daily_followups integer not null default 0;
 alter table public.profiles add column if not exists normalized_email text;
 
 create index if not exists idx_profiles_normalized_email
@@ -432,6 +435,13 @@ create table if not exists public.admin_settings (
   updated_by text,
   updated_at timestamptz not null default now()
 );
+
+insert into public.admin_settings (id, value)
+values (
+  'trial_key_pool',
+  '{ "enabled": true, "source": "admin_vault", "adminUserId": null, "encryptedSystemKeys": null, "maxVideosPerDay": 10, "maxFollowupCallsPerDay": 250, "maxVideoDurationSec": 0, "maxDemucsPerDay": 3 }'::jsonb
+)
+on conflict (id) do nothing;
 
 -- Enable Supabase Realtime on payment_orders for instant auto-unlock upon webhook/admin approval
 do $$
@@ -1034,7 +1044,7 @@ $$;
 -- ============================================================================
 -- RPC 6: Distributed Replicate Vocal Removal Rate Limiter (service_role ONLY)
 -- - admin: unlimited
--- - free (3-day trial): max 3 / 10m, 3 / 24h, 5 / 30d
+-- - free (3-day trial): max 3 / calendar day (Asia/Ho_Chi_Minh, configurable via trial_key_pool), 9 / 30d
 -- - pro: max 6 / 10m, 15 / 24h, 180 / 30d
 -- - agency: max 10 / 10m, 40 / 24h, 600 / 30d
 -- ============================================================================
@@ -1062,6 +1072,10 @@ declare
   v_limit_10m integer;
   v_limit_24h integer;
   v_limit_30d integer;
+  v_free_daily_cfg integer := 3;
+  v_cfg_raw text;
+  v_vn_day_start timestamptz;
+  v_vn_next_day timestamptz;
   v_count_10m integer := 0;
   v_oldest_10m timestamptz;
   v_count_24h integer := 0;
@@ -1110,52 +1124,99 @@ begin
     v_limit_24h := 15;
     v_limit_30d := 180;
   else
-    v_limit_10m := 3;
-    v_limit_24h := 3;
-    v_limit_30d := 5;
+    select value->>'maxDemucsPerDay'
+    into v_cfg_raw
+    from public.admin_settings
+    where id = 'trial_key_pool'
+    limit 1;
+
+    if v_cfg_raw is not null and v_cfg_raw ~ '^[0-9]+$' then
+      v_free_daily_cfg := greatest(0, least(50, v_cfg_raw::integer));
+    else
+      v_free_daily_cfg := 3;
+    end if;
+
+    v_limit_10m := greatest(3, v_free_daily_cfg);
+    v_limit_24h := v_free_daily_cfg;
+    v_limit_30d := greatest(9, v_free_daily_cfg * 3);
   end if;
 
-  select count(*), min(created_at)
-  into v_count_10m, v_oldest_10m
-  from public.vocal_removal_usage
-  where user_id = p_user_id
-    and created_at > now() - interval '10 minutes';
+  -- For free (3-day trial): enforce calendar-day quota in Asia/Ho_Chi_Minh timezone (reset 00:00 VN)
+  if v_plan = 'free' then
+    v_vn_day_start := date_trunc('day', now() at time zone 'Asia/Ho_Chi_Minh') at time zone 'Asia/Ho_Chi_Minh';
+    v_vn_next_day := (date_trunc('day', now() at time zone 'Asia/Ho_Chi_Minh') + interval '1 day') at time zone 'Asia/Ho_Chi_Minh';
 
-  if v_count_10m >= v_limit_10m then
-    v_retry_sec := greatest(
-      1,
-      ceil(extract(epoch from (coalesce(v_oldest_10m, now()) + interval '10 minutes' - now())))::int
-    );
-    return jsonb_build_object(
-      'allowed', false,
-      'retry_after_sec', v_retry_sec,
-      'reason', format(
-        'Bạn đã vượt giới hạn %s lượt tách giọng AI trong 10 phút. Vui lòng thử lại sau.',
-        v_limit_10m
-      )
-    );
-  end if;
+    if v_limit_24h <= 0 then
+      return jsonb_build_object(
+        'allowed', false,
+        'retry_after_sec', 3600,
+        'reason', 'AI Demucs tạm thời chưa bật cho gói Dùng thử. Hệ thống sẽ dùng chế độ Nhanh trình duyệt.'
+      );
+    end if;
 
-  select count(*), min(created_at)
-  into v_count_24h, v_oldest_24h
-  from public.vocal_removal_usage
-  where user_id = p_user_id
-    and created_at > now() - interval '24 hours';
+    select count(*)
+    into v_count_24h
+    from public.vocal_removal_usage
+    where user_id = p_user_id
+      and created_at >= v_vn_day_start;
 
-  if v_count_24h >= v_limit_24h then
-    v_retry_sec := greatest(
-      1,
-      ceil(extract(epoch from (coalesce(v_oldest_24h, now()) + interval '24 hours' - now())))::int
-    );
-    return jsonb_build_object(
-      'allowed', false,
-      'retry_after_sec', v_retry_sec,
-      'reason', format(
-        'Bạn đã đạt hạn mức %s lượt tách giọng AI trong 24 giờ cho gói %s. Vui lòng thử lại sau.',
-        v_limit_24h,
-        case when v_plan = 'free' then 'Dùng thử' else upper(v_plan) end
-      )
-    );
+    if v_count_24h >= v_limit_24h then
+      v_retry_sec := greatest(
+        60,
+        ceil(extract(epoch from (v_vn_next_day - now())))::int
+      );
+      return jsonb_build_object(
+        'allowed', false,
+        'retry_after_sec', v_retry_sec,
+        'reason', format(
+          'Bạn đã dùng hết %s lượt tách giọng AI Demucs hôm nay (reset 00:00 giờ Việt Nam). Hệ thống sẽ tự chuyển sang chế độ Nhanh trình duyệt mượt mà.',
+          v_limit_24h
+        )
+      );
+    end if;
+  else
+    select count(*), min(created_at)
+    into v_count_10m, v_oldest_10m
+    from public.vocal_removal_usage
+    where user_id = p_user_id
+      and created_at > now() - interval '10 minutes';
+
+    if v_count_10m >= v_limit_10m then
+      v_retry_sec := greatest(
+        1,
+        ceil(extract(epoch from (coalesce(v_oldest_10m, now()) + interval '10 minutes' - now())))::int
+      );
+      return jsonb_build_object(
+        'allowed', false,
+        'retry_after_sec', v_retry_sec,
+        'reason', format(
+          'Bạn đã vượt giới hạn %s lượt tách giọng AI trong 10 phút. Vui lòng thử lại sau.',
+          v_limit_10m
+        )
+      );
+    end if;
+
+    select count(*), min(created_at)
+    into v_count_24h, v_oldest_24h
+    from public.vocal_removal_usage
+    where user_id = p_user_id
+      and created_at > now() - interval '24 hours';
+
+    if v_count_24h >= v_limit_24h then
+      v_retry_sec := greatest(
+        1,
+        ceil(extract(epoch from (coalesce(v_oldest_24h, now()) + interval '24 hours' - now())))::int
+      );
+      return jsonb_build_object(
+        'allowed', false,
+        'retry_after_sec', v_retry_sec,
+        'reason', format(
+          'Bạn đã đạt hạn mức %s lượt tách giọng AI trong 24 giờ cho gói %s. Vui lòng thử lại sau.',
+          v_limit_24h,
+          upper(v_plan)
+        )
+      );
+    end if;
   end if;
 
   select count(*), min(created_at)
@@ -1189,8 +1250,9 @@ end;
 $$;
 
 -- ============================================================================
--- RPC 7: Backend 0-Config 3-Video Trial Limiter (service_role ONLY)
--- Enforces max 3 short videos (<= 60s) and max 60 follow-up calls on server GEMINI_API_KEY.
+-- RPC 7: Backend 0-Config Daily Trial Limiter (service_role ONLY)
+-- Resets automatically at 00:00 Vietnam time (Asia/Ho_Chi_Minh).
+-- Enforces default max 10 videos/day and max 250 follow-up calls/day on server System/Admin Pool.
 -- Never stored in client localStorage; serialized per user via advisory lock.
 -- ============================================================================
 drop function if exists public.consume_zero_config_trial(uuid, text, integer, boolean, integer);
@@ -1198,10 +1260,10 @@ drop function if exists public.consume_zero_config_trial(uuid, text, integer, bo
 create or replace function public.consume_zero_config_trial(
   p_user_id uuid,
   p_job_id text default null,
-  p_max_runs integer default 3,
+  p_max_runs integer default 10,
   p_consume_slot boolean default true,
   p_grace_minutes integer default 30,
-  p_max_followups integer default 60
+  p_max_followups integer default 250
 )
 returns jsonb
 language plpgsql
@@ -1211,9 +1273,10 @@ as $$
 declare
   v_profile public.profiles%rowtype;
   v_clean_job text := nullif(left(trim(coalesce(p_job_id, '')), 120), '');
-  v_max integer := greatest(1, least(20, coalesce(p_max_runs, 3)));
+  v_max integer := greatest(1, least(500, coalesce(p_max_runs, 10)));
   v_grace integer := greatest(5, least(120, coalesce(p_grace_minutes, 30)));
-  v_max_followups integer := greatest(1, least(500, coalesce(p_max_followups, 60)));
+  v_max_followups integer := greatest(1, least(5000, coalesce(p_max_followups, 250)));
+  v_today_vn date := (now() at time zone 'Asia/Ho_Chi_Minh')::date;
   v_used integer := 0;
   v_followups integer := 0;
   v_has_active_job boolean := false;
@@ -1224,6 +1287,9 @@ begin
       'code', 'UNAUTHORIZED',
       'trial_used', 0,
       'trial_limit', v_max,
+      'daily_used', 0,
+      'daily_limit', v_max,
+      'daily_date', v_today_vn::text,
       'error', 'Thiếu định danh tài khoản hợp lệ.'
     );
   end if;
@@ -1241,19 +1307,29 @@ begin
       'code', 'FORBIDDEN',
       'trial_used', 0,
       'trial_limit', v_max,
+      'daily_used', 0,
+      'daily_limit', v_max,
+      'daily_date', v_today_vn::text,
       'error', 'Không tìm thấy hồ sơ tài khoản.'
     );
   end if;
 
-  v_used := greatest(0, coalesce(v_profile.zero_config_trial_used, 0));
-  v_followups := greatest(0, coalesce(v_profile.zero_config_followup_calls, 0));
+  -- Daily calendar reset at 00:00 Vietnam time (Asia/Ho_Chi_Minh)
+  if v_profile.zero_config_daily_date is distinct from v_today_vn then
+    v_used := 0;
+    v_followups := 0;
+  else
+    v_used := greatest(0, coalesce(v_profile.zero_config_daily_videos, 0));
+    v_followups := greatest(0, coalesce(v_profile.zero_config_daily_followups, 0));
+  end if;
+
   v_has_active_job := (
     v_profile.zero_config_active_job_expires_at is not null
     and v_profile.zero_config_active_job_expires_at > now()
   );
 
   -- Follow-up steps (TTS / auto-cast / speaker detection) do not consume a new video slot,
-  -- but are strictly capped by zero_config_followup_calls <= p_max_followups (default 60).
+  -- but are strictly capped by zero_config_daily_followups <= p_max_followups (default 250/day).
   if not coalesce(p_consume_slot, true) then
     if v_followups >= v_max_followups then
       return jsonb_build_object(
@@ -1262,13 +1338,21 @@ begin
         'trial_used', v_used,
         'trial_limit', v_max,
         'trial_remaining', 0,
-        'error', 'Bạn đã dùng hết hạn mức gọi thử 0-Config miễn phí. Hãy thêm Gemini API Key miễn phí (chỉ mất 60 giây) để tiếp tục!'
+        'daily_used', v_used,
+        'daily_limit', v_max,
+        'daily_date', v_today_vn::text,
+        'error', format('Bạn đã dùng hết hạn mức gọi phụ (%s lượt/ngày) hôm nay. Hãy thêm Gemini API Key cá nhân miễn phí hoặc quay lại sau 00:00 giờ Việt Nam.', v_max_followups)
       );
     end if;
 
     if v_used < v_max or v_has_active_job then
+      v_followups := v_followups + 1;
       update public.profiles
-      set zero_config_followup_calls = coalesce(zero_config_followup_calls, 0) + 1,
+      set zero_config_daily_date = v_today_vn,
+          zero_config_daily_videos = v_used,
+          zero_config_daily_followups = v_followups,
+          zero_config_trial_used = v_used,
+          zero_config_followup_calls = v_followups,
           updated_at = now()
       where id = p_user_id;
 
@@ -1277,6 +1361,9 @@ begin
         'trial_used', v_used,
         'trial_limit', v_max,
         'trial_remaining', greatest(0, v_max - v_used),
+        'daily_used', v_used,
+        'daily_limit', v_max,
+        'daily_date', v_today_vn::text,
         'reused_job', v_has_active_job
       );
     end if;
@@ -1287,19 +1374,26 @@ begin
       'trial_used', v_used,
       'trial_limit', v_max,
       'trial_remaining', 0,
-      'error', 'Bạn đã dùng hết 3 lượt video trải nghiệm 0-Config miễn phí. Hãy thêm Gemini API Key miễn phí (chỉ mất 60 giây) để tiếp tục!'
+      'daily_used', v_used,
+      'daily_limit', v_max,
+      'daily_date', v_today_vn::text,
+      'error', format('Bạn đã dùng hết %s/%s video dùng thử hôm nay (reset 00:00 giờ Việt Nam). Hãy thêm Gemini API Key cá nhân miễn phí để xử lý không giới hạn!', v_used, v_max)
     );
   end if;
 
   -- Same job ID within active window -> idempotent reuse (do not double-charge retries or multi-stage runs)
   if v_clean_job is not null
      and v_has_active_job
-     and v_profile.zero_config_active_job_id = v_clean_job then
+     and v_profile.zero_config_active_job_id = v_clean_job
+     and v_profile.zero_config_daily_date = v_today_vn then
     return jsonb_build_object(
       'allowed', true,
       'trial_used', v_used,
       'trial_limit', v_max,
       'trial_remaining', greatest(0, v_max - v_used),
+      'daily_used', v_used,
+      'daily_limit', v_max,
+      'daily_date', v_today_vn::text,
       'reused_job', true
     );
   end if;
@@ -1312,14 +1406,21 @@ begin
       'trial_used', v_used,
       'trial_limit', v_max,
       'trial_remaining', 0,
-      'error', 'Bạn đã dùng hết 3 lượt video trải nghiệm 0-Config miễn phí. Hãy thêm Gemini API Key miễn phí (chỉ mất 60 giây) để tiếp tục!'
+      'daily_used', v_used,
+      'daily_limit', v_max,
+      'daily_date', v_today_vn::text,
+      'error', format('Bạn đã dùng hết %s/%s video dùng thử hôm nay (reset 00:00 giờ Việt Nam). Hãy thêm Gemini API Key cá nhân miễn phí để xử lý không giới hạn!', v_used, v_max)
     );
   end if;
 
   v_used := v_used + 1;
 
   update public.profiles
-  set zero_config_trial_used = v_used,
+  set zero_config_daily_date = v_today_vn,
+      zero_config_daily_videos = v_used,
+      zero_config_daily_followups = v_followups,
+      zero_config_trial_used = v_used,
+      zero_config_followup_calls = v_followups,
       zero_config_active_job_id = coalesce(v_clean_job, 'job_' || extract(epoch from now())::bigint::text),
       zero_config_active_job_expires_at = now() + make_interval(mins => v_grace),
       updated_at = now()
@@ -1330,6 +1431,9 @@ begin
     'trial_used', v_used,
     'trial_limit', v_max,
     'trial_remaining', greatest(0, v_max - v_used),
+    'daily_used', v_used,
+    'daily_limit', v_max,
+    'daily_date', v_today_vn::text,
     'reused_job', false
   );
 end;

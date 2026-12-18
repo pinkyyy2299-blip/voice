@@ -344,6 +344,7 @@ export interface RecordingScriptSnapshot {
   characters: CharacterProfile[];
   lines: DialogueLine[];
   videoTimeSync?: boolean;
+  lineTimingMetrics?: Record<string, LineTimingMetrics>;
 }
 
 export interface StoredRecordingRecord {
@@ -367,6 +368,7 @@ export interface StoredRecordingRecord {
   mixedPeaks: number[];
   voicePeaks: number[];
   hasOriginalVideoAudioMixed?: boolean;
+  lineTimingMetrics?: Record<string, LineTimingMetrics>;
   scriptSnapshot: RecordingScriptSnapshot;
 }
 

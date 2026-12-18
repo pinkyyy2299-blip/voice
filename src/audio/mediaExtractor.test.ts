@@ -9,6 +9,7 @@ import {
   MAX_DIRECT_INLINE_BYTES,
   MEDIA_EXTRACT_THRESHOLD_BYTES,
   prepareMediaPayloadForAnalysis,
+  resolveAuthoritativeMediaDuration,
   selectAdaptiveWavSampleRate,
   SilentMediaError,
   stripBase64DataUrlPrefix,
@@ -17,6 +18,7 @@ import {
   VERCEL_PROXY_SAFE_BINARY_BYTES,
 } from './mediaExtractor';
 import { encodeWav16BitPcm } from './wavEncoder';
+import { clearDiagnosticLogs, getDiagnosticLogs } from '../utils/diagnosticsLog';
 import {
   buildCastAndLinesFromMediaAnalysis,
   normalizeTimestampValue,
@@ -266,6 +268,93 @@ test('isValidMp3Bytes requires > 1024 bytes and valid ID3 or 0xFF MPEG frame syn
   const fakeMp4 = new Uint8Array(2048);
   fakeMp4.set([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70], 0); // ftyp
   assert.equal(isValidMp3Bytes(fakeMp4), false);
+});
+
+test('resolveAuthoritativeMediaDuration prefers container duration and logs warning when drift > 0.05s', () => {
+  clearDiagnosticLogs();
+  // Small drift (0.02s <= 0.05s) -> keep Web Audio duration, no warning logged
+  const closeDur = resolveAuthoritativeMediaDuration(12.0, 12.02, 'clip_ok.mp4');
+  assert.equal(closeDur, 12.0);
+  assert.equal(getDiagnosticLogs().length, 0);
+
+  // Significant drift (0.18s > 0.05s, e.g. MP4 edit list / AAC priming) -> return container duration and log warning
+  const driftedDur = resolveAuthoritativeMediaDuration(12.0, 12.18, 'clip_elst.mp4');
+  assert.equal(driftedDur, 12.18);
+  const logs = getDiagnosticLogs();
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].level, 'warn');
+  assert.equal(logs[0].category, 'media');
+  assert.match(logs[0].message, /clip_elst\.mp4/);
+  clearDiagnosticLogs();
+});
+
+test('prepareMediaPayloadForAnalysis always decodes <10MB video in browser to produce durationSec, monoSamples, and sampleRate', async () => {
+  const g = globalThis as unknown as Record<string, unknown>;
+  const prevWindow = g.window;
+  const prevOffline = g.OfflineAudioContext;
+
+  const sampleRate = 16000;
+  const durationSec = 2.0;
+  const monoData = new Float32Array(sampleRate * durationSec);
+  for (let i = 0; i < monoData.length; i++) {
+    monoData[i] = 0.25 * Math.sin((2 * Math.PI * 440 * i) / sampleRate);
+  }
+
+  class FakeAudioContext {
+    async decodeAudioData() {
+      return {
+        duration: durationSec,
+        length: monoData.length,
+        sampleRate,
+        numberOfChannels: 1,
+        getChannelData: () => monoData,
+      };
+    }
+    async close() {}
+  }
+
+  class FakeOfflineAudioContext {
+    private readonly frames: number;
+    private readonly rate: number;
+    readonly destination = {};
+    constructor(_ch: number, frames: number, rate: number) {
+      this.frames = frames;
+      this.rate = rate;
+    }
+    createBufferSource() {
+      return { buffer: null, connect: () => {}, start: () => {} };
+    }
+    async startRendering() {
+      return {
+        duration: this.frames / this.rate,
+        length: this.frames,
+        sampleRate: this.rate,
+        numberOfChannels: 1,
+        getChannelData: () => monoData.subarray(0, this.frames),
+      };
+    }
+  }
+
+  g.window = { AudioContext: FakeAudioContext };
+  g.OfflineAudioContext = FakeOfflineAudioContext;
+
+  try {
+    // 4 MB MP4 video (< 10 MB) MUST still decode via Web Audio and expose durationSec + 16kHz monoSamples
+    const smallVideoFile = new File([new Uint8Array(4 * 1024 * 1024)], 'tiktok_4mb.mp4', {
+      type: 'video/mp4',
+    });
+    const prepared = await prepareMediaPayloadForAnalysis(smallVideoFile);
+    assert.equal(prepared.extractedAudio, true);
+    assert.equal(prepared.durationSec, 2.0);
+    assert.equal(prepared.sampleRate, 16000);
+    assert.ok(prepared.monoSamples instanceof Float32Array);
+    assert.equal(prepared.monoSamples.length, 32000);
+  } finally {
+    if (prevWindow === undefined) delete g.window;
+    else g.window = prevWindow;
+    if (prevOffline === undefined) delete g.OfflineAudioContext;
+    else g.OfflineAudioContext = prevOffline;
+  }
 });
 
 

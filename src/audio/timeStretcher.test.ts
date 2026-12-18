@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { timeStretchAudioBuffer } from './timeStretcher';
+import { TIME_STRETCH_MAX_RATE, timeStretchAudioBuffer } from './timeStretcher';
 
 class MockAudioBuffer {
   readonly sampleRate: number;
@@ -162,3 +162,25 @@ test('timeStretchAudioBuffer expands 1.5s 220Hz stereo buffer at 0.85x with phas
     }
   });
 });
+
+test('timeStretchAudioBuffer supports anti-domino 1.50x compression while preserving vocal pitch', () => {
+  assert.equal(TIME_STRETCH_MAX_RATE, 1.5);
+  withMockAudioBuffer(() => {
+    const sampleRate = 24000;
+    const src = createSineBuffer({ sampleRate, durationSec: 2.0, freqHz: 200, amplitude: 0.45 });
+    const stretched = timeStretchAudioBuffer(src, 1.5);
+
+    const expectedDuration = 2.0 / 1.5;
+    assert.ok(
+      Math.abs(stretched.duration - expectedDuration) <= 0.035,
+      `Expected duration ~${expectedDuration.toFixed(3)}s, got ${stretched.duration.toFixed(3)}s`
+    );
+    const out = stretched.getChannelData(0);
+    const hz = estimatePitchHzByZeroCrossings(out, sampleRate);
+    assert.ok(
+      Math.abs(hz - 200) <= 12,
+      `Expected preserved pitch ~200Hz at 1.50x compression, got ${hz.toFixed(1)}Hz`
+    );
+  });
+});
+

@@ -2,6 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import aiHandler, { type VercelLikeRequest, type VercelLikeResponse } from '../api/ai.ts';
 import { resetZeroConfigLocalStoreForTesting } from './zeroConfigTrialGuard.ts';
+import {
+  DEFAULT_TRIAL_KEY_POOL_CONFIG,
+  resetSystemKeyPoolStateForTesting,
+  setLocalTrialPoolConfigOverride,
+} from './systemKeyPool.ts';
 
 function createMockRes() {
   const headers: Record<string, string> = {};
@@ -45,6 +50,7 @@ function createMockRes() {
 }
 
 test('api/ai rejects non-POST with 405, invalid ?op= with 400, and unauthenticated requests with 401', async () => {
+  resetSystemKeyPoolStateForTesting();
   const prevSupaUrl = process.env.VITE_SUPABASE_URL;
   const prevSupaAnon = process.env.VITE_SUPABASE_ANON_KEY;
   const prevVercel = process.env.VERCEL;
@@ -103,8 +109,14 @@ test('api/ai rejects non-POST with 405, invalid ?op= with 400, and unauthenticat
   }
 });
 
-test('api/ai enforces 0-Config 60s video duration ceiling on ?op=analyze-media when no custom key is provided', async () => {
+test('api/ai enforces Admin-configured 0-Config 60s video duration ceiling on ?op=analyze-media when no custom key is provided', async () => {
   resetZeroConfigLocalStoreForTesting();
+  resetSystemKeyPoolStateForTesting();
+  setLocalTrialPoolConfigOverride({
+    ...DEFAULT_TRIAL_KEY_POOL_CONFIG,
+    maxVideoDurationSec: 60,
+  });
+
   const prevSupaUrl = process.env.VITE_SUPABASE_URL;
   const prevSupaAnon = process.env.VITE_SUPABASE_ANON_KEY;
   const prevVercel = process.env.VERCEL;
@@ -138,6 +150,7 @@ test('api/ai enforces 0-Config 60s video duration ceiling on ?op=analyze-media w
     assert.equal(resMock.getBody().maxDurationSec, 60);
   } finally {
     resetZeroConfigLocalStoreForTesting();
+    resetSystemKeyPoolStateForTesting();
     if (prevSupaUrl === undefined) delete process.env.VITE_SUPABASE_URL;
     else process.env.VITE_SUPABASE_URL = prevSupaUrl;
     if (prevSupaAnon === undefined) delete process.env.VITE_SUPABASE_ANON_KEY;

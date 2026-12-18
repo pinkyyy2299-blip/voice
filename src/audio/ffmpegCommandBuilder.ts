@@ -9,6 +9,8 @@ export interface FfmpegRemuxCommandParams {
   hasOriginalAudioTrack: boolean;
   /** Optional FFmpeg video filter graph (e.g. from buildFfmpegAspectVideoFilter) */
   videoFilter?: string;
+  /** Target constant frame rate (clamped 24..60, default 30) for CFR transcode lock */
+  targetFps?: number;
 }
 
 export interface TargetExportDimensions {
@@ -218,13 +220,59 @@ export function buildFfmpegRemuxArgs(params: FfmpegRemuxCommandParams): string[]
   ];
 }
 
+export const DEFAULT_CFR_TARGET_FPS = 30;
+export const MIN_CFR_TARGET_FPS = 24;
+export const MAX_CFR_TARGET_FPS = 60;
+
+/**
+ * Clamps a detected/requested target CFR frame rate strictly to 24..60 fps (default 30).
+ */
+export function clampTargetFps(rawFps?: number): number {
+  if (typeof rawFps !== 'number' || !Number.isFinite(rawFps) || rawFps <= 0) {
+    return DEFAULT_CFR_TARGET_FPS;
+  }
+  return Math.max(MIN_CFR_TARGET_FPS, Math.min(MAX_CFR_TARGET_FPS, Math.round(rawFps)));
+}
+
+/**
+ * Parses source video frame rate (`tbr` preferred over VFR average `fps`) from FFmpeg `Input #0` logs,
+ * clamped to 24..60 fps (default 30) so CFR transcoding preserves native smoothness without drifting.
+ */
+export function parseTargetFpsFromFfmpegLog(logs: string): number {
+  if (!logs) return DEFAULT_CFR_TARGET_FPS;
+  const input1Idx = logs.search(/Input\s+#1\b/i);
+  const input0Section = input1Idx > 0 ? logs.slice(0, input1Idx) : logs;
+
+  const pairMatch = input0Section.match(/(\d+(?:\.\d+)?)\s+fps,\s*(\d+(?:\.\d+)?)\s+tbr\b/i);
+  if (pairMatch) {
+    const fpsVal = Number(pairMatch[1]);
+    const tbrVal = Number(pairMatch[2]);
+    if (Number.isFinite(tbrVal) && tbrVal >= 15 && tbrVal <= 120) {
+      return clampTargetFps(tbrVal);
+    }
+    if (Number.isFinite(fpsVal) && fpsVal >= 15 && fpsVal <= 120) {
+      return clampTargetFps(fpsVal);
+    }
+  }
+
+  const singleMatch = input0Section.match(/(\d+(?:\.\d+)?)\s+(?:tbr|fps)\b/i);
+  if (singleMatch) {
+    const val = Number(singleMatch[1]);
+    if (Number.isFinite(val) && val >= 15 && val <= 120) {
+      return clampTargetFps(val);
+    }
+  }
+
+  return DEFAULT_CFR_TARGET_FPS;
+}
+
 /**
  * Automatic CFR-locked transcode arguments (`libx264 -preset ultrafast`) used when:
  * - The source video codec (e.g. VP8/VP9/AV1 WebM) cannot be stream-copied into MP4, OR
  * - The input container has VFR / Edit-list (`elst`) / non-zero `start_time` / non-monotonous DTS, OR
  * - The user explicitly enabled absolute CFR frame-sync lock, OR
  * - The source aspect ratio needs reframing (e.g. 16:9 -> 9:16 Reels/TikTok via `videoFilter`).
- * Locks video to CFR starting at PTS 0.000s and audio to 44.1kHz stereo AAC synced to PTS 0.000s.
+ * Locks video to CFR (`-vsync cfr -r <targetFps>`) starting at PTS 0.000s and audio to 44.1kHz stereo AAC synced to PTS 0.000s.
  */
 export function buildFfmpegUltrafastTranscodeArgs(
   params: FfmpegRemuxCommandParams
@@ -236,6 +284,7 @@ export function buildFfmpegUltrafastTranscodeArgs(
       : 1.0;
   const customVf = params.videoFilter?.trim() || '';
   const isComplexVideoFilter = customVf.includes(';');
+  const safeFpsStr = String(clampTargetFps(params.targetFps));
 
   if (origVol <= 0.001 || !params.hasOriginalAudioTrack) {
     if (isComplexVideoFilter) {
@@ -255,6 +304,8 @@ export function buildFfmpegUltrafastTranscodeArgs(
         '1:a:0',
         '-vsync',
         'cfr',
+        '-r',
+        safeFpsStr,
         '-c:v',
         'libx264',
         '-preset',
@@ -290,6 +341,8 @@ export function buildFfmpegUltrafastTranscodeArgs(
       params.audioInputPath,
       '-vsync',
       'cfr',
+      '-r',
+      safeFpsStr,
       '-vf',
       customVf || 'setpts=PTS-STARTPTS',
       '-c:v',
@@ -342,6 +395,8 @@ export function buildFfmpegUltrafastTranscodeArgs(
       '[aout]',
       '-vsync',
       'cfr',
+      '-r',
+      safeFpsStr,
       '-c:v',
       'libx264',
       '-preset',
@@ -381,6 +436,8 @@ export function buildFfmpegUltrafastTranscodeArgs(
     '[aout]',
     '-vsync',
     'cfr',
+    '-r',
+    safeFpsStr,
     '-vf',
     'setpts=PTS-STARTPTS',
     '-c:v',
@@ -423,24 +480,53 @@ export function isMissingAudioStreamFfmpegLog(logs: string): boolean {
 /**
  * Inspects FFmpeg's stderr logs from a `-c:v copy` remux to detect source videos prone to
  * A/V desync on TikTok / CapCut / iPhone recordings:
- * - Input #0 container `start:` offset with `|start| > 0.08s`
+ * - Input #0 OR Output #0 container/stream `start:` offset with `|start| > 0.03s`
+ * - VFR divergence where `fps` vs `tbr` in Input #0 differs by > 1.5% (e.g. `29.42 fps, 30 tbr`)
  * - `Non-monotonous DTS` or out-of-order DTS warnings
  * - MP4 edit lists (`edit list` / `elst`)
  * - Explicit VFR / variable frame rate warnings
  * When true, `videoMuxer` automatically re-encodes with `buildFfmpegUltrafastTranscodeArgs`
- * (CFR locked at PTS 0.000s).
+ * (CFR locked at `-vsync cfr -r <targetFps>` starting at PTS 0.000s).
  */
 export function shouldForceCfrTranscodeFromFfmpegLog(logs: string): boolean {
   if (!logs) return false;
 
-  // Check Input #0 container start timestamp offset (ignore Input #1 WAV header)
+  // Separate Input #0 and Output #0 sections (skipping Input #1 WAV header)
   const input1Idx = logs.search(/Input\s+#1\b/i);
-  const input0Section = input1Idx > 0 ? logs.slice(0, input1Idx) : logs;
-  const startMatches = input0Section.matchAll(/start:\s*(-?\d+(?:\.\d+)?)/gi);
-  for (const match of startMatches) {
-    const startSec = Number(match[1]);
-    if (Number.isFinite(startSec) && Math.abs(startSec) > 0.08) {
-      return true;
+  const output0Idx = logs.search(/Output\s+#0\b/i);
+  const input0Section =
+    input1Idx > 0
+      ? logs.slice(0, input1Idx)
+      : output0Idx > 0
+        ? logs.slice(0, output0Idx)
+        : logs;
+  const output0Section = output0Idx >= 0 ? logs.slice(output0Idx) : '';
+
+  const checkStartOffset = (section: string): boolean => {
+    const startMatches = section.matchAll(/start:\s*(-?\d+(?:\.\d+)?)/gi);
+    for (const match of startMatches) {
+      const startSec = Number(match[1]);
+      if (Number.isFinite(startSec) && Math.abs(startSec) > 0.03) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  if (checkStartOffset(input0Section) || checkStartOffset(output0Section)) {
+    return true;
+  }
+
+  // Detect VFR divergence when Input #0 reports `X fps, Y tbr` differing by > 1.5%
+  const fpsTbrMatches = input0Section.matchAll(/(\d+(?:\.\d+)?)\s+fps,\s*(\d+(?:\.\d+)?)\s+tbr\b/gi);
+  for (const match of fpsTbrMatches) {
+    const fps = Number(match[1]);
+    const tbr = Number(match[2]);
+    if (Number.isFinite(fps) && Number.isFinite(tbr) && fps > 0 && tbr > 0) {
+      const relDiff = Math.abs(fps - tbr) / Math.max(fps, tbr);
+      if (relDiff > 0.015) {
+        return true;
+      }
     }
   }
 

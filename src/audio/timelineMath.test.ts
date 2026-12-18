@@ -302,3 +302,92 @@ test('computeVideoSyncedTimeline starts BGM already ducked at 00:00.0 when speec
   assert.ok(afterRelease && afterRelease.gain === 0.5);
 });
 
+test('computeVideoSyncedTimeline engages anti-domino 1.50x WSOLA & 0.04s gap to lock next line onto exact targetStartSec', () => {
+  // Fast continuous dialogue: slot is 2.0s [0.0 -> 2.0], speech is 2.88s.
+  // At 1.35x it would take 2.133s -> pushing line 2 past 2.0s!
+  // Anti-domino boosts WSOLA up to 1.50x + 0.04s gap (avail 1.96s -> 2.88 / 1.96 = 1.469x <= 1.50x)
+  // so line 2 locks at EXACT 2.000s with wasPushed === false!
+  const result = computeVideoSyncedTimeline(
+    [
+      {
+        id: 'fast_1',
+        voiceDurationSec: 2.88,
+        targetStartSec: 0.0,
+        targetEndSec: 1.95,
+      },
+      {
+        id: 'fast_2',
+        voiceDurationSec: 1.5,
+        targetStartSec: 2.0,
+        targetEndSec: 3.6,
+      },
+    ],
+    {
+      playbackSpeed: 1.0,
+      autoFitToSlot: true,
+      videoDurationSec: 6.0,
+      bgmBaseGain: 0,
+      autoDucking: false,
+      fadeInOut: false,
+      hasBgm: false,
+    }
+  );
+
+  assert.ok(
+    result.voiceEvents[0].playbackRate > 1.35 && result.voiceEvents[0].playbackRate <= 1.5,
+    `Expected anti-domino rate in (1.35, 1.50], got ${result.voiceEvents[0].playbackRate}`
+  );
+  assert.equal(result.voiceEvents[1].startSec, 2.0);
+  assert.equal(result.voiceEvents[1].wasPushed, false);
+  assert.ok(
+    result.voiceEvents[1].startSec >= result.voiceEvents[0].endSec + 0.039,
+    `Expected >= 0.04s separation, got ${(result.voiceEvents[1].startSec - result.voiceEvents[0].endSec).toFixed(4)}s`
+  );
+});
+
+test('computeVideoSyncedTimeline recovers cumulative drift > 0.35s at the next silent gap (> 0.3s) instead of dragging delay', () => {
+  // Line 1 is very long (3.9s in a 2.0s slot) -> even at 1.50x it finishes at 2.60s, pushing Line 2 from 2.0s to 2.64s (drift = 0.64s > 0.35s).
+  // After Line 2 [2.0 -> 3.2], there is a 0.8s silent gap before Line 3 at 4.0s.
+  // Drift recovery must absorb the 0.64s delay during that silent gap so Line 3 starts RIGHT ON TIME at 4.0s!
+  const result = computeVideoSyncedTimeline(
+    [
+      {
+        id: 'd1',
+        voiceDurationSec: 3.9,
+        targetStartSec: 0.0,
+        targetEndSec: 1.9,
+      },
+      {
+        id: 'd2',
+        voiceDurationSec: 1.8,
+        targetStartSec: 2.0,
+        targetEndSec: 3.2,
+      },
+      {
+        id: 'd3_recovered',
+        voiceDurationSec: 1.4,
+        targetStartSec: 4.0,
+        targetEndSec: 5.5,
+      },
+    ],
+    {
+      playbackSpeed: 1.0,
+      autoFitToSlot: true,
+      videoDurationSec: 8.0,
+      bgmBaseGain: 0,
+      autoDucking: false,
+      fadeInOut: false,
+      hasBgm: false,
+    }
+  );
+
+  // Line 2 experienced >0.35s drift due to extreme Line 1 overflow
+  assert.equal(result.voiceEvents[1].wasPushed, true);
+  assert.ok(result.voiceEvents[1].startSec - 2.0 > 0.35);
+
+  // Line 3 completely recovers drift at the silent gap and locks onto targetStartSec = 4.0s!
+  assert.equal(result.voiceEvents[2].startSec, 4.0);
+  assert.equal(result.voiceEvents[2].wasPushed, false);
+});
+
+

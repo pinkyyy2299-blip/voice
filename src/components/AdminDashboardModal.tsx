@@ -64,6 +64,13 @@ import {
 import { AdminVietQrTab } from './AdminVietQrTab';
 import { AdminReplicateUsageTab } from './AdminReplicateUsageTab';
 import { AdminUserDetailDrawer } from './AdminUserDetailDrawer';
+import {
+  fetchAdminTrialPoolConfig,
+  saveAdminTrialPoolConfig,
+  type AdminTrialPoolCandidate,
+  type AdminTrialPoolMaskedKey,
+  type AdminTrialPoolSource,
+} from '../services/adminTrialPoolService';
 
 type AdminTabId = 'overview' | 'accounts' | 'licenses' | 'logs' | 'payments' | 'replicate';
 
@@ -123,6 +130,25 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   const [annActive, setAnnActive] = useState(false);
   const [isSavingAnn, setIsSavingAnn] = useState(false);
 
+  // Tab 1: 3-Day Trial Shared API Key Pool state
+  const [trialPoolEnabled, setTrialPoolEnabled] = useState(true);
+  const [trialPoolSource, setTrialPoolSource] = useState<AdminTrialPoolSource>('admin_vault');
+  const [trialPoolAdminId, setTrialPoolAdminId] = useState<string>('');
+  const [trialPoolMaxVideos, setTrialPoolMaxVideos] = useState<number>(10);
+  const [trialPoolMaxFollowups, setTrialPoolMaxFollowups] = useState<number>(250);
+  const [trialPoolMaxDemucs, setTrialPoolMaxDemucs] = useState<number>(3);
+  const [trialPoolMaxDuration, setTrialPoolMaxDuration] = useState<number>(0);
+  const [trialPoolRawKeysInput, setTrialPoolRawKeysInput] = useState('');
+  const [trialPoolAdmins, setTrialPoolAdmins] = useState<AdminTrialPoolCandidate[]>([]);
+  const [trialPoolMaskedKeys, setTrialPoolMaskedKeys] = useState<AdminTrialPoolMaskedKey[]>([]);
+  const [trialPoolActiveResolved, setTrialPoolActiveResolved] = useState<
+    'system_pool' | 'admin_vault' | 'env' | 'none'
+  >('none');
+  const [trialPoolActiveKeyCount, setTrialPoolActiveKeyCount] = useState<number>(0);
+  const [trialPoolEnvKeyCount, setTrialPoolEnvKeyCount] = useState<number>(0);
+  const [trialPoolHasMasterSecret, setTrialPoolHasMasterSecret] = useState<boolean>(true);
+  const [isSavingTrialPool, setIsSavingTrialPool] = useState(false);
+
   // Tab 2: Accounts search, filter & per-account detail drawer
   const [accountQuery, setAccountQuery] = useState('');
   const [accountFilter, setAccountFilter] = useState<AdminAccountFilter>('all');
@@ -149,11 +175,12 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   const loadData = useCallback(async () => {
     setIsLoading(true);
     try {
-      const [res, settings, plans, ordersRes] = await Promise.all([
+      const [res, settings, plans, ordersRes, trialPoolRes] = await Promise.all([
         fetchAdminDashboardData(adminUserRef.current),
         fetchPaymentSettings(),
         fetchPricingPlans({ includeInactive: true }),
         fetchAdminPaymentOrders(adminUserRef.current),
+        fetchAdminTrialPoolConfig(adminUserRef.current),
       ]);
       if (!res.ok || !res.data) {
         onNotifyRef.current('error', 'Không tải được dữ liệu Quản trị', res.error);
@@ -169,6 +196,22 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
       setPricingPlans(plans);
       if (ordersRes.ok && ordersRes.data) {
         setPaymentOrders(ordersRes.data);
+      }
+      if (trialPoolRes.ok && trialPoolRes.data) {
+        const tp = trialPoolRes.data;
+        setTrialPoolEnabled(tp.config.enabled);
+        setTrialPoolSource(tp.config.source);
+        setTrialPoolAdminId(tp.config.adminUserId ?? '');
+        setTrialPoolMaxVideos(tp.config.maxVideosPerDay);
+        setTrialPoolMaxFollowups(tp.config.maxFollowupCallsPerDay);
+        setTrialPoolMaxDemucs(tp.config.maxDemucsPerDay);
+        setTrialPoolMaxDuration(tp.config.maxVideoDurationSec);
+        setTrialPoolAdmins(tp.admins);
+        setTrialPoolMaskedKeys(tp.systemPoolMaskedKeys);
+        setTrialPoolActiveResolved(tp.activeSourceResolved);
+        setTrialPoolActiveKeyCount(tp.activeSourceKeyCount);
+        setTrialPoolEnvKeyCount(tp.envFallbackKeyCount);
+        setTrialPoolHasMasterSecret(tp.hasVaultMasterSecret);
       }
     } catch (err) {
       onNotifyRef.current(
@@ -263,6 +306,75 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
       );
     } finally {
       setIsSavingAnn(false);
+    }
+  };
+
+  // Tab 1: Save 3-Day Trial Shared API Key Pool config
+  const handleSaveTrialPool = async (
+    e: React.FormEvent,
+    options?: { clearSystemKeys?: boolean }
+  ) => {
+    e.preventDefault();
+    setIsSavingTrialPool(true);
+    try {
+      const res = await saveAdminTrialPoolConfig(adminUser, {
+        enabled: trialPoolEnabled,
+        source: trialPoolSource,
+        adminUserId: trialPoolAdminId.trim() ? trialPoolAdminId.trim() : null,
+        maxVideosPerDay: Math.max(1, Math.min(500, Math.floor(Number(trialPoolMaxVideos) || 10))),
+        maxFollowupCallsPerDay: Math.max(
+          1,
+          Math.min(5000, Math.floor(Number(trialPoolMaxFollowups) || 250))
+        ),
+        maxDemucsPerDay: Math.max(0, Math.min(50, Math.floor(Number(trialPoolMaxDemucs) || 0))),
+        maxVideoDurationSec: Math.max(
+          0,
+          Math.min(3600, Math.floor(Number(trialPoolMaxDuration) || 0))
+        ),
+        ...(options?.clearSystemKeys
+          ? { clearSystemKeys: true }
+          : trialPoolRawKeysInput.trim()
+            ? { rawSystemKeys: trialPoolRawKeysInput }
+            : {}),
+      });
+      if (!res.ok || !res.data) {
+        onNotify('error', 'Lưu cấu hình Kho API dùng thử thất bại', res.error);
+        return;
+      }
+      const tp = res.data;
+      setTrialPoolEnabled(tp.config.enabled);
+      setTrialPoolSource(tp.config.source);
+      setTrialPoolAdminId(tp.config.adminUserId ?? '');
+      setTrialPoolMaxVideos(tp.config.maxVideosPerDay);
+      setTrialPoolMaxFollowups(tp.config.maxFollowupCallsPerDay);
+      setTrialPoolMaxDemucs(tp.config.maxDemucsPerDay);
+      setTrialPoolMaxDuration(tp.config.maxVideoDurationSec);
+      setTrialPoolAdmins(tp.admins);
+      setTrialPoolMaskedKeys(tp.systemPoolMaskedKeys);
+      setTrialPoolActiveResolved(tp.activeSourceResolved);
+      setTrialPoolActiveKeyCount(tp.activeSourceKeyCount);
+      setTrialPoolEnvKeyCount(tp.envFallbackKeyCount);
+      setTrialPoolHasMasterSecret(tp.hasVaultMasterSecret);
+      setTrialPoolRawKeysInput('');
+
+      const importNote = tp.savedMeta?.keysImported
+        ? ` Đã mã hóa & lưu ${tp.savedMeta.keysImported} Key vào Kho Hệ thống.`
+        : tp.savedMeta?.clearedSystemKeys
+          ? ' Đã xóa danh sách Key Hệ thống riêng.'
+          : '';
+      onNotify(
+        'success',
+        'Đã lưu cấu hình Kho API dùng thử 3 ngày',
+        `Nguồn hiện chạy: ${tp.activeSourceKeyCount} Key sẵn sàng.${importNote}`
+      );
+    } catch (err) {
+      onNotify(
+        'error',
+        'Lưu cấu hình Kho API dùng thử thất bại',
+        err instanceof Error ? err.message : 'Lỗi kết nối bất ngờ.'
+      );
+    } finally {
+      setIsSavingTrialPool(false);
     }
   };
 
@@ -715,6 +827,303 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                       <Check className="w-3.5 h-3.5" aria-hidden="true" />
                     )}
                     <span>Lưu thông báo hệ thống</span>
+                  </button>
+                </div>
+              </form>
+
+              {/* 3-Day Trial Shared API Key Pool Configuration Card */}
+              <form
+                onSubmit={(e) => void handleSaveTrialPool(e)}
+                data-testid="admin-trial-pool-card"
+                className="rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-slate-950/50 p-5 space-y-4"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <KeyRound
+                      className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5"
+                      aria-hidden="true"
+                    />
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                        Kho API dùng thử 3 ngày
+                      </h3>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        Tài khoản dùng thử (Free còn hạn) dùng chung Kho Key ngay trên máy chủ, không cần tự tạo API Key và không bao giờ lộ Key ra trình duyệt.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-3">
+                    <span
+                      data-testid="admin-trial-pool-status-badge"
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold border ${
+                        trialPoolEnabled && trialPoolActiveKeyCount > 0
+                          ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300'
+                      }`}
+                    >
+                      <span>
+                        {!trialPoolEnabled
+                          ? 'Đang tắt'
+                          : trialPoolActiveKeyCount > 0
+                            ? `${
+                                trialPoolActiveResolved === 'system_pool'
+                                  ? 'Kho Hệ thống'
+                                  : trialPoolActiveResolved === 'admin_vault'
+                                    ? 'Kho Admin'
+                                    : 'Env Server'
+                              }: ${trialPoolActiveKeyCount} Key sẵn sàng`
+                            : 'Chưa có Key sẵn sàng'}
+                      </span>
+                    </span>
+
+                    <label className="inline-flex items-center gap-2 cursor-pointer select-none text-xs font-semibold text-slate-800 dark:text-slate-100">
+                      <span>{trialPoolEnabled ? 'Đang bật' : 'Tắt'}</span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={trialPoolEnabled}
+                        data-testid="admin-trial-pool-toggle"
+                        onClick={() => setTrialPoolEnabled((v) => !v)}
+                        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                          trialPoolEnabled
+                            ? 'bg-emerald-600 border-emerald-600'
+                            : 'bg-slate-300 dark:bg-slate-700 border-slate-300 dark:border-slate-600'
+                        }`}
+                      >
+                        <span
+                          aria-hidden="true"
+                          className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
+                            trialPoolEnabled ? 'translate-x-4' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </button>
+                    </label>
+                  </div>
+                </div>
+
+                {/* Source selector */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <button
+                    type="button"
+                    data-testid="admin-trial-pool-source-admin"
+                    onClick={() => setTrialPoolSource('admin_vault')}
+                    className={`text-left rounded-xl border p-3.5 transition-colors ${
+                      trialPoolSource === 'admin_vault'
+                        ? 'border-cyan-500 bg-cyan-50/70 dark:bg-cyan-500/10'
+                        : 'border-slate-200 dark:border-white/10 bg-slate-50/60 dark:bg-slate-900/60 hover:border-slate-300 dark:hover:border-white/20'
+                    }`}
+                  >
+                    <div className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                      Dùng chung Kho Key tài khoản Admin
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                      Tự động đọc và xoay vòng các Key hợp lệ trong Kho API Key của tài khoản Admin đã chọn (tự fallback Env nếu trống).
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="admin-trial-pool-source-system"
+                    onClick={() => setTrialPoolSource('system_pool')}
+                    className={`text-left rounded-xl border p-3.5 transition-colors ${
+                      trialPoolSource === 'system_pool'
+                        ? 'border-cyan-500 bg-cyan-50/70 dark:bg-cyan-500/10'
+                        : 'border-slate-200 dark:border-white/10 bg-slate-50/60 dark:bg-slate-900/60 hover:border-slate-300 dark:hover:border-white/20'
+                    }`}
+                  >
+                    <div className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                      Kho Key Hệ thống riêng (Mã hóa trên máy chủ)
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                      Tách riêng danh sách Key dùng thử (mã hóa AES-256-GCM bằng VAULT_MASTER_SECRET), độc lập với Key cá nhân của Admin.
+                    </p>
+                  </button>
+                </div>
+
+                {/* Conditional Source Details */}
+                {trialPoolSource === 'admin_vault' ? (
+                  <div className="rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50/60 dark:bg-slate-900/50 p-3.5 space-y-2">
+                    <label
+                      htmlFor="admin-trial-pool-admin-select"
+                      className="block text-xs font-semibold text-slate-700 dark:text-slate-300"
+                    >
+                      Tài khoản Admin cung cấp Kho Key
+                    </label>
+                    <select
+                      id="admin-trial-pool-admin-select"
+                      data-testid="admin-trial-pool-admin-select"
+                      value={trialPoolAdminId}
+                      onChange={(e) => setTrialPoolAdminId(e.target.value)}
+                      className="w-full rounded-lg bg-white dark:bg-slate-950 border border-slate-300 dark:border-white/10 px-3 py-2 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-cyan-500"
+                    >
+                      <option value="">Tự động chọn Admin mặc định (tài khoản Admin đầu tiên)</option>
+                      {trialPoolAdmins.map((adm) => (
+                        <option key={adm.id} value={adm.id}>
+                          {adm.fullName} ({adm.email}) — {adm.vaultKeyCount} Key hợp lệ trong Kho
+                        </option>
+                      ))}
+                    </select>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Key dự phòng từ biến môi trường máy chủ (GEMINI_API_KEYS / GEMINI_API_KEY):{' '}
+                      <span className="font-mono font-semibold">{trialPoolEnvKeyCount}</span> Key.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50/60 dark:bg-slate-900/50 p-3.5 space-y-3">
+                    {!trialPoolHasMasterSecret ? (
+                      <div className="text-[11px] text-amber-700 dark:text-amber-300 font-medium">
+                        Lưu ý: Cần thiết lập biến môi trường <span className="font-mono">VAULT_MASTER_SECRET</span> trên máy chủ để mã hóa Kho Key Hệ thống riêng.
+                      </div>
+                    ) : null}
+
+                    {trialPoolMaskedKeys.length > 0 ? (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                            Key đang lưu ({trialPoolMaskedKeys.length} Key — chỉ hiển thị dạng che):
+                          </span>
+                          <button
+                            type="button"
+                            disabled={isSavingTrialPool}
+                            onClick={(e) => void handleSaveTrialPool(e, { clearSystemKeys: true })}
+                            className="text-[11px] font-semibold text-rose-600 dark:text-rose-400 hover:underline disabled:opacity-50"
+                          >
+                            Xóa toàn bộ Key riêng
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {trialPoolMaskedKeys.map((k, idx) => (
+                            <span
+                              key={`${k.maskedKey}-${idx}`}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white dark:bg-slate-950 border border-slate-200 dark:border-white/10 text-[11px] font-mono text-slate-700 dark:text-slate-300"
+                            >
+                              <span className="text-slate-400">{k.label}:</span> {k.maskedKey}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Chưa có Key Hệ thống riêng nào được lưu (đang dự phòng {trialPoolEnvKeyCount} Key từ biến môi trường).
+                      </p>
+                    )}
+
+                    <div>
+                      <label
+                        htmlFor="admin-trial-pool-raw-keys"
+                        className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                      >
+                        Dán danh sách Gemini API Key mới (thay thế danh sách cũ khi bấm Lưu)
+                      </label>
+                      <textarea
+                        id="admin-trial-pool-raw-keys"
+                        data-testid="admin-trial-pool-raw-keys"
+                        rows={3}
+                        value={trialPoolRawKeysInput}
+                        onChange={(e) => setTrialPoolRawKeysInput(e.target.value)}
+                        placeholder={'Mỗi dòng 1 Key (hỗ trợ định dạng: Nhãn | AIzaSy...)\nAIzaSy...\nKey dự phòng | AIzaSy...'}
+                        className="w-full rounded-lg bg-white dark:bg-slate-950 border border-slate-300 dark:border-white/10 px-3 py-2 text-xs font-mono text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:outline-none focus:border-cyan-500"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Daily Quotas Grid */}
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div>
+                    <label
+                      htmlFor="trial-pool-max-videos"
+                      className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                    >
+                      Video / ngày
+                    </label>
+                    <input
+                      id="trial-pool-max-videos"
+                      data-testid="trial-pool-max-videos"
+                      type="number"
+                      min={1}
+                      max={500}
+                      value={trialPoolMaxVideos}
+                      onChange={(e) => setTrialPoolMaxVideos(Number(e.target.value))}
+                      className="w-full rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-white/10 px-3 py-2 text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:border-cyan-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="trial-pool-max-followups"
+                      className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                    >
+                      Lượt gọi phụ / ngày
+                    </label>
+                    <input
+                      id="trial-pool-max-followups"
+                      data-testid="trial-pool-max-followups"
+                      type="number"
+                      min={1}
+                      max={5000}
+                      value={trialPoolMaxFollowups}
+                      onChange={(e) => setTrialPoolMaxFollowups(Number(e.target.value))}
+                      className="w-full rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-white/10 px-3 py-2 text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:border-cyan-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="trial-pool-max-demucs"
+                      className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                    >
+                      AI Demucs / ngày
+                    </label>
+                    <input
+                      id="trial-pool-max-demucs"
+                      data-testid="trial-pool-max-demucs"
+                      type="number"
+                      min={0}
+                      max={50}
+                      value={trialPoolMaxDemucs}
+                      onChange={(e) => setTrialPoolMaxDemucs(Number(e.target.value))}
+                      className="w-full rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-white/10 px-3 py-2 text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:border-cyan-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="trial-pool-max-duration"
+                      className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                    >
+                      Trần thời lượng (giây, 0 = KGH)
+                    </label>
+                    <input
+                      id="trial-pool-max-duration"
+                      data-testid="trial-pool-max-duration"
+                      type="number"
+                      min={0}
+                      max={3600}
+                      value={trialPoolMaxDuration}
+                      onChange={(e) => setTrialPoolMaxDuration(Number(e.target.value))}
+                      className="w-full rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-white/10 px-3 py-2 text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:border-cyan-500"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Hạn mức ngày tự động đặt lại lúc 00:00 giờ Việt Nam (Asia/Ho_Chi_Minh).
+                  </p>
+                  <button
+                    type="submit"
+                    disabled={isSavingTrialPool}
+                    data-testid="admin-trial-pool-save"
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors disabled:opacity-60 whitespace-nowrap"
+                  >
+                    {isSavingTrialPool ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                    <span>Lưu cấu hình Kho dùng thử</span>
                   </button>
                 </div>
               </form>

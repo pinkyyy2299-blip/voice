@@ -632,8 +632,10 @@ export async function renderStudioMix(params: {
         {
           playbackSpeed: settings.playbackSpeed,
           autoFitToSlot: settings.autoFitToSlot,
-          maxAutoFitRate: 1.4,
+          maxAutoFitRate: 1.35,
+          antiDominoMaxRate: 1.5,
           minGapSec: 0.08,
+          antiDominoMinGapSec: 0.04,
           slotSafetyMarginSec: 0.1,
           videoDurationSec: effectiveTargetVideoDuration,
           bgmBaseGain,

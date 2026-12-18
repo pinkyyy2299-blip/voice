@@ -877,7 +877,7 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
         </div>
       </div>
 
-      {/* 0-Config 3-Video Free Trial Strip (only when applicable) */}
+      {/* 3-Day Free Trial Shared API Pool Strip (only when applicable) */}
       {showZeroConfigBanner && zeroConfigStatus ? (
         <div
           data-testid="zero-config-trial-banner"
@@ -892,16 +892,24 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
             <p className="font-medium leading-snug">
               {zeroConfigStatus.exhausted ? (
                 <>
-                  <strong>Đã hết {zeroConfigStatus.used}/{zeroConfigStatus.limit} lượt dùng thử 0-Config.</strong>{' '}
-                  Thêm Gemini API Key miễn phí trong 60 giây để xử lý không giới hạn.
+                  <strong>
+                    Đã dùng hết {zeroConfigStatus.dailyUsed}/{zeroConfigStatus.dailyLimit} video dùng thử hôm nay.
+                  </strong>{' '}
+                  Hạn mức sẽ làm mới lúc 00:00 giờ Việt Nam, hoặc thêm Gemini API Key cá nhân miễn phí để chạy ngay không giới hạn.
                 </>
               ) : (
                 <>
-                  <strong>Dùng thử ngay không cần Key:</strong> còn{' '}
+                  <strong>Dùng thử 3 ngày (Kho API hệ thống)</strong> · Video hôm nay:{' '}
                   <span className="font-mono tabular-nums font-bold">
-                    {zeroConfigStatus.remaining}/{zeroConfigStatus.limit}
+                    {zeroConfigStatus.dailyUsed}/{zeroConfigStatus.dailyLimit}
                   </span>{' '}
-                  video ngắn (≤ {zeroConfigStatus.maxDurationSec}s).
+                  · Tách giọng AI Demucs:{' '}
+                  <span className="font-mono tabular-nums font-bold">
+                    {zeroConfigStatus.demucsUsedToday}/{zeroConfigStatus.demucsDailyLimit}
+                  </span>
+                  {zeroConfigStatus.maxDurationSec > 0 ? (
+                    <> · Tối đa {zeroConfigStatus.maxDurationSec}s/video</>
+                  ) : null}
                 </>
               )}
             </p>
@@ -914,7 +922,7 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white dark:bg-[#0B1120] border border-emerald-500/35 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100/70 dark:hover:bg-emerald-500/20 text-[11px] font-bold transition-colors whitespace-nowrap shrink-0"
             >
               <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Thêm Key riêng (60s)</span>
+              <span>Thêm Key riêng</span>
             </button>
           ) : null}
         </div>

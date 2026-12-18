@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  applyVocalBandpassFilter,
   CHUNK_WAV_MAX_SAMPLE_RATE,
   DEFAULT_MAX_CHUNK_SEC,
   DEFAULT_MIN_CHUNK_SEC,
@@ -254,5 +255,54 @@ test('snapSegmentsToSpeechOnset snaps silent startTime to nearest real VAD speec
   );
   assert.ok(s0End <= s1Start - 0.05, `Expected non-overlap: s0End=${s0End}, s1Start=${s1Start}`);
   assert.equal(snapped[1].startTime, '00:04.6');
+});
+
+test('snapSegmentsToSpeechOnset uses 300-3200Hz vocal band-pass and local BGM floor to snap speech onset despite loud BGM', () => {
+  const sr = 16000;
+  const totalSec = 8.0;
+  const mono = new Float32Array(sr * totalSec);
+
+  // Continuous background music (80Hz bass + 600Hz soft pad with RMS ~0.045) throughout the entire clip,
+  // plus real human speech formant burst (900Hz + 1500Hz, amplitude 0.30) starting at t = 2.40s.
+  for (let i = 0; i < mono.length; i++) {
+    const t = i / sr;
+    const bassBgm = 0.08 * Math.sin(2 * Math.PI * 80 * t);
+    const padBgm = 0.035 * Math.sin(2 * Math.PI * 600 * t);
+    const speech =
+      t >= 2.4 && t <= 4.0
+        ? 0.28 * Math.sin(2 * Math.PI * 950 * t) + 0.14 * Math.sin(2 * Math.PI * 1600 * t)
+        : 0;
+    mono[i] = bassBgm + padBgm + speech;
+  }
+
+  // Verify 300-3200Hz band-pass heavily attenuates 80Hz sub-bass while passing 950Hz speech
+  const pureBass = new Float32Array(sr);
+  const pureSpeech = new Float32Array(sr);
+  for (let i = 0; i < sr; i++) {
+    pureBass[i] = 0.5 * Math.sin((2 * Math.PI * 80 * i) / sr);
+    pureSpeech[i] = 0.5 * Math.sin((2 * Math.PI * 950 * i) / sr);
+  }
+  const filteredBass = applyVocalBandpassFilter(pureBass, sr);
+  const filteredSpeech = applyVocalBandpassFilter(pureSpeech, sr);
+  const rms = (arr: Float32Array) => {
+    let sum = 0;
+    for (let i = Math.floor(arr.length * 0.2); i < arr.length; i++) sum += arr[i] * arr[i];
+    return Math.sqrt(sum / (arr.length * 0.8));
+  };
+  assert.ok(rms(filteredBass) < rms(pureBass) * 0.15, '80Hz BGM bass should be strongly attenuated');
+  assert.ok(rms(filteredSpeech) > rms(pureSpeech) * 0.85, '950Hz vocal band should pass cleanly');
+
+  // Gemini reported 00:01.6 (0.8s too early, right in the BGM intro) -> must snap near 2.40s!
+  const snapped = snapSegmentsToSpeechOnset(
+    [{ startTime: '00:01.6', endTime: '00:03.2', khmerText: 'សួស្តីបងប្អូន!' }],
+    mono,
+    sr
+  );
+  const [m, s] = snapped[0].startTime!.split(':').map(Number);
+  const snappedSec = m * 60 + s;
+  assert.ok(
+    Math.abs(snappedSec - 2.4) <= 0.12,
+    `Expected BGM-resistant onset snap near 2.40s, got ${snappedSec}s`
+  );
 });
 

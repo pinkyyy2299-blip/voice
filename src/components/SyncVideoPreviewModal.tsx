@@ -348,44 +348,85 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
     }
   }, [open, activeLineId]);
 
-  const AV_SYNC_DRIFT_THRESHOLD_SEC = 0.08;
+  const AV_SYNC_DRIFT_THRESHOLD_SEC = 0.06;
+
+  const waitForMediaReady = (
+    media: HTMLMediaElement | null | undefined,
+    timeoutMs = 1500
+  ): Promise<void> => {
+    if (!media || media.readyState >= 2) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        media.removeEventListener('canplay', done);
+        media.removeEventListener('loadeddata', done);
+        media.removeEventListener('error', done);
+        resolve();
+      };
+      const timer = window.setTimeout(done, timeoutMs);
+      media.addEventListener('canplay', done, { once: true });
+      media.addEventListener('loadeddata', done, { once: true });
+      media.addEventListener('error', done, { once: true });
+    });
+  };
 
   const syncDubAudioToVideo = (forceResume = false) => {
     const vid = videoRef.current;
+    const bgVid = bgVideoRef.current;
     const aud = audioRef.current;
     if (!vid) return;
     const t = vid.currentTime;
     setCurrentTime(t);
+    if (bgVid && Math.abs(bgVid.currentTime - t) > 0.12) {
+      bgVid.currentTime = t;
+    }
     if (aud && audioSourceMode === 'dub') {
+      if (vid.seeking || vid.readyState < 2) {
+        if (!aud.paused) aud.pause();
+        return;
+      }
       const audDur = Number.isFinite(aud.duration) && aud.duration > 0 ? aud.duration : Infinity;
       if (t < audDur && Math.abs(aud.currentTime - t) > AV_SYNC_DRIFT_THRESHOLD_SEC) {
         aud.currentTime = t;
       }
-      if (forceResume && !vid.paused && aud.paused && t < audDur - 0.05) {
+      if (forceResume && !vid.paused && !vid.seeking && vid.readyState >= 3 && aud.paused && t < audDur - 0.05) {
         void aud.play().catch(() => {});
       }
     }
   };
 
-  // Continuous RAF sync while playing (locked to 0.08s drift tolerance)
+  // Continuous RAF sync while playing (locked to 0.06s drift tolerance)
   useEffect(() => {
     if (!open || !isPlaying) return;
     let rafId = 0;
 
     const tick = () => {
       const vid = videoRef.current;
+      const bgVid = bgVideoRef.current;
       const aud = audioRef.current;
       if (vid) {
         const t = vid.currentTime;
         setCurrentTime(t);
+        if (bgVid && Math.abs(bgVid.currentTime - t) > 0.12) {
+          bgVid.currentTime = t;
+        }
         if (aud && audioSourceMode === 'dub') {
           const audDur = Number.isFinite(aud.duration) && aud.duration > 0 ? aud.duration : Infinity;
-          const drift = Math.abs(aud.currentTime - t);
-          if (drift > AV_SYNC_DRIFT_THRESHOLD_SEC && t < audDur) {
-            aud.currentTime = t;
-          }
-          if (!vid.paused && vid.readyState >= 3 && aud.paused && t < audDur - 0.05) {
-            void aud.play().catch(() => {});
+          if (vid.seeking || vid.readyState < 3) {
+            if (!aud.paused) aud.pause();
+          } else {
+            const drift = Math.abs(aud.currentTime - t);
+            if (drift > AV_SYNC_DRIFT_THRESHOLD_SEC && t < audDur) {
+              aud.currentTime = t;
+            }
+            if (!vid.paused && aud.paused && t < audDur - 0.05) {
+              void aud.play().catch(() => {});
+            }
           }
         }
       }
@@ -432,15 +473,17 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
 
     if (vid.ended || vid.currentTime >= effectiveDuration - 0.08) {
       seekBoth(0);
-    } else {
-      aud.currentTime = Math.min(vid.currentTime, aud.duration || vid.currentTime);
-      if (bgVid) bgVid.currentTime = vid.currentTime;
     }
 
     applyExclusiveAudio(audioSourceMode, volume);
 
     try {
+      await Promise.all([waitForMediaReady(vid), waitForMediaReady(aud)]);
+      const targetStartSec = vid.currentTime;
+      const maxAud = Number.isFinite(aud.duration) && aud.duration > 0 ? aud.duration : targetStartSec;
+      aud.currentTime = Math.min(targetStartSec, maxAud);
       if (bgVid) {
+        bgVid.currentTime = targetStartSec;
         void bgVid.play().catch(() => {});
       }
       await Promise.all([vid.play(), aud.play()]);
@@ -991,7 +1034,11 @@ export const SyncVideoPreviewModal: React.FC<SyncVideoPreviewModalProps> = ({
                           }}
                           onTimeUpdate={() => syncDubAudioToVideo(false)}
                           onPlaying={() => syncDubAudioToVideo(true)}
-                          onSeeked={() => syncDubAudioToVideo(false)}
+                          onSeeking={() => {
+                            bgVideoRef.current?.pause();
+                            audioRef.current?.pause();
+                          }}
+                          onSeeked={() => syncDubAudioToVideo(true)}
                           onWaiting={() => {
                             bgVideoRef.current?.pause();
                             audioRef.current?.pause();

@@ -8,6 +8,7 @@ import {
   clampOriginalVolumeRatio,
   inferVideoInputExtension,
   isMissingAudioStreamFfmpegLog,
+  parseTargetFpsFromFfmpegLog,
   resolveAspectExportDimensions,
   shouldForceCfrTranscodeFromFfmpegLog,
   shouldKeepStreamCopyForAspectRatio,
@@ -591,26 +592,73 @@ async function muxVideoViaFfmpegWasm(options: MuxVideoOptions): Promise<MuxVideo
         throw new DOMException('Đã hủy quá trình ghép video.', 'AbortError');
       }
 
-      // Auto-detect TikTok/CapCut/iPhone VFR, edit-list (`elst`), non-zero start PTS, or non-monotonous DTS
+      // Parse source target FPS from Input #0 metadata before potential CFR lock pass
+      const detectedTargetFps = parseTargetFpsFromFfmpegLog(logBuffer);
+
+      // Auto-detect TikTok/CapCut/iPhone VFR, edit-list (`elst`), non-zero start PTS (>0.03s), fps!=tbr, or non-monotonous DTS
       if (exitCode === 0 && shouldForceCfrTranscodeFromFfmpegLog(logBuffer)) {
         needsCfrTranscode = true;
       } else if (exitCode !== 0) {
         needsCfrTranscode = true;
       }
+
+      if (needsCfrTranscode) {
+        const reasonMsg = needsAspectReframe && targetDims
+          ? `Đang căn khung ${exportAspectRatio} (${targetDims.width}×${targetDims.height}, ${videoFitMode === 'blur_pad' ? 'Nền mờ' : 'Cắt đầy'})...`
+          : forceCfrSync
+            ? `Đang khóa đồng bộ khung hình tuyệt đối CFR ${detectedTargetFps}fps (libx264 ultrafast)...`
+            : exitCode === 0
+              ? `Phát hiện video VFR / lệch PTS gốc — tự động khóa CFR ${detectedTargetFps}fps (libx264 ultrafast)...`
+              : `Định dạng hình gốc cần tương thích MP4 — tự chuyển mã siêu tốc CFR ${detectedTargetFps}fps (libx264 ultrafast)...`;
+        activeProgressLabel = needsAspectReframe
+          ? `FFmpeg đang xuất khung ${exportAspectRatio} (libx264 ultrafast)...`
+          : `FFmpeg đang khóa khung hình CFR ${detectedTargetFps}fps (libx264 ultrafast)...`;
+        onProgress?.(forceCfrSync || needsAspectReframe ? 22 : 40, reasonMsg);
+        usedMuxMode = 'ultrafast_transcode';
+        let args = buildFfmpegUltrafastTranscodeArgs({
+          videoInputPath,
+          audioInputPath,
+          outputPath,
+          originalVolume: effectiveHasOrigAudio ? origVolClamped : 0,
+          dubbedVolume,
+          hasOriginalAudioTrack: effectiveHasOrigAudio,
+          videoFilter: aspectVideoFilter,
+          targetFps: detectedTargetFps,
+        });
+        logBuffer = '';
+        exitCode = await ffmpeg.exec(args);
+
+        // If ultrafast transcode failed because a WebM/MKV/MP4 source has no audio stream, retry without original audio
+        if (exitCode !== 0 && effectiveHasOrigAudio && isMissingAudioStreamFfmpegLog(logBuffer)) {
+          effectiveHasOrigAudio = false;
+          args = buildFfmpegUltrafastTranscodeArgs({
+            videoInputPath,
+            audioInputPath,
+            outputPath,
+            originalVolume: 0,
+            dubbedVolume,
+            hasOriginalAudioTrack: false,
+            videoFilter: aspectVideoFilter,
+            targetFps: detectedTargetFps,
+          });
+          logBuffer = '';
+          exitCode = await ffmpeg.exec(args);
+        }
+        needsCfrTranscode = false;
+      }
     }
 
-    // Attempt 3 / CFR Lock / Aspect Reframe: re-encode via `libx264 -preset ultrafast`
+    // Attempt 3 / Direct CFR Lock / Aspect Reframe (when Attempt 1 stream-copy was skipped)
     if (needsCfrTranscode) {
+      const detectedTargetFps = parseTargetFpsFromFfmpegLog(logBuffer);
       const reasonMsg = needsAspectReframe && targetDims
         ? `Đang căn khung ${exportAspectRatio} (${targetDims.width}×${targetDims.height}, ${videoFitMode === 'blur_pad' ? 'Nền mờ' : 'Cắt đầy'})...`
         : forceCfrSync
-          ? 'Đang khóa đồng bộ khung hình tuyệt đối CFR (libx264 ultrafast)...'
-          : exitCode === 0
-            ? 'Phát hiện video VFR / lệch PTS gốc — tự động khóa đồng bộ khung hình CFR (libx264 ultrafast)...'
-            : 'Định dạng hình gốc cần tương thích MP4 — tự chuyển mã siêu tốc CFR (libx264 ultrafast)...';
+          ? `Đang khóa đồng bộ khung hình tuyệt đối CFR ${detectedTargetFps}fps (libx264 ultrafast)...`
+          : `Định dạng hình gốc cần tương thích MP4 — tự chuyển mã siêu tốc CFR ${detectedTargetFps}fps (libx264 ultrafast)...`;
       activeProgressLabel = needsAspectReframe
         ? `FFmpeg đang xuất khung ${exportAspectRatio} (libx264 ultrafast)...`
-        : 'FFmpeg đang khóa khung hình CFR (libx264 ultrafast)...';
+        : `FFmpeg đang khóa khung hình CFR ${detectedTargetFps}fps (libx264 ultrafast)...`;
       onProgress?.(forceCfrSync || needsAspectReframe ? 22 : 40, reasonMsg);
       usedMuxMode = 'ultrafast_transcode';
       let args = buildFfmpegUltrafastTranscodeArgs({
@@ -621,6 +669,7 @@ async function muxVideoViaFfmpegWasm(options: MuxVideoOptions): Promise<MuxVideo
         dubbedVolume,
         hasOriginalAudioTrack: effectiveHasOrigAudio,
         videoFilter: aspectVideoFilter,
+        targetFps: detectedTargetFps,
       });
       logBuffer = '';
       exitCode = await ffmpeg.exec(args);
@@ -636,6 +685,7 @@ async function muxVideoViaFfmpegWasm(options: MuxVideoOptions): Promise<MuxVideo
           dubbedVolume,
           hasOriginalAudioTrack: false,
           videoFilter: aspectVideoFilter,
+          targetFps: detectedTargetFps,
         });
         logBuffer = '';
         exitCode = await ffmpeg.exec(args);
@@ -952,7 +1002,6 @@ export async function muxVideoViaBrowserRecorder(
 
     onProgress?.(10, `Đang ghép hình & giọng Khmer (${extension.toUpperCase()})...`);
 
-    const startWallMs = performance.now();
     let stopped = false;
 
     const finishRecording = () => {
@@ -986,16 +1035,18 @@ export async function muxVideoViaBrowserRecorder(
     };
     signal?.addEventListener('abort', onAbort, { once: true });
 
-    recorder.start(250);
-    dubSource.start(0);
+    // Lock A/V startup: await video.play() first so dubbed audio never starts ahead of video decoding
     await video.play();
+    const playbackStartWallMs = performance.now();
+    recorder.start(250);
+    dubSource.start(audioCtx.currentTime, Math.max(0, video.currentTime));
 
     const drawLoop = () => {
       if (stopped) return;
       if (video.readyState >= 2) {
         drawAspectFittedFrameOnCanvas(ctx2d, video, srcW, srcH, width, height, videoFitMode);
       }
-      const elapsedSec = (performance.now() - startWallMs) / 1000;
+      const elapsedSec = (performance.now() - playbackStartWallMs) / 1000;
       const pct = Math.min(96, Math.max(10, Math.round((elapsedSec / Math.max(0.2, targetDuration)) * 90 + 8)));
       onProgress?.(
         pct,

@@ -4,9 +4,14 @@ import {
   buildFfmpegSubtitleOverlayArgs,
   canUseOnePassWebCodecsMux,
   collectHardsubExportFonts,
+  computeHardsubAudioChunkTimestampUs,
+  computeHardsubAudioTimingPlan,
+  computeHardsubFramePlan,
+  computeHardsubFrameTimestampUs,
   computeSafeHardsubDimensions,
   computeTargetExportDimensions,
   doesExportNeedBlurScratchCanvas,
+  fitPlanarStereoToExactLength,
   pickHardsubEncoderBitrate,
   resolveHardsubExportCueStyles,
 } from './hardsubExporter';
@@ -252,4 +257,66 @@ describe('hardsubExporter pure helpers', () => {
     assert.equal(resolved[3].style.preset, 'full_band');
     assert.equal(resolved[3].style.bgColor, '#1E293B');
   });
+
+  it('locks WebCodecs frame timestamps and trims/zero-pads 44.1kHz & 48kHz audio to match video duration within <40ms', () => {
+    const framePlan = computeHardsubFramePlan(12.34, 30);
+    assert.equal(framePlan.totalFrames, Math.round(12.34 * 30)); // 370 frames
+    assert.equal(framePlan.frameDurationUs, Math.round(1_000_000 / 30));
+    assert.equal(computeHardsubFrameTimestampUs(0, 30), 0);
+    assert.equal(computeHardsubFrameTimestampUs(30, 30), 1_000_000);
+
+    // 44.1kHz audio longer than video -> trimmed to exact video duration
+    const longPlan44 = computeHardsubAudioTimingPlan({
+      audioLengthSamples: Math.round(13.0 * 44100),
+      sampleRate: 44100,
+      targetDurationSec: framePlan.videoDurationSec,
+    });
+    assert.ok(longPlan44.trimmedSamples > 0);
+    assert.equal(longPlan44.paddedSamples, 0);
+    assert.ok(longPlan44.audioDurationDeltaSec < 0.04);
+
+    // 48kHz audio shorter than video -> zero-padded to exact video duration
+    const shortPlan48 = computeHardsubAudioTimingPlan({
+      audioLengthSamples: Math.round(11.5 * 48000),
+      sampleRate: 48000,
+      targetDurationSec: framePlan.videoDurationSec,
+    });
+    assert.equal(shortPlan48.trimmedSamples, 0);
+    assert.ok(shortPlan48.paddedSamples > 0);
+    assert.ok(shortPlan48.audioDurationDeltaSec < 0.04);
+    assert.equal(computeHardsubAudioChunkTimestampUs(48000, 48000), 1_000_000);
+
+    // Verify fitPlanarStereoToExactLength zero-pads tail cleanly and trims overshoot cleanly
+    const padded = fitPlanarStereoToExactLength(
+      new Float32Array([0.5, -0.5]),
+      new Float32Array([0.25, -0.25]),
+      5
+    );
+    assert.equal(padded.length, 5);
+    assert.deepEqual(Array.from(padded.left), [0.5, -0.5, 0, 0, 0]);
+    assert.deepEqual(Array.from(padded.right), [0.25, -0.25, 0, 0, 0]);
+  });
+
+  it('adds setpts=PTS-STARTPTS and -vsync cfr -r <targetFps> to buildFfmpegSubtitleOverlayArgs even for original aspect ratio', () => {
+    const origArgs = buildFfmpegSubtitleOverlayArgs({
+      videoInputPath: 'in.mp4',
+      audioInputPath: 'dub.wav',
+      overlayFiles: [{ path: 'sub_0.png', startSec: 0.2, endSec: 2.0 }],
+      outputPath: 'out.mp4',
+      width: 1280,
+      height: 720,
+      originalVolume: 0,
+      dubbedVolume: 1,
+      hasOriginalAudio: false,
+      exportAspectRatio: 'original',
+      targetFps: 25,
+    });
+
+    const fc = origArgs[origArgs.indexOf('-filter_complex') + 1];
+    assert.ok(fc.includes('setpts=PTS-STARTPTS'));
+    assert.ok(fc.includes('aresample=async=1:first_pts=0[aout]'));
+    assert.equal(origArgs[origArgs.indexOf('-vsync') + 1], 'cfr');
+    assert.equal(origArgs[origArgs.indexOf('-r') + 1], '25');
+  });
 });
+

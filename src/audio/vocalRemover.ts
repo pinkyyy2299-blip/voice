@@ -34,6 +34,8 @@ export interface InstrumentalExtractionResult {
   fallbackReason?: string;
   /** True when Smart Speech-Only Skip detected pure speech (no BGM) and skipped Demucs (0 GPU cost). */
   speechOnlySkipped?: boolean;
+  /** True when /api/remove-vocals returned HTTP 429 (daily AI Demucs quota exhausted) and seamlessly fell back to browser fast mode. */
+  demucsRateLimited?: boolean;
 }
 
 export interface SpeechMaskRange {
@@ -938,6 +940,7 @@ export async function extractInstrumentalTrack(
   }
 
   let fallbackReason: string | undefined;
+  let demucsRateLimited = false;
 
   if (!preferAiDemucs) {
     fallbackReason =
@@ -1210,17 +1213,25 @@ export async function extractInstrumentalTrack(
           fallbackReason = outcome.reason;
         } else {
           const detail = await readServerErrorDetail(res);
-          fallbackReason = detail;
+          if (res.status === 429) {
+            demucsRateLimited = true;
+            fallbackReason =
+              'Đã dùng hết lượt tách giọng AI Demucs hôm nay — hệ thống tự động chuyển sang chế độ Nhanh trình duyệt để xử lý mượt mà.';
+          } else {
+            fallbackReason = detail;
+          }
           if (res.status === 501) {
             vocalApiDisabledBy501InSession = true;
           }
           addDiagnosticLog({
-            level: 'warn',
+            level: res.status === 429 ? 'info' : 'warn',
             category: 'media',
             message:
-              res.status === 501 || res.status === 404
-                ? `API tách giọng AI Demucs chưa kích hoạt (${detail}) — tự động chuyển sang Tầng 2 (Lọc thoại trình duyệt VAD + Stereo).`
-                : `Tách giọng AI Demucs gặp lỗi (${detail}) — tự động chuyển sang Tầng 2 (Lọc thoại trình duyệt VAD + Stereo).`,
+              res.status === 429
+                ? `Đã chạm hạn mức AI Demucs trong ngày (${detail}) — tự động chuyển sang chế độ Nhanh trình duyệt (VAD + Stereo).`
+                : res.status === 501 || res.status === 404
+                  ? `API tách giọng AI Demucs chưa kích hoạt (${detail}) — tự động chuyển sang Tầng 2 (Lọc thoại trình duyệt VAD + Stereo).`
+                  : `Tách giọng AI Demucs gặp lỗi (${detail}) — tự động chuyển sang Tầng 2 (Lọc thoại trình duyệt VAD + Stereo).`,
           });
         }
       } else {
@@ -1258,12 +1269,14 @@ export async function extractInstrumentalTrack(
       buffer: cancelledBuffer,
       mode: 'stereo_cancel',
       fallbackReason,
+      ...(demucsRateLimited ? { demucsRateLimited: true } : {}),
     };
   } else {
     fallbackResult = {
       buffer: originalBuffer,
       mode: 'vad_mute',
       fallbackReason,
+      ...(demucsRateLimited ? { demucsRateLimited: true } : {}),
     };
   }
 

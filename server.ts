@@ -49,6 +49,8 @@ import {
 import { processVietqrWebhookRequest } from './server/vietqrWebhookEngine.ts';
 import { handleVaultHttpRequest } from './server/vaultEngine.ts';
 import { handleAdminUserDetailsRequest } from './server/adminUserDetailsEngine.ts';
+import { handleAdminTrialPoolRequest } from './server/adminTrialPoolEngine.ts';
+import { hasAvailableSystemPoolKey } from './server/systemKeyPool.ts';
 import {
   enforceZeroConfigTrialAccess,
   getZeroConfigTrialStatus,
@@ -233,12 +235,13 @@ async function enforceZeroConfigRouteAccess(
   return true;
 }
 
-// Health check (never exposes GEMINI_API_KEY or REPLICATE_API_TOKEN)
-app.get('/api/health', (_req: Request, res: Response) => {
+// Health check (never exposes GEMINI_API_KEY, Admin Vault keys, or REPLICATE_API_TOKEN)
+app.get('/api/health', async (_req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
+  const hasApiKey = await hasAvailableSystemPoolKey(process.env);
   res.json({
     ok: true,
-    hasApiKey: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    hasApiKey,
     hasVocalRemovalApi: hasConfiguredVocalRemovalApi(),
   });
 });
@@ -550,6 +553,23 @@ app.get(
     const result = await handleAdminUserDetailsRequest({
       headers: req.headers,
       targetUserId,
+      env: process.env,
+    });
+    for (const [k, v] of Object.entries(result.headers)) {
+      res.setHeader(k, v);
+    }
+    res.status(result.status).json(result.body);
+  }
+);
+
+// 0D-1B. Admin-only 3-Day Trial Shared API Key Pool Configuration Endpoint
+app.all(
+  ['/api/admin/trial-pool', '/api/admin-trial-pool'],
+  async (req: Request, res: Response) => {
+    const result = await handleAdminTrialPoolRequest({
+      method: req.method,
+      headers: req.headers,
+      body: req.body,
       env: process.env,
     });
     for (const [k, v] of Object.entries(result.headers)) {

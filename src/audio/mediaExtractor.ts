@@ -2,8 +2,8 @@ import { encodeWav16BitPcm } from './wavEncoder';
 import { encodeWav16BitPcmAsync } from './dspWorkerClient';
 import { computeAudioAmplitudeMetrics } from '../utils/mediaResponseParser';
 import { seedDecodedAudioCache } from './mixer';
-import { LONG_MEDIA_CHUNK_THRESHOLD_SEC } from './silenceChunker';
 import { extractCompressedAudioViaFfmpeg, isFfmpegWasmReady, isValidMp3Bytes } from './videoMuxer';
+import { addDiagnosticLog } from '../utils/diagnosticsLog';
 import type { VisualKeyframe } from '../types';
 
 export { isValidMp3Bytes };
@@ -397,14 +397,118 @@ export async function prepareOriginalMediaPayload(
   );
 }
 
+export const CONTAINER_VS_WEBAUDIO_DURATION_DRIFT_THRESHOLD_SEC = 0.05;
+
 /**
- * Smart Audio-First media payload optimizer (1.5MB inlineData ceiling):
- * - Video files (MP4/MOV/MKV/WebM) in browser: ALWAYS extract compact Mono 16kHz 16-bit PCM WAV
- *   (~1.92 MB/min instead of uploading tens/hundreds of MB of raw video frames) via OfflineAudioContext,
- *   immediately rejecting completely mute videos (< 0.5s) via `SilentMediaError` without wasting an API call.
- * - Audio files <= 10MB: sent directly (inline if <= 1.5MB, else Gemini Files API).
- * - Audio files > 10MB: downsampled to Mono 16kHz 16-bit PCM WAV.
- * - Any final payload <= 1.5MB -> `inlineData`; any payload > 1.5MB -> Gemini Files API (`ai.files.upload`).
+ * Probes container-reported duration via HTMLMediaElement (`<video>` or `<audio>` loadedmetadata).
+ * Safely returns `null` in Node/SSR environments or if metadata cannot be probed within timeout.
+ */
+export async function probeContainerMediaDurationSec(
+  file: File,
+  timeoutMs = 4500
+): Promise<number | null> {
+  if (
+    typeof window === 'undefined' ||
+    typeof document === 'undefined' ||
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function' ||
+    !file
+  ) {
+    return null;
+  }
+
+  const isVideo = isVideoMedia(file.name, file.type);
+  const el = document.createElement(isVideo ? 'video' : 'audio');
+  el.preload = 'metadata';
+  if (isVideo) {
+    (el as HTMLVideoElement).muted = true;
+    (el as HTMLVideoElement).playsInline = true;
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  return new Promise<number | null>((resolve) => {
+    let settled = false;
+    const finish = (value: number | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      el.removeEventListener('loadedmetadata', onLoaded);
+      el.removeEventListener('error', onError);
+      try {
+        el.removeAttribute('src');
+        el.load();
+      } catch {
+        // ignore cleanup error
+      }
+      try {
+        URL.revokeObjectURL(objectUrl);
+      } catch {
+        // ignore revoke error
+      }
+      resolve(value);
+    };
+
+    const onLoaded = () => {
+      const dur = Number(el.duration);
+      finish(Number.isFinite(dur) && dur > 0 ? dur : null);
+    };
+    const onError = () => finish(null);
+    const timer = window.setTimeout(() => finish(null), Math.max(500, timeoutMs));
+
+    el.addEventListener('loadedmetadata', onLoaded, { once: true });
+    el.addEventListener('error', onError, { once: true });
+    try {
+      el.src = objectUrl;
+      el.load();
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+/**
+ * Reconciles Web Audio decoded duration with container `<video>`/`<audio>` metadata duration.
+ * If the discrepancy exceeds 0.05s (e.g. MP4 edit-list / AAC priming / trailing video frames),
+ * logs a diagnostic warning and returns the authoritative container duration.
+ */
+export function resolveAuthoritativeMediaDuration(
+  webAudioDurationSec: number,
+  containerDurationSec: number | null,
+  fileName: string
+): number {
+  const safeWebAudio =
+    Number.isFinite(webAudioDurationSec) && webAudioDurationSec > 0 ? webAudioDurationSec : 0;
+  const safeContainer =
+    containerDurationSec !== null &&
+    Number.isFinite(containerDurationSec) &&
+    containerDurationSec > 0
+      ? containerDurationSec
+      : null;
+
+  if (safeContainer !== null && safeWebAudio > 0) {
+    const driftSec = Math.abs(safeContainer - safeWebAudio);
+    if (driftSec > CONTAINER_VS_WEBAUDIO_DURATION_DRIFT_THRESHOLD_SEC) {
+      addDiagnosticLog({
+        level: 'warn',
+        category: 'media',
+        message: `Chênh lệch thời lượng container vs Web Audio (${driftSec.toFixed(3)}s) trên "${fileName}" — ưu tiên mốc container ${safeContainer.toFixed(2)}s (Web Audio: ${safeWebAudio.toFixed(2)}s)`,
+        detail: `containerDurationSec=${safeContainer.toFixed(4)}, webAudioDurationSec=${safeWebAudio.toFixed(4)}, driftSec=${driftSec.toFixed(4)}`,
+      });
+      return safeContainer;
+    }
+  }
+  return safeWebAudio > 0 ? safeWebAudio : safeContainer ?? 0;
+}
+
+/**
+ * Smart Audio-First media payload optimizer:
+ * - For EVERY video & audio file when browser Web Audio decoding is available (including videos < 10MB):
+ *   ALWAYS decodes via Web Audio to extract exact `durationSec`, 16kHz Mono `monoSamples`, and `sampleRate`
+ *   so Gemini always receives an absolute duration anchor, videos > 30s always split into 18–24s chunks,
+ *   and `snapSegmentsToSpeechOnset` always aligns dialogue to real speech onsets.
+ * - Cross-checks decoded duration against container `<video>`/`<audio>` metadata duration; if delta > 0.05s,
+ *   logs to `diagnosticsLog` and returns container `durationSec`.
+ * - Any final payload <= effective inline ceiling -> `inlineData`; larger payloads -> Gemini Files API.
  */
 export async function prepareMediaPayloadForAnalysis(
   file: File,
@@ -430,13 +534,13 @@ export async function prepareMediaPayloadForAnalysis(
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
     );
 
-  // Audio-First Pipeline: extract lightweight Mono WAV & monoSamples for all video files AND audio files > 400KB
-  // whenever browser Web Audio decoding is available so any media > 40s can split into parallel 25–35s chunks.
-  const shouldExtractAudioFirst =
-    hasBrowserAudioDecode &&
-    (validation.isVideo || file.size > AUDIO_CHUNKING_EXTRACT_THRESHOLD_BYTES);
+  // Audio-First Pipeline: ALWAYS decode via Web Audio in browser for EVERY video (even < 10MB) and audio file
+  // so `durationSec`, `monoSamples` (16kHz Mono), and `sampleRate` are always available for anchoring,
+  // >30s chunking, and onset snapping.
+  const shouldExtractAudioFirst = hasBrowserAudioDecode;
 
   if (!shouldExtractAudioFirst) {
+    const containerDurationSec = await probeContainerMediaDurationSec(file);
     if (file.size <= effectiveInlineCeilingBytes) {
       const base64 = await blobToBase64(file);
       return {
@@ -446,6 +550,7 @@ export async function prepareMediaPayloadForAnalysis(
         extractedAudio: false,
         originalSizeBytes: file.size,
         payloadSizeBytes: file.size,
+        durationSec: containerDurationSec ?? undefined,
       };
     }
     if (file.size <= MAX_UPLOAD_MEDIA_BYTES) {
@@ -457,12 +562,15 @@ export async function prepareMediaPayloadForAnalysis(
         extractedAudio: false,
         originalSizeBytes: file.size,
         payloadSizeBytes: file.size,
+        durationSec: containerDurationSec ?? undefined,
       };
     }
   }
 
+  const containerDurationPromise = probeContainerMediaDurationSec(file).catch(() => null);
+
   // Helper: FFmpeg WASM MP3 32kbps compression fallback — ONLY used when Web Audio decoding fails
-  // (e.g., unsupported container/codec) OR when even an 8kHz WAV still exceeds the 11.5 MB inline ceiling.
+  // (e.g., unsupported container/codec) OR when even an 8kHz WAV still exceeds the effective inline ceiling.
   const tryFfmpegMp3Fallback = async (
     cachedDurationSec?: number,
     cachedMonoSamples?: Float32Array,
@@ -481,31 +589,35 @@ export async function prepareMediaPayloadForAnalysis(
       let monoSamples = cachedMonoSamples;
       let sampleRate = cachedSampleRate;
 
-      if (durationSec === undefined && hasBrowserAudioDecode) {
+      if ((durationSec === undefined || !monoSamples || !sampleRate) && hasBrowserAudioDecode) {
         const AudioCtx =
           window.AudioContext ||
           (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
         const decodeCtx = new AudioCtx();
         try {
           const decoded = await decodeCtx.decodeAudioData(rawMp3Bytes.slice().buffer);
-          durationSec = decoded.duration;
+          const containerDur = await containerDurationPromise;
+          durationSec = resolveAuthoritativeMediaDuration(
+            decoded.duration,
+            containerDur,
+            file.name
+          );
           const ch0 = decoded.getChannelData(0);
           const metrics = computeAudioAmplitudeMetrics(ch0);
           if (metrics.isSilent) {
             throw new SilentMediaError('Video không có âm thanh để tách thoại.');
           }
-          if (decoded.duration > LONG_MEDIA_CHUNK_THRESHOLD_SEC) {
-            const targetRate = 16000;
-            const frames = Math.max(1, Math.ceil(decoded.duration * targetRate));
-            const off = new OfflineAudioContext(1, frames, targetRate);
-            const src = off.createBufferSource();
-            src.buffer = decoded;
-            src.connect(off.destination);
-            src.start(0);
-            const rendered = await off.startRendering();
-            monoSamples = rendered.getChannelData(0);
-            sampleRate = targetRate;
-          }
+          // Always extract 16kHz Mono PCM samples so both >30s chunking AND onset snapping work reliably
+          const targetRate = EXTRACT_TARGET_SAMPLE_RATE;
+          const frames = Math.max(1, Math.ceil(decoded.duration * targetRate));
+          const off = new OfflineAudioContext(1, frames, targetRate);
+          const src = off.createBufferSource();
+          src.buffer = decoded;
+          src.connect(off.destination);
+          src.start(0);
+          const rendered = await off.startRendering();
+          monoSamples = rendered.getChannelData(0);
+          sampleRate = targetRate;
         } finally {
           await decodeCtx.close().catch(() => {});
         }
@@ -552,11 +664,20 @@ export async function prepareMediaPayloadForAnalysis(
   };
 
   // 1. Native Web Audio OfflineAudioContext FIRST (C++ decoder is 5-10x faster than FFmpeg WASM,
-  //    rejects mute videos in <0.5s, produces monoSamples for RMS chunker, and seeds decoded audio cache for Step 3).
+  //    rejects mute videos in <0.5s, produces monoSamples for RMS chunker + onset snapper, and seeds decoded audio cache for Step 3).
   try {
-    const extracted = await extractMono16kWavFromFile(file, {
-      maxWavBytes: effectiveWavCeilingBytes,
-    });
+    const [extracted, containerDurationSec] = await Promise.all([
+      extractMono16kWavFromFile(file, {
+        maxWavBytes: effectiveWavCeilingBytes,
+      }),
+      containerDurationPromise,
+    ]);
+
+    const authoritativeDurationSec = resolveAuthoritativeMediaDuration(
+      extracted.durationSec,
+      containerDurationSec,
+      file.name
+    );
 
     // Fits comfortably under the effective WAV / inline ceiling -> send directly via inlineData without touching FFmpeg!
     if (
@@ -571,7 +692,7 @@ export async function prepareMediaPayloadForAnalysis(
         extractedAudio: true,
         originalSizeBytes: file.size,
         payloadSizeBytes: extracted.sizeBytes,
-        durationSec: extracted.durationSec,
+        durationSec: authoritativeDurationSec,
         sampleRate: extracted.sampleRate,
         monoSamples: extracted.monoSamples,
         extractionMethod: 'webaudio_wav',
@@ -580,7 +701,7 @@ export async function prepareMediaPayloadForAnalysis(
 
     // Even 8kHz WAV exceeded ceiling -> try FFmpeg 32kbps MP3 to keep payload compact & inline-eligible
     const compressedFallback = await tryFfmpegMp3Fallback(
-      extracted.durationSec,
+      authoritativeDurationSec,
       extracted.monoSamples,
       extracted.sampleRate
     );
@@ -597,7 +718,7 @@ export async function prepareMediaPayloadForAnalysis(
         extractedAudio: true,
         originalSizeBytes: file.size,
         payloadSizeBytes: extracted.sizeBytes,
-        durationSec: extracted.durationSec,
+        durationSec: authoritativeDurationSec,
         sampleRate: extracted.sampleRate,
         monoSamples: extracted.monoSamples,
         extractionMethod: 'webaudio_wav',
@@ -613,7 +734,7 @@ export async function prepareMediaPayloadForAnalysis(
         extractedAudio: true,
         originalSizeBytes: file.size,
         payloadSizeBytes: extracted.sizeBytes,
-        durationSec: extracted.durationSec,
+        durationSec: authoritativeDurationSec,
         sampleRate: extracted.sampleRate,
         monoSamples: extracted.monoSamples,
         extractionMethod: 'webaudio_wav',
@@ -635,6 +756,7 @@ export async function prepareMediaPayloadForAnalysis(
     }
 
     // 3. Final fallback: send original file cleanly when browser codec decoding fails
+    const containerDurationSec = await containerDurationPromise;
     if (file.size <= effectiveInlineCeilingBytes) {
       const base64 = await blobToBase64(file);
       return {
@@ -644,6 +766,7 @@ export async function prepareMediaPayloadForAnalysis(
         extractedAudio: false,
         originalSizeBytes: file.size,
         payloadSizeBytes: file.size,
+        durationSec: containerDurationSec ?? undefined,
         extractionMethod: 'original',
       };
     }
@@ -656,6 +779,7 @@ export async function prepareMediaPayloadForAnalysis(
         extractedAudio: false,
         originalSizeBytes: file.size,
         payloadSizeBytes: file.size,
+        durationSec: containerDurationSec ?? undefined,
         extractionMethod: 'original',
       };
     }

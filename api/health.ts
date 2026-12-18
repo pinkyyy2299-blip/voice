@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'http';
 import { hasConfiguredVocalRemovalApi } from '../server/vocalRemovalEngine.ts';
+import { hasAvailableSystemPoolKey } from '../server/systemKeyPool.ts';
 
 interface VercelLikeResponse extends ServerResponse {
   status?: (code: number) => VercelLikeResponse;
@@ -20,7 +21,10 @@ function sendJson(res: VercelLikeResponse, statusCode: number, payload: unknown)
   res.end(JSON.stringify(payload));
 }
 
-export default function handler(req: IncomingMessage, res: VercelLikeResponse): void {
+export default async function handler(
+  req: IncomingMessage,
+  res: VercelLikeResponse
+): Promise<void> {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.setHeader('Allow', 'GET, HEAD');
     sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
@@ -34,10 +38,12 @@ export default function handler(req: IncomingMessage, res: VercelLikeResponse): 
     return;
   }
 
-  // Never exposes raw GEMINI_API_KEY or REPLICATE_API_TOKEN — booleans only
+  const hasApiKey = await hasAvailableSystemPoolKey(process.env);
+
+  // Never exposes raw GEMINI_API_KEY, Admin Vault keys, or REPLICATE_API_TOKEN — booleans only
   sendJson(res, 200, {
     ok: true,
-    hasApiKey: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    hasApiKey,
     hasVocalRemovalApi: hasConfiguredVocalRemovalApi(process.env),
   });
 }

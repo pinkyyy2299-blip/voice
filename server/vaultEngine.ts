@@ -32,6 +32,7 @@ import {
   type HeaderLookupInput,
 } from './adminAuthGuard.ts';
 import { redactSupabaseSecrets } from './supabaseServerAuth.ts';
+import { invalidateSystemKeyPoolCache } from './systemKeyPool.ts';
 
 const VAULT_V2_HKDF_INFO = 'khmer-studio-byok-vault-v2';
 const AES_GCM_IV_BYTES = 12;
@@ -762,6 +763,8 @@ export async function handleVaultHttpRequest(params: {
         },
       };
     }
+
+    invalidateSystemKeyPoolCache();
 
     return {
       status: 200,
