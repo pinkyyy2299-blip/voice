@@ -67,26 +67,50 @@ export const AI_INPUT_LIMITS = {
 } as const;
 
 const GEMINI_REQUEST_TIMEOUT_MS = 50_000;
-const ZERO_CONFIG_DEFAULT_MODEL = 'gemini-2.5-flash';
-const ZERO_CONFIG_DEFAULT_TTS_MODEL = 'gemini-2.5-flash-preview-tts';
+export const ZERO_CONFIG_DEFAULT_MODEL = 'gemini-3.8-flash';
+export const ZERO_CONFIG_DEFAULT_TTS_MODEL = 'gemini-3.8-flash-tts';
 
 export const TRIAL_ANALYSIS_MODEL_QUEUE = [
-  'gemini-2.5-flash',
   'gemini-3.8-flash',
-  'gemini-2.5-flash-lite',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.6-flash',
 ] as const;
 
 export const TRIAL_TTS_MODEL_QUEUE = [
+  'gemini-3.8-flash-tts',
+  'gemini-3.8-flash-lite-tts',
   'gemini-2.5-flash-preview-tts',
-  'gemini-2.5-pro-preview-tts',
 ] as const;
 
-function buildTrialTtsModelQueue(requestedModel?: string): string[] {
+let trialTtsRoundRobinCounter = 0;
+
+export function resetTrialTtsRoundRobinForTesting(): void {
+  trialTtsRoundRobinCounter = 0;
+}
+
+export function buildTrialTtsModelQueue(requestedModel?: string): string[] {
   const normalized = requestedModel ? normalizeModelId(requestedModel).toLowerCase() : '';
-  if (normalized === 'gemini-2.5-pro-preview-tts') {
-    return ['gemini-2.5-pro-preview-tts', 'gemini-2.5-flash-preview-tts'];
+  if (normalized === 'gemini-3.8-flash-lite-tts') {
+    return ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts'];
   }
-  return [...TRIAL_TTS_MODEL_QUEUE];
+  if (normalized === 'gemini-3.8-flash-tts') {
+    return ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts', 'gemini-2.5-flash-preview-tts'];
+  }
+  if (normalized === 'gemini-2.5-flash-preview-tts') {
+    return ['gemini-2.5-flash-preview-tts', 'gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'];
+  }
+  // Auto / unspecified (or limit:0 pro-preview-tts in Trial mode):
+  // 3-way round-robin start index (0 -> 1 -> 2 -> 0) across all 3 verified Free Tier Flash TTS models
+  // (3 RPM / 10 RPD each -> 9 RPM / 30 RPD combined per Project).
+  const queueLen = TRIAL_TTS_MODEL_QUEUE.length;
+  const startIdx = trialTtsRoundRobinCounter % queueLen;
+  trialTtsRoundRobinCounter = (trialTtsRoundRobinCounter + 1) % 1_000_000;
+  return [
+    TRIAL_TTS_MODEL_QUEUE[startIdx],
+    TRIAL_TTS_MODEL_QUEUE[(startIdx + 1) % queueLen],
+    TRIAL_TTS_MODEL_QUEUE[(startIdx + 2) % queueLen],
+  ];
 }
 
 function isServerRateLimitError(err: unknown): boolean {
@@ -337,6 +361,9 @@ function isTrialModelFallbackEligibleError(err: unknown): boolean {
   }
   if (rec.isInvalidKey === true) {
     return false;
+  }
+  if (rec.isTtsEmptyAudio === true) {
+    return true;
   }
   if (
     isServerRateLimitError(err) ||
@@ -1197,14 +1224,23 @@ export function sanitizeConfigForModel(
     return Object.keys(rest).length > 0 ? rest : undefined;
   }
 
-  // Gemini 3.*-flash: keep ONLY thinkingLevel inside thinkingConfig (strip thinkingBudget)
+  // Gemini 3.*-flash (including gemini-3.8-flash & gemini-3.5-flash-lite):
+  // NEVER send thinkingBudget; keep ONLY a valid thinkingLevel inside thinkingConfig
+  // (callGenerateContentWithThinkingFallback also retries without thinkingConfig if 400).
   if (lower.startsWith('gemini-3') && lower.includes('flash')) {
     const { thinkingConfig, ...rest } = config;
     if (thinkingConfig && typeof thinkingConfig === 'object' && !Array.isArray(thinkingConfig)) {
       const rawTc = thinkingConfig as Record<string, unknown>;
-      if (typeof rawTc.thinkingLevel === 'string' && rawTc.thinkingLevel.trim()) {
+      const rawLevel =
+        typeof rawTc.thinkingLevel === 'string' ? rawTc.thinkingLevel.trim().toUpperCase() : '';
+      if (
+        rawLevel === 'MINIMAL' ||
+        rawLevel === 'LOW' ||
+        rawLevel === 'MEDIUM' ||
+        rawLevel === 'HIGH'
+      ) {
         rest.thinkingConfig = {
-          thinkingLevel: rawTc.thinkingLevel.trim().toUpperCase(),
+          thinkingLevel: rawLevel,
         };
       }
     }
@@ -1804,9 +1840,10 @@ function buildKeyframeInlineParts(keyframes?: VisualKeyframe[]): Array<Record<st
 }
 
 const SPEAKER_DETECTION_STRICT_RULES = `NHẬN DIỆN NGƯỜI NÓI (Audio + Khung hình đính kèm nếu là video):
-- "single": chỉ 1 giọng đọc/thuyết minh/review chính (bỏ qua BGM, hát nền, tiếng cười ghép, SFX, tiếng ồn hậu cảnh).
-- "duo": 2 tông giọng đối đáp hoặc 2 người luân phiên nói (KỂ CẢ 2 NGƯỜI CÙNG GIỚI TÍNH nhưng khác cao độ/nhịp điệu/vai trò). Nếu >=3 người, ghi đúng speakerCount nhưng gom detectedMode="duo" theo 2 vai chính.
-- Với video review sản phẩm / thuyết minh / giới thiệu loa có xen kẽ đoạn phát nhạc hoặc tiếng ca sĩ hát, TUYỆT ĐỐI KHÔNG tính tiếng hát/nhạc demo là người nói thứ 2 và KHÔNG dịch lời bài hát. Nếu xuyên suốt video chỉ có 1 giọng dẫn chuyện chính thì BẮT BUỘC đặt detectedMode: "single" và gán 100% câu thoại cho spk_1.`;
+- MẶC ĐỊNH LÀ "single" (chỉ 1 nhân vật "spk_1") TRỪ KHI nghe rõ 2 giọng người thật hoàn toàn khác nhau luân phiên đối đáp thực sự xuyên suốt đoạn hội thoại.
+- "single": chỉ 1 giọng đọc/thuyết minh/review/quảng cáo chính (bỏ qua BGM, ca sĩ hát nền, nhạc demo, tiếng cười ghép, SFX, trích dẫn ngắn hoặc tiếng ồn hậu cảnh).
+- "duo": CHỈ dùng khi thực sự có 2 tông giọng người nói riêng biệt luân phiên đối đáp (KỂ CẢ 2 NGƯỜI CÙNG GIỚI TÍNH nhưng khác cao độ/nhịp điệu/vai trò). Nếu >=3 người, ghi đúng speakerCount nhưng gom detectedMode="duo" theo 2 vai chính.
+- CHỐNG ẢO GIÁC HÌNH ẢNH & NHẠC NỀN (QUAN TRỌNG): Nếu video review sản phẩm / thuyết minh / voice-over / quảng cáo chỉ có 1 giọng đọc duy nhất xuyên suốt — KỂ CẢ KHI hình ảnh cắt sang nhiều người nam/nữ khác nhau trên màn hình, người mẫu nữ xuất hiện minh họa, hoặc có xen kẽ đoạn phát nhạc/ca sĩ hát/trích dẫn ngắn — TUYỆT ĐỐI KHÔNG tự tạo nhân vật thứ 2 (spk_2) và KHÔNG dịch lời bài hát. BẮT BUỘC giữ detectedMode: "single", speakerCount: 1, duy nhất 1 nhân vật spk_1 khớp đúng giới tính giọng nói thật và gán 100% câu thoại cho spk_1.`;
 
 const MULTI_SIGNAL_CHARACTER_ANALYSIS_RULES = `HỒ SƠ NHÂN VẬT CHUẨN XÁC (Âm sắc giọng + Khung hình + Xưng hô gốc):
 - PHÂN BIỆT VOICE-OVER VS NÓI TRỰC TIẾP: Nếu người trên hình khác giọng đọc thuyết minh (voice-over), LUÔN ưu tiên GIỚI TÍNH và ĐỘ TUỔI theo ÂM SẮC GIỌNG NÓI THỰC TẾ; dùng khung hình để xác nhận bối cảnh, nghề nghiệp, vai vế (socialRole) khi nhân vật nói trực tiếp.
@@ -1830,16 +1867,39 @@ ${MULTI_SIGNAL_CHARACTER_ANALYSIS_RULES}`;
     ? '\nĐã đính kèm tối đa 3 khung hình đại diện của video để đối chiếu bối cảnh, độ tuổi và vai vế — nhưng với video thuyết minh (Voice-Over), LUÔN lấy giới tính và độ tuổi theo ÂM SẮC GIỌNG NÓI thực tế.'
     : '';
 
-  const promptText = `Hãy quét nhanh cả âm thanh, hình ảnh (nếu có) và ngữ cảnh xưng hô trong file đính kèm để xác định chính xác 1 người nói ("single") hay 2 người nói đối đáp ("duo"), kèm hồ sơ Giới tính ("male"/"female"), Độ tuổi ("child"/"young"/"middle"/"elder" + ageRange), Vai vế (socialRole), Mối quan hệ (relationship), Tông giọng (toneStyle: âm sắc + nhịp + thái độ) và lý do nhận diện (analysisReason). Bỏ qua nhạc nền, tiếng cười ghép và tiếng động hậu cảnh.${keyframeNote}
+  const promptText = `Hãy quét nhanh cả âm thanh, hình ảnh (nếu có) và ngữ cảnh xưng hô trong file đính kèm để xác định chính xác 1 người nói ("single") hay 2 người nói đối đáp ("duo"), kèm hồ sơ Giới tính ("male"/"female"), Độ tuổi ("child"/"young"/"middle"/"elder" + ageRange), Vai vế (socialRole), Mối quan hệ (relationship), Tông giọng (toneStyle: âm sắc + nhịp + thái độ) và lý do nhận diện (analysisReason). Bỏ qua nhạc nền, tiếng ca sĩ hát, người mẫu chỉ xuất hiện trên hình không nói và tiếng động hậu cảnh. MẶC ĐỊNH chọn "single" nếu chỉ có 1 giọng đọc chính xuyên suốt.${keyframeNote}
 
-CHỈ TRẢ VỀ ĐÚNG 1 KHỐI JSON TRONG \`\`\`json ... \`\`\` THEO MẪU SAU (không giải thích thêm ngoài khối JSON):
+CHỈ TRẢ VỀ ĐÚNG 1 KHỐI JSON TRONG \`\`\`json ... \`\`\` THEO 1 TRONG 2 MẪU SAU (không giải thích thêm ngoài khối JSON):
+Mẫu A — Video 1 người nói (MẶC ĐỊNH cho review / thuyết minh / voice-over / quảng cáo 1 giọng):
+\`\`\`json
+{
+  "detectedMode": "single",
+  "speakerCount": 1,
+  "speakersSummary": "Nam 25–35 tuổi (Người review sản phẩm)",
+  "relationship": "",
+  "reason": "Xuyên suốt video chỉ có duy nhất 1 giọng nam thuyết minh đều đặn, không có giọng thứ 2 đối đáp.",
+  "speakers": [
+    {
+      "name": "Người thuyết minh",
+      "gender": "male",
+      "ageGroup": "young",
+      "ageRange": "25–35 tuổi",
+      "socialRole": "Người review / dẫn chuyện",
+      "toneStyle": "Rõ ràng, năng động, nhịp vừa phải, thuyết phục",
+      "analysisReason": "Chỉ nghe duy nhất 1 giọng nam xuyên suốt clip review, bỏ qua hình ảnh minh họa và nhạc nền.",
+      "voiceName": "Fenrir"
+    }
+  ]
+}
+\`\`\`
+Mẫu B — CHỈ dùng khi thực sự có 2 giọng người khác nhau luân phiên đối đáp:
 \`\`\`json
 {
   "detectedMode": "duo",
   "speakerCount": 2,
   "speakersSummary": "Nam 55–65 tuổi (Chú) & Nữ 22–28 tuổi (Cô bán hàng)",
   "relationship": "Chú lớn tuổi (bề trên) nói chuyện với Cô bán hàng trẻ (bề dưới, lễ phép)",
-  "reason": "Nghe rõ 2 tông giọng đối đáp: giọng nam trầm khàn lớn tuổi và giọng nữ trẻ tươi sáng niềm nở.",
+  "reason": "Nghe rõ 2 tông giọng đối đáp luân phiên: giọng nam trầm khàn lớn tuổi và giọng nữ trẻ tươi sáng niềm nở.",
   "speakers": [
     {
       "name": "Chú khách hàng",
@@ -1864,7 +1924,7 @@ CHỈ TRẢ VỀ ĐÚNG 1 KHỐI JSON TRONG \`\`\`json ... \`\`\` THEO MẪU SAU
   ]
 }
 \`\`\`
-Lưu ý: gender chỉ dùng "male" hoặc "female"; ageGroup chỉ dùng "child" | "young" | "middle" | "elder"; voiceName BẮT BUỘC khớp đúng giới tính trong [Puck, Fenrir, Charon, Orus] (Nam) hoặc [Leda, Zephyr, Kore, Aoede] (Nữ). Nếu "duo" phải có đủ 2 phần tử speakers với 2 voiceName tương phản khác nhau. Trả về DUY NHẤT 1 JSON Object \`{...}\` ở cấp ngoài cùng, TUYỆT ĐỐI KHÔNG bọc trong mảng \`[ {...} ]\`.`;
+Lưu ý: gender chỉ dùng "male" hoặc "female"; ageGroup chỉ dùng "child" | "young" | "middle" | "elder"; voiceName BẮT BUỘC khớp đúng giới tính trong [Puck, Fenrir, Charon, Orus] (Nam) hoặc [Leda, Zephyr, Kore, Aoede] (Nữ). Nếu "single" chỉ trả về đúng 1 phần tử speakers; nếu "duo" phải có đủ 2 phần tử speakers với 2 voiceName tương phản khác nhau. Trả về DUY NHẤT 1 JSON Object \`{...}\` ở cấp ngoài cùng, TUYỆT ĐỐI KHÔNG bọc trong mảng \`[ {...} ]\`.`;
 
   return {
     promptText,
@@ -1926,9 +1986,14 @@ QUY TẮC TÁCH THOẠI & DỊCH KHMER:
 
   const promptText = `Nghe kỹ lời nói + đối chiếu khung hình/phụ đề (nếu có) theo bối cảnh "${contextDesc}".${
     durationAnchorNote ? ` ${durationAnchorNote.trim()}` : ''
-  } Trả về DUY NHẤT 1 JSON Object \`{...}\` siêu gọn ở cấp ngoài cùng, TUYỆT ĐỐI KHÔNG bọc trong mảng \`[ {...} ]\` (không giải thích thừa):
+  } MẶC ĐỊNH là "single" (chỉ 1 nhân vật spk_1) trừ khi thực sự có 2 giọng người khác nhau luân phiên đối đáp. Trả về DUY NHẤT 1 JSON Object \`{...}\` siêu gọn ở cấp ngoài cùng, TUYỆT ĐỐI KHÔNG bọc trong mảng \`[ {...} ]\` (không giải thích thừa):
 - "ch": nhân vật (id, n, g, a, ar, r, v, t [âm sắc + nhịp + thái độ], rs [1 câu căn cứ nhận diện] — khóa cứng giới tính & tuổi).
-- "seg": đủ tất cả câu thoại theo thời gian với khóa: s (MM:SS.s), e (MM:SS.s), p ("spk_1"|"spk_2"), k (Khmer khẩu ngữ chuẩn xưng hô បង/អូន/ពូ/មីង/បាទ/ចាស៎ cô đọng tối đa 12–15 ký tự Khmer/giây [~2.2–2.8 từ ngắn/giây] để đọc 1.0x–1.15x vừa khít slot e - s, tuyệt đối không viết dài dòng), v (nghĩa Việt ngắn), m (1 từ trong [Tự nhiên, Vui vẻ, Thân thiện, Ngạc nhiên, Trầm lắng, Cười nhẹ, Hào hứng, Ấm áp, Hài hước]).
+- "seg": đủ tất cả câu thoại theo thời gian với khóa: s (MM:SS.s), e (MM:SS.s), p ("spk_1" hoặc "spk_2" nếu thực sự duo), k (Khmer khẩu ngữ chuẩn xưng hô បង/អូន/ពូ/មីង/បាទ/ចាស៎ cô đọng tối đa 12–15 ký tự Khmer/giây [~2.2–2.8 từ ngắn/giây] để đọc 1.0x–1.15x vừa khít slot e - s, tuyệt đối không viết dài dòng), v (nghĩa Việt ngắn), m (1 từ trong [Tự nhiên, Vui vẻ, Thân thiện, Ngạc nhiên, Trầm lắng, Cười nhẹ, Hào hứng, Ấm áp, Hài hước]).
+Mẫu 1 (MẶC ĐỊNH khi chỉ có 1 giọng đọc/review/thuyết minh):
+\`\`\`json
+{"detectedMode":"single","speakerCount":1,"speakersSummary":"Nam 25-35 (Review)","relationship":"","title":"Review sản phẩm","detectedLanguage":"Tiếng Việt","contextSummary":"1 giọng nam review sản phẩm tự nhiên, dùng បាទ","ch":[{"id":"spk_1","n":"Người thuyết minh","g":"male","a":"young","ar":"25-35 tuổi","r":"Người review","v":"Fenrir","t":"Rõ ràng, năng động, nhịp vừa","rs":"Chỉ có duy nhất 1 giọng nam thuyết minh xuyên suốt video"}],"seg":[{"s":"00:00.2","e":"00:03.4","p":"spk_1","k":"បាទ សួស្តីបងប្អូន! ថ្ងៃនេះខ្ញុំសូមបង្ហាញផលិតផលថ្មី។","v":"Chào anh chị em! Hôm nay mình giới thiệu sản phẩm mới.","m":"Thân thiện"},{"s":"00:03.6","e":"00:06.8","p":"spk_1","k":"ប្រើស្រួលណាស់ ហើយតម្លៃក៏ធូរថ្លៃដែរណា។","v":"Dùng rất tiện mà giá cũng mềm lắm nha.","m":"Hào hứng"}]}
+\`\`\`
+Mẫu 2 (CHỈ dùng khi thực sự có 2 giọng người khác nhau đối đáp):
 \`\`\`json
 {"detectedMode":"duo","speakerCount":2,"speakersSummary":"Nam 55-65 (Chú) & Nữ 22-28 (Bán hàng)","relationship":"Chú khách (bề trên) & Cô bán hàng (lễ phép)","title":"Hỏi mua hàng","detectedLanguage":"Tiếng Việt","contextSummary":"Chú gọi ក្មួយ, cô gọi លោកពូ dùng ចាស៎","ch":[{"id":"spk_1","n":"Chú khách","g":"male","a":"elder","ar":"55-65 tuổi","r":"Chú khách","v":"Charon","t":"Trầm khàn ấm, nhịp chậm, hiền hậu","rs":"Giọng nam trầm khàn chậm rãi, xưng chú gọi cháu"},{"id":"spk_2","n":"Cô bán hàng","g":"female","a":"young","ar":"22-28 tuổi","r":"Bán hàng","v":"Zephyr","t":"Tươi sáng, nhịp nhanh vừa, niềm nở lễ phép","rs":"Giọng nữ trẻ sáng, lễ phép chào khách trong cửa hàng"}],"seg":[{"s":"00:00.2","e":"00:03.6","p":"spk_1","k":"សួស្តីក្មួយ! របស់នេះលក់ម៉េចដែរ?","v":"Chào cháu! Món này bán sao?","m":"Thân thiện"},{"s":"00:03.8","e":"00:07.2","p":"spk_2","k":"ចាស៎ លោកពូ! តម្លៃធូរណាស់ ខ្ញុំជូនមើលណា។","v":"Dạ chú! Giá mềm lắm, cháu đưa xem nha.","m":"Vui vẻ"}]}
 \`\`\``;
@@ -1960,10 +2025,10 @@ async function runPlainTextMediaRescueFallback(
     CONTEXT_DESCRIPTIONS[context || 'daily_family'] || CONTEXT_DESCRIPTIONS.daily_family;
   const modeHint =
     forcedSpeakerMode === 'single'
-      ? 'Dòng đầu tiên ghi đúng: MODE: single và tất cả câu thoại gán cho "Nhân vật 1".'
+      ? 'Dòng đầu tiên ghi đúng: MODE: single, chỉ khai báo ĐÚNG 1 dòng CHAR và gán 100% câu thoại cho nhân vật đó.'
       : forcedSpeakerMode === 'duo'
         ? 'Dòng đầu tiên ghi đúng: MODE: duo và phân biệt rõ "Nhân vật 1" / "Nhân vật 2".'
-        : 'Dòng đầu tiên ghi đúng: MODE: single (nếu 1 người nói) hoặc MODE: duo (nếu 2 người đối đáp).';
+        : 'MẶC ĐỊNH ghi MODE: single (1 dòng CHAR duy nhất) trừ khi thực sự nghe rõ 2 giọng người khác nhau luân phiên đối đáp mới ghi MODE: duo. Tuyệt đối không tính người mẫu trên hình không nói, nhạc nền hoặc ca sĩ hát là người nói thứ 2.';
   const glossaryBlock = buildGlossaryPromptBlock(glossary);
   const glossarySection = glossaryBlock ? `\n\n${glossaryBlock}` : '';
 
@@ -1973,12 +2038,18 @@ Với 2 người nói, đối chiếu kỹ từng câu theo đúng giọng đang
 
 TUYỆT ĐỐI KHÔNG TRẢ VỀ JSON, KHÔNG DÙNG MARKDOWN CODE BLOCK.
 CHỈ TRẢ VỀ VĂN BẢN THUẦN THEO ĐÚNG ĐỊNH DẠNG SAU:
-MODE: duo
+MODE: <single hoặc duo>
 RELATIONSHIP: <Mô tả ngắn mối quan hệ vai vế giữa 2 nhân vật, bỏ qua nếu 1 người>
-CHAR: <Tên nhân vật> | <male hoặc female> | <child/young/middle/elder> | <Khoảng tuổi VD: 55–65 tuổi> | <Vai vế VD: Chú khách hàng> | <Tông giọng VD: Trầm chậm, hiền hậu> | <1 câu lý do nhận diện>
+CHAR: <Tên nhân vật> | <male hoặc female> | <child/young/middle/elder> | <Khoảng tuổi VD: 25–35 tuổi> | <Vai vế VD: Người thuyết minh> | <Tông giọng VD: Rõ ràng, năng động> | <1 câu lý do nhận diện>
 [00:00.0 - 00:05.0] | <Tên nhân vật khớp với CHAR> | <Câu dịch tiếng Khmer khẩu ngữ chuẩn vai vế> | <Nghĩa tiếng Việt>
 
-Ví dụ:
+Ví dụ 1 (MẶC ĐỊNH — 1 người nói / review / thuyết minh):
+MODE: single
+CHAR: Người thuyết minh | male | young | 25–35 tuổi | Người review sản phẩm | Rõ ràng, năng động, nhịp vừa | Chỉ có duy nhất 1 giọng nam xuyên suốt video
+[00:00.2 - 00:03.6] | Người thuyết minh | បាទ សួស្តីបងប្អូន! ថ្ងៃនេះខ្ញុំសូមណែនាំផលិតផលថ្មី។ | Chào anh chị em! Hôm nay mình giới thiệu sản phẩm mới.
+[00:03.8 - 00:07.2] | Người thuyết minh | ប្រើស្រួលណាស់ ហើយតម្លៃក៏ធូរថ្លៃដែរណា។ | Dùng rất tiện mà giá cũng mềm lắm nha.
+
+Ví dụ 2 (CHỈ dùng khi thực sự có 2 giọng người khác nhau đối đáp):
 MODE: duo
 RELATIONSHIP: Chú lớn tuổi (bề trên) nói chuyện với Cô bán hàng trẻ (bề dưới, lễ phép)
 CHAR: Chú khách hàng | male | elder | 55–65 tuổi | Ông/Chú lớn tuổi (Khách hàng) | Trầm chậm, hiền hậu, hơi khàn ấm | Giọng nam trầm ấm tốc độ chậm rãi
@@ -3812,19 +3883,15 @@ export async function serverSynthesizeSingleLineTts(
     const safeVoice = resolveSafeTtsVoice(params.voiceName, params.gender);
 
     // Strict TTS config: ONLY responseModalities: ["AUDIO"] + speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName.
-    // NEVER send systemInstruction, responseMimeType: "application/json", schema, or long acting paragraphs
-    // to gemini-2.5-*-preview-tts (those trigger finishReason: "OTHER" with empty inlineData).
-    const buildSingleTtsRequest = (candidateModel: string, textToSpeak: string) => {
-      const isGemini38 = candidateModel.startsWith('gemini-3.8-');
+    // NEVER send non-standard speechMetadata, systemInstruction, responseMimeType: "application/json", schema,
+    // or long acting paragraphs (speechMetadata triggers 400 INVALID_ARGUMENT on gemini-3.8-*; extra config triggers finishReason: "OTHER").
+    const buildSingleTtsRequest = (_candidateModel: string, textToSpeak: string) => {
       const contents = [
         {
           role: 'user',
           parts: [
             {
               text: textToSpeak,
-              ...(isGemini38 && params.style && !params.pureTextOnly
-                ? { speechMetadata: { style: params.style } }
-                : {}),
             },
           ],
         },
@@ -3894,6 +3961,29 @@ export async function serverSynthesizeSingleLineTts(
         base64Audio = part?.inlineData?.data;
       }
 
+      if (!base64Audio) {
+        const ttsMeta = extractResponseMeta(activeResponse);
+        throw new ServerGeminiEngineError({
+          status: 502,
+          message: 'Gemini TTS không trả về dữ liệu âm thanh cho câu thoại này.',
+          detail: `Model ${modelUsed} trả về phản hồi không chứa audio inlineData.`,
+          rawError: sanitizeRawApiError(
+            `[502 - ${modelUsed}] (synthesizeSingleLineTts) ${JSON.stringify({
+              apiFinishReason: ttsMeta.apiFinishReason,
+              blockReason: ttsMeta.blockReason,
+              rawModelText: ttsMeta.rawModelText.slice(0, 300),
+            })}`
+          ),
+          isRateLimit: false,
+          isInvalidKey: false,
+          isTransientOverload: false,
+          isTtsEmptyAudio: true,
+          modelAttempted: modelUsed,
+          apiFinishReason: ttsMeta.apiFinishReason,
+          blockReason: ttsMeta.blockReason,
+        });
+      }
+
       return { activeResponse, modelUsed, autoFallbackUsed, fallbackReason, part, base64Audio };
     };
 
@@ -3926,34 +4016,11 @@ export async function serverSynthesizeSingleLineTts(
             )
         );
 
-    const { activeResponse, modelUsed, autoFallbackUsed, fallbackReason, part, base64Audio } =
+    const { modelUsed, autoFallbackUsed, fallbackReason, part, base64Audio } =
       ttsAttempt;
 
     const mimeType = part?.inlineData?.mimeType || 'audio/wav';
     const sampleRate = parsePcmSampleRateFromMime(mimeType, 24000);
-
-    if (!base64Audio) {
-      const ttsMeta = extractResponseMeta(activeResponse);
-      throw new ServerGeminiEngineError({
-        status: 502,
-        message: 'Gemini TTS không trả về dữ liệu âm thanh cho câu thoại này.',
-        detail: `Model ${modelUsed} trả về phản hồi không chứa audio inlineData.`,
-        rawError: sanitizeRawApiError(
-          `[502 - ${modelUsed}] (synthesizeSingleLineTts) ${JSON.stringify({
-            apiFinishReason: ttsMeta.apiFinishReason,
-            blockReason: ttsMeta.blockReason,
-            rawModelText: ttsMeta.rawModelText.slice(0, 300),
-          })}`
-        ),
-        isRateLimit: false,
-        isInvalidKey: false,
-        isTransientOverload: false,
-        isTtsEmptyAudio: true,
-        modelAttempted: modelUsed,
-        apiFinishReason: ttsMeta.apiFinishReason,
-        blockReason: ttsMeta.blockReason,
-      });
-    }
 
     // Wrap raw PCM (`audio/L16` / `audio/pcm` / headerless audio) with a valid 44-byte RIFF/WAVE header (24kHz, 16-bit mono)
     const rawAudioBytes = new Uint8Array(Buffer.from(base64Audio, 'base64'));
@@ -4207,44 +4274,26 @@ export async function serverSynthesizeMultiSpeakerTts(
         client,
         targetModel,
         fallbackModel,
-        (candidateModel) => {
-          const isGemini38 = candidateModel.startsWith('gemini-3.8-');
-          const contents = isGemini38
-            ? [
+        () => ({
+          contents: [
+            {
+              role: 'user',
+              parts: [
                 {
-                  role: 'user',
-                  parts: normalizedLines.map((line) => ({
-                    text: `${line.speaker}: ${line.text}`,
-                    speechMetadata: {
-                      speaker: line.speaker,
-                      ...(line.style && !params.pureTextOnly ? { style: line.style } : {}),
-                    },
-                  })),
+                  text: pureDialogueScript,
                 },
-              ]
-            : [
-                {
-                  role: 'user',
-                  parts: [
-                    {
-                      text: pureDialogueScript,
-                    },
-                  ],
-                },
-              ];
-
-          return {
-            contents,
-            config: {
-              responseModalities: ['AUDIO'],
-              speechConfig: {
-                multiSpeakerVoiceConfig: {
-                  speakerVoiceConfigs,
-                },
+              ],
+            },
+          ],
+          config: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              multiSpeakerVoiceConfig: {
+                speakerVoiceConfigs,
               },
             },
-          };
-        },
+          },
+        }),
         managedOverload,
         strictForRun
       );
@@ -4283,6 +4332,29 @@ export async function serverSynthesizeMultiSpeakerTts(
         base64Audio = part?.inlineData?.data;
       }
 
+      if (!base64Audio) {
+        const ttsMeta = extractResponseMeta(activeResponse);
+        throw new ServerGeminiEngineError({
+          status: 502,
+          message: 'Gemini TTS không trả về dữ liệu âm thanh cho hội thoại đa vai này.',
+          detail: `Model ${modelUsed} trả về phản hồi không chứa audio inlineData.`,
+          rawError: sanitizeRawApiError(
+            `[502 - ${modelUsed}] (synthesizeMultiSpeakerTts) ${JSON.stringify({
+              apiFinishReason: ttsMeta.apiFinishReason,
+              blockReason: ttsMeta.blockReason,
+              rawModelText: ttsMeta.rawModelText.slice(0, 300),
+            })}`
+          ),
+          isRateLimit: false,
+          isInvalidKey: false,
+          isTransientOverload: false,
+          isTtsEmptyAudio: true,
+          modelAttempted: modelUsed,
+          apiFinishReason: ttsMeta.apiFinishReason,
+          blockReason: ttsMeta.blockReason,
+        });
+      }
+
       return { activeResponse, modelUsed, autoFallbackUsed, fallbackReason, part, base64Audio };
     };
 
@@ -4315,34 +4387,11 @@ export async function serverSynthesizeMultiSpeakerTts(
             )
         );
 
-    const { activeResponse, modelUsed, autoFallbackUsed, fallbackReason, part, base64Audio } =
+    const { modelUsed, autoFallbackUsed, fallbackReason, part, base64Audio } =
       multiTtsAttempt;
 
     const mimeType = part?.inlineData?.mimeType || 'audio/wav';
     const sampleRate = parsePcmSampleRateFromMime(mimeType, 24000);
-
-    if (!base64Audio) {
-      const ttsMeta = extractResponseMeta(activeResponse);
-      throw new ServerGeminiEngineError({
-        status: 502,
-        message: 'Gemini TTS không trả về dữ liệu âm thanh cho hội thoại đa vai này.',
-        detail: `Model ${modelUsed} trả về phản hồi không chứa audio inlineData.`,
-        rawError: sanitizeRawApiError(
-          `[502 - ${modelUsed}] (synthesizeMultiSpeakerTts) ${JSON.stringify({
-            apiFinishReason: ttsMeta.apiFinishReason,
-            blockReason: ttsMeta.blockReason,
-            rawModelText: ttsMeta.rawModelText.slice(0, 300),
-          })}`
-        ),
-        isRateLimit: false,
-        isInvalidKey: false,
-        isTransientOverload: false,
-        isTtsEmptyAudio: true,
-        modelAttempted: modelUsed,
-        apiFinishReason: ttsMeta.apiFinishReason,
-        blockReason: ttsMeta.blockReason,
-      });
-    }
 
     const rawAudioBytes = new Uint8Array(Buffer.from(base64Audio, 'base64'));
     const wrappedAudio = ensureWavBytes(rawAudioBytes, mimeType, sampleRate || 24000);

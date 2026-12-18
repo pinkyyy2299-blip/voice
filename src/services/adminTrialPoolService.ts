@@ -85,6 +85,7 @@ export interface AdminTrialPoolProbeItem {
   shortReason: string;
   modelUsed?: string;
   fallbackModelResult?: AdminTrialPoolProbeModelStatus;
+  ttsModelResult?: AdminTrialPoolProbeModelStatus;
 }
 
 export interface AdminTrialPoolProbeResponse {
@@ -93,6 +94,7 @@ export interface AdminTrialPoolProbeResponse {
   model: string;
   modelsProbed?: string[];
   workingByModel?: Record<string, number>;
+  ttsSummary?: Record<AdminPoolProbeQuotaType, number>;
   probedAt: string;
   enabled: boolean;
   activeSourceResolved: 'system_pool' | 'admin_vault' | 'env_fallback' | 'none';

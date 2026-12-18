@@ -619,12 +619,76 @@ app.get('/api/public-config', (_req: Request, res: Response) => {
   });
 });
 
+const MAX_ROUTER_CONTEXT_CHARS = 64;
+const MAX_ROUTER_SPEAKER_HINT_CHARS = 800;
+const KEY_CHECK_RATE_LIMIT_MAX_REQ = 30;
+const KEY_CHECK_RATE_LIMIT_WINDOW_MS = 60_000;
+const KEY_CHECK_RATE_LIMIT_MAP_MAX_KEYS = 500;
+
+const expressKeyCheckRateLimitHits = new Map<string, number[]>();
+
+function clampExpressRouterContext(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed.slice(0, MAX_ROUTER_CONTEXT_CHARS) : undefined;
+}
+
+function clampExpressRouterSpeakerHint(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed.slice(0, MAX_ROUTER_SPEAKER_HINT_CHARS) : undefined;
+}
+
+function checkExpressKeyCheckRateLimit(
+  userId: string,
+  nowMs = Date.now()
+): { allowed: true } | { allowed: false; retryAfterSec: number } {
+  const cutoff = nowMs - KEY_CHECK_RATE_LIMIT_WINDOW_MS;
+  if (expressKeyCheckRateLimitHits.size > KEY_CHECK_RATE_LIMIT_MAP_MAX_KEYS) {
+    for (const [key, timestamps] of expressKeyCheckRateLimitHits.entries()) {
+      const fresh = timestamps.filter((t) => t > cutoff);
+      if (fresh.length === 0) {
+        expressKeyCheckRateLimitHits.delete(key);
+      } else {
+        expressKeyCheckRateLimitHits.set(key, fresh);
+      }
+    }
+  }
+  const existing = expressKeyCheckRateLimitHits.get(userId) ?? [];
+  const recent = existing.filter((t) => t > cutoff);
+  if (recent.length >= KEY_CHECK_RATE_LIMIT_MAX_REQ) {
+    expressKeyCheckRateLimitHits.set(userId, recent);
+    const oldest = recent[0] ?? nowMs;
+    const retryAfterSec = Math.max(
+      1,
+      Math.ceil((oldest + KEY_CHECK_RATE_LIMIT_WINDOW_MS - nowMs) / 1000)
+    );
+    return { allowed: false, retryAfterSec };
+  }
+  recent.push(nowMs);
+  expressKeyCheckRateLimitHits.set(userId, recent);
+  return { allowed: true };
+}
+
 // 0. Lightweight API Key Validation Endpoint (never logs or echoes the raw key)
 app.post('/api/test-key', requireActiveAiUser, async (req: Request, res: Response) => {
   const auth = res.locals.activeAiUser as ActiveUserAuthSuccess | undefined;
   if (!auth) {
     res.setHeader('Cache-Control', 'no-store');
     res.status(401).json({ ok: false, error: 'Phiên xác thực không hợp lệ.' });
+    return;
+  }
+  const rateCheck = checkExpressKeyCheckRateLimit(auth.userId);
+  if (rateCheck.allowed === false) {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Retry-After', String(rateCheck.retryAfterSec));
+    res.status(429).json({
+      ok: false,
+      code: 'KEY_CHECK_RATE_LIMITED',
+      error: `Bạn đang kiểm tra API Key quá nhanh (tối đa ${KEY_CHECK_RATE_LIMIT_MAX_REQ} lượt/phút). Vui lòng thử lại sau ${rateCheck.retryAfterSec} giây.`,
+      isRateLimit: true,
+      retryAfterSec: rateCheck.retryAfterSec,
+    });
     return;
   }
   const customApiKey = extractRequestApiKey(req);
@@ -666,6 +730,19 @@ app.post('/api/models/list', requireActiveAiUser, async (req: Request, res: Resp
     res.status(401).json({ ok: false, error: 'Phiên xác thực không hợp lệ.' });
     return;
   }
+  const rateCheck = checkExpressKeyCheckRateLimit(auth.userId);
+  if (rateCheck.allowed === false) {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Retry-After', String(rateCheck.retryAfterSec));
+    res.status(429).json({
+      ok: false,
+      code: 'KEY_CHECK_RATE_LIMITED',
+      error: `Bạn đang kiểm tra API Key quá nhanh (tối đa ${KEY_CHECK_RATE_LIMIT_MAX_REQ} lượt/phút). Vui lòng thử lại sau ${rateCheck.retryAfterSec} giây.`,
+      isRateLimit: true,
+      retryAfterSec: rateCheck.retryAfterSec,
+    });
+    return;
+  }
   const customApiKey = extractRequestApiKey(req);
   if (!customApiKey && auth.role !== 'admin') {
     res.setHeader('Cache-Control', 'no-store');
@@ -705,7 +782,7 @@ app.post('/api/translate', requireActiveAiUser, async (req: Request, res: Respon
     };
     const result = await serverTranslateVietnameseToKhmer(customApiKey, {
       inputText: typeof inputText === 'string' ? inputText : '',
-      context,
+      context: clampExpressRouterContext(context),
       voiceMode,
       analysisModel,
       strictModel: Boolean(strictModel || isStrictModelHeader(req)),
@@ -804,7 +881,7 @@ app.post(
     const result = await serverAnalyzeMediaInline(customApiKey, {
       mediaBase64: typeof mediaBase64 === 'string' ? mediaBase64 : '',
       mimeType,
-      context,
+      context: clampExpressRouterContext(context),
       analysisModel,
       forcedSpeakerMode,
       usedAudioExtraction,
@@ -816,7 +893,7 @@ app.post(
       strictModel: Boolean(strictModel || isStrictModelHeader(req)),
       clientManagedOverload: isClientManagedOverloadRequest(req),
       purpose,
-      speakerContextHint: typeof speakerContextHint === 'string' ? speakerContextHint : undefined,
+      speakerContextHint: clampExpressRouterSpeakerHint(speakerContextHint),
       visualKeyframes: Array.isArray(visualKeyframes) ? visualKeyframes : undefined,
       mediaDurationSec: safeMediaDurationSec,
       glossary: Array.isArray(glossary) ? sanitizeGlossaryEntries(glossary) : undefined,
@@ -882,7 +959,7 @@ app.post(
       mimeType,
       analysisModel,
       forcedSpeakerMode,
-      speakerContextHint: typeof speakerContextHint === 'string' ? speakerContextHint : undefined,
+      speakerContextHint: clampExpressRouterSpeakerHint(speakerContextHint),
       strictModel: Boolean(strictModel || isStrictModelHeader(req)),
       clientManagedOverload: isClientManagedOverloadRequest(req),
     });
@@ -921,9 +998,9 @@ app.post('/api/translate-transcript', requireActiveAiUser, async (req: Request, 
 
     const result = await serverTranslateTranscriptToKhmer(customApiKey, {
       transcript: transcript as TranscribedMediaStageResult,
-      context,
+      context: clampExpressRouterContext(context),
       analysisModel,
-      speakerContextHint: typeof speakerContextHint === 'string' ? speakerContextHint : undefined,
+      speakerContextHint: clampExpressRouterSpeakerHint(speakerContextHint),
       strictModel: Boolean(strictModel || isStrictModelHeader(req)),
       clientManagedOverload: isClientManagedOverloadRequest(req),
       glossary: Array.isArray(glossary) ? sanitizeGlossaryEntries(glossary) : undefined,
@@ -1004,7 +1081,7 @@ app.post(
       const result = await serverAnalyzeMediaFileUpload(customApiKey, {
         buffer: bodyBuffer,
         mimeInfo,
-        context: req.header('x-media-context') || 'daily_family',
+        context: clampExpressRouterContext(req.header('x-media-context')) || 'daily_family',
         analysisModel: req.header('x-analysis-model') || undefined,
         forcedSpeakerMode: safeForcedMode,
         usedAudioExtraction: req.header('x-used-audio-extraction') === '1',
@@ -1018,7 +1095,7 @@ app.post(
         strictModel: isStrictModelHeader(req),
         clientManagedOverload: isClientManagedOverloadRequest(req),
         purpose: rawPurpose as ModelTaskPurpose | undefined,
-        speakerContextHint: decodedSpeakerHint,
+        speakerContextHint: clampExpressRouterSpeakerHint(decodedSpeakerHint),
         mediaDurationSec: safeHeaderDurationSec,
         glossary: glossaryFromHeader.length > 0 ? glossaryFromHeader : undefined,
       });
@@ -1141,7 +1218,7 @@ app.post('/api/auto-cast', requireActiveAiUser, async (req: Request, res: Respon
 
     const result = await serverAutoCastCharacters(customApiKey, {
       lines: Array.isArray(lines) ? lines : [],
-      context,
+      context: clampExpressRouterContext(context),
       voiceMode,
       characterNames,
       analysisModel,

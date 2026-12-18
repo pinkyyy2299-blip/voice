@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import aiHandler, { type VercelLikeRequest, type VercelLikeResponse } from '../api/ai.ts';
+import aiHandler, {
+  resetKeyCheckRateLimitForTesting,
+  type VercelLikeRequest,
+  type VercelLikeResponse,
+} from '../api/ai.ts';
 import { resetZeroConfigLocalStoreForTesting } from './zeroConfigTrialGuard.ts';
 import {
   DEFAULT_TRIAL_KEY_POOL_CONFIG,
@@ -269,3 +273,59 @@ test('api/ai enforces x-session-token (401 SESSION_REPLACED) in Supabase Mode on
     else process.env.GEMINI_API_KEY = prevGeminiKey;
   }
 });
+
+test('api/ai enforces 30 req/min per-user rate limit on ?op=test-key and returns 429 with Retry-After', async () => {
+  resetKeyCheckRateLimitForTesting();
+  const prevSupaUrl = process.env.VITE_SUPABASE_URL;
+  const prevSupaAnon = process.env.VITE_SUPABASE_ANON_KEY;
+  const prevVercel = process.env.VERCEL;
+  const prevNodeEnv = process.env.NODE_ENV;
+
+  delete process.env.VITE_SUPABASE_URL;
+  delete process.env.VITE_SUPABASE_ANON_KEY;
+  delete process.env.VERCEL;
+  process.env.NODE_ENV = 'development';
+
+  try {
+    // 30 requests (without custom key -> 400 API_KEY_REQUIRED) are counted against the per-user key-check limit
+    for (let i = 0; i < 30; i++) {
+      const r = createMockRes();
+      await aiHandler(
+        {
+          method: 'POST',
+          url: '/api/ai?op=test-key',
+          headers: { 'x-local-demo-user': '1' },
+          body: {},
+        } as unknown as VercelLikeRequest,
+        r.res
+      );
+      assert.equal(r.getStatus(), 400, `Expected 400 on request #${i + 1}`);
+    }
+
+    // 31st request within 60s MUST return 429 KEY_CHECK_RATE_LIMITED with Retry-After header
+    const blocked = createMockRes();
+    await aiHandler(
+      {
+        method: 'POST',
+        url: '/api/ai?op=test-key',
+        headers: { 'x-local-demo-user': '1' },
+        body: {},
+      } as unknown as VercelLikeRequest,
+      blocked.res
+    );
+    assert.equal(blocked.getStatus(), 429);
+    assert.equal(blocked.getBody().code, 'KEY_CHECK_RATE_LIMITED');
+    assert.ok(Number(blocked.getHeaders()['retry-after']) >= 1);
+  } finally {
+    resetKeyCheckRateLimitForTesting();
+    if (prevSupaUrl === undefined) delete process.env.VITE_SUPABASE_URL;
+    else process.env.VITE_SUPABASE_URL = prevSupaUrl;
+    if (prevSupaAnon === undefined) delete process.env.VITE_SUPABASE_ANON_KEY;
+    else process.env.VITE_SUPABASE_ANON_KEY = prevSupaAnon;
+    if (prevVercel === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = prevVercel;
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+  }
+});
+

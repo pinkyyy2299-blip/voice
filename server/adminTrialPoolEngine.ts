@@ -45,11 +45,13 @@ export const ADMIN_TRIAL_POOL_NO_CACHE_HEADERS: Record<string, string> = {
   Pragma: 'no-cache',
 };
 
-export const ADMIN_TRIAL_POOL_PROBE_MODEL = 'gemini-2.5-flash';
-export const ADMIN_TRIAL_POOL_PROBE_FALLBACK_MODEL = 'gemini-3.8-flash';
+export const ADMIN_TRIAL_POOL_PROBE_MODEL = 'gemini-3.8-flash';
+export const ADMIN_TRIAL_POOL_PROBE_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+export const ADMIN_TRIAL_POOL_PROBE_TTS_MODEL = 'gemini-3.8-flash-tts';
 export const ADMIN_TRIAL_POOL_PROBE_MODELS = [
   ADMIN_TRIAL_POOL_PROBE_MODEL,
   ADMIN_TRIAL_POOL_PROBE_FALLBACK_MODEL,
+  ADMIN_TRIAL_POOL_PROBE_TTS_MODEL,
 ] as const;
 export const ADMIN_TRIAL_POOL_PROBE_MAX_KEYS = 5;
 const ADMIN_TRIAL_POOL_PROBE_TIMEOUT_MS = 8_000;
@@ -77,6 +79,7 @@ export interface AdminPoolProbeResultItem {
   shortReason: string;
   modelUsed?: string;
   fallbackModelResult?: AdminPoolProbeModelStatus;
+  ttsModelResult?: AdminPoolProbeModelStatus;
 }
 
 export type AdminPoolSingleKeyProbeFn = (
@@ -194,14 +197,33 @@ async function defaultProbeSingleGeminiKey(
         headers: { 'User-Agent': 'aistudio-build' },
       },
     });
-    await ai.models.generateContent({
-      model,
-      contents: 'OK',
-      config: {
-        maxOutputTokens: 4,
-        abortSignal: controller.signal,
-      },
-    });
+    const isTtsProbe = model.toLowerCase().includes('-tts');
+    if (isTtsProbe) {
+      await ai.models.generateContent({
+        model,
+        contents: [{ role: 'user', parts: [{ text: 'OK' }] }],
+        config: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: {
+                voiceName: 'Kore',
+              },
+            },
+          },
+          abortSignal: controller.signal,
+        },
+      });
+    } else {
+      await ai.models.generateContent({
+        model,
+        contents: 'OK',
+        config: {
+          maxOutputTokens: 4,
+          abortSignal: controller.signal,
+        },
+      });
+    }
     return { ok: true, httpStatus: 200 };
   } catch (err) {
     if (controller.signal.aborted) {
@@ -504,8 +526,8 @@ export async function handleAdminTrialPoolRequest(params: {
   const bodyObj = rawBody as Record<string, unknown>;
 
   // POST { action: 'probe' }: Live-probe up to 5 random keys from the active shared pool
-  // against `gemini-2.5-flash` (and immediately verify `gemini-3.8-flash` on the same key
-  // whenever `gemini-2.5-flash` hits 429/404) and return strictly redacted quota diagnostics.
+  // against `gemini-3.8-flash` (Text), immediately fallback to `gemini-3.5-flash-lite` on 429/404,
+  // AND check `gemini-3.8-flash-tts` (TTS) on every non-invalid key so Admin sees real Text + TTS health.
   if (method === 'POST' && bodyObj.action === 'probe') {
     const resolved = await getResolvedSystemPoolEntriesForAdminProbe(env, fetchImpl);
     const probeFn = params.probeSingleKey ?? defaultProbeSingleGeminiKey;
@@ -521,17 +543,52 @@ export async function handleAdminTrialPoolRequest(params: {
       ...sampled.map((s) => s.apiKey),
     ].filter(Boolean);
 
+    const probeTtsForKey = async (apiKey: string): Promise<AdminPoolProbeModelStatus> => {
+      const ttsRes = await probeFn(apiKey, ADMIN_TRIAL_POOL_PROBE_TTS_MODEL);
+      if (ttsRes.ok) {
+        return {
+          model: ADMIN_TRIAL_POOL_PROBE_TTS_MODEL,
+          httpStatus: ttsRes.httpStatus ?? 200,
+          quotaType: 'ok',
+          shortReason: `TTS OK (${ADMIN_TRIAL_POOL_PROBE_TTS_MODEL})`,
+        };
+      }
+      const ttsClassified = classifyProbeFailure(
+        ttsRes.httpStatus,
+        ttsRes.rawMessage,
+        secretsToRedact
+      );
+      return {
+        model: ADMIN_TRIAL_POOL_PROBE_TTS_MODEL,
+        httpStatus: ttsClassified.httpStatus,
+        quotaType: ttsClassified.quotaType,
+        shortReason: ttsClassified.shortReason,
+      };
+    };
+
+    const formatTtsSuffix = (ttsStatus?: AdminPoolProbeModelStatus): string => {
+      if (!ttsStatus) return '';
+      return ttsStatus.quotaType === 'ok'
+        ? ' | TTS 3.8: OK'
+        : ` | TTS 3.8: ${ttsStatus.httpStatus}/${ttsStatus.quotaType}`;
+    };
+
     const results: AdminPoolProbeResultItem[] = await Promise.all(
       sampled.map(async (entry): Promise<AdminPoolProbeResultItem> => {
         const primaryRes = await probeFn(entry.apiKey, ADMIN_TRIAL_POOL_PROBE_MODEL);
         if (primaryRes.ok) {
+          const ttsModelResult = await probeTtsForKey(entry.apiKey);
           return {
             maskedKey: entry.maskedKey,
             label: entry.label,
             httpStatus: primaryRes.httpStatus ?? 200,
             quotaType: 'ok',
             modelUsed: ADMIN_TRIAL_POOL_PROBE_MODEL,
-            shortReason: `Phản hồi tốt (${ADMIN_TRIAL_POOL_PROBE_MODEL})`,
+            shortReason: sanitizeProbeReason(
+              `Text OK (${ADMIN_TRIAL_POOL_PROBE_MODEL})${formatTtsSuffix(ttsModelResult)}`,
+              secretsToRedact
+            ),
+            ttsModelResult,
           };
         }
         const primaryClassified = classifyProbeFailure(
@@ -548,7 +605,10 @@ export async function handleAdminTrialPoolRequest(params: {
           primaryClassified.quotaType === 'limit_zero';
 
         if (shouldProbeFallbackModel) {
-          const fallbackRes = await probeFn(entry.apiKey, ADMIN_TRIAL_POOL_PROBE_FALLBACK_MODEL);
+          const [fallbackRes, ttsModelResult] = await Promise.all([
+            probeFn(entry.apiKey, ADMIN_TRIAL_POOL_PROBE_FALLBACK_MODEL),
+            probeTtsForKey(entry.apiKey),
+          ]);
           if (fallbackRes.ok) {
             const fallbackStatus: AdminPoolProbeModelStatus = {
               model: ADMIN_TRIAL_POOL_PROBE_FALLBACK_MODEL,
@@ -563,10 +623,11 @@ export async function handleAdminTrialPoolRequest(params: {
               quotaType: 'ok',
               modelUsed: ADMIN_TRIAL_POOL_PROBE_FALLBACK_MODEL,
               shortReason: sanitizeProbeReason(
-                `${ADMIN_TRIAL_POOL_PROBE_MODEL} (${primaryClassified.httpStatus}/${primaryClassified.quotaType}) → OK trên ${ADMIN_TRIAL_POOL_PROBE_FALLBACK_MODEL}`,
+                `${ADMIN_TRIAL_POOL_PROBE_MODEL} (${primaryClassified.httpStatus}/${primaryClassified.quotaType}) → OK trên ${ADMIN_TRIAL_POOL_PROBE_FALLBACK_MODEL}${formatTtsSuffix(ttsModelResult)}`,
                 secretsToRedact
               ),
               fallbackModelResult: fallbackStatus,
+              ttsModelResult,
             };
           }
           const fallbackClassified = classifyProbeFailure(
@@ -587,12 +648,18 @@ export async function handleAdminTrialPoolRequest(params: {
             quotaType: primaryClassified.quotaType,
             modelUsed: ADMIN_TRIAL_POOL_PROBE_MODEL,
             shortReason: sanitizeProbeReason(
-              `2.5-flash: ${primaryClassified.shortReason} | 3.8-flash: ${fallbackClassified.httpStatus}/${fallbackClassified.quotaType}`,
+              `3.8-flash: ${primaryClassified.shortReason} | 3.5-lite: ${fallbackClassified.httpStatus}/${fallbackClassified.quotaType}${formatTtsSuffix(ttsModelResult)}`,
               secretsToRedact
             ),
             fallbackModelResult: fallbackStatus,
+            ttsModelResult,
           };
         }
+
+        const ttsModelResult =
+          primaryClassified.quotaType !== 'invalid'
+            ? await probeTtsForKey(entry.apiKey)
+            : undefined;
 
         return {
           maskedKey: entry.maskedKey,
@@ -600,7 +667,11 @@ export async function handleAdminTrialPoolRequest(params: {
           httpStatus: primaryClassified.httpStatus,
           quotaType: primaryClassified.quotaType,
           modelUsed: ADMIN_TRIAL_POOL_PROBE_MODEL,
-          shortReason: primaryClassified.shortReason,
+          shortReason: sanitizeProbeReason(
+            `${primaryClassified.shortReason}${formatTtsSuffix(ttsModelResult)}`,
+            secretsToRedact
+          ),
+          ...(ttsModelResult ? { ttsModelResult } : {}),
         };
       })
     );
@@ -613,14 +684,32 @@ export async function handleAdminTrialPoolRequest(params: {
       invalid: 0,
       error: 0,
     };
+    const ttsSummary: Record<AdminPoolProbeQuotaType, number> = {
+      ok: 0,
+      rpm_429: 0,
+      rpd_429: 0,
+      limit_zero: 0,
+      invalid: 0,
+      error: 0,
+    };
     const workingByModel: Record<string, number> = {
       [ADMIN_TRIAL_POOL_PROBE_MODEL]: 0,
       [ADMIN_TRIAL_POOL_PROBE_FALLBACK_MODEL]: 0,
+      [ADMIN_TRIAL_POOL_PROBE_TTS_MODEL]: 0,
     };
     for (const item of results) {
       summary[item.quotaType] += 1;
       if (item.quotaType === 'ok' && item.modelUsed) {
         workingByModel[item.modelUsed] = (workingByModel[item.modelUsed] ?? 0) + 1;
+      }
+      if (item.ttsModelResult) {
+        ttsSummary[item.ttsModelResult.quotaType] += 1;
+        if (item.ttsModelResult.quotaType === 'ok') {
+          workingByModel[ADMIN_TRIAL_POOL_PROBE_TTS_MODEL] =
+            (workingByModel[ADMIN_TRIAL_POOL_PROBE_TTS_MODEL] ?? 0) + 1;
+        }
+      } else if (item.quotaType === 'invalid') {
+        ttsSummary.invalid += 1;
       }
     }
 
@@ -633,6 +722,7 @@ export async function handleAdminTrialPoolRequest(params: {
         model: ADMIN_TRIAL_POOL_PROBE_MODEL,
         modelsProbed: [...ADMIN_TRIAL_POOL_PROBE_MODELS],
         workingByModel,
+        ttsSummary,
         probedAt: new Date().toISOString(),
         enabled: resolved.enabled,
         activeSourceResolved: resolved.activeSourceResolved,

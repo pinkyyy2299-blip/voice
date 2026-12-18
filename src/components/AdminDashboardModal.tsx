@@ -1196,7 +1196,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                         <span className="text-emerald-700 dark:text-emerald-400">
                           OK: {trialPoolProbeResult.summary.ok}
                           {trialPoolProbeResult.workingByModel
-                            ? ` (2.5: ${trialPoolProbeResult.workingByModel['gemini-2.5-flash'] ?? 0} · 3.8: ${trialPoolProbeResult.workingByModel['gemini-3.8-flash'] ?? 0})`
+                            ? ` (3.8: ${trialPoolProbeResult.workingByModel['gemini-3.8-flash'] ?? 0} · 3.5-lite: ${trialPoolProbeResult.workingByModel['gemini-3.5-flash-lite'] ?? 0} · TTS 3.8: ${trialPoolProbeResult.workingByModel['gemini-3.8-flash-tts'] ?? 0})`
                             : ''}
                         </span>
                         <span className="text-amber-700 dark:text-amber-400">

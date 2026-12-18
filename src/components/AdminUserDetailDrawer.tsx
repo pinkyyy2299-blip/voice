@@ -421,7 +421,7 @@ export const AdminUserDetailDrawer: React.FC<AdminUserDetailDrawerProps> = ({
                     <div className="flex items-center justify-between text-slate-600 dark:text-slate-400">
                       <span>Video 0-Config đã dùng:</span>
                       <span className="font-mono font-bold text-cyan-700 dark:text-cyan-300 tabular-nums">
-                        {details.profile.zeroConfigTrialUsed} / 3 video
+                        {details.profile.zeroConfigTrialUsed} video dùng thử đã chạy
                       </span>
                     </div>
                     <div className="flex items-center justify-between text-slate-600 dark:text-slate-400">

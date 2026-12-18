@@ -318,6 +318,61 @@ async function enforceZeroConfigForVercel(
   return true;
 }
 
+const MAX_ROUTER_CONTEXT_CHARS = 64;
+const MAX_ROUTER_SPEAKER_HINT_CHARS = 800;
+const KEY_CHECK_RATE_LIMIT_MAX_REQ = 30;
+const KEY_CHECK_RATE_LIMIT_WINDOW_MS = 60_000;
+const KEY_CHECK_RATE_LIMIT_MAP_MAX_KEYS = 500;
+
+const keyCheckRateLimitHits = new Map<string, number[]>();
+
+export function resetKeyCheckRateLimitForTesting(): void {
+  keyCheckRateLimitHits.clear();
+}
+
+function clampRouterContext(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed.slice(0, MAX_ROUTER_CONTEXT_CHARS) : undefined;
+}
+
+function clampRouterSpeakerHint(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed.slice(0, MAX_ROUTER_SPEAKER_HINT_CHARS) : undefined;
+}
+
+function checkAndRecordKeyCheckRateLimit(
+  userId: string,
+  nowMs = Date.now()
+): { allowed: true } | { allowed: false; retryAfterSec: number } {
+  const cutoff = nowMs - KEY_CHECK_RATE_LIMIT_WINDOW_MS;
+  if (keyCheckRateLimitHits.size > KEY_CHECK_RATE_LIMIT_MAP_MAX_KEYS) {
+    for (const [key, timestamps] of keyCheckRateLimitHits.entries()) {
+      const fresh = timestamps.filter((t) => t > cutoff);
+      if (fresh.length === 0) {
+        keyCheckRateLimitHits.delete(key);
+      } else {
+        keyCheckRateLimitHits.set(key, fresh);
+      }
+    }
+  }
+  const existing = keyCheckRateLimitHits.get(userId) ?? [];
+  const recent = existing.filter((t) => t > cutoff);
+  if (recent.length >= KEY_CHECK_RATE_LIMIT_MAX_REQ) {
+    keyCheckRateLimitHits.set(userId, recent);
+    const oldest = recent[0] ?? nowMs;
+    const retryAfterSec = Math.max(
+      1,
+      Math.ceil((oldest + KEY_CHECK_RATE_LIMIT_WINDOW_MS - nowMs) / 1000)
+    );
+    return { allowed: false, retryAfterSec };
+  }
+  recent.push(nowMs);
+  keyCheckRateLimitHits.set(userId, recent);
+  return { allowed: true };
+}
+
 export default async function handler(
   req: VercelLikeRequest,
   res: VercelLikeResponse
@@ -367,16 +422,30 @@ export default async function handler(
   const strictModelHeader = readHeader(req, 'x-strict-model') === '1';
   const clientManagedOverload = readHeader(req, 'x-client-managed-overload') === '1';
 
-  if ((op === 'test-key' || op === 'models-list') && !customApiKey && auth.role !== 'admin') {
-    sendJson(res, 400, {
-      ok: false,
-      code: 'API_KEY_REQUIRED',
-      error:
-        op === 'test-key'
-          ? 'Vui lòng cung cấp API Key Gemini cá nhân (header x-gemini-api-key) để kiểm tra khóa.'
-          : 'Vui lòng cung cấp API Key Gemini cá nhân (header x-gemini-api-key) để tải danh sách model.',
-    });
-    return;
+  if (op === 'test-key' || op === 'models-list') {
+    const rateCheck = checkAndRecordKeyCheckRateLimit(auth.userId);
+    if (rateCheck.allowed === false) {
+      res.setHeader('Retry-After', String(rateCheck.retryAfterSec));
+      sendJson(res, 429, {
+        ok: false,
+        code: 'KEY_CHECK_RATE_LIMITED',
+        error: `Bạn đang kiểm tra API Key quá nhanh (tối đa ${KEY_CHECK_RATE_LIMIT_MAX_REQ} lượt/phút). Vui lòng thử lại sau ${rateCheck.retryAfterSec} giây.`,
+        isRateLimit: true,
+        retryAfterSec: rateCheck.retryAfterSec,
+      });
+      return;
+    }
+    if (!customApiKey && auth.role !== 'admin') {
+      sendJson(res, 400, {
+        ok: false,
+        code: 'API_KEY_REQUIRED',
+        error:
+          op === 'test-key'
+            ? 'Vui lòng cung cấp API Key Gemini cá nhân (header x-gemini-api-key) để kiểm tra khóa.'
+            : 'Vui lòng cung cấp API Key Gemini cá nhân (header x-gemini-api-key) để tải danh sách model.',
+      });
+      return;
+    }
   }
 
   switch (op) {
@@ -432,7 +501,7 @@ export default async function handler(
         };
         const result = await serverTranslateVietnameseToKhmer(customApiKey, {
           inputText: typeof inputText === 'string' ? inputText : '',
-          context,
+          context: clampRouterContext(context),
           voiceMode,
           analysisModel,
           strictModel: Boolean(strictModel || strictModelHeader),
@@ -527,7 +596,7 @@ export default async function handler(
         const result = await serverAnalyzeMediaInline(customApiKey, {
           mediaBase64: typeof mediaBase64 === 'string' ? mediaBase64 : '',
           mimeType,
-          context,
+          context: clampRouterContext(context),
           analysisModel,
           forcedSpeakerMode,
           usedAudioExtraction,
@@ -539,8 +608,7 @@ export default async function handler(
           strictModel: Boolean(strictModel || strictModelHeader),
           clientManagedOverload,
           purpose,
-          speakerContextHint:
-            typeof speakerContextHint === 'string' ? speakerContextHint : undefined,
+          speakerContextHint: clampRouterSpeakerHint(speakerContextHint),
           visualKeyframes: Array.isArray(visualKeyframes) ? visualKeyframes : undefined,
           mediaDurationSec: safeMediaDurationSec,
           glossary: Array.isArray(glossary) ? sanitizeGlossaryEntries(glossary) : undefined,
@@ -601,8 +669,7 @@ export default async function handler(
           mimeType,
           analysisModel,
           forcedSpeakerMode,
-          speakerContextHint:
-            typeof speakerContextHint === 'string' ? speakerContextHint : undefined,
+          speakerContextHint: clampRouterSpeakerHint(speakerContextHint),
           strictModel: Boolean(strictModel || strictModelHeader),
           clientManagedOverload,
         });
@@ -639,10 +706,9 @@ export default async function handler(
 
         const result = await serverTranslateTranscriptToKhmer(customApiKey, {
           transcript: transcript as TranscribedMediaStageResult,
-          context,
+          context: clampRouterContext(context),
           analysisModel,
-          speakerContextHint:
-            typeof speakerContextHint === 'string' ? speakerContextHint : undefined,
+          speakerContextHint: clampRouterSpeakerHint(speakerContextHint),
           strictModel: Boolean(strictModel || strictModelHeader),
           clientManagedOverload,
           glossary: Array.isArray(glossary) ? sanitizeGlossaryEntries(glossary) : undefined,
@@ -721,7 +787,7 @@ export default async function handler(
 
         const result = await serverAutoCastCharacters(customApiKey, {
           lines: Array.isArray(lines) ? lines : [],
-          context,
+          context: clampRouterContext(context),
           voiceMode,
           characterNames,
           analysisModel,

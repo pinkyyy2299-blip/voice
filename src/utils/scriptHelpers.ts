@@ -18,6 +18,7 @@ import { normalizeMediaAnalysisPayload } from './mediaResponseParser';
 import { buildTtsSegmentCacheKey } from './ttsSegmentCache';
 import { isShortTtsExclamation } from './geminiModelSelector';
 import { buildSpeakerBatchPlans } from '../audio/ttsBatchSplitter';
+import { applySingleSpeakerDominanceGuard } from '../audio/silenceChunker';
 import { hasPronounceableContent, sanitizeTtsText } from './ttsHelpers';
 import {
   ageGroupCodeToVietnamese,
@@ -1014,32 +1015,52 @@ export function buildCharactersFromSpeakerDetection(
  * - Never drops valid segments due to missing optional fields (fills safe defaults for emotion & timestamps)
  */
 export function buildCastAndLinesFromMediaAnalysis(
-  response: MediaAnalysisApiResponse
+  response: MediaAnalysisApiResponse,
+  options?: {
+    forcedSpeakerMode?: 'single' | 'duo';
+  }
 ): MediaAnalysisBuildResult {
   const canonical = normalizeMediaAnalysisPayload(response);
-  const rawChars = canonical.characters;
-  const rawSegments = canonical.segments;
+  const forcedSpeakerMode = options?.forcedSpeakerMode;
+
+  const guarded = applySingleSpeakerDominanceGuard({
+    characters: canonical.characters,
+    segments: canonical.segments,
+    forcedSpeakerMode,
+  });
+
+  const rawChars = guarded.characters;
+  const rawSegments = guarded.segments;
 
   const hasExplicitMode = Boolean(response.detectedMode || response.speakerMode);
   const uniqueLineSpeakers = new Set(
     rawSegments.map((s) => (s.characterName || s.speakerId || '').trim().toLowerCase()).filter(Boolean)
   );
 
+  const resolvedDetectedMode =
+    forcedSpeakerMode === 'single' || guarded.collapsedToSingle
+      ? 'single'
+      : forcedSpeakerMode === 'duo'
+        ? 'duo'
+        : hasExplicitMode
+          ? (response.detectedMode ?? response.speakerMode)
+          : rawChars.length >= 2 || uniqueLineSpeakers.size >= 2
+            ? 'duo'
+            : 'single';
+
   const normalized = normalizeSpeakerDetectionResult(
     {
       ...response,
-      detectedMode: hasExplicitMode
-        ? (response.detectedMode ?? response.speakerMode)
-        : rawChars.length >= 2 || uniqueLineSpeakers.size >= 2
-          ? 'duo'
-          : 'single',
+      detectedMode: resolvedDetectedMode,
+      speakerCount: resolvedDetectedMode === 'single' ? 1 : Math.max(2, rawChars.length),
+      relationship: resolvedDetectedMode === 'single' ? '' : response.relationship,
       characters: rawChars.map((c) => ({
         name: c.name,
         gender: c.gender,
         ageGroup: c.ageGroup,
         ageRange: c.ageRange,
         socialRole: c.socialRole,
-        relationship: c.relationship,
+        relationship: resolvedDetectedMode === 'single' ? '' : c.relationship,
         toneStyle: c.toneStyle,
         analysisReason: c.analysisReason,
         voiceId: c.voiceId || c.voiceName,
@@ -1049,15 +1070,18 @@ export function buildCastAndLinesFromMediaAnalysis(
     'full_analysis'
   );
 
-  const voiceMode: VoiceMode = normalized.voiceMode;
+  const voiceMode: VoiceMode =
+    resolvedDetectedMode === 'single' ? 'single' : normalized.voiceMode;
   const targetCount = voiceMode === 'single' ? 1 : 2;
   const characters: CharacterProfile[] = [];
   const usedVoices = new Set<GeminiVoiceId>();
   const bySourceId = new Map<string, CharacterProfile>();
   const sharedRelationship =
-    (response.relationship || canonical.relationship || '').trim() ||
-    rawChars.map((c) => (c.relationship || '').trim()).find(Boolean) ||
-    undefined;
+    voiceMode === 'single'
+      ? undefined
+      : (response.relationship || canonical.relationship || '').trim() ||
+        rawChars.map((c) => (c.relationship || '').trim()).find(Boolean) ||
+        undefined;
 
   for (let i = 0; i < targetCount; i++) {
     const raw = rawChars[i];

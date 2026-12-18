@@ -1722,9 +1722,10 @@ export default function App() {
       if (!line.khmerText.trim()) continue;
       const resolved = resolveLineEffectiveVoice(line, voiceMode, visibleCharacters);
       const voiceProfileStyle = resolveCharacterLiveActingPrompt(resolved.character);
-      const effectiveTierModel = isShortTtsExclamation(line.khmerText)
-        ? 'gemini-3.8-flash-lite-tts'
-        : mixerSettings.ttsModel;
+      const effectiveTierModel: TtsModelId =
+        mixerSettings.ttsModel === 'auto' && isShortTtsExclamation(line.khmerText)
+          ? 'gemini-3.8-flash-lite-tts'
+          : mixerSettings.ttsModel;
       const segKey = buildTtsSegmentCacheKey({
         khmerText: line.khmerText,
         voiceName: resolved.voiceId,
@@ -3251,9 +3252,8 @@ export default function App() {
     if (aiSpeakerBadge) {
       setAiSpeakerBadge(null);
     }
-    if (mediaFile) {
-      manualModeOverrideForMediaRef.current = true;
-    }
+    // Lock user's explicit 1-speaker / 2-speaker choice even if chosen BEFORE dropping a video
+    manualModeOverrideForMediaRef.current = true;
     if (nextMode === voiceMode) return;
 
     previewPlayer.stop();
@@ -3607,7 +3607,6 @@ export default function App() {
     mediaJobSeqRef.current += 1;
     setIsDetectingSpeakers(false);
     setAiSpeakerBadge(null);
-    manualModeOverrideForMediaRef.current = false;
     clearInstrumentalTrackCache(mediaFile);
     preparedMediaCacheRef.current = null;
     visualKeyframesCacheRef.current = null;
@@ -3627,7 +3626,7 @@ export default function App() {
     } else if (autoAnalyzeOnDrop && !isAnalyzingMediaRef.current) {
       // Case 1: Combined single Gemini API call (detect speakers + extract lines + translate Khmer)
       void handleAnalyzeMedia(file, { autoTriggered: true });
-    } else {
+    } else if (!manualModeOverrideForMediaRef.current) {
       // Case 2: Quick speaker scan to pre-select 1-speaker or 2-speaker mode before user clicks translate
       void handleQuickDetectSpeakers(file);
     }
@@ -3728,10 +3727,9 @@ export default function App() {
     setPlayingPreviewCharacterId(null);
 
     const analysisStartedAt = performance.now();
-    const forcedSpeakerMode =
-      !options?.autoTriggered && manualModeOverrideForMediaRef.current
-        ? mapVoiceModeToDetectedMode(voiceMode)
-        : undefined;
+    const forcedSpeakerMode = manualModeOverrideForMediaRef.current
+      ? mapVoiceModeToDetectedMode(voiceMode)
+      : undefined;
     const activeAnalysisModelLabel = 'auto';
 
     const sendPreparedPayload = (
@@ -3955,10 +3953,11 @@ export default function App() {
 
       const isAdminUser = currentUserRef.current?.role === 'admin';
       const prepStartedAt = performance.now();
-      const [prepared, visualKeyframes] = await Promise.all([
+      const [initialPrepared, visualKeyframes] = await Promise.all([
         getOrPrepareMediaPayload(targetFile),
         getOrExtractVisualKeyframes(targetFile),
       ]);
+      let prepared = initialPrepared;
       if (signal.aborted) return { ok: false };
       activePayloadUsed = prepared;
       addDiagnosticLog({
@@ -4048,7 +4047,9 @@ export default function App() {
         const cachedAnalysis = await getCachedAnalysisFromDb(analysisCacheKey);
         if (signal.aborted) return { ok: false };
         if (cachedAnalysis) {
-          const builtFromCache = buildCastAndLinesFromMediaAnalysis(cachedAnalysis);
+          const builtFromCache = buildCastAndLinesFromMediaAnalysis(cachedAnalysis, {
+            forcedSpeakerMode,
+          });
           if (builtFromCache.lines.length > 0) {
             result = cachedAnalysis;
             built = builtFromCache;
@@ -4067,11 +4068,43 @@ export default function App() {
       const resolvedDurationForStrategy = detectedSec ?? prepared.durationSec ?? 0;
 
       const buildLockedSpeakerContextHint = (
-        sliceRes: MediaAnalysisApiResponse
+        sliceRes: MediaAnalysisApiResponse,
+        lockedSingleMode = false
       ): string => {
         const parts: string[] = [];
-        if (Array.isArray(sliceRes.characters) && sliceRes.characters.length > 0) {
-          const castText = sliceRes.characters
+        const chars = Array.isArray(sliceRes.characters) ? sliceRes.characters : [];
+        const isSingleSlice =
+          lockedSingleMode ||
+          sliceRes.detectedMode === 'single' ||
+          chars.length === 1;
+
+        if (isSingleSlice) {
+          const primary = chars[0];
+          const genderCode = normalizeGenderCode(primary?.gender);
+          const genderLabel = genderCode === 'male' ? 'Nam' : genderCode === 'female' ? 'Nữ' : 'không đổi';
+          const politeSuffix = genderCode === 'male' ? 'បាទ' : 'ចាស៎';
+          const bits = [
+            `spk_1: ${primary?.name?.trim() || 'Người nói chính'}`,
+            genderCode,
+            primary?.ageGroup?.trim(),
+            primary?.ageRange?.trim(),
+            primary?.socialRole?.trim(),
+            primary?.toneStyle?.trim(),
+            primary?.voiceId?.trim() || primary?.voiceName?.trim(),
+            `đuôi ${politeSuffix}`,
+          ].filter(Boolean);
+          parts.push(`KHÓA HỒ SƠ 1 NGƯỜI NÓI TỪ ĐOẠN 1: [${bits.join(' | ')}]`);
+          if (sliceRes.contextSummary?.trim()) {
+            parts.push(`Bối cảnh: ${sliceRes.contextSummary.trim()}`);
+          }
+          parts.push(
+            `Video này CHỈ CÓ 1 NGƯỜI NÓI DUY NHẤT (spk_1, giới tính ${genderLabel}). BẮT BUỘC giữ detectedMode="single", speakerCount=1 và gán 100% câu thoại cho spk_1; TUYỆT ĐỐI KHÔNG tự tạo nhân vật thứ 2.`
+          );
+          return parts.join(' | ').replace(/\s+/g, ' ').trim().slice(0, 620);
+        }
+
+        if (chars.length > 0) {
+          const castText = chars
             .slice(0, 4)
             .map((ch, i) => {
               const idTag = ch.id?.trim() || `spk_${i + 1}`;
@@ -4110,6 +4143,7 @@ export default function App() {
         mimeType: string;
         speakerContextHint?: string;
         mediaDurationSec?: number;
+        forcedSpeakerModeOverride?: 'single' | 'duo';
         loadBalance?: 'round_robin';
         workerSignal?: AbortSignal;
         timeoutMs?: number;
@@ -4120,7 +4154,7 @@ export default function App() {
           mediaBase64: params.mediaBase64,
           mimeType: params.mimeType,
           analysisModel: 'auto',
-          forcedSpeakerMode,
+          forcedSpeakerMode: params.forcedSpeakerModeOverride ?? forcedSpeakerMode,
           speakerContextHint: params.speakerContextHint,
           mediaDurationSec: params.mediaDurationSec,
           loadBalance: params.loadBalance,
@@ -4142,12 +4176,18 @@ export default function App() {
         });
       };
 
-      // Progress Step 2/3: Long-video Chunk-0 Character Lock + Parallel Remaining Chunks (>40s) OR 1-call Combined Analysis (<=40s)
+      // Progress Step 2/3: Long-video Chunk-0 Character Lock + Parallel Remaining Chunks (>40s)
+      // OR forced 12kHz WAV inline chunking in 0-BYOK Trial mode (Vercel serverless has no /api/analyze-media/upload)
+      const isSystemTrialPoolForMedia = apiKeyStateRef.current.keys.length === 0;
+      const forceTrialInlineChunking =
+        isSystemTrialPoolForMedia && prepared.transport === 'files_api';
+
       if (!built) {
         if (signal.aborted) return { ok: false };
         setMediaStepIndex(2);
         const isLongChunkable =
-          resolvedDurationForStrategy > LONG_MEDIA_CHUNK_THRESHOLD_SEC &&
+          (resolvedDurationForStrategy > LONG_MEDIA_CHUNK_THRESHOLD_SEC ||
+            forceTrialInlineChunking) &&
           Boolean(prepared.monoSamples && prepared.sampleRate);
 
         if (isLongChunkable && prepared.monoSamples && prepared.sampleRate) {
@@ -4155,8 +4195,25 @@ export default function App() {
             prepared.monoSamples,
             prepared.sampleRate
           );
+          // If 0-BYOK Trial mode had a files_api payload (>2.6MB) that fits inside 1 compact 12kHz WAV chunk (~500KB),
+          // replace `prepared` with that inline 12kHz WAV so Attempt 1/Rescues NEVER call /api/analyze-media/upload (404 on Vercel).
+          if (forceTrialInlineChunking && chunks.length === 1) {
+            const compactBase64 = await blobToBase64(chunks[0].wavBlob);
+            prepared = {
+              transport: 'inline',
+              base64: compactBase64,
+              mimeType: chunks[0].mimeType,
+              extractedAudio: true,
+              originalSizeBytes: prepared.originalSizeBytes,
+              payloadSizeBytes: chunks[0].wavBlob.size,
+              durationSec: prepared.durationSec ?? chunks[0].durationSeconds,
+              monoSamples: prepared.monoSamples,
+              sampleRate: prepared.sampleRate,
+            };
+            activePayloadUsed = prepared;
+          }
           if (chunks.length >= 2) {
-            const isSystemTrialPool = apiKeyStateRef.current.keys.length === 0;
+            const isSystemTrialPool = isSystemTrialPoolForMedia;
             const livePool = summarizePoolHealth(apiKeyStateRef.current, Date.now());
             const effectiveChunkReady = isSystemTrialPool
               ? Math.max(1, zeroConfigStatus?.poolKeyCount ?? livePool.ready)
@@ -4286,7 +4343,29 @@ export default function App() {
               }
               if (signal.aborted) return { ok: false };
 
-              const firstChunkContextHint = buildLockedSpeakerContextHint(chunk0Res);
+              const chunk0SegmentsRaw = Array.isArray(chunk0Res.segments)
+                ? chunk0Res.segments
+                : Array.isArray(chunk0Res.lines)
+                  ? chunk0Res.lines
+                  : [];
+              const chunk0CharsRaw = Array.isArray(chunk0Res.characters)
+                ? chunk0Res.characters
+                : [];
+              const chunk0SpeakerKeys = new Set(
+                chunk0SegmentsRaw
+                  .map((s) => (s.speakerId || s.characterName || '').trim().toLowerCase())
+                  .filter(Boolean)
+              );
+              const chunk0IsStrictlySingle =
+                (chunk0Res.detectedMode === 'single' || chunk0CharsRaw.length <= 1) &&
+                chunk0SpeakerKeys.size <= 1;
+              const effectivePhaseBForcedMode: 'single' | 'duo' | undefined =
+                forcedSpeakerMode ?? (chunk0IsStrictlySingle ? 'single' : undefined);
+
+              const firstChunkContextHint = buildLockedSpeakerContextHint(
+                chunk0Res,
+                effectivePhaseBForcedMode === 'single'
+              );
               addDiagnosticLog({
                 level: 'success',
                 category: 'media',
@@ -4328,6 +4407,7 @@ export default function App() {
                       mimeType: slice.mimeType,
                       speakerContextHint: firstChunkContextHint || undefined,
                       mediaDurationSec: slice.durationSeconds,
+                      forcedSpeakerModeOverride: effectivePhaseBForcedMode,
                       loadBalance: 'round_robin',
                       workerSignal,
                       timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
@@ -4339,7 +4419,7 @@ export default function App() {
                       mimeType: slice.mimeType,
                       context: selectedContext,
                       analysisModel: 'auto',
-                      forcedSpeakerMode,
+                      forcedSpeakerMode: effectivePhaseBForcedMode,
                       usedAudioExtraction: true,
                       responseFormat: 'json_markdown',
                       purpose: 'analyze_short_combined',
@@ -4402,8 +4482,13 @@ export default function App() {
               );
 
               if (signal.aborted) return { ok: false };
-              const stitched = mergeChunkedMediaResponses([chunk0Outcome, ...restOutcome.results]);
-              const builtStitched = buildCastAndLinesFromMediaAnalysis(stitched);
+              const stitched = mergeChunkedMediaResponses(
+                [chunk0Outcome, ...restOutcome.results],
+                { forcedSpeakerMode: effectivePhaseBForcedMode }
+              );
+              const builtStitched = buildCastAndLinesFromMediaAnalysis(stitched, {
+                forcedSpeakerMode: effectivePhaseBForcedMode,
+              });
               if (builtStitched.lines.length > 0) {
                 result = stitched;
                 built = builtStitched;
@@ -4470,7 +4555,7 @@ export default function App() {
                 resolvedDurationForStrategy > 0 ? resolvedDurationForStrategy : undefined,
             });
           }
-          const built1 = buildCastAndLinesFromMediaAnalysis(res1);
+          const built1 = buildCastAndLinesFromMediaAnalysis(res1, { forcedSpeakerMode });
           if (built1.lines.length > 0) {
             result = res1;
             built = built1;
@@ -4528,7 +4613,9 @@ export default function App() {
                 mediaDurationSec:
                   resolvedDurationForStrategy > 0 ? resolvedDurationForStrategy : undefined,
               });
-              const builtAudioOnly = buildCastAndLinesFromMediaAnalysis(resAudioOnlyRescue);
+              const builtAudioOnly = buildCastAndLinesFromMediaAnalysis(resAudioOnlyRescue, {
+                forcedSpeakerMode,
+              });
               if (builtAudioOnly.lines.length > 0) {
                 result = resAudioOnlyRescue;
                 built = builtAudioOnly;
@@ -4654,7 +4741,9 @@ export default function App() {
             mediaDurationSec:
               resolvedDurationForStrategy > 0 ? resolvedDurationForStrategy : undefined,
           });
-          const builtRescue1 = buildCastAndLinesFromMediaAnalysis(resRescue1);
+          const builtRescue1 = buildCastAndLinesFromMediaAnalysis(resRescue1, {
+            forcedSpeakerMode,
+          });
           if (builtRescue1.lines.length > 0) {
             result = resRescue1;
             built = builtRescue1;
@@ -4738,7 +4827,9 @@ export default function App() {
             mediaDurationSec:
               resolvedDurationForStrategy > 0 ? resolvedDurationForStrategy : undefined,
           });
-          const builtRescue2 = buildCastAndLinesFromMediaAnalysis(resRescue2);
+          const builtRescue2 = buildCastAndLinesFromMediaAnalysis(resRescue2, {
+            forcedSpeakerMode,
+          });
           if (builtRescue2.lines.length > 0) {
             result = resRescue2;
             built = builtRescue2;
@@ -5494,10 +5585,11 @@ export default function App() {
 
     const resolved = resolveLineEffectiveVoice(line, voiceMode, visibleCharacters);
     const voiceProfileStyle = resolveCharacterLiveActingPrompt(resolved.character);
-    const isShortLine = isShortTtsExclamation(cleanText);
-    const effectiveTierModel = isShortLine
-      ? 'gemini-3.8-flash-lite-tts'
-      : mixerSettings.ttsModel;
+    const isShortLine = isShortTtsExclamation(line.khmerText);
+    const effectiveTierModel: TtsModelId =
+      mixerSettings.ttsModel === 'auto' && isShortLine
+        ? 'gemini-3.8-flash-lite-tts'
+        : mixerSettings.ttsModel;
     const segCacheKey = buildTtsSegmentCacheKey({
       khmerText: line.khmerText,
       voiceName: resolved.voiceId,
@@ -5575,6 +5667,7 @@ export default function App() {
         gender: resolved.character.gender,
         style,
         ttsModel: effectiveTierModel,
+        preferFlashTts: isShortLine,
       });
       recordUsedTtsModel(res.modelUsed, res.autoFallbackUsed, res.fallbackReason);
 
@@ -6266,9 +6359,10 @@ export default function App() {
           );
           const voiceProfileStyle = resolveCharacterLiveActingPrompt(resolved.character);
           const isShortLine = isShortTtsExclamation(line.khmerText);
-          const effectiveTierModel = isShortLine
-            ? 'gemini-3.8-flash-lite-tts'
-            : activeTtsModel;
+          const effectiveTierModel: TtsModelId =
+            activeTtsModel === 'auto' && isShortLine
+              ? 'gemini-3.8-flash-lite-tts'
+              : activeTtsModel;
 
           const segCacheKey = buildTtsSegmentCacheKey({
             khmerText: line.khmerText,
@@ -6364,12 +6458,18 @@ export default function App() {
             totalSteps: activeLineTotal,
           });
         } else {
-          // 2. Group remaining uncached lines into speaker batches (up to 4 lines / 340 chars) when enabled,
-          //    or automatically in 0-Key System Trial Pool mode to cut TTS request volume by up to 70%
+          // 2. Group remaining uncached lines into speaker batches:
+          //    - In 0-Key System Trial Pool mode, cap at maxBatchLines=3 & adjacent same-speaker lines only
+          //      to minimize RMS split failures and avoid wasting double API calls (1 batch + N retries).
           const isSystemTrialPool = apiKeyStateRef.current.keys.length === 0;
           const useSpeakerBatching = mergeAdjacentTtsEnabled || isSystemTrialPool;
           const batchPlans: SpeakerBatchPlan<UncachedLineTtsTask>[] = useSpeakerBatching
-            ? buildSpeakerBatchPlans(uncachedTasks)
+            ? buildSpeakerBatchPlans(
+                uncachedTasks,
+                isSystemTrialPool
+                  ? { maxBatchLines: 3, maxBatchChars: 260, adjacentOnly: true }
+                  : undefined
+              )
             : uncachedTasks.map((task, idx) => ({
                 batchId: `tts_single_${idx + 1}_${task.lineId}`,
                 speakerKey: task.speakerKey,
@@ -6381,6 +6481,8 @@ export default function App() {
               }));
 
           mergedTtsGroupsCount = batchPlans.length;
+          let consecutiveBatchFailures = 0;
+          let batchingDisabledForRender = false;
 
           const liveHealth = summarizePoolHealth(apiKeyStateRef.current, Date.now());
           const effectiveReadyCount = isSystemTrialPool
@@ -6464,7 +6566,10 @@ export default function App() {
                 voiceName: task.voiceId,
                 gender: task.gender,
                 style: task.style,
-                ttsModel: activeTtsModel,
+                ttsModel:
+                  activeTtsModel === 'auto' && task.isShortExclamation
+                    ? 'gemini-3.8-flash-lite-tts'
+                    : activeTtsModel,
                 preferFlashTts: task.isShortExclamation,
                 loadBalance: 'round_robin',
                 signal: activeSignal,
@@ -6534,6 +6639,18 @@ export default function App() {
                 return [singleOut];
               }
 
+              // Circuit-breaker: if 2 consecutive batches failed split/empty-audio, skip batching
+              // for the rest of this render pass so we never waste double API calls (1 + N).
+              if (batchingDisabledForRender) {
+                const directOutcomes: SynthesizedLineOutcome[] = [];
+                for (const memberTask of batch.tasks) {
+                  if (workerSignal.aborted || renderSignal.aborted) break;
+                  const itemOut = await synthesizeIndividualLine(memberTask, workerSignal);
+                  directOutcomes.push(itemOut);
+                }
+                return directOutcomes;
+              }
+
               const leadTask = batch.tasks[0];
               const batchStyle = buildCombinedSingleSpeakerStyle(
                 leadTask.character,
@@ -6550,7 +6667,10 @@ export default function App() {
                   voiceName: leadTask.voiceId,
                   gender: leadTask.gender,
                   style: batchStyle,
-                  ttsModel: activeTtsModel,
+                  ttsModel:
+                    activeTtsModel === 'auto' && batch.isAllShortExclamations
+                      ? 'gemini-3.8-flash-lite-tts'
+                      : activeTtsModel,
                   preferFlashTts: batch.isAllShortExclamations,
                   loadBalance: 'round_robin',
                   signal: workerSignal,
@@ -6568,6 +6688,7 @@ export default function App() {
                   splitResult.splitValid &&
                   splitResult.buffers.length === batch.tasks.length
                 ) {
+                  consecutiveBatchFailures = 0;
                   const savedForThisBatch = batch.tasks.length - 1;
                   savedByMerge += savedForThisBatch;
 
@@ -6617,12 +6738,24 @@ export default function App() {
 
               // 4. Safe Batch Fallback: synthesize each member line individually so no dialogue is lost
               if (shouldFallbackToPerLine) {
-                addDiagnosticLog({
-                  level: 'warn',
-                  category: 'tts',
-                  message: `Cụm ${batch.tasks.length} câu (${leadTask.characterName}) chuyển sang đọc lẻ từng câu dự phòng`,
-                  detail: `reason=${fallbackReason}`,
-                });
+                consecutiveBatchFailures += 1;
+                if (consecutiveBatchFailures >= 2 && !batchingDisabledForRender) {
+                  batchingDisabledForRender = true;
+                  addDiagnosticLog({
+                    level: 'warn',
+                    category: 'tts',
+                    message:
+                      'Tự động tắt gộp cụm TTS cho phần còn lại của lần xuất này sau 2 cụm liên tiếp lỗi tách/rỗng audio để tránh lãng phí lượt API',
+                    detail: `reason=${fallbackReason}`,
+                  });
+                } else {
+                  addDiagnosticLog({
+                    level: 'warn',
+                    category: 'tts',
+                    message: `Cụm ${batch.tasks.length} câu (${leadTask.characterName}) chuyển sang đọc lẻ từng câu dự phòng`,
+                    detail: `reason=${fallbackReason}`,
+                  });
+                }
 
                 const fallbackOutcomes: SynthesizedLineOutcome[] = [];
                 for (const memberTask of batch.tasks) {

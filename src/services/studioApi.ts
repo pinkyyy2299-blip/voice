@@ -3485,6 +3485,12 @@ export function synthesizeSingleLineTts(params: {
     (candidate, selectedModel, execMeta) => {
       const personalKey = candidate.apiKey?.trim() || null;
       const targetModel = selectedModel || PINNED_TTS_MODELS[0];
+      const serverTtsModel =
+        !personalKey && (!payload.ttsModel || payload.ttsModel === 'auto')
+          ? ttsPurpose === 'tts_short'
+            ? 'gemini-3.8-flash-lite-tts'
+            : 'auto'
+          : targetModel;
       return runAdaptivePersonalOrServer<TtsApiResponse>(
         personalKey,
         (apiKey, sig) =>
@@ -3509,12 +3515,12 @@ export function synthesizeSingleLineTts(params: {
               gender: payload.gender,
               style: payload.style,
               expressive: payload.expressive,
-              ttsModel: targetModel,
+              ttsModel: serverTtsModel,
               pureTextOnly: execMeta.pureTextOnly,
               strictModel: true,
             },
             apiKey,
-            targetModel,
+            serverTtsModel,
             sig
           ),
         'tts/line',
@@ -3539,6 +3545,10 @@ export function synthesizeMultiSpeakerTts(params: {
     (candidate, selectedModel, execMeta) => {
       const personalKey = candidate.apiKey?.trim() || null;
       const targetModel = selectedModel || PINNED_TTS_MODELS[0];
+      const serverTtsModel =
+        !personalKey && (!params.ttsModel || params.ttsModel === 'auto')
+          ? 'auto'
+          : targetModel;
       return runAdaptivePersonalOrServer<TtsApiResponse>(
         personalKey,
         (apiKey, sig) =>
@@ -3557,12 +3567,12 @@ export function synthesizeMultiSpeakerTts(params: {
             {
               lines: params.lines,
               speakers: params.speakers,
-              ttsModel: targetModel,
+              ttsModel: serverTtsModel,
               pureTextOnly: execMeta.pureTextOnly,
               strictModel: true,
             },
             apiKey,
-            targetModel,
+            serverTtsModel,
             sig
           ),
         'tts/multispeaker',

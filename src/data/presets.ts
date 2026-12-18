@@ -20,28 +20,28 @@ export interface TtsModelOption {
 export const TTS_MODEL_OPTIONS: TtsModelOption[] = [
   {
     id: 'auto',
-    label: 'Tự động — Ưu tiên Pro TTS cao nhất',
-    hint: 'Ưu tiên gemini-2.5-pro-preview-tts trên toàn bộ Key, tự hạ xuống gemini-2.5-flash-preview-tts khi hết hạn mức Pro',
-  },
-  {
-    id: 'gemini-2.5-pro-preview-tts',
-    label: 'gemini-2.5-pro-preview-tts (Pro)',
-    hint: 'Ngữ điệu Khmer tự nhiên, phát âm giàu sắc thái nhất (1 & 2 vai)',
-  },
-  {
-    id: 'gemini-2.5-flash-preview-tts',
-    label: 'gemini-2.5-flash-preview-tts (Flash)',
-    hint: 'Nhanh, ổn định, dùng làm tầng dự phòng tốc độ cao',
-  },
-  {
-    id: 'gemini-3.8-flash-lite-tts',
-    label: 'gemini-3.8-flash-lite-tts',
-    hint: 'Dòng 3.8 Flash Lite (nếu API Key được cấp quyền)',
+    label: 'Tự động — Luân phiên 3 dòng Flash TTS (Free Tier tối ưu)',
+    hint: 'Tự xoay vòng gemini-3.8-flash-tts, gemini-3.8-flash-lite-tts và gemini-2.5-flash-preview-tts (tổng 30 RPD / 9 RPM mỗi Project)',
   },
   {
     id: 'gemini-3.8-flash-tts',
-    label: 'gemini-3.8-flash-tts',
-    hint: 'Dòng 3.8 Flash (nếu API Key được cấp quyền)',
+    label: 'gemini-3.8-flash-tts (Flash 3.8)',
+    hint: 'Dòng 3.8 Flash TTS chuẩn (3 RPM, 10 RPD Free Tier)',
+  },
+  {
+    id: 'gemini-3.8-flash-lite-tts',
+    label: 'gemini-3.8-flash-lite-tts (Flash Lite 3.8)',
+    hint: 'Nhẹ, nhanh cho câu cảm thán ngắn (3 RPM, 10 RPD Free Tier)',
+  },
+  {
+    id: 'gemini-2.5-flash-preview-tts',
+    label: 'gemini-2.5-flash-preview-tts (Flash 2.5)',
+    hint: 'Ổn định, dùng song song & dự phòng tốc độ cao (3 RPM, 10 RPD Free Tier)',
+  },
+  {
+    id: 'gemini-2.5-pro-preview-tts',
+    label: 'gemini-2.5-pro-preview-tts (Pro · BYOK trả phí)',
+    hint: 'Ngữ điệu Khmer giàu sắc thái nhất (chỉ dành cho API Key gói trả phí, Free Tier = 0)',
   },
 ];
 

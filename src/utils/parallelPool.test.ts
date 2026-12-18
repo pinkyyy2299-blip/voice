@@ -7,6 +7,8 @@ import {
   computeTtsLaunchStaggerMs,
   runAdaptiveParallelPool,
   SINGLE_KEY_LAUNCH_STAGGER_MS,
+  SYSTEM_TRIAL_LARGE_POOL_KEY_THRESHOLD,
+  SYSTEM_TRIAL_LARGE_POOL_LAUNCH_STAGGER_MS,
   SYSTEM_TRIAL_LOW_POOL_LAUNCH_STAGGER_MS,
   SYSTEM_TRIAL_MAX_CONCURRENCY,
   SYSTEM_TRIAL_MIN_LAUNCH_STAGGER_MS,
@@ -26,20 +28,25 @@ test('computeTtsConcurrency enforces strictly 1 sequential stream for 1 key (250
   assert.equal(computeTtsLaunchStaggerMs(3), 0);
 });
 
-test('computeTrialAwareConcurrency & stagger enforce concurrency=1/1200ms for <=2 keys and concurrency=2/900ms for >=3 keys', () => {
+test('computeTrialAwareConcurrency & stagger enforce 1/1200ms (<=2 keys), 2/900ms (3..9 keys), and 2/700ms (>=10 keys)', () => {
   assert.equal(SYSTEM_TRIAL_MAX_CONCURRENCY, 2);
   assert.equal(SYSTEM_TRIAL_LOW_POOL_LAUNCH_STAGGER_MS, 1200);
   assert.equal(SYSTEM_TRIAL_MIN_LAUNCH_STAGGER_MS, 900);
+  assert.equal(SYSTEM_TRIAL_LARGE_POOL_KEY_THRESHOLD, 10);
+  assert.equal(SYSTEM_TRIAL_LARGE_POOL_LAUNCH_STAGGER_MS, 700);
   assert.equal(computeTrialAwareConcurrency(1, true), 1);
   assert.equal(computeTrialAwareConcurrency(2, true), 1);
   assert.equal(computeTrialAwareConcurrency(3, true), 2);
-  assert.equal(computeTrialAwareConcurrency(12, true), 2);
+  assert.equal(computeTrialAwareConcurrency(10, true), 2);
+  assert.equal(computeTrialAwareConcurrency(58, true), 2);
   assert.equal(computeTrialAwareConcurrency(6, false), 6);
   assert.equal(computeTrialAwareLaunchStaggerMs(1, true), 1200);
   assert.equal(computeTrialAwareLaunchStaggerMs(2, true, 200), 1200);
   assert.equal(computeTrialAwareLaunchStaggerMs(2, true, 1500), 1500);
   assert.equal(computeTrialAwareLaunchStaggerMs(3, true), 900);
-  assert.equal(computeTrialAwareLaunchStaggerMs(10, true, 200), 900);
+  assert.equal(computeTrialAwareLaunchStaggerMs(9, true, 200), 900);
+  assert.equal(computeTrialAwareLaunchStaggerMs(10, true, 200), 700);
+  assert.equal(computeTrialAwareLaunchStaggerMs(58, true, 200), 700);
   assert.equal(computeTrialAwareLaunchStaggerMs(10, false, 200), 200);
 });
 

@@ -991,8 +991,8 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
       });
       assert.equal(forbidden.status, 403);
 
-      // Admin -> probes at most 5 keys against gemini-2.5-flash + auto-verifies gemini-3.8-flash on 429/404,
-      // and strictly redacts any embedded plaintext keys in raw Gemini errors
+      // Admin -> probes at most 5 keys against gemini-3.8-flash (+ gemini-3.5-flash-lite fallback on 429/404)
+      // AND probes gemini-3.8-flash-tts on every non-invalid key, strictly redacting embedded plaintext keys
       callerRole = 'admin';
       const keyOrder = new Map<string, number>();
       const probeCalls: Array<{ apiKey: string; model: string }> = [];
@@ -1011,8 +1011,10 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
           const idx = keyOrder.get(apiKey)!;
           if (idx === 0) return { ok: true, httpStatus: 200 };
           if (idx === 1) {
-            // Key #2 hits RPM 429 on 2.5-flash -> immediately verified on 3.8-flash and succeeds!
-            if (model === 'gemini-3.8-flash') return { ok: true, httpStatus: 200 };
+            // Key #2 hits RPM 429 on 3.8-flash -> verified OK on 3.5-flash-lite AND OK on 3.8-flash-tts!
+            if (model === 'gemini-3.5-flash-lite' || model === 'gemini-3.8-flash-tts') {
+              return { ok: true, httpStatus: 200 };
+            }
             return {
               ok: false,
               httpStatus: 429,
@@ -1020,6 +1022,14 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
             };
           }
           if (idx === 2) {
+            // Key #3 hits RPD 429 on Text models, and RPM 429 on TTS
+            if (model === 'gemini-3.8-flash-tts') {
+              return {
+                ok: false,
+                httpStatus: 429,
+                rawMessage: `RESOURCE_EXHAUSTED TTS retry in 10s for ${apiKey}`,
+              };
+            }
             return {
               ok: false,
               httpStatus: 429,
@@ -1044,24 +1054,39 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
       assert.equal(probeRes.status, 200);
       assert.equal(probeRes.headers['Cache-Control'], 'no-store, no-cache, must-revalidate, private');
       assert.equal(probeRes.body.action, 'probe');
-      assert.deepEqual(probeRes.body.modelsProbed, ['gemini-2.5-flash', 'gemini-3.8-flash']);
+      assert.deepEqual(probeRes.body.modelsProbed, [
+        'gemini-3.8-flash',
+        'gemini-3.5-flash-lite',
+        'gemini-3.8-flash-tts',
+      ]);
       assert.equal(probeRes.body.totalPoolKeys, 7);
       assert.equal(probeRes.body.probedCount, 5);
       assert.equal(keyOrder.size, 5);
-      // 3 keys hit 429 on 2.5-flash (idx 1, 2, 3) -> each must also probe gemini-3.8-flash
+      // 3 keys hit 429 on 3.8-flash (idx 1, 2, 3) -> each must also probe gemini-3.5-flash-lite
       assert.equal(
-        probeCalls.filter((c) => c.model === 'gemini-3.8-flash').length,
+        probeCalls.filter((c) => c.model === 'gemini-3.5-flash-lite').length,
         3
+      );
+      // 4 non-invalid keys (idx 0, 1, 2, 3) must probe gemini-3.8-flash-tts; invalid key (idx 4) must be skipped
+      assert.equal(
+        probeCalls.filter((c) => c.model === 'gemini-3.8-flash-tts').length,
+        4
       );
 
       const summary = probeRes.body.summary as Record<string, number>;
-      assert.equal(summary.ok, 2); // idx 0 on 2.5-flash + idx 1 recovered on 3.8-flash
+      assert.equal(summary.ok, 2); // idx 0 on 3.8-flash + idx 1 recovered on 3.5-flash-lite
       assert.equal(summary.rpd_429, 1);
       assert.equal(summary.limit_zero, 1);
       assert.equal(summary.invalid, 1);
+      const ttsSummary = probeRes.body.ttsSummary as Record<string, number>;
+      assert.equal(ttsSummary.ok, 2); // idx 0 + idx 1 OK on 3.8-flash-tts
+      assert.equal(ttsSummary.rpm_429, 1); // idx 2 RPM 429 on TTS
+      assert.equal(ttsSummary.limit_zero, 1); // idx 3 limit:0 on TTS
+      assert.equal(ttsSummary.invalid, 1); // idx 4 skipped as invalid
       const workingByModel = probeRes.body.workingByModel as Record<string, number>;
-      assert.equal(workingByModel['gemini-2.5-flash'], 1);
       assert.equal(workingByModel['gemini-3.8-flash'], 1);
+      assert.equal(workingByModel['gemini-3.5-flash-lite'], 1);
+      assert.equal(workingByModel['gemini-3.8-flash-tts'], 2);
 
       const serialized = JSON.stringify(probeRes.body);
       for (const secret of rawKeys) {

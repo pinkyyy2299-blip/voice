@@ -359,6 +359,189 @@ function normalizeSpeakerAgeGroup(raw?: string): 'child' | 'young' | 'middle' | 
   return '';
 }
 
+export interface DominanceGuardCharacter {
+  id?: string;
+  name?: string;
+  gender?: string;
+  ageGroup?: string;
+  ageRange?: string;
+  socialRole?: string;
+  relationship?: string;
+  toneStyle?: string;
+  defaultTone?: string;
+  analysisReason?: string;
+  voiceId?: string;
+  voiceName?: string;
+  actingDirection?: string;
+  previewGreetingKhmer?: string;
+  previewGreetingVi?: string;
+}
+
+export interface DominanceGuardSegment {
+  speakerId?: string;
+  characterName?: string;
+  startTime?: string;
+  endTime?: string;
+  khmerText?: string;
+  vietnameseText?: string;
+  vietnameseMeaning?: string;
+  emotion?: string;
+  actingNote?: string;
+}
+
+export interface DominanceGuardResult<
+  C extends DominanceGuardCharacter,
+  S extends DominanceGuardSegment,
+> {
+  collapsedToSingle: boolean;
+  characters: C[];
+  segments: S[];
+}
+
+/**
+ * Single-Speaker Dominance Guard:
+ * - When `forcedSpeakerMode === 'single'`, hard-locks to 1 character (first character) and assigns 100% of segments to it.
+ * - When `forcedSpeakerMode === 'duo'`, preserves 2-speaker mode without collapsing.
+ * - In Auto mode (`forcedSpeakerMode === undefined`): if secondary speaker(s) account for `< 15%` of total lines
+ *   (and `<= 2` lines when total `>= 8`), OR if there are `>= 6` lines with `<= 2` minor lines and NO genuine
+ *   back-and-forth alternation (`A -> B -> A`), OR if all segments already belong to 1 speaker despite a ghost 2nd character,
+ *   collapses cleanly to `'single'` preserving the dominant speaker's exact gender/voice profile.
+ */
+export function applySingleSpeakerDominanceGuard<
+  C extends DominanceGuardCharacter,
+  S extends DominanceGuardSegment,
+>(params: {
+  characters: C[];
+  segments: S[];
+  forcedSpeakerMode?: 'single' | 'duo';
+}): DominanceGuardResult<C, S> {
+  const { characters, segments, forcedSpeakerMode } = params;
+
+  if (forcedSpeakerMode === 'single') {
+    const primary = characters[0]
+      ? ({ ...characters[0], id: characters[0].id?.trim() || 'spk_1' } as C)
+      : undefined;
+    const lockedId = primary?.id || 'spk_1';
+    const lockedName = primary?.name?.trim() || segments[0]?.characterName?.trim() || 'Người nói chính';
+    return {
+      collapsedToSingle: true,
+      characters: primary ? [primary] : [],
+      segments: segments.map((seg) => ({
+        ...seg,
+        speakerId: lockedId,
+        characterName: lockedName,
+      })),
+    };
+  }
+
+  if (forcedSpeakerMode === 'duo' || segments.length === 0) {
+    return {
+      collapsedToSingle: false,
+      characters,
+      segments,
+    };
+  }
+
+  // Resolve each segment onto a canonical speaker key
+  const charById = new Map<string, C>();
+  const charByName = new Map<string, C>();
+  for (const ch of characters) {
+    const idKey = (ch.id || '').trim().toLowerCase();
+    const nameKey = (ch.name || '').trim().toLowerCase();
+    if (idKey && !charById.has(idKey)) charById.set(idKey, ch);
+    if (nameKey && !charByName.has(nameKey)) charByName.set(nameKey, ch);
+  }
+
+  const resolveKey = (seg: S): string => {
+    const sid = (seg.speakerId || '').trim().toLowerCase();
+    const sname = (seg.characterName || '').trim().toLowerCase();
+    const matched = (sid ? charById.get(sid) : undefined) ?? (sname ? charByName.get(sname) : undefined);
+    if (matched) {
+      return (matched.id || matched.name || 'spk_1').trim().toLowerCase();
+    }
+    return sid || sname || 'spk_1';
+  };
+
+  const counts = new Map<string, number>();
+  const firstOrder: string[] = [];
+  const turnSequence: string[] = [];
+
+  for (const seg of segments) {
+    const key = resolveKey(seg);
+    if (!counts.has(key)) {
+      firstOrder.push(key);
+    }
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+    if (turnSequence.length === 0 || turnSequence[turnSequence.length - 1] !== key) {
+      turnSequence.push(key);
+    }
+  }
+
+  const distinctSpeakerCount = counts.size;
+  const hasMultipleCharsOrSpeakers = characters.length >= 2 || distinctSpeakerCount >= 2;
+  if (!hasMultipleCharsOrSpeakers) {
+    return {
+      collapsedToSingle: false,
+      characters,
+      segments,
+    };
+  }
+
+  // Find dominant speaker (highest line count; tie-break by first appearance)
+  let dominantKey = firstOrder[0] ?? 'spk_1';
+  let dominantCount = counts.get(dominantKey) ?? 0;
+  for (const key of firstOrder) {
+    const c = counts.get(key) ?? 0;
+    if (c > dominantCount) {
+      dominantCount = c;
+      dominantKey = key;
+    }
+  }
+
+  const totalSegments = segments.length;
+  const minorCount = totalSegments - dominantCount;
+  const minorShare = totalSegments > 0 ? minorCount / totalSegments : 0;
+  // Genuine back-and-forth alternation (A -> B -> A) requires at least 3 distinct speaker turns
+  const hasBackAndForthAlternation = turnSequence.length >= 3;
+
+  const shouldCollapse =
+    minorCount === 0 ||
+    (totalSegments >= 8 && minorShare < 0.15 && minorCount <= 2) ||
+    (totalSegments >= 6 && minorCount <= 2 && !hasBackAndForthAlternation) ||
+    (totalSegments >= 4 && minorShare < 0.15 && !hasBackAndForthAlternation);
+
+  if (!shouldCollapse) {
+    return {
+      collapsedToSingle: false,
+      characters,
+      segments,
+    };
+  }
+
+  const dominantChar =
+    charById.get(dominantKey) ??
+    charByName.get(dominantKey) ??
+    characters[0];
+
+  const normalizedChar = dominantChar
+    ? ({ ...dominantChar, id: 'spk_1' } as C)
+    : undefined;
+  const lockedName =
+    normalizedChar?.name?.trim() ||
+    segments.find((s) => resolveKey(s) === dominantKey)?.characterName?.trim() ||
+    'Người nói chính';
+
+  return {
+    collapsedToSingle: true,
+    characters: normalizedChar ? [normalizedChar] : [],
+    segments: segments.map((seg) => ({
+      ...seg,
+      speakerId: 'spk_1',
+      characterName: lockedName,
+    })),
+  };
+}
+
 /**
  * Merges chunked parallel media analysis results in chronological order:
  * - Shifts every chunk segment's `startTime`/`endTime` by `offsetSeconds`.
@@ -366,13 +549,17 @@ function normalizeSpeakerAgeGroup(raw?: string): 'child' | 'young' | 'middle' | 
  *   `localSpeakerId -> canonicalChar` map prioritized by:
  *   (a) exact gender + ageGroup, (b) gender (when canonical speakers have distinct genders),
  *   (c) voiceId or name, (d) unused canonical speaker / index fallback.
+ * - Enforces `forcedSpeakerMode` and Single-Speaker Dominance Guard across all merged chunks.
  */
 export function mergeChunkedMediaResponses(
   chunkResults: Array<{
     offsetSeconds: number;
     durationSeconds?: number;
     response: MediaAnalysisApiResponse;
-  }>
+  }>,
+  options?: {
+    forcedSpeakerMode?: 'single' | 'duo';
+  }
 ): MediaAnalysisApiResponse {
   if (chunkResults.length === 0) {
     return {
@@ -385,9 +572,13 @@ export function mergeChunkedMediaResponses(
     };
   }
 
+  const forcedSpeakerMode = options?.forcedSpeakerMode;
   const ordered = [...chunkResults].sort((a, b) => a.offsetSeconds - b.offsetSeconds);
   const firstNorm = normalizeMediaAnalysisPayload(ordered[0].response);
-  const canonicalChars = [...firstNorm.characters];
+  const canonicalChars =
+    forcedSpeakerMode === 'single'
+      ? firstNorm.characters.slice(0, 1)
+      : [...firstNorm.characters];
   const mergedSegments: NonNullable<MediaAnalysisApiResponse['segments']> = [];
   let prevMergedStartSec: number | null = null;
   let prevMergedEndSec: number | null = null;
@@ -397,7 +588,12 @@ export function mergeChunkedMediaResponses(
     const norm = normalizeMediaAnalysisPayload(item.response);
 
     // Adopt second speaker if chunk 2+ introduces a second voice not present in chunk 1
-    if (canonicalChars.length < 2 && norm.characters.length > canonicalChars.length) {
+    // (NEVER adopt a second speaker when locked to single-speaker mode)
+    if (
+      forcedSpeakerMode !== 'single' &&
+      canonicalChars.length < 2 &&
+      norm.characters.length > canonicalChars.length
+    ) {
       for (const ch of norm.characters) {
         if (canonicalChars.length >= 2) break;
         const chGender = normalizeSpeakerGender(ch.gender);
@@ -628,23 +824,40 @@ export function mergeChunkedMediaResponses(
     }
   }
 
-  const uniqueSpeakers = new Set(mergedSegments.map((s) => s.speakerId));
+  const guarded = applySingleSpeakerDominanceGuard({
+    characters: canonicalChars,
+    segments: mergedSegments,
+    forcedSpeakerMode,
+  });
+
+  const finalChars = guarded.characters;
+  const finalSegments = guarded.segments;
+  const uniqueSpeakers = new Set(finalSegments.map((s) => s.speakerId));
   const detectedMode: 'single' | 'duo' =
-    canonicalChars.length >= 2 || uniqueSpeakers.size >= 2 ? 'duo' : 'single';
+    forcedSpeakerMode === 'single' || guarded.collapsedToSingle
+      ? 'single'
+      : forcedSpeakerMode === 'duo'
+        ? 'duo'
+        : finalChars.length >= 2 || uniqueSpeakers.size >= 2
+          ? 'duo'
+          : 'single';
 
   return {
     detectedMode,
     speakerMode: detectedMode,
-    speakerCount: detectedMode === 'duo' ? Math.max(2, canonicalChars.length) : 1,
-    speakersSummary: firstNorm.speakersSummary,
-    relationship: firstNorm.relationship,
+    speakerCount: detectedMode === 'duo' ? Math.max(2, finalChars.length) : 1,
+    speakersSummary:
+      detectedMode === 'single' && finalChars[0]
+        ? `${finalChars[0].gender === 'male' ? 'Nam' : finalChars[0].gender === 'female' ? 'Nữ' : '1 giọng'} (${finalChars[0].name})`
+        : firstNorm.speakersSummary,
+    relationship: detectedMode === 'single' ? '' : firstNorm.relationship,
     reason: firstNorm.reason,
     title: firstNorm.title,
     detectedLanguage: firstNorm.detectedLanguage,
     contextSummary: firstNorm.contextSummary,
-    characters: canonicalChars,
-    segments: mergedSegments,
-    lines: mergedSegments.map((s) => ({
+    characters: finalChars,
+    segments: finalSegments,
+    lines: finalSegments.map((s) => ({
       speakerId: s.speakerId,
       characterName: s.characterName || 'Nhân vật 1',
       startTime: s.startTime,

@@ -12,8 +12,10 @@
 export const SINGLE_KEY_LAUNCH_STAGGER_MS = 250;
 export const SYSTEM_TRIAL_MAX_CONCURRENCY = 2;
 export const SYSTEM_TRIAL_LOW_POOL_KEY_THRESHOLD = 2;
+export const SYSTEM_TRIAL_LARGE_POOL_KEY_THRESHOLD = 10;
 export const SYSTEM_TRIAL_LOW_POOL_LAUNCH_STAGGER_MS = 1200;
 export const SYSTEM_TRIAL_MIN_LAUNCH_STAGGER_MS = 900;
+export const SYSTEM_TRIAL_LARGE_POOL_LAUNCH_STAGGER_MS = 700;
 
 export function computeTtsConcurrency(readyKeyCount: number): number {
   const safeCount =
@@ -63,7 +65,9 @@ export function computeTrialAwareLaunchStaggerMs(
     const trialMinStagger =
       safeCount <= SYSTEM_TRIAL_LOW_POOL_KEY_THRESHOLD
         ? SYSTEM_TRIAL_LOW_POOL_LAUNCH_STAGGER_MS
-        : SYSTEM_TRIAL_MIN_LAUNCH_STAGGER_MS;
+        : safeCount >= SYSTEM_TRIAL_LARGE_POOL_KEY_THRESHOLD
+          ? SYSTEM_TRIAL_LARGE_POOL_LAUNCH_STAGGER_MS
+          : SYSTEM_TRIAL_MIN_LAUNCH_STAGGER_MS;
     return Math.max(trialMinStagger, computedBase);
   }
   return computedBase;

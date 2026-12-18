@@ -2844,17 +2844,13 @@ export async function clientSynthesizeSingleLineTts(
     const client = getClient(apiKey, 'tts', 'synthesizeSingleLineTts');
     const safeVoice = resolveSafeTtsVoice(params.voiceName, params.gender);
 
-    const buildSingleTtsRequest = (candidateModel: string, textToSpeak: string) => {
-      const isGemini38 = candidateModel.startsWith('gemini-3.8-');
+    const buildSingleTtsRequest = (_candidateModel: string, textToSpeak: string) => {
       const contents = [
         {
           role: 'user',
           parts: [
             {
               text: textToSpeak,
-              ...(isGemini38 && params.style && !params.pureTextOnly
-                ? { speechMetadata: { style: params.style } }
-                : {}),
             },
           ],
         },
@@ -3092,31 +3088,17 @@ export async function clientSynthesizeMultiSpeakerTts(
       client,
       requestedModel,
       fallbackModel,
-      (candidateModel) => {
-        const isGemini38 = candidateModel.startsWith('gemini-3.8-');
-        const contents = isGemini38
-          ? [
+      () => {
+        const contents = [
+          {
+            role: 'user',
+            parts: [
               {
-                role: 'user',
-                parts: normalizedLines.map((line) => ({
-                  text: `${line.speaker}: ${line.text}`,
-                  speechMetadata: {
-                    speaker: line.speaker,
-                    ...(line.style && !params.pureTextOnly ? { style: line.style } : {}),
-                  },
-                })),
+                text: pureDialogueScript,
               },
-            ]
-          : [
-              {
-                role: 'user',
-                parts: [
-                  {
-                    text: pureDialogueScript,
-                  },
-                ],
-              },
-            ];
+            ],
+          },
+        ];
 
         return {
           contents,

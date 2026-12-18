@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import {
   AI_INPUT_LIMITS,
   AISTUDIO_BUILD_HTTP_OPTIONS,
+  buildTrialTtsModelQueue,
   callGenerateContentWithThinkingFallback,
   formatServerGeminiError,
+  resetTrialTtsRoundRobinForTesting,
   sanitizeConfigForModel,
   SERVER_MAX_INLINE_BYTES,
   ServerGeminiEngineError,
@@ -12,12 +14,16 @@ import {
   serverAnalyzeMediaInline,
   serverAutoCastCharacters,
   serverListAvailableAnalysisModels,
+  serverSynthesizeMultiSpeakerTts,
   serverSynthesizeSingleLineTts,
   serverTranscribeMediaAudioInline,
   serverTranslateTranscriptToKhmer,
   serverTranslateVietnameseToKhmer,
   setServerGeminiClientFactoryForTesting,
   TRIAL_ANALYSIS_MODEL_QUEUE,
+  TRIAL_TTS_MODEL_QUEUE,
+  ZERO_CONFIG_DEFAULT_MODEL,
+  ZERO_CONFIG_DEFAULT_TTS_MODEL,
 } from './geminiEngine.ts';
 import {
   countReadySystemPoolKeys,
@@ -864,13 +870,27 @@ test('sanitizeConfigForModel prevents thinkingLevel/thinkingBudget cross-model 4
     abortSignal: controller.signal,
   };
 
-  // gemini-3.*-flash: keeps ONLY thinkingLevel, strips thinkingBudget, keeps abortSignal
-  const g3Flash = sanitizeConfigForModel('gemini-3.6-flash', {
+  // gemini-3.*-flash (including gemini-3.8-flash and gemini-3.5-flash-lite): keeps ONLY valid thinkingLevel, strips thinkingBudget, keeps abortSignal
+  const g3Flash = sanitizeConfigForModel('gemini-3.8-flash', {
     ...baseCfg,
     thinkingConfig: { thinkingLevel: 'MINIMAL', thinkingBudget: 0 },
   });
   assert.deepEqual(g3Flash?.thinkingConfig, { thinkingLevel: 'MINIMAL' });
   assert.equal(g3Flash?.abortSignal, controller.signal);
+
+  const g35FlashLite = sanitizeConfigForModel('gemini-3.5-flash-lite', {
+    ...baseCfg,
+    thinkingConfig: { thinkingLevel: 'LOW', thinkingBudget: 1024 },
+  });
+  assert.deepEqual(g35FlashLite?.thinkingConfig, { thinkingLevel: 'LOW' });
+  assert.equal(g35FlashLite?.abortSignal, controller.signal);
+
+  const g35FlashLiteBudgetOnly = sanitizeConfigForModel('gemini-3.5-flash-lite', {
+    ...baseCfg,
+    thinkingConfig: { thinkingBudget: 0 },
+  });
+  assert.equal('thinkingConfig' in (g35FlashLiteBudgetOnly || {}), false);
+  assert.equal(g35FlashLiteBudgetOnly?.abortSignal, controller.signal);
 
   // gemini-2.5-flash: strips thinkingLevel and auto-converts to { thinkingBudget: 0 } on fallback from 3.* -> 2.5
   const g25FlashFrom3 = sanitizeConfigForModel('gemini-2.5-flash', {
@@ -1122,10 +1142,13 @@ test('Trial mode (empty customApiKey) runs Model-Outer Key-Inner: tries all keys
   const prevEnvKey = process.env.GEMINI_API_KEY;
   const prevEnvKeys = process.env.GEMINI_API_KEYS;
   resetSystemKeyPoolStateForTesting();
+  resetTrialTtsRoundRobinForTesting();
 
+  assert.equal(ZERO_CONFIG_DEFAULT_MODEL, 'gemini-3.8-flash');
+  assert.equal(ZERO_CONFIG_DEFAULT_TTS_MODEL, 'gemini-3.8-flash-tts');
   assert.deepEqual(
     [...TRIAL_ANALYSIS_MODEL_QUEUE],
-    ['gemini-2.5-flash', 'gemini-3.8-flash', 'gemini-2.5-flash-lite']
+    ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.6-flash']
   );
 
   const k1 = 'AIzaSyTrialOuterKeyOne000001';
@@ -1142,7 +1165,7 @@ test('Trial mode (empty customApiKey) runs Model-Outer Key-Inner: tries all keys
       generateContent: async (req: { model: string }) => {
         if (req.model.includes('-tts')) {
           ttsCalls.push({ key: apiKey, model: req.model });
-          // All 3 keys hit 429 on primary TTS model -> only THEN should it switch to pro-preview-tts
+          // All 3 keys hit 429 on requested gemini-2.5-flash-preview-tts -> only THEN switch to gemini-3.8-flash-tts
           if (req.model === 'gemini-2.5-flash-preview-tts') {
             throw Object.assign(new Error('429 RESOURCE_EXHAUSTED retry in 30s'), {
               status: 429,
@@ -1169,8 +1192,8 @@ test('Trial mode (empty customApiKey) runs Model-Outer Key-Inner: tries all keys
         }
 
         analysisCalls.push({ key: apiKey, model: req.model });
-        // All 3 keys hit 429 on primary gemini-2.5-flash -> only THEN should it try gemini-2.5-flash-lite
-        if (req.model === 'gemini-2.5-flash') {
+        // All 3 keys hit 429 on primary gemini-3.8-flash -> only THEN should it switch to gemini-3.5-flash-lite
+        if (req.model === 'gemini-3.8-flash') {
           throw Object.assign(new Error('429 RESOURCE_EXHAUSTED retry in 30s'), {
             status: 429,
             retryAfterSec: 30,
@@ -1210,24 +1233,24 @@ test('Trial mode (empty customApiKey) runs Model-Outer Key-Inner: tries all keys
   }) as never);
 
   try {
-    // 1. Analysis tries ALL 3 keys on gemini-2.5-flash BEFORE ever calling gemini-2.5-flash-lite
+    // 1. Analysis tries ALL 3 keys on gemini-3.8-flash BEFORE ever calling gemini-3.5-flash-lite
     const analysisRes = await serverAnalyzeMediaInline(null, {
       mediaBase64: Buffer.alloc(64, 1).toString('base64'),
       mimeType: 'audio/wav',
-      analysisModel: 'gemini-2.5-flash',
+      analysisModel: 'gemini-3.8-flash',
       strictModel: true,
     });
-    assert.equal(analysisRes.modelUsed, 'gemini-3.8-flash');
+    assert.equal(analysisRes.modelUsed, 'gemini-3.5-flash-lite');
     assert.equal(analysisRes.autoFallbackUsed, true);
     assert.equal(analysisCalls.length, 4);
     assert.deepEqual(
       analysisCalls.slice(0, 3).map((c) => c.model),
-      ['gemini-2.5-flash', 'gemini-2.5-flash', 'gemini-2.5-flash']
+      ['gemini-3.8-flash', 'gemini-3.8-flash', 'gemini-3.8-flash']
     );
     assert.equal(new Set(analysisCalls.slice(0, 3).map((c) => c.key)).size, 3);
-    assert.equal(analysisCalls[3].model, 'gemini-3.8-flash');
+    assert.equal(analysisCalls[3].model, 'gemini-3.5-flash-lite');
 
-    // 2. TTS tries ALL 3 keys on gemini-2.5-flash-preview-tts BEFORE calling gemini-2.5-pro-preview-tts
+    // 2. TTS tries ALL 3 keys on gemini-2.5-flash-preview-tts BEFORE calling gemini-3.8-flash-tts
     //    AND because text & tts buckets are isolated, all 3 keys are still ready for TTS!
     assert.equal(countReadySystemPoolKeys([{ key: k1 }, { key: k2 }, { key: k3 }], Date.now(), 'tts').ready, 3);
     const ttsRes = await serverSynthesizeSingleLineTts(null, {
@@ -1236,7 +1259,7 @@ test('Trial mode (empty customApiKey) runs Model-Outer Key-Inner: tries all keys
       ttsModel: 'gemini-2.5-flash-preview-tts',
       strictModel: true,
     });
-    assert.equal(ttsRes.modelUsed, 'gemini-2.5-pro-preview-tts');
+    assert.equal(ttsRes.modelUsed, 'gemini-3.8-flash-tts');
     assert.equal(ttsRes.autoFallbackUsed, true);
     assert.equal(ttsCalls.length, 4);
     assert.deepEqual(
@@ -1248,14 +1271,14 @@ test('Trial mode (empty customApiKey) runs Model-Outer Key-Inner: tries all keys
       ]
     );
     assert.equal(new Set(ttsCalls.slice(0, 3).map((c) => c.key)).size, 3);
-    assert.equal(ttsCalls[3].model, 'gemini-2.5-pro-preview-tts');
+    assert.equal(ttsCalls[3].model, 'gemini-3.8-flash-tts');
 
     // 3. Secondary model 429 (limit: 0) MUST NOT poison healthy keys' cooldowns when primary fails with 404
     resetSystemKeyPoolStateForTesting();
     setServerGeminiClientFactoryForTesting(() => ({
       models: {
         generateContent: async (req: { model: string }) => {
-          if (req.model === 'gemini-2.5-flash') {
+          if (req.model === 'gemini-3.8-flash') {
             throw Object.assign(new Error('404 NOT_FOUND'), { status: 404 });
           }
           throw Object.assign(new Error('429 RESOURCE_EXHAUSTED limit: 0'), { status: 429 });
@@ -1289,6 +1312,7 @@ test('Trial mode (empty customApiKey) runs Model-Outer Key-Inner: tries all keys
     assert.equal(formatted.retryAfterSec, 19);
   } finally {
     resetSystemKeyPoolStateForTesting();
+    resetTrialTtsRoundRobinForTesting();
     setServerGeminiClientFactoryForTesting(null);
     if (prevEnvKey === undefined) {
       delete process.env.GEMINI_API_KEY;
@@ -1303,7 +1327,7 @@ test('Trial mode (empty customApiKey) runs Model-Outer Key-Inner: tries all keys
   }
 });
 
-test('Trial mode 1-key pool preserves 3-model fallback (2.5-flash -> 3.8-flash -> 2.5-flash-lite) and propagates sanitized poolDiag without short retryAfterSec on pure RPD/limit:0', async () => {
+test('Trial mode 1-key pool preserves 4-model fallback (3.8-flash -> 3.5-flash-lite -> 3.1-flash-lite -> 3.6-flash) and propagates sanitized poolDiag without short retryAfterSec on pure RPD/limit:0', async () => {
   const prevEnvKey = process.env.GEMINI_API_KEY;
   const prevEnvKeys = process.env.GEMINI_API_KEYS;
   resetSystemKeyPoolStateForTesting();
@@ -1317,7 +1341,11 @@ test('Trial mode 1-key pool preserves 3-model fallback (2.5-flash -> 3.8-flash -
     models: {
       generateContent: async (req: { model: string }) => {
         triedModels.push(req.model);
-        if (req.model === 'gemini-2.5-flash' || req.model === 'gemini-3.8-flash') {
+        if (
+          req.model === 'gemini-3.8-flash' ||
+          req.model === 'gemini-3.5-flash-lite' ||
+          req.model === 'gemini-3.1-flash-lite'
+        ) {
           throw Object.assign(new Error('429 RESOURCE_EXHAUSTED limit: 0'), { status: 429 });
         }
         return {
@@ -1328,7 +1356,7 @@ test('Trial mode 1-key pool preserves 3-model fallback (2.5-flash -> 3.8-flash -
                 parts: [
                   {
                     text: JSON.stringify({
-                      title: 'Fallback 2.5 Flash Lite OK',
+                      title: 'Fallback 3.6 Flash OK',
                       detectedLanguage: 'Tiếng Việt',
                       characters: [
                         { id: 'spk_1', name: 'MC', gender: 'female', ageGroup: 'young', voiceId: 'Kore' },
@@ -1357,12 +1385,17 @@ test('Trial mode 1-key pool preserves 3-model fallback (2.5-flash -> 3.8-flash -
     const res = await serverAnalyzeMediaInline(null, {
       mediaBase64: Buffer.alloc(64, 1).toString('base64'),
       mimeType: 'audio/wav',
-      analysisModel: 'gemini-2.5-flash',
+      analysisModel: 'gemini-3.8-flash',
       strictModel: true,
     });
-    assert.equal(res.modelUsed, 'gemini-2.5-flash-lite');
+    assert.equal(res.modelUsed, 'gemini-3.6-flash');
     assert.equal(res.autoFallbackUsed, true);
-    assert.deepEqual(triedModels, ['gemini-2.5-flash', 'gemini-3.8-flash', 'gemini-2.5-flash-lite']);
+    assert.deepEqual(triedModels, [
+      'gemini-3.8-flash',
+      'gemini-3.5-flash-lite',
+      'gemini-3.1-flash-lite',
+      'gemini-3.6-flash',
+    ]);
 
     // formatServerGeminiError propagates sanitized poolDiag and omits retryAfterSec on pure per-day 429
     const pureRpdError = Object.assign(new Error('Kho API dùng thử đã hết lượt ngày'), {
@@ -1376,7 +1409,7 @@ test('Trial mode 1-key pool preserves 3-model fallback (2.5-flash -> 3.8-flash -
         rateLimitPerDayCount: 15,
         rateLimitPerMinuteCount: 0,
         invalidCount: 0,
-        scope: 'gemini-2.5-flash',
+        scope: 'gemini-3.8-flash',
       },
     });
     const formattedRpd = formatServerGeminiError(pureRpdError, {
@@ -1415,13 +1448,13 @@ test('Trial mode NEVER lets a secondary 404 overwrite an earlier 429 (preserves 
   process.env.GEMINI_API_KEY = k1;
 
   try {
-    // Part A: Primary 2.5-flash hits 429 (retryAfterSec=17), secondary models hit 404 -> MUST still throw 429 (NOT 404!)
+    // Part A: Primary 3.8-flash hits 429 (retryAfterSec=17), secondary models hit 404 -> MUST still throw 429 (NOT 404!)
     const triedPartA: string[] = [];
     setServerGeminiClientFactoryForTesting(() => ({
       models: {
         generateContent: async (req: { model: string }) => {
           triedPartA.push(req.model);
-          if (req.model === 'gemini-2.5-flash') {
+          if (req.model === 'gemini-3.8-flash') {
             throw Object.assign(new Error('429 RESOURCE_EXHAUSTED retry in 17s'), {
               status: 429,
               retryAfterSec: 17,
@@ -1439,7 +1472,7 @@ test('Trial mode NEVER lets a secondary 404 overwrite an earlier 429 (preserves 
         serverAnalyzeMediaInline(null, {
           mediaBase64: Buffer.alloc(64, 1).toString('base64'),
           mimeType: 'audio/wav',
-          analysisModel: 'gemini-2.5-flash',
+          analysisModel: 'gemini-3.8-flash',
           strictModel: true,
         }),
       (err: unknown) => {
@@ -1452,7 +1485,12 @@ test('Trial mode NEVER lets a secondary 404 overwrite an earlier 429 (preserves 
         return true;
       }
     );
-    assert.deepEqual(triedPartA, ['gemini-2.5-flash', 'gemini-3.8-flash', 'gemini-2.5-flash-lite']);
+    assert.deepEqual(triedPartA, [
+      'gemini-3.8-flash',
+      'gemini-3.5-flash-lite',
+      'gemini-3.1-flash-lite',
+      'gemini-3.6-flash',
+    ]);
 
     // Part B: Primary hits 429, second model returns 404 suggesting models/gemini-3.9-flash -> auto-inserts & succeeds!
     resetSystemKeyPoolStateForTesting();
@@ -1461,16 +1499,16 @@ test('Trial mode NEVER lets a secondary 404 overwrite an earlier 429 (preserves 
       models: {
         generateContent: async (req: { model: string }) => {
           triedPartB.push(req.model);
-          if (req.model === 'gemini-2.5-flash') {
+          if (req.model === 'gemini-3.8-flash') {
             throw Object.assign(new Error('429 RESOURCE_EXHAUSTED retry in 17s'), {
               status: 429,
               retryAfterSec: 17,
             });
           }
-          if (req.model === 'gemini-3.8-flash') {
+          if (req.model === 'gemini-3.5-flash-lite') {
             throw Object.assign(
               new Error(
-                'This model models/gemini-3.8-flash is no longer available. Please update your code to use models/gemini-3.9-flash for the latest features.'
+                'This model models/gemini-3.5-flash-lite is no longer available. Please update your code to use models/gemini-3.9-flash for the latest features.'
               ),
               { status: 404 }
             );
@@ -1511,12 +1549,12 @@ test('Trial mode NEVER lets a secondary 404 overwrite an earlier 429 (preserves 
     const recovered = await serverAnalyzeMediaInline(null, {
       mediaBase64: Buffer.alloc(64, 1).toString('base64'),
       mimeType: 'audio/wav',
-      analysisModel: 'gemini-2.5-flash',
+      analysisModel: 'gemini-3.8-flash',
       strictModel: true,
     });
     assert.equal(recovered.modelUsed, 'gemini-3.9-flash');
     assert.equal(recovered.autoFallbackUsed, true);
-    assert.deepEqual(triedPartB, ['gemini-2.5-flash', 'gemini-3.8-flash', 'gemini-3.9-flash']);
+    assert.deepEqual(triedPartB, ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.9-flash']);
   } finally {
     resetSystemKeyPoolStateForTesting();
     setServerGeminiClientFactoryForTesting(null);
@@ -1532,4 +1570,161 @@ test('Trial mode NEVER lets a secondary 404 overwrite an earlier 429 (preserves 
     }
   }
 });
+
+test('TRIAL_TTS_MODEL_QUEUE rotates 3-way (0->1->2->0) across all 3 Flash TTS models, prioritizes flash-lite-tts for short lines, excludes pro-preview-tts in Trial mode, never sends speechMetadata, and falls back on empty TTS audio (502)', async () => {
+  assert.deepEqual(
+    [...TRIAL_TTS_MODEL_QUEUE],
+    ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts', 'gemini-2.5-flash-preview-tts']
+  );
+
+  // Verify 3-way round-robin rotation (0 -> 1 -> 2 -> 0) across auto/empty calls
+  resetTrialTtsRoundRobinForTesting();
+  assert.deepEqual(buildTrialTtsModelQueue('auto'), [
+    'gemini-3.8-flash-tts',
+    'gemini-3.8-flash-lite-tts',
+    'gemini-2.5-flash-preview-tts',
+  ]);
+  assert.deepEqual(buildTrialTtsModelQueue(undefined), [
+    'gemini-3.8-flash-lite-tts',
+    'gemini-2.5-flash-preview-tts',
+    'gemini-3.8-flash-tts',
+  ]);
+  assert.deepEqual(buildTrialTtsModelQueue(''), [
+    'gemini-2.5-flash-preview-tts',
+    'gemini-3.8-flash-tts',
+    'gemini-3.8-flash-lite-tts',
+  ]);
+  assert.deepEqual(buildTrialTtsModelQueue('auto'), [
+    'gemini-3.8-flash-tts',
+    'gemini-3.8-flash-lite-tts',
+    'gemini-2.5-flash-preview-tts',
+  ]);
+
+  // Explicit gemini-3.8-flash-lite-tts (short exclamations) prioritizes lite -> 3.8-flash -> 2.5-flash
+  assert.deepEqual(buildTrialTtsModelQueue('gemini-3.8-flash-lite-tts'), [
+    'gemini-3.8-flash-lite-tts',
+    'gemini-3.8-flash-tts',
+    'gemini-2.5-flash-preview-tts',
+  ]);
+
+  // Explicit gemini-2.5-pro-preview-tts in Trial mode MUST NOT waste quota on limit:0 Pro TTS
+  const trialProAttempt = buildTrialTtsModelQueue('gemini-2.5-pro-preview-tts');
+  assert.equal(trialProAttempt.includes('gemini-2.5-pro-preview-tts'), false);
+  assert.equal(trialProAttempt.length, 3);
+
+  resetSystemKeyPoolStateForTesting();
+  resetTrialTtsRoundRobinForTesting();
+  const prevEnvKey = process.env.GEMINI_API_KEY;
+  const prevEnvKeys = process.env.GEMINI_API_KEYS;
+  delete process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEYS = 'AIzaSyTtsEmptyFallbackKey0000000001';
+
+  const capturedPayloads: Array<{ model: string; contents: unknown; config: unknown }> = [];
+
+  setServerGeminiClientFactoryForTesting(() => ({
+    models: {
+      generateContent: async (req: { model: string; contents: unknown; config: unknown }) => {
+        capturedPayloads.push(req);
+        // Simulate finishReason: OTHER with empty audio on gemini-3.8-flash-tts (first model in auto round-robin #0)
+        if (req.model === 'gemini-3.8-flash-tts') {
+          return {
+            candidates: [
+              {
+                finishReason: 'OTHER',
+                content: { parts: [] },
+              },
+            ],
+          };
+        }
+        return {
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'audio/L16;codec=pcm;rate=24000',
+                      data: Buffer.alloc(64, 0).toString('base64'),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      },
+    },
+  }) as never);
+
+  try {
+    // 1. Single-line Trial TTS (auto #0 starts on gemini-3.8-flash-tts): empty audio falls back to gemini-3.8-flash-lite-tts
+    const singleRes = await serverSynthesizeSingleLineTts(null, {
+      text: 'សួស្តីបងប្អូនទាំងអស់គ្នា!',
+      voiceName: 'Fenrir',
+      gender: 'Nam',
+      style: 'Rõ ràng, năng động',
+      ttsModel: 'auto',
+    });
+    assert.equal(singleRes.modelUsed, 'gemini-3.8-flash-lite-tts');
+    assert.equal(singleRes.autoFallbackUsed, true);
+    assert.ok(singleRes.audioBase64.length > 0);
+
+    // 2. Multi-speaker TTS with auto #1 starts on gemini-3.8-flash-lite-tts (round-robin #1)
+    const multiRes1 = await serverSynthesizeMultiSpeakerTts(null, {
+      lines: [
+        { speaker: 'Nam', text: 'សួស្តី!', style: 'Vui vẻ' },
+        { speaker: 'Nu', text: 'ចាស៎ សួស្តី!', style: 'Thân thiện' },
+      ],
+      speakers: [
+        { speaker: 'Nam', voiceName: 'Fenrir', gender: 'Nam' },
+        { speaker: 'Nu', voiceName: 'Zephyr', gender: 'Nữ' },
+      ],
+      ttsModel: 'auto',
+    });
+    assert.equal(multiRes1.modelUsed, 'gemini-3.8-flash-lite-tts');
+    assert.equal(multiRes1.autoFallbackUsed, false);
+    assert.ok(multiRes1.audioBase64.length > 0);
+
+    // 3. Single-line TTS with auto #2 starts directly on gemini-2.5-flash-preview-tts (round-robin #2)
+    const singleRes2 = await serverSynthesizeSingleLineTts(null, {
+      text: 'អរគុណច្រើនណា!',
+      voiceName: 'Zephyr',
+      gender: 'Nữ',
+      ttsModel: 'auto',
+    });
+    assert.equal(singleRes2.modelUsed, 'gemini-2.5-flash-preview-tts');
+    assert.equal(singleRes2.autoFallbackUsed, false);
+    assert.ok(singleRes2.audioBase64.length > 0);
+
+    // Assert ZERO speechMetadata across EVERY captured TTS request (including 3.8-flash-tts and 3.8-flash-lite-tts)
+    const gemini38Payloads = capturedPayloads.filter((p) => p.model === 'gemini-3.8-flash-tts');
+    const gemini38LitePayloads = capturedPayloads.filter((p) => p.model === 'gemini-3.8-flash-lite-tts');
+    assert.ok(gemini38Payloads.length >= 1, 'Expected single-line #0 request to hit gemini-3.8-flash-tts first');
+    assert.ok(gemini38LitePayloads.length >= 2, 'Expected fallback + round-robin #1 on gemini-3.8-flash-lite-tts');
+    for (const payload of capturedPayloads) {
+      const serialized = JSON.stringify(payload.contents);
+      assert.equal(
+        serialized.includes('speechMetadata'),
+        false,
+        `TTS payload for ${payload.model} must never contain speechMetadata: ${serialized}`
+      );
+    }
+  } finally {
+    resetSystemKeyPoolStateForTesting();
+    resetTrialTtsRoundRobinForTesting();
+    setServerGeminiClientFactoryForTesting(null);
+    if (prevEnvKey === undefined) {
+      delete process.env.GEMINI_API_KEY;
+    } else {
+      process.env.GEMINI_API_KEY = prevEnvKey;
+    }
+    if (prevEnvKeys === undefined) {
+      delete process.env.GEMINI_API_KEYS;
+    } else {
+      process.env.GEMINI_API_KEYS = prevEnvKeys;
+    }
+  }
+});
+
 

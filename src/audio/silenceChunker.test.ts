@@ -306,3 +306,123 @@ test('snapSegmentsToSpeechOnset uses 300-3200Hz vocal band-pass and local BGM fl
   );
 });
 
+test('mergeChunkedMediaResponses Single-Speaker Dominance Guard collapses 10 male + 1 stray female line to single male, preserves genuine 5v5 duo, and obeys forcedSpeakerMode single', () => {
+  // Case 1: 10 male spk_1 lines across 2 chunks + 1 stray hallucinated female spk_2 line (< 15%, <= 2 lines)
+  const chunk0MaleSegments = Array.from({ length: 6 }, (_, i) => ({
+    speakerId: 'spk_1',
+    characterName: 'Người review',
+    startTime: `00:${String(i * 4).padStart(2, '0')}.0`,
+    endTime: `00:${String(i * 4 + 3).padStart(2, '0')}.5`,
+    khmerText: `បាទ ប្រយោគទី ${i + 1}។`,
+    vietnameseText: `Câu số ${i + 1}`,
+  }));
+  const chunk1WithStrayFemale = [
+    ...Array.from({ length: 4 }, (_, i) => ({
+      speakerId: 'spk_1',
+      characterName: 'Người review',
+      startTime: `00:${String(i * 4).padStart(2, '0')}.0`,
+      endTime: `00:${String(i * 4 + 3).padStart(2, '0')}.5`,
+      khmerText: `បាទ ប្រយោគបន្តទី ${i + 1}។`,
+      vietnameseText: `Câu tiếp ${i + 1}`,
+    })),
+    {
+      speakerId: 'spk_2',
+      characterName: 'Cô gái minh họa',
+      startTime: '00:18.0',
+      endTime: '00:20.0',
+      khmerText: 'ចាស៎ សួស្តី!',
+      vietnameseText: 'Câu lạc giọng nữ',
+    },
+  ];
+
+  const collapsed = mergeChunkedMediaResponses([
+    {
+      offsetSeconds: 0,
+      durationSeconds: 25,
+      response: {
+        detectedMode: 'single',
+        characters: [{ id: 'spk_1', name: 'Người review', gender: 'male', ageGroup: 'young', voiceId: 'Fenrir' }],
+        segments: chunk0MaleSegments,
+      },
+    },
+    {
+      offsetSeconds: 25,
+      durationSeconds: 25,
+      response: {
+        detectedMode: 'duo',
+        characters: [
+          { id: 'spk_1', name: 'Người review', gender: 'male', ageGroup: 'young', voiceId: 'Fenrir' },
+          { id: 'spk_2', name: 'Cô gái minh họa', gender: 'female', ageGroup: 'young', voiceId: 'Zephyr' },
+        ],
+        segments: chunk1WithStrayFemale,
+      },
+    },
+  ]);
+
+  assert.equal(collapsed.detectedMode, 'single');
+  assert.equal(collapsed.speakerCount, 1);
+  assert.equal(collapsed.characters?.length, 1);
+  assert.equal(collapsed.characters?.[0].gender, 'male');
+  assert.equal(collapsed.segments?.length, 11);
+  assert.ok(
+    collapsed.segments?.every((s) => s.speakerId === 'spk_1'),
+    'All 11 segments must be collapsed onto dominant male spk_1'
+  );
+
+  // Case 2: Genuine 5 male / 5 female alternating dialogue MUST remain duo
+  const alternatingSegments = Array.from({ length: 10 }, (_, i) => ({
+    speakerId: i % 2 === 0 ? 'spk_1' : 'spk_2',
+    characterName: i % 2 === 0 ? 'Anh Nam' : 'Chị Nữ',
+    startTime: `00:${String(i * 3).padStart(2, '0')}.0`,
+    endTime: `00:${String(i * 3 + 2).padStart(2, '0')}.5`,
+    khmerText: i % 2 === 0 ? 'បាទ សួស្តី!' : 'ចាស៎ សួស្តី!',
+    vietnameseText: `Lời thoại ${i + 1}`,
+  }));
+
+  const preservedDuo = mergeChunkedMediaResponses([
+    {
+      offsetSeconds: 0,
+      durationSeconds: 32,
+      response: {
+        detectedMode: 'duo',
+        characters: [
+          { id: 'spk_1', name: 'Anh Nam', gender: 'male', ageGroup: 'young', voiceId: 'Fenrir' },
+          { id: 'spk_2', name: 'Chị Nữ', gender: 'female', ageGroup: 'young', voiceId: 'Zephyr' },
+        ],
+        segments: alternatingSegments,
+      },
+    },
+  ]);
+
+  assert.equal(preservedDuo.detectedMode, 'duo');
+  assert.equal(preservedDuo.speakerCount, 2);
+  assert.equal(preservedDuo.characters?.length, 2);
+  assert.equal(new Set(preservedDuo.segments?.map((s) => s.speakerId)).size, 2);
+
+  // Case 3: forcedSpeakerMode: 'single' hard-strips spk_2 even in 5v5 alternating output
+  const hardLockedSingle = mergeChunkedMediaResponses(
+    [
+      {
+        offsetSeconds: 0,
+        durationSeconds: 32,
+        response: {
+          detectedMode: 'duo',
+          characters: [
+            { id: 'spk_1', name: 'Anh Nam', gender: 'male', ageGroup: 'young', voiceId: 'Fenrir' },
+            { id: 'spk_2', name: 'Chị Nữ', gender: 'female', ageGroup: 'young', voiceId: 'Zephyr' },
+          ],
+          segments: alternatingSegments,
+        },
+      },
+    ],
+    { forcedSpeakerMode: 'single' }
+  );
+
+  assert.equal(hardLockedSingle.detectedMode, 'single');
+  assert.equal(hardLockedSingle.speakerCount, 1);
+  assert.equal(hardLockedSingle.characters?.length, 1);
+  assert.equal(hardLockedSingle.characters?.[0].gender, 'male');
+  assert.ok(hardLockedSingle.segments?.every((s) => s.speakerId === 'spk_1'));
+});
+
+

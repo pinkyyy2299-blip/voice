@@ -39,6 +39,8 @@ export interface BatchableTtsTask {
 export interface BuildSpeakerBatchOptions {
   maxBatchLines?: number;
   maxBatchChars?: number;
+  /** When true, only merges consecutive lines of the same speaker (never groups across speaker switches). Default: false. */
+  adjacentOnly?: boolean;
 }
 
 export interface SpeakerBatchPlan<T extends BatchableTtsTask = BatchableTtsTask> {
@@ -96,33 +98,7 @@ export function buildSpeakerBatchPlans<T extends BatchableTtsTask>(
 ): SpeakerBatchPlan<T>[] {
   const maxBatchLines = Math.max(1, Math.floor(options.maxBatchLines ?? MAX_BATCH_LINES));
   const maxBatchChars = Math.max(40, Math.floor(options.maxBatchChars ?? MAX_BATCH_CHARS));
-
-  // Preserve speaker appearance order, keeping normal lines and short exclamations in separate buckets per speaker
-  const speakerOrder: string[] = [];
-  const speakerBuckets = new Map<string, { normal: T[]; short: T[] }>();
-
-  for (const task of uncachedTasks) {
-    const sanitized = sanitizeTtsText(task.khmerText || '');
-    if (!hasPronounceableContent(sanitized)) {
-      continue;
-    }
-    const key = task.speakerKey || 'default';
-    let bucket = speakerBuckets.get(key);
-    if (!bucket) {
-      bucket = { normal: [], short: [] };
-      speakerBuckets.set(key, bucket);
-      speakerOrder.push(key);
-    }
-    const isShort =
-      typeof task.isShortExclamation === 'boolean'
-        ? task.isShortExclamation
-        : isShortTtsExclamation(sanitized);
-    if (isShort) {
-      bucket.short.push(task);
-    } else {
-      bucket.normal.push(task);
-    }
-  }
+  const adjacentOnly = Boolean(options.adjacentOnly);
 
   const plans: SpeakerBatchPlan<T>[] = [];
   let batchSeq = 0;
@@ -180,6 +156,66 @@ export function buildSpeakerBatchPlans<T extends BatchableTtsTask>(
 
     flush();
   };
+
+  if (adjacentOnly) {
+    let runKey = '';
+    let runIsShort = false;
+    let runTasks: T[] = [];
+
+    const flushRun = () => {
+      if (runTasks.length === 0) return;
+      packIntoBatches(runKey, runTasks, runIsShort);
+      runTasks = [];
+    };
+
+    for (const task of uncachedTasks) {
+      const sanitized = sanitizeTtsText(task.khmerText || '');
+      if (!hasPronounceableContent(sanitized)) {
+        continue;
+      }
+      const key = task.speakerKey || 'default';
+      const isShort =
+        typeof task.isShortExclamation === 'boolean'
+          ? task.isShortExclamation
+          : isShortTtsExclamation(sanitized);
+
+      if (runTasks.length > 0 && (key !== runKey || isShort !== runIsShort)) {
+        flushRun();
+      }
+      runKey = key;
+      runIsShort = isShort;
+      runTasks.push(task);
+    }
+    flushRun();
+    return plans;
+  }
+
+  // Preserve speaker appearance order, keeping normal lines and short exclamations in separate buckets per speaker
+  const speakerOrder: string[] = [];
+  const speakerBuckets = new Map<string, { normal: T[]; short: T[] }>();
+
+  for (const task of uncachedTasks) {
+    const sanitized = sanitizeTtsText(task.khmerText || '');
+    if (!hasPronounceableContent(sanitized)) {
+      continue;
+    }
+    const key = task.speakerKey || 'default';
+    let bucket = speakerBuckets.get(key);
+    if (!bucket) {
+      bucket = { normal: [], short: [] };
+      speakerBuckets.set(key, bucket);
+      speakerOrder.push(key);
+    }
+    const isShort =
+      typeof task.isShortExclamation === 'boolean'
+        ? task.isShortExclamation
+        : isShortTtsExclamation(sanitized);
+    if (isShort) {
+      bucket.short.push(task);
+    } else {
+      bucket.normal.push(task);
+    }
+  }
 
   for (const speakerKey of speakerOrder) {
     const bucket = speakerBuckets.get(speakerKey);
