@@ -29,7 +29,7 @@ test('buildInitialModelQueue defaults to gemini-3.0-flash first and keeps gemini
   assert.deepEqual(buildInitialModelQueue('auto'), [
     'gemini-3.0-flash',
     'gemini-2.5-flash',
-    'gemini-2.0-flash',
+    'gemini-3.8-flash',
   ]);
 
   assert.equal(isRetiredDefaultModel('gemini-1.5-pro'), true);
@@ -41,14 +41,14 @@ test('buildInitialModelQueue defaults to gemini-3.0-flash first and keeps gemini
   // Live gemini-3.* and preview models are allowed directly in queue
   assert.deepEqual(
     buildInitialModelQueue('gemini-3.1-pro-preview', ['gemini-3.0-flash', 'gemini-2.5-flash']),
-    ['gemini-3.1-pro-preview', 'gemini-3.0-flash', 'gemini-2.5-flash', 'gemini-2.0-flash']
+    ['gemini-3.1-pro-preview', 'gemini-3.0-flash', 'gemini-2.5-flash', 'gemini-3.8-flash']
   );
 
   // Retired 1.5 models are stripped cleanly
   assert.deepEqual(buildInitialModelQueue('models/gemini-1.5-pro', ['gemini-3.0-flash']), [
     'gemini-3.0-flash',
     'gemini-2.5-flash',
-    'gemini-2.0-flash',
+    'gemini-3.8-flash',
   ]);
 });
 
@@ -242,12 +242,14 @@ test('selectStableRescueModels excludes timeout-prone 3.7/3.8 flash, TTS/retired
       'gemini-2.5-flash-preview-tts',
       'gemini-4-hydrogen',
       'gemini-2.5-flash',
+      'gemini-2.0-flash',
       'gemini-1.5-pro',
     ],
     ['gemini-4-hydrogen']
   );
 
   assert.equal(candidates.includes('gemini-4-hydrogen'), false);
+  assert.equal(candidates.includes('gemini-2.0-flash'), false);
   assert.equal(candidates.includes('gemini-3.8-flash'), false);
   assert.equal(candidates.includes('gemini-3.7-flash'), false);
   assert.equal(candidates.includes('gemini-pro-latest'), false);

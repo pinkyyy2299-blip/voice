@@ -485,7 +485,7 @@ test('500 and 504 transient errors trigger 2s retry and automatic next-model swi
     { kind: 'analysis', initialModel: 'auto' }
   );
 
-  assert.equal(result, 'ok-gemini-2.0-flash');
+  assert.equal(result, 'ok-gemini-3.8-flash');
   assert.deepEqual(sleepCalls, [2000, 2000]);
   assert.equal(failovers.length, 2);
   // Safe default order: gemini-3.0-flash fails with 500 first, then gemini-2.5-flash fails with 504
@@ -535,7 +535,7 @@ test('all models returning 503 halts safely with friendly Vietnamese message, tr
       assert.deepEqual(err.triedModels, [
         'gemini-3.0-flash',
         'gemini-2.5-flash',
-        'gemini-2.0-flash',
+        'gemini-3.8-flash',
       ]);
       assert.ok(err.rawError?.includes('503'));
       // 3 models x 2 tries each = 6 attempts (no infinite loop!)

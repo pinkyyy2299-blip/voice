@@ -72,8 +72,8 @@ const ZERO_CONFIG_DEFAULT_TTS_MODEL = 'gemini-2.5-flash-preview-tts';
 
 export const TRIAL_ANALYSIS_MODEL_QUEUE = [
   'gemini-2.5-flash',
+  'gemini-3.8-flash',
   'gemini-2.5-flash-lite',
-  'gemini-2.0-flash',
 ] as const;
 
 export const TRIAL_TTS_MODEL_QUEUE = [
@@ -401,6 +401,10 @@ async function runTrialModelOuterKeyInner<T>(params: {
   fallbackReason?: 'not_found' | 'overload';
 }> {
   const queue = params.modelQueue.filter(Boolean);
+  const initialModel = queue[0] || '';
+  const triedLower = new Set<string>();
+  const maxAttempts = Math.max(queue.length + 2, 6);
+  let attempts = 0;
   let sawNotFound = false;
   let sawOverload = false;
   let primaryRetryAfterSec: number | undefined;
@@ -411,9 +415,44 @@ async function runTrialModelOuterKeyInner<T>(params: {
   let totalInvalidAcrossModels = 0;
   let knownTotalKeys = 0;
   let lastError: unknown;
+  let lastRateLimitError: unknown = null;
 
-  for (let modelIdx = 0; modelIdx < queue.length; modelIdx++) {
-    const candidateModel = queue[modelIdx];
+  const finalizeError = (fallbackScope: string): unknown => {
+    // CRITICAL: Never allow a secondary/final 404 (retired/unavailable model) to overwrite
+    // an earlier 429 rate-limit error — preserve retryAfterSec & poolDiag for client auto-wait!
+    const chosen =
+      lastRateLimitError && isModelNotFoundError(lastError)
+        ? lastRateLimitError
+        : lastError;
+
+    if (chosen && typeof chosen === 'object') {
+      if (knownTotalKeys > 0 || totalAttemptedAcrossModels > 0 || primaryPoolDiag) {
+        (chosen as { poolDiag?: PoolExecutionDiagnostics }).poolDiag = {
+          totalKeys: knownTotalKeys,
+          attemptedKeys: totalAttemptedAcrossModels,
+          rateLimitPerDayCount: totalRpdAcrossModels,
+          rateLimitPerMinuteCount: totalRpmAcrossModels,
+          invalidCount: totalInvalidAcrossModels,
+          scope: primaryPoolDiag?.scope || fallbackScope,
+        };
+      }
+      if (totalRpmAcrossModels > 0 && primaryRetryAfterSec !== undefined) {
+        (chosen as { retryAfterSec?: number }).retryAfterSec = primaryRetryAfterSec;
+      } else if (totalRpdAcrossModels > 0 && totalRpmAcrossModels === 0) {
+        delete (chosen as { retryAfterSec?: number }).retryAfterSec;
+      }
+    }
+    return chosen;
+  };
+
+  while (queue.length > 0 && attempts < maxAttempts) {
+    const candidateModel = queue.shift()!;
+    const candidateLower = normalizeModelId(candidateModel).toLowerCase() || candidateModel.toLowerCase();
+    if (triedLower.has(candidateLower)) continue;
+    triedLower.add(candidateLower);
+    const isPrimaryAttempt = attempts === 0;
+    attempts += 1;
+
     try {
       const value = await runWithGeminiClient(
         null,
@@ -424,7 +463,7 @@ async function runTrialModelOuterKeyInner<T>(params: {
           healthScope: candidateModel,
         }
       );
-      const switched = modelIdx > 0;
+      const switched = candidateModel !== initialModel;
       return {
         value,
         modelUsed: candidateModel,
@@ -448,7 +487,7 @@ async function runTrialModelOuterKeyInner<T>(params: {
         totalRpmAcrossModels += errPoolDiag.rateLimitPerMinuteCount;
         totalRpdAcrossModels += errPoolDiag.rateLimitPerDayCount;
         totalInvalidAcrossModels += errPoolDiag.invalidCount;
-        if (modelIdx === 0) {
+        if (isPrimaryAttempt || !primaryPoolDiag) {
           primaryPoolDiag = errPoolDiag;
         }
       }
@@ -457,42 +496,47 @@ async function runTrialModelOuterKeyInner<T>(params: {
         err && typeof err === 'object' && typeof (err as { retryAfterSec?: unknown }).retryAfterSec === 'number'
           ? (err as { retryAfterSec: number }).retryAfterSec
           : undefined;
-      if (modelIdx === 0 && typeof errRetryAfter === 'number' && Number.isFinite(errRetryAfter) && errRetryAfter > 0) {
+      if (
+        typeof errRetryAfter === 'number' &&
+        Number.isFinite(errRetryAfter) &&
+        errRetryAfter > 0 &&
+        (isPrimaryAttempt || primaryRetryAfterSec === undefined)
+      ) {
         primaryRetryAfterSec = errRetryAfter;
       }
 
       if (isModelNotFoundError(err)) {
         sawNotFound = true;
-      } else if (isServerRateLimitError(err) || isTransientUnavailableError(err)) {
+        const suggested = extractSuggestedReplacementModel(err, candidateModel);
+        if (suggested) {
+          const suggestedLower = normalizeModelId(suggested).toLowerCase();
+          const compatibleWithMode =
+            params.mode === 'tts'
+              ? isAllowedTtsModelId(suggested)
+              : !suggestedLower.includes('tts');
+          const alreadyQueued = queue.some(
+            (m) => (normalizeModelId(m).toLowerCase() || m.toLowerCase()) === suggestedLower
+          );
+          if (compatibleWithMode && suggestedLower && !triedLower.has(suggestedLower) && !alreadyQueued) {
+            queue.unshift(suggested);
+          }
+        }
+      } else if (isServerRateLimitError(err)) {
+        sawOverload = true;
+        lastRateLimitError = lastError;
+      } else if (isTransientUnavailableError(err)) {
         sawOverload = true;
       }
-      if (modelIdx < queue.length - 1 && isTrialModelFallbackEligibleError(err)) {
+
+      if (queue.length > 0 && attempts < maxAttempts && isTrialModelFallbackEligibleError(err)) {
         continue;
       }
 
-      if (lastError && typeof lastError === 'object') {
-        if (knownTotalKeys > 0 || totalAttemptedAcrossModels > 0 || errPoolDiag) {
-          (lastError as { poolDiag?: PoolExecutionDiagnostics }).poolDiag = {
-            totalKeys: knownTotalKeys,
-            attemptedKeys: totalAttemptedAcrossModels,
-            rateLimitPerDayCount: totalRpdAcrossModels,
-            rateLimitPerMinuteCount: totalRpmAcrossModels,
-            invalidCount: totalInvalidAcrossModels,
-            scope: primaryPoolDiag?.scope || candidateModel,
-          };
-        }
-        if (totalRpmAcrossModels > 0 && primaryRetryAfterSec !== undefined) {
-          (lastError as { retryAfterSec?: number }).retryAfterSec = primaryRetryAfterSec;
-        } else if (totalRpdAcrossModels > 0 && totalRpmAcrossModels === 0) {
-          delete (lastError as { retryAfterSec?: number }).retryAfterSec;
-        }
-      }
-
-      throw lastError;
+      throw finalizeError(candidateModel);
     }
   }
 
-  throw lastError ?? new Error('Không tìm thấy Model Gemini khả dụng cho yêu cầu này.');
+  throw finalizeError(initialModel) ?? new Error('Không tìm thấy Model Gemini khả dụng cho yêu cầu này.');
 }
 
 function isAllowedTtsModelId(modelId: string | undefined): boolean {
@@ -1485,6 +1529,7 @@ async function generateWithModelFallback(
   let attempts = 0;
   const MAX_MODEL_ATTEMPTS = normalizedStrict ? 1 : 6;
   let lastError: unknown;
+  let lastRateLimitError: unknown = null;
 
   while (queue.length > 0 && attempts < MAX_MODEL_ATTEMPTS) {
     const candidateModel = queue.shift()!;
@@ -1559,11 +1604,12 @@ async function generateWithModelFallback(
         if (queue.length > 0 && attempts < MAX_MODEL_ATTEMPTS) {
           continue;
         }
-        throw lastError;
+        throw lastRateLimitError ?? lastError;
       }
 
       if (isServerRateLimitError(err)) {
         sawOverload = true;
+        lastRateLimitError = lastError;
         if (allowRateLimitFallback && queue.length > 0 && attempts < MAX_MODEL_ATTEMPTS) {
           continue;
         }
@@ -1586,7 +1632,8 @@ async function generateWithModelFallback(
     }
   }
 
-  throw lastError ?? new Error('Không tìm thấy Model Gemini khả dụng cho yêu cầu này.');
+  throw (lastRateLimitError && isModelNotFoundError(lastError) ? lastRateLimitError : lastError) ??
+    new Error('Không tìm thấy Model Gemini khả dụng cho yêu cầu này.');
 }
 
 async function generateTtsWithModelFallback(

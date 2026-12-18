@@ -70,18 +70,29 @@ export type AdminPoolProbeQuotaType =
   | 'invalid'
   | 'error';
 
+export interface AdminTrialPoolProbeModelStatus {
+  model: string;
+  httpStatus: number;
+  quotaType: AdminPoolProbeQuotaType;
+  shortReason: string;
+}
+
 export interface AdminTrialPoolProbeItem {
   maskedKey: string;
   label: string;
   httpStatus: number;
   quotaType: AdminPoolProbeQuotaType;
   shortReason: string;
+  modelUsed?: string;
+  fallbackModelResult?: AdminTrialPoolProbeModelStatus;
 }
 
 export interface AdminTrialPoolProbeResponse {
   ok: true;
   action: 'probe';
   model: string;
+  modelsProbed?: string[];
+  workingByModel?: Record<string, number>;
   probedAt: string;
   enabled: boolean;
   activeSourceResolved: 'system_pool' | 'admin_vault' | 'env_fallback' | 'none';

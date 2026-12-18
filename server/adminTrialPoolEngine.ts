@@ -46,6 +46,11 @@ export const ADMIN_TRIAL_POOL_NO_CACHE_HEADERS: Record<string, string> = {
 };
 
 export const ADMIN_TRIAL_POOL_PROBE_MODEL = 'gemini-2.5-flash';
+export const ADMIN_TRIAL_POOL_PROBE_FALLBACK_MODEL = 'gemini-3.8-flash';
+export const ADMIN_TRIAL_POOL_PROBE_MODELS = [
+  ADMIN_TRIAL_POOL_PROBE_MODEL,
+  ADMIN_TRIAL_POOL_PROBE_FALLBACK_MODEL,
+] as const;
 export const ADMIN_TRIAL_POOL_PROBE_MAX_KEYS = 5;
 const ADMIN_TRIAL_POOL_PROBE_TIMEOUT_MS = 8_000;
 
@@ -57,12 +62,21 @@ export type AdminPoolProbeQuotaType =
   | 'invalid'
   | 'error';
 
+export interface AdminPoolProbeModelStatus {
+  model: string;
+  httpStatus: number;
+  quotaType: AdminPoolProbeQuotaType;
+  shortReason: string;
+}
+
 export interface AdminPoolProbeResultItem {
   maskedKey: string;
   label: string;
   httpStatus: number;
   quotaType: AdminPoolProbeQuotaType;
   shortReason: string;
+  modelUsed?: string;
+  fallbackModelResult?: AdminPoolProbeModelStatus;
 }
 
 export type AdminPoolSingleKeyProbeFn = (
@@ -490,7 +504,8 @@ export async function handleAdminTrialPoolRequest(params: {
   const bodyObj = rawBody as Record<string, unknown>;
 
   // POST { action: 'probe' }: Live-probe up to 5 random keys from the active shared pool
-  // against `gemini-2.5-flash` and return strictly redacted quota diagnostics.
+  // against `gemini-2.5-flash` (and immediately verify `gemini-3.8-flash` on the same key
+  // whenever `gemini-2.5-flash` hits 429/404) and return strictly redacted quota diagnostics.
   if (method === 'POST' && bodyObj.action === 'probe') {
     const resolved = await getResolvedSystemPoolEntriesForAdminProbe(env, fetchImpl);
     const probeFn = params.probeSingleKey ?? defaultProbeSingleGeminiKey;
@@ -508,27 +523,84 @@ export async function handleAdminTrialPoolRequest(params: {
 
     const results: AdminPoolProbeResultItem[] = await Promise.all(
       sampled.map(async (entry): Promise<AdminPoolProbeResultItem> => {
-        const probeRes = await probeFn(entry.apiKey, ADMIN_TRIAL_POOL_PROBE_MODEL);
-        if (probeRes.ok) {
+        const primaryRes = await probeFn(entry.apiKey, ADMIN_TRIAL_POOL_PROBE_MODEL);
+        if (primaryRes.ok) {
           return {
             maskedKey: entry.maskedKey,
             label: entry.label,
-            httpStatus: probeRes.httpStatus ?? 200,
+            httpStatus: primaryRes.httpStatus ?? 200,
             quotaType: 'ok',
-            shortReason: 'Phản hồi tốt (gemini-2.5-flash)',
+            modelUsed: ADMIN_TRIAL_POOL_PROBE_MODEL,
+            shortReason: `Phản hồi tốt (${ADMIN_TRIAL_POOL_PROBE_MODEL})`,
           };
         }
-        const classified = classifyProbeFailure(
-          probeRes.httpStatus,
-          probeRes.rawMessage,
+        const primaryClassified = classifyProbeFailure(
+          primaryRes.httpStatus,
+          primaryRes.rawMessage,
           secretsToRedact
         );
+
+        const shouldProbeFallbackModel =
+          primaryClassified.httpStatus === 429 ||
+          primaryClassified.httpStatus === 404 ||
+          primaryClassified.quotaType === 'rpm_429' ||
+          primaryClassified.quotaType === 'rpd_429' ||
+          primaryClassified.quotaType === 'limit_zero';
+
+        if (shouldProbeFallbackModel) {
+          const fallbackRes = await probeFn(entry.apiKey, ADMIN_TRIAL_POOL_PROBE_FALLBACK_MODEL);
+          if (fallbackRes.ok) {
+            const fallbackStatus: AdminPoolProbeModelStatus = {
+              model: ADMIN_TRIAL_POOL_PROBE_FALLBACK_MODEL,
+              httpStatus: fallbackRes.httpStatus ?? 200,
+              quotaType: 'ok',
+              shortReason: `Phản hồi tốt (${ADMIN_TRIAL_POOL_PROBE_FALLBACK_MODEL})`,
+            };
+            return {
+              maskedKey: entry.maskedKey,
+              label: entry.label,
+              httpStatus: fallbackStatus.httpStatus,
+              quotaType: 'ok',
+              modelUsed: ADMIN_TRIAL_POOL_PROBE_FALLBACK_MODEL,
+              shortReason: sanitizeProbeReason(
+                `${ADMIN_TRIAL_POOL_PROBE_MODEL} (${primaryClassified.httpStatus}/${primaryClassified.quotaType}) → OK trên ${ADMIN_TRIAL_POOL_PROBE_FALLBACK_MODEL}`,
+                secretsToRedact
+              ),
+              fallbackModelResult: fallbackStatus,
+            };
+          }
+          const fallbackClassified = classifyProbeFailure(
+            fallbackRes.httpStatus,
+            fallbackRes.rawMessage,
+            secretsToRedact
+          );
+          const fallbackStatus: AdminPoolProbeModelStatus = {
+            model: ADMIN_TRIAL_POOL_PROBE_FALLBACK_MODEL,
+            httpStatus: fallbackClassified.httpStatus,
+            quotaType: fallbackClassified.quotaType,
+            shortReason: fallbackClassified.shortReason,
+          };
+          return {
+            maskedKey: entry.maskedKey,
+            label: entry.label,
+            httpStatus: primaryClassified.httpStatus,
+            quotaType: primaryClassified.quotaType,
+            modelUsed: ADMIN_TRIAL_POOL_PROBE_MODEL,
+            shortReason: sanitizeProbeReason(
+              `2.5-flash: ${primaryClassified.shortReason} | 3.8-flash: ${fallbackClassified.httpStatus}/${fallbackClassified.quotaType}`,
+              secretsToRedact
+            ),
+            fallbackModelResult: fallbackStatus,
+          };
+        }
+
         return {
           maskedKey: entry.maskedKey,
           label: entry.label,
-          httpStatus: classified.httpStatus,
-          quotaType: classified.quotaType,
-          shortReason: classified.shortReason,
+          httpStatus: primaryClassified.httpStatus,
+          quotaType: primaryClassified.quotaType,
+          modelUsed: ADMIN_TRIAL_POOL_PROBE_MODEL,
+          shortReason: primaryClassified.shortReason,
         };
       })
     );
@@ -541,8 +613,15 @@ export async function handleAdminTrialPoolRequest(params: {
       invalid: 0,
       error: 0,
     };
+    const workingByModel: Record<string, number> = {
+      [ADMIN_TRIAL_POOL_PROBE_MODEL]: 0,
+      [ADMIN_TRIAL_POOL_PROBE_FALLBACK_MODEL]: 0,
+    };
     for (const item of results) {
       summary[item.quotaType] += 1;
+      if (item.quotaType === 'ok' && item.modelUsed) {
+        workingByModel[item.modelUsed] = (workingByModel[item.modelUsed] ?? 0) + 1;
+      }
     }
 
     return {
@@ -552,6 +631,8 @@ export async function handleAdminTrialPoolRequest(params: {
         ok: true,
         action: 'probe',
         model: ADMIN_TRIAL_POOL_PROBE_MODEL,
+        modelsProbed: [...ADMIN_TRIAL_POOL_PROBE_MODELS],
+        workingByModel,
         probedAt: new Date().toISOString(),
         enabled: resolved.enabled,
         activeSourceResolved: resolved.activeSourceResolved,

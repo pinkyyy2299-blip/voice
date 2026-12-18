@@ -402,6 +402,7 @@ export function rankAnalysisRescueModels(models: string[]): string[] {
     if (!clean) continue;
     const lower = clean.toLowerCase();
     if (seen.has(lower)) continue;
+    if (lower.startsWith('gemini-2.0-')) continue;
     if (!isStandardFlashOrProAnalysisModel(lower)) continue;
     if (MEDIA_TIMEOUT_PRONE_MODELS.has(lower)) continue;
     seen.add(lower);
@@ -1307,6 +1308,7 @@ const PRO_TRACKED_MODELS = [
   TTS_PRO_MODEL,
 ];
 const FLASH_TRACKED_MODELS = [
+  'gemini-3.8-flash',
   'gemini-3.5-flash',
   'gemini-3.1-flash',
   'gemini-3.0-flash',

@@ -1186,11 +1186,18 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                       <span className="font-bold text-slate-800 dark:text-slate-100">
-                        Kết quả chẩn đoán ({trialPoolProbeResult.probedCount}/{trialPoolProbeResult.totalPoolKeys} Key · {trialPoolProbeResult.model})
+                        Kết quả chẩn đoán ({trialPoolProbeResult.probedCount}/{trialPoolProbeResult.totalPoolKeys} Key ·{' '}
+                        {trialPoolProbeResult.modelsProbed && trialPoolProbeResult.modelsProbed.length > 0
+                          ? trialPoolProbeResult.modelsProbed.join(' / ')
+                          : trialPoolProbeResult.model}
+                        )
                       </span>
                       <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums">
                         <span className="text-emerald-700 dark:text-emerald-400">
                           OK: {trialPoolProbeResult.summary.ok}
+                          {trialPoolProbeResult.workingByModel
+                            ? ` (2.5: ${trialPoolProbeResult.workingByModel['gemini-2.5-flash'] ?? 0} · 3.8: ${trialPoolProbeResult.workingByModel['gemini-3.8-flash'] ?? 0})`
+                            : ''}
                         </span>
                         <span className="text-amber-700 dark:text-amber-400">
                           RPM 429: {trialPoolProbeResult.summary.rpm_429}
@@ -1218,6 +1225,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                             <tr className="border-b border-slate-200 dark:border-white/10 text-slate-500 dark:text-slate-400">
                               <th className="py-1.5 pr-2 font-semibold">Key (che)</th>
                               <th className="py-1.5 pr-2 font-semibold">Nhãn</th>
+                              <th className="py-1.5 pr-2 font-semibold">Model</th>
                               <th className="py-1.5 pr-2 font-semibold">HTTP</th>
                               <th className="py-1.5 pr-2 font-semibold">Phân loại</th>
                               <th className="py-1.5 font-semibold">Chi tiết</th>
@@ -1262,6 +1270,9 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                                   </td>
                                   <td className="py-1.5 pr-2 text-slate-700 dark:text-slate-300 whitespace-nowrap max-w-[140px] truncate">
                                     {row.label}
+                                  </td>
+                                  <td className="py-1.5 pr-2 font-mono text-[10px] text-cyan-700 dark:text-cyan-300 whitespace-nowrap">
+                                    {row.modelUsed || trialPoolProbeResult.model}
                                   </td>
                                   <td className="py-1.5 pr-2 font-mono text-slate-700 dark:text-slate-300 whitespace-nowrap">
                                     {row.httpStatus}

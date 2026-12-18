@@ -1,6 +1,6 @@
 export const DEFAULT_ANALYSIS_MODEL = 'gemini-3.0-flash';
 export const FALLBACK_ANALYSIS_MODEL = 'gemini-2.5-flash';
-export const SECONDARY_FALLBACK_ANALYSIS_MODEL = 'gemini-2.0-flash';
+export const SECONDARY_FALLBACK_ANALYSIS_MODEL = 'gemini-3.8-flash';
 
 export interface AnalysisModelOption {
   id: string;
@@ -412,6 +412,7 @@ export function selectStableRescueModels(
     if (!clean || clean === 'auto') continue;
     const lower = clean.toLowerCase();
     if (excluded.has(lower)) continue;
+    if (lower.startsWith('gemini-2.0-')) continue;
     if (STABLE_RESCUE_TIMEOUT_BLOCKLIST.has(lower)) continue;
     if (!isStandardFlashOrProAnalysisModel(lower)) continue;
     pool.add(clean);

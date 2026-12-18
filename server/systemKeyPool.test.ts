@@ -991,9 +991,11 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
       });
       assert.equal(forbidden.status, 403);
 
-      // Admin -> probes at most 5 keys and redacts any embedded plaintext keys in raw Gemini errors
+      // Admin -> probes at most 5 keys against gemini-2.5-flash + auto-verifies gemini-3.8-flash on 429/404,
+      // and strictly redacts any embedded plaintext keys in raw Gemini errors
       callerRole = 'admin';
-      const probedKeys: string[] = [];
+      const keyOrder = new Map<string, number>();
+      const probeCalls: Array<{ apiKey: string; model: string }> = [];
       const probeRes = await handleAdminTrialPoolRequest({
         method: 'POST',
         headers: { authorization: 'Bearer admin-jwt' },
@@ -1001,11 +1003,16 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
         env: SUPA_BASE_ENV,
         fetchImpl: mockFetch,
         random: () => 0.1,
-        probeSingleKey: async (apiKey) => {
-          probedKeys.push(apiKey);
-          const idx = probedKeys.length - 1;
+        probeSingleKey: async (apiKey, model) => {
+          probeCalls.push({ apiKey, model });
+          if (!keyOrder.has(apiKey)) {
+            keyOrder.set(apiKey, keyOrder.size);
+          }
+          const idx = keyOrder.get(apiKey)!;
           if (idx === 0) return { ok: true, httpStatus: 200 };
           if (idx === 1) {
+            // Key #2 hits RPM 429 on 2.5-flash -> immediately verified on 3.8-flash and succeeds!
+            if (model === 'gemini-3.8-flash') return { ok: true, httpStatus: 200 };
             return {
               ok: false,
               httpStatus: 429,
@@ -1037,16 +1044,24 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
       assert.equal(probeRes.status, 200);
       assert.equal(probeRes.headers['Cache-Control'], 'no-store, no-cache, must-revalidate, private');
       assert.equal(probeRes.body.action, 'probe');
+      assert.deepEqual(probeRes.body.modelsProbed, ['gemini-2.5-flash', 'gemini-3.8-flash']);
       assert.equal(probeRes.body.totalPoolKeys, 7);
       assert.equal(probeRes.body.probedCount, 5);
-      assert.equal(probedKeys.length, 5);
+      assert.equal(keyOrder.size, 5);
+      // 3 keys hit 429 on 2.5-flash (idx 1, 2, 3) -> each must also probe gemini-3.8-flash
+      assert.equal(
+        probeCalls.filter((c) => c.model === 'gemini-3.8-flash').length,
+        3
+      );
 
       const summary = probeRes.body.summary as Record<string, number>;
-      assert.equal(summary.ok, 1);
-      assert.equal(summary.rpm_429, 1);
+      assert.equal(summary.ok, 2); // idx 0 on 2.5-flash + idx 1 recovered on 3.8-flash
       assert.equal(summary.rpd_429, 1);
       assert.equal(summary.limit_zero, 1);
       assert.equal(summary.invalid, 1);
+      const workingByModel = probeRes.body.workingByModel as Record<string, number>;
+      assert.equal(workingByModel['gemini-2.5-flash'], 1);
+      assert.equal(workingByModel['gemini-3.8-flash'], 1);
 
       const serialized = JSON.stringify(probeRes.body);
       for (const secret of rawKeys) {
