@@ -4,6 +4,7 @@ import {
   buildSupabaseProfileRestHeaders,
   isJwtLikeSupabaseKey,
   isProductionRuntime,
+  refundUserVocalRemovalQuota,
   resetVocalRemovalRateLimitForTesting,
   verifyActiveUserRequest,
   verifyAdminRequest,
@@ -1019,6 +1020,86 @@ test('verifyActiveUserRequest rejects unconfirmed non-admin users with 403 EMAIL
   } finally {
     globalThis.fetch = prevFetch;
     resetVocalRemovalRateLimitForTesting();
+  }
+});
+
+test('refundUserVocalRemovalQuota deletes admin usage row when usageId is provided', async () => {
+  const prevFetch = globalThis.fetch;
+  const calls: Array<{ url: string; method: string }> = [];
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    calls.push({ url: String(input), method: (init?.method || 'GET').toUpperCase() });
+    return new Response('', { status: 204 });
+  }) as typeof fetch;
+
+  try {
+    const adminAuth = {
+      ok: true as const,
+      userId: 'admin-123',
+      email: 'admin@example.com',
+      role: 'admin' as const,
+      plan: 'agency' as const,
+      mode: 'supabase' as const,
+    };
+
+    await refundUserVocalRemovalQuota(adminAuth, undefined, SUPA_ENV);
+    assert.equal(calls.length, 0);
+
+    await refundUserVocalRemovalQuota(adminAuth, 'usage-row-99', SUPA_ENV);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].method, 'DELETE');
+    assert.equal(
+      calls[0].url,
+      `${SUPA_ENV.VITE_SUPABASE_URL}/rest/v1/vocal_removal_usage?id=eq.usage-row-99&user_id=eq.admin-123`
+    );
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('fetchProfileWithFallback logs console.warn with status before falling back to user JWT', async () => {
+  const prevFetch = globalThis.fetch;
+  const prevWarn = console.warn;
+  const warnings: unknown[][] = [];
+
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args);
+  };
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const headers = (init?.headers || {}) as Record<string, string>;
+    if (url.endsWith('/auth/v1/user')) {
+      return new Response(
+        JSON.stringify({ id: 'u-warn', email: 'u@example.com', email_confirmed_at: '2026-01-01T00:00:00Z' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/rest/v1/profiles')) {
+      if (headers.apikey === SUPA_ENV.SUPABASE_SERVICE_ROLE_KEY) {
+        return new Response(JSON.stringify({ message: 'Forbidden' }), { status: 403 });
+      }
+      return new Response(
+        JSON.stringify([{ role: 'user', status: 'active', plan: 'pro', expires_at: null }]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('Not Found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const res = await verifyActiveUserRequest(
+      { authorization: 'Bearer user-jwt-ok' },
+      SUPA_ENV,
+      { nowMs: T_BASE, enforceRateLimit: false }
+    );
+    assert.equal(res.ok, true);
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0][0], '[AUTH] Service role profile query failed, fell back to user JWT');
+    assert.deepEqual(warnings[0][1], { status: 403 });
+  } finally {
+    globalThis.fetch = prevFetch;
+    console.warn = prevWarn;
   }
 });
 

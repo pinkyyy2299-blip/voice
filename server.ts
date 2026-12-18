@@ -34,6 +34,8 @@ import {
   parseVocalRemovalInput,
   pollDemucsPredictionById,
   runDemucsVocalRemoval,
+  signDemucsPollToken,
+  verifyDemucsPollToken,
   wantsBinaryAudioResponse,
 } from './server/vocalRemovalEngine.ts';
 import {
@@ -107,6 +109,7 @@ function sendEngineError(
 }
 
 const app = express();
+app.disable('x-powered-by');
 
 // Global HTTP security headers for API & SPA responses (X-Frame-Options only in prod so dev preview iframe works)
 app.use((_req: Request, res: Response, next: NextFunction) => {
@@ -173,7 +176,11 @@ async function enforceZeroConfigRouteAccess(
   }
 ): Promise<boolean> {
   const auth = res.locals.activeAiUser as ActiveUserAuthSuccess | undefined;
-  if (!auth) return true;
+  if (!auth) {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(401).json({ ok: false, error: 'Phiên xác thực không hợp lệ.' });
+    return false;
+  }
   const headerDuration = Number(req.header('x-media-duration-sec') || '0');
   const resolvedDuration =
     typeof options.videoDurationSec === 'number' &&
@@ -312,7 +319,11 @@ app.post(
       return;
     }
 
-    const auth = res.locals.vocalRemovalAuth as ActiveUserAuthSuccess;
+    const auth = res.locals.vocalRemovalAuth as ActiveUserAuthSuccess | undefined;
+    if (!auth) {
+      res.status(401).json({ ok: false, error: 'Phiên xác thực không hợp lệ.' });
+      return;
+    }
     const rawDurationHeader = Number(req.header('x-audio-duration-sec') || '0');
     const audioDurationSec =
       Number.isFinite(rawDurationHeader) && rawDurationHeader > 0 ? rawDurationHeader : undefined;
@@ -350,10 +361,24 @@ app.post(
     }
 
     if ('pending' in result && result.pending === true) {
+      const pollSecret =
+        process.env.DEMUCS_POLL_SECRET?.trim() ||
+        process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
+        '';
+      if (!pollSecret) {
+        res.status(503).json({
+          ok: false,
+          code: 'POLL_SECRET_NOT_CONFIGURED',
+          error: 'Máy chủ chưa cấu hình DEMUCS_POLL_SECRET để ký mã theo dõi tiến trình.',
+        });
+        return;
+      }
+      const pollToken = signDemucsPollToken(result.predictionId, auth.userId, pollSecret);
       res.status(202).json({
         ok: true,
         status: 'processing',
         predictionId: result.predictionId,
+        pollToken,
       });
       return;
     }
@@ -412,9 +437,23 @@ app.get('/api/remove-vocals', async (req: Request, res: Response) => {
     return;
   }
 
-  const rawId = typeof req.query.id === 'string' ? req.query.id : '';
+  const pollSecret =
+    process.env.DEMUCS_POLL_SECRET?.trim() ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
+    '';
+  const rawToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+  const predictionId = verifyDemucsPollToken(rawToken, auth.userId, pollSecret);
+  if (!predictionId) {
+    res.status(403).json({
+      ok: false,
+      code: 'INVALID_POLL_TOKEN',
+      error: 'Mã theo dõi tiến trình Demucs không hợp lệ hoặc đã hết hạn.',
+    });
+    return;
+  }
+
   const wantsBinary = wantsBinaryAudioResponse(req.headers.accept);
-  const pollResult = await pollDemucsPredictionById(rawId, process.env, {
+  const pollResult = await pollDemucsPredictionById(predictionId, process.env, {
     includeBase64: !wantsBinary,
     maxDirectBinaryBytes: wantsBinary ? MAX_DIRECT_BINARY_RESPONSE_BYTES : undefined,
   });
@@ -433,6 +472,7 @@ app.get('/api/remove-vocals', async (req: Request, res: Response) => {
       ok: true,
       status: 'processing',
       predictionId: pollResult.predictionId,
+      pollToken: rawToken,
     });
     return;
   }
@@ -564,7 +604,22 @@ app.get('/api/public-config', (_req: Request, res: Response) => {
 
 // 0. Lightweight API Key Validation Endpoint (never logs or echoes the raw key)
 app.post('/api/test-key', requireActiveAiUser, async (req: Request, res: Response) => {
+  const auth = res.locals.activeAiUser as ActiveUserAuthSuccess | undefined;
+  if (!auth) {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(401).json({ ok: false, error: 'Phiên xác thực không hợp lệ.' });
+    return;
+  }
   const customApiKey = extractRequestApiKey(req);
+  if (!customApiKey && auth.role !== 'admin') {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(400).json({
+      ok: false,
+      code: 'API_KEY_REQUIRED',
+      error: 'Vui lòng cung cấp API Key Gemini cá nhân (header x-gemini-api-key) để kiểm tra khóa.',
+    });
+    return;
+  }
   const result = await serverTestGeminiApiKey(customApiKey);
   if (result.ok) {
     res.json({
@@ -588,7 +643,22 @@ app.post('/api/test-key', requireActiveAiUser, async (req: Request, res: Respons
 
 // 0B. List Available generateContent Models for the Active API Key (Pro-priority ranked + raw models for 15-min discovery)
 app.post('/api/models/list', requireActiveAiUser, async (req: Request, res: Response) => {
+  const auth = res.locals.activeAiUser as ActiveUserAuthSuccess | undefined;
+  if (!auth) {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(401).json({ ok: false, error: 'Phiên xác thực không hợp lệ.' });
+    return;
+  }
   const customApiKey = extractRequestApiKey(req);
+  if (!customApiKey && auth.role !== 'admin') {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(400).json({
+      ok: false,
+      code: 'API_KEY_REQUIRED',
+      error: 'Vui lòng cung cấp API Key Gemini cá nhân (header x-gemini-api-key) để tải danh sách model.',
+    });
+    return;
+  }
   try {
     const result = await serverListAvailableAnalysisModels(customApiKey);
     res.json(result);
@@ -1119,8 +1189,8 @@ app.post('/api/tts/multispeaker', requireActiveAiUser, async (req: Request, res:
   }
   try {
     const { lines, speakers, ttsModel, pureTextOnly, strictModel } = (req.body ?? {}) as {
-      lines?: Array<{ speaker: string; text: string; style?: string }>;
-      speakers?: Array<{ speaker: string; voiceName: string; gender?: string }>;
+      lines?: Array<{ speaker: string; speakerId?: string; text: string; style?: string }>;
+      speakers?: Array<{ speaker: string; speakerId?: string; voiceName: string; gender?: string }>;
       ttsModel?: string;
       pureTextOnly?: boolean;
       strictModel?: boolean;
@@ -1144,35 +1214,92 @@ app.post('/api/tts/multispeaker', requireActiveAiUser, async (req: Request, res:
   }
 });
 
-// Structured JSON error handler for malformed JSON or oversized payloads on /api/*
-app.use('/api', (err: unknown, _req: Request, res: Response, next: NextFunction) => {
+function redactServerErrorText(input: string): string {
+  const secretKeys = [
+    'GEMINI_API_KEY',
+    'SUPABASE_SERVICE_ROLE_KEY',
+    'VAULT_MASTER_SECRET',
+    'REPLICATE_API_TOKEN',
+    'VIETQR_WEBHOOK_SECRET',
+    'DEMUCS_POLL_SECRET',
+    'TELEGRAM_BOT_TOKEN',
+  ];
+  let out = input;
+  for (const key of secretKeys) {
+    const val = process.env[key]?.trim();
+    if (val && val.length >= 6) {
+      out = out.split(val).join('[REDACTED]');
+    }
+  }
+  return out;
+}
+
+// Structured JSON error handler for /api/* (logs details server-side; hides 5xx details from clients)
+app.use('/api', (err: unknown, req: Request, res: Response, next: NextFunction) => {
   if (!err || res.headersSent) {
     next(err);
     return;
   }
   const errObj = err as { status?: number; statusCode?: number; type?: string; message?: string };
-  if (errObj.type === 'entity.too.large' || errObj.status === 413 || errObj.statusCode === 413) {
+  const isPayloadTooLarge =
+    errObj.type === 'entity.too.large' || errObj.status === 413 || errObj.statusCode === 413;
+  const isBadJson =
+    err instanceof SyntaxError ||
+    errObj.type === 'entity.parse.failed' ||
+    errObj.status === 400 ||
+    errObj.statusCode === 400;
+  const rawStatus = isPayloadTooLarge
+    ? 413
+    : isBadJson
+      ? 400
+      : typeof errObj.status === 'number'
+        ? errObj.status
+        : typeof errObj.statusCode === 'number'
+          ? errObj.statusCode
+          : 500;
+  const status =
+    Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599 ? rawStatus : 500;
+
+  const rawMessage =
+    typeof errObj.message === 'string' && errObj.message.trim().length > 0
+      ? errObj.message
+      : String(err);
+  const rawStack = err instanceof Error && typeof err.stack === 'string' ? err.stack : undefined;
+  console.error('[API_ERROR]', {
+    method: req.method,
+    path: req.originalUrl?.split('?')[0] || req.path,
+    status,
+    type: errObj.type || (err instanceof Error ? err.name : typeof err),
+    message: redactServerErrorText(rawMessage),
+    ...(rawStack ? { stack: redactServerErrorText(rawStack) } : {}),
+  });
+
+  if (status === 413) {
     res.status(413).json({
+      ok: false,
       error: 'Dung lượng dữ liệu gửi lên vượt giới hạn cho phép của máy chủ.',
       detail: errObj.message || 'Payload too large',
     });
     return;
   }
-  if (
-    err instanceof SyntaxError ||
-    errObj.type === 'entity.parse.failed' ||
-    errObj.status === 400 ||
-    errObj.statusCode === 400
-  ) {
+  if (status === 400) {
     res.status(400).json({
+      ok: false,
       error: 'Dữ liệu JSON gửi lên không hợp lệ.',
       detail: errObj.message || 'Invalid JSON body',
     });
     return;
   }
-  res.status(500).json({
-    error: 'Lỗi xử lý yêu cầu trên máy chủ.',
-    detail: errObj.message || String(err),
+  if (status < 500) {
+    res.status(status).json({
+      ok: false,
+      error: errObj.message || 'Yêu cầu không hợp lệ.',
+    });
+    return;
+  }
+  res.status(status).json({
+    ok: false,
+    error: 'Lỗi xử lý nội bộ máy chủ.',
   });
 });
 
@@ -1197,6 +1324,12 @@ async function startServer() {
   } catch {
     // @ffmpeg/core not available; Layer 2 browser MediaRecorder fallback remains active
   }
+
+  // Return structured 404 JSON for unmatched /api/* routes before dev Vite or prod SPA catch-all
+  app.use('/api', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(404).json({ ok: false, error: 'API endpoint không tồn tại.' });
+  });
 
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');

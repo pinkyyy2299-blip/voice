@@ -2,12 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
-  Check,
-  Copy,
   Cpu,
-  Download,
-  Eye,
-  EyeOff,
   FileJson,
   Film,
   KeyRound,
@@ -26,8 +21,6 @@ import {
 import {
   buildAdminUserAuditReportFilename,
   buildAdminUserAuditReportJson,
-  buildAdminUserKeysBackupFilename,
-  buildAdminUserKeysBackupJson,
   fetchAdminUserDetails,
   type AdminUserDetailsData,
   type AdminUserVaultKeyRecord,
@@ -110,9 +103,6 @@ export const AdminUserDetailDrawer: React.FC<AdminUserDetailDrawerProps> = ({
   const [details, setDetails] = useState<AdminUserDetailsData | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [revealedKeyIds, setRevealedKeyIds] = useState<Set<string>>(() => new Set());
-  const [copiedKeyId, setCopiedKeyId] = useState<string | null>(null);
-  const [includeRawKeysInReport, setIncludeRawKeysInReport] = useState(false);
 
   const requestSeqRef = useRef(0);
   const adminUserRef = useRef(adminUser);
@@ -124,9 +114,6 @@ export const AdminUserDetailDrawer: React.FC<AdminUserDetailDrawerProps> = ({
 
   const wipeSensitiveRamState = useCallback(() => {
     setDetails(null);
-    setRevealedKeyIds(new Set());
-    setCopiedKeyId(null);
-    setIncludeRawKeysInReport(false);
     setError(null);
   }, []);
 
@@ -134,7 +121,6 @@ export const AdminUserDetailDrawer: React.FC<AdminUserDetailDrawerProps> = ({
     const seq = ++requestSeqRef.current;
     setIsLoading(true);
     setError(null);
-    setRevealedKeyIds(new Set());
     try {
       const res = await fetchAdminUserDetails(adminUserRef.current, userId, {
         targetProfileHint: targetUserRef.current ?? undefined,
@@ -193,55 +179,12 @@ export const AdminUserDetailDrawer: React.FC<AdminUserDetailDrawerProps> = ({
 
   const accessEval = evaluateCommercialAccess(effectiveProfile);
 
-  const toggleRevealKey = (keyId: string) => {
-    setRevealedKeyIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(keyId)) next.delete(keyId);
-      else next.add(keyId);
-      return next;
-    });
-  };
-
-  const handleCopyKey = async (item: AdminUserVaultKeyRecord) => {
-    try {
-      await navigator.clipboard.writeText(item.key);
-      setCopiedKeyId(item.id);
-      window.setTimeout(() => {
-        setCopiedKeyId((prev) => (prev === item.id ? null : prev));
-      }, 1800);
-      onNotify('success', `Đã sao chép API Key "${item.label}"`);
-    } catch {
-      onNotify('warning', 'Không thể truy cập Clipboard của trình duyệt.');
-    }
-  };
-
-  const handleDownloadKeysBackup = () => {
-    if (!details || details.vault.keys.length === 0) {
-      onNotify('warning', 'Tài khoản này chưa lưu API Key Google AI Studio nào để sao lưu.');
-      return;
-    }
-    const json = buildAdminUserKeysBackupJson(details);
-    const filename = buildAdminUserKeysBackupFilename(details.profile.email);
-    triggerJsonDownload(filename, json);
-    onNotify(
-      'success',
-      `Đã xuất sao lưu ${details.vault.keys.length} Key (.JSON)`,
-      `File ${filename} có thể nạp lại trực tiếp bằng nút Khôi phục trong Kho API Key.`
-    );
-  };
-
   const handleDownloadAuditReport = () => {
     if (!details) return;
-    const json = buildAdminUserAuditReportJson(details, {
-      includeRawKeys: includeRawKeysInReport,
-    });
+    const json = buildAdminUserAuditReportJson(details);
     const filename = buildAdminUserAuditReportFilename(details.profile.email);
     triggerJsonDownload(filename, json);
-    onNotify(
-      'success',
-      `Đã xuất báo cáo chi tiết (${includeRawKeysInReport ? 'kèm Key gốc' : 'đã ẩn Key'})`,
-      filename
-    );
+    onNotify('success', 'Đã xuất báo cáo chi tiết (đã ẩn Key)', filename);
   };
 
   const handleDrawerClose = () => {
@@ -342,7 +285,7 @@ export const AdminUserDetailDrawer: React.FC<AdminUserDetailDrawerProps> = ({
           {isLoading && !details ? (
             <div className="h-56 flex flex-col items-center justify-center gap-2.5 text-xs text-slate-500 dark:text-slate-400">
               <Loader2 className="w-5 h-5 animate-spin text-cyan-500" aria-hidden="true" />
-              <span>Đang tổng hợp số liệu Video, chi phí AI và giải mã Kho API Key...</span>
+              <span>Đang tổng hợp số liệu Video, chi phí AI và trạng thái Kho API Key...</span>
             </div>
           ) : error ? (
             <div className="rounded-xl border border-red-500/35 bg-red-500/10 p-4 flex items-start gap-3 text-xs text-red-700 dark:text-red-300">
@@ -506,7 +449,7 @@ export const AdminUserDetailDrawer: React.FC<AdminUserDetailDrawerProps> = ({
                       <span>Kho API Key Google AI Studio của tài khoản ({details.vault.keys.length})</span>
                     </h4>
                     <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                      Mặc định ẩn ký tự giữa. Giải mã tạm thời trong bộ nhớ RAM và tự xóa sạch ngay khi đóng.
+                      Chỉ hiển thị dạng đã che (masked) để bảo mật. Key gốc luôn được mã hóa và không gửi về trình duyệt.
                     </p>
                   </div>
 
@@ -531,28 +474,22 @@ export const AdminUserDetailDrawer: React.FC<AdminUserDetailDrawerProps> = ({
                   </div>
                 ) : (
                   <div className="space-y-2" data-testid="admin-detail-vault-list">
-                    {details.vault.keys.map((item) => {
-                      const isRevealed = revealedKeyIds.has(item.id);
-                      const isCopied = copiedKeyId === item.id;
-                      const isActive = details.vault.activeKeyId === item.id;
+                    {details.vault.keys.map((item, idx) => {
                       const statusMeta = KEY_STATUS_META[item.status] || KEY_STATUS_META.ready;
+                      const safeMaskedKey = item.maskedKey || '••••••••';
+                      const safeLabel = item.label || `API Key #${idx + 1}`;
 
                       return (
                         <div
-                          key={item.id}
-                          data-testid={`admin-vault-key-row-${item.id}`}
+                          key={`${safeMaskedKey}-${item.addedAt || 'na'}-${idx}`}
+                          data-testid={`admin-vault-key-row-${idx}`}
                           className="rounded-lg border border-slate-200 dark:border-white/10 bg-white dark:bg-slate-950/70 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2"
                         >
                           <div className="min-w-0 flex-1 space-y-1">
                             <div className="flex flex-wrap items-center gap-1.5">
                               <span className="text-xs font-bold text-slate-900 dark:text-slate-100">
-                                {item.label}
+                                {safeLabel}
                               </span>
-                              {isActive ? (
-                                <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 text-[10px] font-bold">
-                                  Đang ưu tiên
-                                </span>
-                              ) : null}
                               <span
                                 className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${statusMeta.className}`}
                               >
@@ -561,100 +498,35 @@ export const AdminUserDetailDrawer: React.FC<AdminUserDetailDrawerProps> = ({
                             </div>
 
                             <div
-                              data-testid={`admin-vault-key-value-${item.id}`}
-                              className="font-mono text-xs text-slate-700 dark:text-slate-300 break-all select-all"
+                              data-testid={`admin-vault-key-value-${idx}`}
+                              className="font-mono text-xs text-slate-700 dark:text-slate-300 break-all"
                             >
-                              {isRevealed ? item.key : item.maskedKey}
+                              {safeMaskedKey}
                             </div>
-
-                            {item.lastError ? (
-                              <div className="text-[10px] text-red-600 dark:text-red-400 truncate">
-                                Lỗi gần nhất: {item.lastError}
-                              </div>
-                            ) : null}
                           </div>
 
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              data-testid={`admin-toggle-reveal-key-${item.id}`}
-                              onClick={() => toggleRevealKey(item.id)}
-                              aria-label={isRevealed ? `Ẩn key ${item.label}` : `Hiện key ${item.label}`}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200 transition-colors"
-                            >
-                              {isRevealed ? (
-                                <>
-                                  <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
-                                  <span>Ẩn</span>
-                                </>
-                              ) : (
-                                <>
-                                  <Eye className="w-3.5 h-3.5" aria-hidden="true" />
-                                  <span>Hiện</span>
-                                </>
-                              )}
-                            </button>
-
-                            <button
-                              type="button"
-                              data-testid={`admin-copy-key-${item.id}`}
-                              onClick={() => void handleCopyKey(item)}
-                              aria-label={`Sao chép key ${item.label}`}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-cyan-500/30 bg-cyan-500/10 hover:bg-cyan-500/20 text-[11px] font-semibold text-cyan-800 dark:text-cyan-300 transition-colors"
-                            >
-                              {isCopied ? (
-                                <>
-                                  <Check className="w-3.5 h-3.5 text-emerald-500" aria-hidden="true" />
-                                  <span>Đã chép</span>
-                                </>
-                              ) : (
-                                <>
-                                  <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                                  <span>Sao chép</span>
-                                </>
-                              )}
-                            </button>
-                          </div>
+                          {item.addedAt ? (
+                            <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400 shrink-0">
+                              Thêm: {formatDateTimeVN(item.addedAt)}
+                            </span>
+                          ) : null}
                         </div>
                       );
                     })}
                   </div>
                 )}
 
-                {/* Export Backup & Audit Report Bar */}
-                <div className="pt-2 border-t border-slate-200 dark:border-white/10 flex flex-wrap items-center justify-between gap-2.5">
+                {/* Export Audit Report Bar (masked keys only) */}
+                <div className="pt-2 border-t border-slate-200 dark:border-white/10 flex flex-wrap items-center justify-end gap-2.5">
                   <button
                     type="button"
-                    data-testid="admin-export-user-keys-json"
-                    disabled={details.vault.keys.length === 0}
-                    onClick={handleDownloadKeysBackup}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-white text-xs font-semibold transition-colors"
+                    data-testid="admin-export-user-audit-json"
+                    onClick={handleDownloadAuditReport}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-800 dark:text-cyan-300 text-xs font-semibold transition-colors"
                   >
-                    <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Sao lưu & Xuất Key (.JSON)</span>
+                    <FileJson className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Xuất báo cáo chi tiết (.JSON)</span>
                   </button>
-
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none">
-                      <input
-                        type="checkbox"
-                        data-testid="admin-audit-include-raw-keys"
-                        checked={includeRawKeysInReport}
-                        onChange={(e) => setIncludeRawKeysInReport(e.target.checked)}
-                        className="rounded border-slate-300 dark:border-slate-600 accent-cyan-600"
-                      />
-                      <span>Kèm Key gốc trong báo cáo</span>
-                    </label>
-                    <button
-                      type="button"
-                      data-testid="admin-export-user-audit-json"
-                      onClick={handleDownloadAuditReport}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-800 dark:text-cyan-300 text-xs font-semibold transition-colors"
-                    >
-                      <FileJson className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>Xuất báo cáo chi tiết (.JSON)</span>
-                    </button>
-                  </div>
                 </div>
               </div>
 

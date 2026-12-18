@@ -187,6 +187,10 @@ async function fetchProfileWithFallback(params: {
       return primaryRes;
     }
 
+    console.warn('[AUTH] Service role profile query failed, fell back to user JWT', {
+      status: primaryRes.status,
+    });
+
     // Automatic single fallback to verified caller session JWT (permitted by RLS "Users read own profile")
     try {
       const fallbackRes = await fetchJsonWithTimeout(
@@ -682,7 +686,7 @@ export async function refundUserVocalRemovalQuota(
   usageId: string | undefined,
   env: Record<string, string | undefined> = process.env
 ): Promise<void> {
-  if (auth.role === 'admin' || !usageId) return;
+  if (!usageId) return;
 
   if (auth.mode === 'local' || !cleanEnvString(env.SUPABASE_SERVICE_ROLE_KEY)) {
     const existing = vocalRemovalRequestLog.get(auth.userId);

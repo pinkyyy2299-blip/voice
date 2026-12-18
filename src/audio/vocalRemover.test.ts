@@ -640,13 +640,15 @@ test('trimDemucsMp3PrimingDelay trims leading MP3 priming silence without ever c
   assert.equal(trimDemucsMp3PrimingDelay(matching, 2.0), matching);
 });
 
-test('extractInstrumentalTrack automatically polls GET /api/remove-vocals?id=<predictionId> when POST returns 202 processing', async () => {
+test('extractInstrumentalTrack automatically polls GET /api/remove-vocals?token=<pollToken> when POST returns 202 processing', async () => {
   clearInstrumentalTrackCache();
   resetVocalApiSessionState();
   const prevFetch = globalThis.fetch;
 
   const returnedSamples = new Float32Array(8000).fill(0.31);
   const wavBuf = encodeWav16BitPcm([returnedSamples, returnedSamples], 16000);
+  const mockPollToken = 'pred_long_12345.1893456000000.sig_abc+def/123=';
+  const expectedPollUrl = `/api/remove-vocals?token=${encodeURIComponent(mockPollToken)}`;
   const requests: Array<{ method: string; url: string }> = [];
   let getPollCount = 0;
 
@@ -661,12 +663,13 @@ test('extractInstrumentalTrack automatically polls GET /api/remove-vocals?id=<pr
           ok: true,
           status: 'processing',
           predictionId: 'pred_long_12345',
+          pollToken: mockPollToken,
         }),
         { status: 202, headers: { 'Content-Type': 'application/json' } }
       );
     }
 
-    if (method === 'GET' && url === '/api/remove-vocals?id=pred_long_12345') {
+    if (method === 'GET' && url === expectedPollUrl) {
       getPollCount += 1;
       if (getPollCount === 1) {
         return new Response(
@@ -705,9 +708,32 @@ test('extractInstrumentalTrack automatically polls GET /api/remove-vocals?id=<pr
     assert.ok(Math.abs(result.buffer.getChannelData(0)[100] - 0.31) < 0.01);
     assert.deepEqual(requests, [
       { method: 'POST', url: '/api/remove-vocals' },
-      { method: 'GET', url: '/api/remove-vocals?id=pred_long_12345' },
-      { method: 'GET', url: '/api/remove-vocals?id=pred_long_12345' },
+      { method: 'GET', url: expectedPollUrl },
+      { method: 'GET', url: expectedPollUrl },
     ]);
+
+    // Missing pollToken on POST 202 must never fall back to polling ?id=
+    const missingTokenRequests: Array<{ method: string; url: string }> = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method || 'GET').toUpperCase();
+      missingTokenRequests.push({ method, url });
+      return new Response(
+        JSON.stringify({ ok: true, status: 'processing', predictionId: 'pred_no_token' }),
+        { status: 202, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const fakeFile2 = { name: 'missing_token_demucs.mp4', size: 4096 } as unknown as File;
+    const fallbackRes = await extractInstrumentalTrack(fakeFile2, origBuf, {
+      preferAiDemucs: true,
+      hasVocalRemovalApi: true,
+      pollIntervalMs: 15,
+      maxAsyncPollMs: 1_000,
+    });
+    assert.notEqual(fallbackRes.mode, 'demucs');
+    assert.match(fallbackRes.fallbackReason || '', /pollToken/i);
+    assert.deepEqual(missingTokenRequests, [{ method: 'POST', url: '/api/remove-vocals' }]);
   } finally {
     globalThis.fetch = prevFetch;
     clearInstrumentalTrackCache();

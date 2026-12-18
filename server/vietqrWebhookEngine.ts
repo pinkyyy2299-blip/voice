@@ -96,6 +96,8 @@ export const VIETQR_ORDER_CODE_REGEX = /\bKVS[A-Z0-9]{7}\b/i;
 export const VIETQR_ORDER_CODE_FALLBACK_REGEX = /KVS[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{7}/i;
 
 const AUTHORIZATION_SECRET_REGEX = /^(?:apikey|api[_-]?key|bearer)\s*:?\s+(.+)$/i;
+const SUPABASE_RPC_TIMEOUT_MS = 7_000;
+const TELEGRAM_WEBHOOK_ALERT_TIMEOUT_MS = 1_500;
 
 function isFetchHeadersLike(headers: WebhookHeaderInput): headers is Headers {
   return (
@@ -306,6 +308,12 @@ export function extractVietqrTransactions(
     for (const item of obj.data) {
       if (!item || typeof item !== 'object') continue;
       const rec = item as Record<string, unknown>;
+      if (rec.transferType !== undefined && rec.transferType !== null) {
+        const itemTransferType = String(rec.transferType).trim().toLowerCase();
+        if (itemTransferType && itemTransferType !== 'in') {
+          continue;
+        }
+      }
       const amount = parsePositiveIntegerAmount(rec.amount ?? rec.transferAmount);
       if (amount <= 0) continue;
       const content =
@@ -408,25 +416,33 @@ export async function processVietqrWebhookRequest(
   let confirmedCount = 0;
   let alreadyPaidCount = 0;
   const rpcHeaders = buildSupabaseRpcHeaders(serviceRoleKey);
+  const pendingTelegramAlerts: Array<Promise<void>> = [];
 
   for (const tx of matched) {
     const orderCode = tx.orderCode as string;
     const rpcUrl = `${cleanBaseUrl}/rest/v1/rpc/system_confirm_payment_order`;
     let rpcRes: Response;
     try {
-      rpcRes = await fetchImpl(rpcUrl, {
-        method: 'POST',
-        headers: rpcHeaders,
-        body: JSON.stringify({
-          p_order_code: orderCode,
-          p_paid_amount: Math.round(tx.amount),
-          p_provider: tx.provider,
-          p_gateway_tx_id:
-            tx.referenceId && tx.referenceId.trim()
-              ? `${tx.provider}:${tx.referenceId.trim()}`
-              : null,
-        }),
-      });
+      const rpcController = new AbortController();
+      const rpcTimer = setTimeout(() => rpcController.abort(), SUPABASE_RPC_TIMEOUT_MS);
+      try {
+        rpcRes = await fetchImpl(rpcUrl, {
+          method: 'POST',
+          headers: rpcHeaders,
+          body: JSON.stringify({
+            p_order_code: orderCode,
+            p_paid_amount: Math.round(tx.amount),
+            p_provider: tx.provider,
+            p_gateway_tx_id:
+              tx.referenceId && tx.referenceId.trim()
+                ? `${tx.provider}:${tx.referenceId.trim()}`
+                : null,
+          }),
+          signal: rpcController.signal,
+        });
+      } finally {
+        clearTimeout(rpcTimer);
+      }
     } catch {
       await notifyVietqrWebhookAnomaly(
         {
@@ -440,6 +456,9 @@ export async function processVietqrWebhookRequest(
         env,
         fetchImpl
       );
+      if (pendingTelegramAlerts.length > 0) {
+        await Promise.allSettled(pendingTelegramAlerts);
+      }
       return {
         status: 502,
         payload: {
@@ -468,6 +487,9 @@ export async function processVietqrWebhookRequest(
         env,
         fetchImpl
       );
+      if (pendingTelegramAlerts.length > 0) {
+        await Promise.allSettled(pendingTelegramAlerts);
+      }
       return {
         status: 502,
         payload: {
@@ -497,15 +519,20 @@ export async function processVietqrWebhookRequest(
         alreadyPaidCount++;
       } else {
         confirmedCount++;
-        await notifyVietqrOrderConfirmed(
-          {
-            orderCode,
-            amountVnd: Math.round(tx.amount),
-            provider: tx.provider,
-            referenceId: tx.referenceId,
-          },
-          env,
-          fetchImpl
+        pendingTelegramAlerts.push(
+          notifyVietqrOrderConfirmed(
+            {
+              orderCode,
+              amountVnd: Math.round(tx.amount),
+              provider: tx.provider,
+              referenceId: tx.referenceId,
+            },
+            env,
+            fetchImpl,
+            TELEGRAM_WEBHOOK_ALERT_TIMEOUT_MS
+          ).catch(() => {
+            console.warn('[VIETQR] Telegram confirmation alert failed', { orderCode });
+          })
         );
       }
       details.push({
@@ -551,6 +578,10 @@ export async function processVietqrWebhookRequest(
               : 'ORDER_CONFIRM_REJECTED',
       });
     }
+  }
+
+  if (pendingTelegramAlerts.length > 0) {
+    await Promise.allSettled(pendingTelegramAlerts);
   }
 
   return {

@@ -38,7 +38,9 @@ export const config = {
   maxDuration: 60,
 };
 
-const MAX_JSON_BODY_BYTES = 10 * 1024 * 1024; // 10 MB safety ceiling (Vercel body limit is 4.5 MB)
+const MAX_JSON_BODY_BYTES = 4.2 * 1024 * 1024; // 4.2 MB ceiling (stays safely under Vercel's 4.5 MB body limit)
+const OVERSIZED_BODY_ERROR =
+  'Dung lượng dữ liệu gửi lên vượt giới hạn 4.2MB của Vercel. Vui lòng nén nhỏ hoặc chia ngắn nội dung.';
 
 export type AiRouterOperation =
   | 'test-key'
@@ -131,25 +133,58 @@ function resolveOperation(req: VercelLikeRequest): AiRouterOperation | null {
 async function readJsonBody(
   req: VercelLikeRequest
 ): Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; status: 400 | 413; error: string }> {
+  const headerContentLength = Number(readHeader(req, 'content-length') || '0');
+  if (Number.isFinite(headerContentLength) && headerContentLength > MAX_JSON_BODY_BYTES) {
+    return {
+      ok: false,
+      status: 413,
+      error: OVERSIZED_BODY_ERROR,
+    };
+  }
+
   if (req.body !== undefined && req.body !== null) {
-    if (typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
+    if (Buffer.isBuffer(req.body)) {
+      if (req.body.length > MAX_JSON_BODY_BYTES) {
+        return { ok: false, status: 413, error: OVERSIZED_BODY_ERROR };
+      }
+      const rawStr = req.body.toString('utf8');
+      if (!rawStr.trim()) return { ok: true, data: {} };
+      try {
+        const parsed = JSON.parse(rawStr);
+        return {
+          ok: true,
+          data: parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {},
+        };
+      } catch {
+        return { ok: false, status: 400, error: 'Dữ liệu JSON gửi lên không hợp lệ.' };
+      }
+    }
+    if (typeof req.body === 'string') {
+      if (Buffer.byteLength(req.body, 'utf8') > MAX_JSON_BODY_BYTES) {
+        return { ok: false, status: 413, error: OVERSIZED_BODY_ERROR };
+      }
+      if (!req.body.trim()) return { ok: true, data: {} };
+      try {
+        const parsed = JSON.parse(req.body);
+        return {
+          ok: true,
+          data: parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {},
+        };
+      } catch {
+        return { ok: false, status: 400, error: 'Dữ liệu JSON gửi lên không hợp lệ.' };
+      }
+    }
+    if (typeof req.body === 'object') {
+      try {
+        if (Buffer.byteLength(JSON.stringify(req.body), 'utf8') > MAX_JSON_BODY_BYTES) {
+          return { ok: false, status: 413, error: OVERSIZED_BODY_ERROR };
+        }
+      } catch {
+        return { ok: false, status: 400, error: 'Dữ liệu JSON gửi lên không hợp lệ.' };
+      }
       return { ok: true, data: req.body as Record<string, unknown> };
     }
-    const rawStr = Buffer.isBuffer(req.body)
-      ? req.body.toString('utf8')
-      : typeof req.body === 'string'
-        ? req.body
-        : '';
-    if (!rawStr.trim()) return { ok: true, data: {} };
-    try {
-      const parsed = JSON.parse(rawStr);
-      return {
-        ok: true,
-        data: parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {},
-      };
-    } catch {
-      return { ok: false, status: 400, error: 'Dữ liệu JSON gửi lên không hợp lệ.' };
-    }
+    return { ok: true, data: {} };
   }
 
   const chunks: Buffer[] = [];
@@ -163,7 +198,7 @@ async function readJsonBody(
         return {
           ok: false,
           status: 413,
-          error: 'Dung lượng dữ liệu gửi lên vượt giới hạn cho phép của máy chủ.',
+          error: OVERSIZED_BODY_ERROR,
         };
       }
       chunks.push(buf);
@@ -330,6 +365,18 @@ export default async function handler(
   const customApiKey = extractRequestApiKey(req);
   const strictModelHeader = readHeader(req, 'x-strict-model') === '1';
   const clientManagedOverload = readHeader(req, 'x-client-managed-overload') === '1';
+
+  if ((op === 'test-key' || op === 'models-list') && !customApiKey && auth.role !== 'admin') {
+    sendJson(res, 400, {
+      ok: false,
+      code: 'API_KEY_REQUIRED',
+      error:
+        op === 'test-key'
+          ? 'Vui lòng cung cấp API Key Gemini cá nhân (header x-gemini-api-key) để kiểm tra khóa.'
+          : 'Vui lòng cung cấp API Key Gemini cá nhân (header x-gemini-api-key) để tải danh sách model.',
+    });
+    return;
+  }
 
   switch (op) {
     case 'test-key': {
@@ -746,8 +793,8 @@ export default async function handler(
       }
       try {
         const { lines, speakers, ttsModel, pureTextOnly, strictModel } = body as {
-          lines?: Array<{ speaker: string; text: string; style?: string }>;
-          speakers?: Array<{ speaker: string; voiceName: string; gender?: string }>;
+          lines?: Array<{ speaker: string; speakerId?: string; text: string; style?: string }>;
+          speakers?: Array<{ speaker: string; speakerId?: string; voiceName: string; gender?: string }>;
           ttsModel?: string;
           pureTextOnly?: boolean;
           strictModel?: boolean;

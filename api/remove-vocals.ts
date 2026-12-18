@@ -6,13 +6,16 @@ import {
 } from '../server/adminAuthGuard.ts';
 import {
   MAX_DIRECT_BINARY_RESPONSE_BYTES,
-  MAX_VOCAL_REMOVAL_BYTES,
   parseVocalRemovalInput,
   pollDemucsPredictionById,
   runDemucsVocalRemoval,
+  signDemucsPollToken,
+  verifyDemucsPollToken,
   wantsBinaryAudioResponse,
   type VocalRemovalResult,
 } from '../server/vocalRemovalEngine.ts';
+
+const MAX_VERCEL_PAYLOAD_BYTES = Math.floor(4.2 * 1024 * 1024);
 
 export const config = {
   api: {
@@ -77,14 +80,16 @@ async function readRawRequestBody(req: IncomingMessage, maxBytes: number): Promi
   });
 }
 
-function extractQueryId(req: VercelLikeRequest): string {
-  const qId = req.query?.id;
-  if (Array.isArray(qId)) return (qId[0] || '').trim();
-  if (typeof qId === 'string' && qId.trim()) return qId.trim();
+function extractQueryToken(req: VercelLikeRequest): string {
+  const qToken = req.query?.token;
+  if (Array.isArray(qToken)) return '';
+  if (typeof qToken === 'string') return qToken.trim();
   if (typeof req.url === 'string') {
     try {
       const parsed = new URL(req.url, 'http://localhost');
-      return (parsed.searchParams.get('id') || '').trim();
+      const all = parsed.searchParams.getAll('token');
+      if (all.length !== 1) return '';
+      return (all[0] || '').trim();
     } catch {
       return '';
     }
@@ -95,13 +100,15 @@ function extractQueryId(req: VercelLikeRequest): string {
 function sendVocalRemovalSuccessOrPending(
   res: VercelLikeResponse,
   result: Extract<VocalRemovalResult, { ok: true }>,
-  wantsBinary: boolean
+  wantsBinary: boolean,
+  pollToken?: string
 ): void {
   if ('pending' in result && result.pending === true) {
     sendJson(res, 202, {
       ok: true,
       status: 'processing',
       predictionId: result.predictionId,
+      ...(pollToken ? { pollToken } : {}),
     });
     return;
   }
@@ -157,6 +164,12 @@ export default async function handler(
   req: VercelLikeRequest,
   res: VercelLikeResponse
 ): Promise<void> {
+  const startedAt = Date.now();
+  const pollSecret =
+    process.env.DEMUCS_POLL_SECRET?.trim() ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
+    '';
+
   if (req.method !== 'POST' && req.method !== 'GET') {
     res.setHeader('Allow', 'GET, POST');
     sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
@@ -181,9 +194,19 @@ export default async function handler(
     return;
   }
 
-  // Async Poll Branch: GET /api/remove-vocals?id=<predictionId> (does NOT burn extra quota)
+  // Async Poll Branch: GET /api/remove-vocals?token=<signedPollToken> (does NOT burn extra quota)
   if (req.method === 'GET') {
-    const predictionId = extractQueryId(req);
+    const rawToken = extractQueryToken(req);
+    const predictionId = verifyDemucsPollToken(rawToken, auth.userId, pollSecret);
+    if (!predictionId) {
+      sendJson(res, 403, {
+        ok: false,
+        code: 'INVALID_POLL_TOKEN',
+        error: 'Mã theo dõi tiến trình Demucs không hợp lệ hoặc đã hết hạn.',
+      });
+      return;
+    }
+
     const wantsBinary = wantsBinaryAudioResponse(req.headers.accept);
     const pollResult = await pollDemucsPredictionById(predictionId, process.env, {
       includeBase64: !wantsBinary,
@@ -197,7 +220,7 @@ export default async function handler(
       });
       return;
     }
-    sendVocalRemovalSuccessOrPending(res, pollResult, wantsBinary);
+    sendVocalRemovalSuccessOrPending(res, pollResult, wantsBinary, rawToken);
     return;
   }
 
@@ -211,7 +234,7 @@ export default async function handler(
     return;
   }
 
-  // Step 3: Read & validate audio payload before charging quota
+  // Step 3: Read & validate audio payload (strictly <= 4.2 MB on Vercel) before charging quota
   const contentType = String(req.headers['content-type'] || '');
   const isJson = contentType.toLowerCase().includes('application/json');
 
@@ -219,17 +242,36 @@ export default async function handler(
   let jsonBody: { audioBase64?: unknown; mimeType?: unknown } | null = null;
 
   try {
+    const rawContentLength = Array.isArray(req.headers['content-length'])
+      ? req.headers['content-length'][0]
+      : req.headers['content-length'];
+    const declaredLength = rawContentLength ? Number(rawContentLength) : NaN;
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_VERCEL_PAYLOAD_BYTES) {
+      throw new Error('PAYLOAD_TOO_LARGE');
+    }
+
     if (req.body !== undefined && req.body !== null) {
       if (Buffer.isBuffer(req.body)) {
+        if (req.body.length > MAX_VERCEL_PAYLOAD_BYTES) {
+          throw new Error('PAYLOAD_TOO_LARGE');
+        }
         rawBuffer = req.body;
       } else if (typeof req.body === 'object') {
+        const serializedBytes = Buffer.byteLength(JSON.stringify(req.body), 'utf8');
+        if (serializedBytes > MAX_VERCEL_PAYLOAD_BYTES) {
+          throw new Error('PAYLOAD_TOO_LARGE');
+        }
         jsonBody = req.body as { audioBase64?: unknown; mimeType?: unknown };
-      } else if (typeof req.body === 'string' && isJson) {
-        jsonBody = JSON.parse(req.body) as { audioBase64?: unknown; mimeType?: unknown };
+      } else if (typeof req.body === 'string') {
+        if (Buffer.byteLength(req.body, 'utf8') > MAX_VERCEL_PAYLOAD_BYTES) {
+          throw new Error('PAYLOAD_TOO_LARGE');
+        }
+        if (isJson) {
+          jsonBody = JSON.parse(req.body) as { audioBase64?: unknown; mimeType?: unknown };
+        }
       }
     } else {
-      const maxReadBytes = isJson ? 30 * 1024 * 1024 : MAX_VOCAL_REMOVAL_BYTES + 1024;
-      const bodyBuf = await readRawRequestBody(req, maxReadBytes);
+      const bodyBuf = await readRawRequestBody(req, MAX_VERCEL_PAYLOAD_BYTES);
       if (isJson) {
         jsonBody = JSON.parse(bodyBuf.toString('utf8')) as {
           audioBase64?: unknown;
@@ -245,7 +287,7 @@ export default async function handler(
       ok: false,
       code: isTooLarge ? 'PAYLOAD_TOO_LARGE' : 'INVALID_AUDIO_PAYLOAD',
       error: isTooLarge
-        ? 'Dung lượng dữ liệu vượt giới hạn cho phép.'
+        ? 'Dung lượng dữ liệu vượt giới hạn tối đa 4.2 MB của Vercel.'
         : 'Không thể đọc dữ liệu yêu cầu.',
     });
     return;
@@ -290,8 +332,9 @@ export default async function handler(
   }
 
   const wantsBinary = wantsBinaryAudioResponse(req.headers.accept);
+  const remainingPollMs = Math.max(10_000, 46_000 - (Date.now() - startedAt));
   const result = await runDemucsVocalRemoval(parsed.data, process.env, {
-    maxPollMs: 45_000,
+    maxPollMs: remainingPollMs,
     includeBase64: !wantsBinary,
     maxDirectBinaryBytes: wantsBinary ? MAX_DIRECT_BINARY_RESPONSE_BYTES : undefined,
   });
@@ -308,5 +351,18 @@ export default async function handler(
     return;
   }
 
-  sendVocalRemovalSuccessOrPending(res, result, wantsBinary);
+  let signedPollToken: string | undefined;
+  if ('pending' in result && result.pending === true) {
+    if (!pollSecret) {
+      sendJson(res, 503, {
+        ok: false,
+        code: 'POLL_SECRET_NOT_CONFIGURED',
+        error: 'Máy chủ chưa cấu hình DEMUCS_POLL_SECRET để ký mã theo dõi tiến trình.',
+      });
+      return;
+    }
+    signedPollToken = signDemucsPollToken(result.predictionId, auth.userId, pollSecret);
+  }
+
+  sendVocalRemovalSuccessOrPending(res, result, wantsBinary, signedPollToken);
 }

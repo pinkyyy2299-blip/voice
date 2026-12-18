@@ -55,6 +55,17 @@ import {
 
 export const SERVER_MAX_INLINE_BYTES = 12 * 1024 * 1024; // 12 MB direct inlineData ceiling (matches browser MAX_DIRECT_INLINE_BYTES)
 
+export const AI_INPUT_LIMITS = {
+  MAX_TRANSLATE_CHARS: 15_000,
+  MAX_TTS_LINE_CHARS: 2_500,
+  MAX_MULTISPEAKER_LINES: 40,
+  MAX_MULTISPEAKER_TOTAL_CHARS: 12_000,
+} as const;
+
+const GEMINI_REQUEST_TIMEOUT_MS = 50_000;
+const ZERO_CONFIG_DEFAULT_MODEL = 'gemini-2.5-flash';
+const ZERO_CONFIG_DEFAULT_TTS_MODEL = 'gemini-2.5-flash-preview-tts';
+
 type GenerateContentFn = GoogleGenAI['models']['generateContent'];
 
 export const AISTUDIO_BUILD_HTTP_OPTIONS = {
@@ -214,6 +225,24 @@ function isAllowedTtsModelId(modelId: string | undefined): boolean {
   if (!modelId) return false;
   const normalized = normalizeModelId(modelId);
   return /^gemini-[a-z0-9._-]*tts[a-z0-9._-]*$/i.test(normalized);
+}
+
+function resolveEffectiveAnalysisModel(
+  customApiKey: string | null,
+  requestedModel: string | undefined,
+  strictModel: boolean | undefined
+): { effectiveModel: string | undefined; effectiveStrictModel: boolean } {
+  if (!customApiKey?.trim()) {
+    return {
+      effectiveModel: ZERO_CONFIG_DEFAULT_MODEL,
+      effectiveStrictModel: false,
+    };
+  }
+  return {
+    effectiveModel:
+      requestedModel === 'auto' ? 'auto' : normalizeModelId(requestedModel) || undefined,
+    effectiveStrictModel: Boolean(strictModel),
+  };
 }
 
 const CONTEXT_DESCRIPTIONS: Record<string, string> = {
@@ -913,77 +942,158 @@ export async function callGenerateContentWithThinkingFallback(
   const invokeOnce = async (
     payload: Parameters<GenerateContentFn>[0]
   ): Promise<Awaited<ReturnType<GenerateContentFn>>> => {
-    if (!useStreaming) {
-      return await client.models.generateContent(payload);
+    const controller = new AbortController();
+    let timedOut = false;
+    const rawConfig = payload.config as Record<string, unknown> | undefined;
+    const externalSignal = rawConfig?.abortSignal as AbortSignal | undefined;
+    const onExternalAbort = () => {
+      controller.abort(externalSignal?.reason);
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort(externalSignal.reason);
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
     }
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error(`Gemini request timed out after ${GEMINI_REQUEST_TIMEOUT_MS}ms`));
+    }, GEMINI_REQUEST_TIMEOUT_MS);
 
-    const stream = await modelsApi.generateContentStream!(payload);
-    let fullText = '';
-    let lastFinishReason: string | undefined;
-    let lastBlockReason: string | undefined;
-    let lastPromptFeedback: unknown;
+    const payloadWithSignal = {
+      ...payload,
+      config: {
+        ...(rawConfig ?? {}),
+        abortSignal: controller.signal,
+      },
+    } as Parameters<GenerateContentFn>[0];
 
-    for await (const chunk of stream) {
-      if (!chunk || typeof chunk !== 'object') continue;
-      const chunkRec = chunk as {
-        text?: unknown;
-        candidates?: Array<{
-          finishReason?: string;
-          content?: { parts?: Array<{ text?: unknown; thought?: unknown }> };
-        }>;
-        promptFeedback?: { blockReason?: string } & Record<string, unknown>;
-      };
-
-      let chunkText = '';
-      try {
-        const piece = chunkRec.text;
-        if (typeof piece === 'string' && piece) {
-          chunkText = piece;
-        }
-      } catch {
-        // Ignore getter errors on safety-blocked or metadata-only stream chunks
+    try {
+      if (!useStreaming) {
+        return await client.models.generateContent(payloadWithSignal);
       }
 
-      if (!chunkText && Array.isArray(chunkRec.candidates?.[0]?.content?.parts)) {
-        for (const part of chunkRec.candidates[0].content.parts) {
-          if (part && typeof part.text === 'string' && !part.thought) {
-            chunkText += part.text;
+      const stream = await modelsApi.generateContentStream!(payloadWithSignal);
+      let fullText = '';
+      let lastFinishReason: string | undefined;
+      let lastBlockReason: string | undefined;
+      let lastPromptFeedback: unknown;
+      let hasCandidate = false;
+
+      for await (const chunk of stream) {
+        if (controller.signal.aborted) {
+          throw controller.signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' });
+        }
+        if (!chunk || typeof chunk !== 'object') continue;
+        const chunkRec = chunk as {
+          text?: unknown;
+          candidates?: Array<{
+            finishReason?: string;
+            content?: { parts?: Array<{ text?: unknown; thought?: unknown }> };
+          }>;
+          promptFeedback?: { blockReason?: string } & Record<string, unknown>;
+        };
+
+        if (Array.isArray(chunkRec.candidates) && chunkRec.candidates.length > 0) {
+          hasCandidate = true;
+        }
+
+        let chunkText = '';
+        try {
+          const piece = chunkRec.text;
+          if (typeof piece === 'string' && piece) {
+            chunkText = piece;
+          }
+        } catch {
+          // Ignore getter errors on safety-blocked or metadata-only stream chunks
+        }
+
+        if (!chunkText && Array.isArray(chunkRec.candidates?.[0]?.content?.parts)) {
+          for (const part of chunkRec.candidates[0].content.parts) {
+            if (part && typeof part.text === 'string' && !part.thought) {
+              chunkText += part.text;
+            }
+          }
+        }
+        if (chunkText) {
+          hasCandidate = true;
+          fullText += chunkText;
+        }
+
+        const finishReason = chunkRec.candidates?.[0]?.finishReason;
+        if (finishReason) {
+          lastFinishReason = finishReason;
+        }
+        if (chunkRec.promptFeedback !== undefined) {
+          lastPromptFeedback = chunkRec.promptFeedback;
+          if (
+            typeof chunkRec.promptFeedback?.blockReason === 'string' &&
+            chunkRec.promptFeedback.blockReason
+          ) {
+            lastBlockReason = chunkRec.promptFeedback.blockReason;
           }
         }
       }
-      if (chunkText) {
-        fullText += chunkText;
+
+      if (controller.signal.aborted) {
+        throw controller.signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' });
       }
 
-      const finishReason = chunkRec.candidates?.[0]?.finishReason;
-      if (finishReason) {
-        lastFinishReason = finishReason;
+      const resolvedPromptFeedback =
+        lastPromptFeedback !== undefined
+          ? lastPromptFeedback
+          : lastBlockReason
+            ? { blockReason: lastBlockReason }
+            : undefined;
+
+      return {
+        text: fullText,
+        candidates: hasCandidate
+          ? [
+              {
+                content: { parts: [{ text: fullText }] },
+                ...(lastFinishReason ? { finishReason: lastFinishReason } : {}),
+              },
+            ]
+          : [],
+        ...(resolvedPromptFeedback !== undefined ? { promptFeedback: resolvedPromptFeedback } : {}),
+      } as unknown as Awaited<ReturnType<GenerateContentFn>>;
+    } catch (invokeErr: unknown) {
+      const errRec = invokeErr && typeof invokeErr === 'object' ? (invokeErr as Record<string, unknown>) : null;
+      const isAbort =
+        timedOut ||
+        controller.signal.aborted ||
+        errRec?.name === 'AbortError' ||
+        errRec?.code === 'ABORT_ERR';
+      if (isAbort) {
+        throw new ServerGeminiEngineError({
+          status: 504,
+          message:
+            'Máy chủ Gemini phản hồi quá thời gian cho phép (504). Vui lòng thử lại sau giây lát.',
+          detail: timedOut
+            ? `Yêu cầu tới model ${requestParams.model} đã quá hạn sau ${GEMINI_REQUEST_TIMEOUT_MS / 1000} giây.`
+            : `Yêu cầu tới model ${requestParams.model} đã bị hủy trước khi hoàn tất.`,
+          rawError: sanitizeRawApiError(
+            `[504 - ${requestParams.model}] (generateContent${useStreaming ? 'Stream' : ''}) ${
+              timedOut
+                ? `Request aborted after ${GEMINI_REQUEST_TIMEOUT_MS}ms timeout`
+                : 'Request aborted'
+            }`
+          ),
+          isRateLimit: false,
+          isInvalidKey: false,
+          isTransientOverload: true,
+          modelAttempted: requestParams.model,
+        });
       }
-      if (chunkRec.promptFeedback !== undefined) {
-        lastPromptFeedback = chunkRec.promptFeedback;
-        if (typeof chunkRec.promptFeedback?.blockReason === 'string' && chunkRec.promptFeedback.blockReason) {
-          lastBlockReason = chunkRec.promptFeedback.blockReason;
-        }
+      throw invokeErr;
+    } finally {
+      clearTimeout(timeoutId);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
       }
     }
-
-    const resolvedPromptFeedback =
-      lastPromptFeedback !== undefined
-        ? lastPromptFeedback
-        : lastBlockReason
-          ? { blockReason: lastBlockReason }
-          : undefined;
-
-    return {
-      text: fullText,
-      candidates: [
-        {
-          content: { parts: [{ text: fullText }] },
-          ...(lastFinishReason ? { finishReason: lastFinishReason } : {}),
-        },
-      ],
-      ...(resolvedPromptFeedback !== undefined ? { promptFeedback: resolvedPromptFeedback } : {}),
-    } as unknown as Awaited<ReturnType<GenerateContentFn>>;
   };
 
   try {
@@ -2141,8 +2251,8 @@ export async function serverTranslateVietnameseToKhmer(
   }
 ) {
   const usedCustomKey = Boolean(customApiKey?.trim());
-  const preferredTranslateModel =
-    params.analysisModel === 'auto' ? 'auto' : normalizeModelId(params.analysisModel) || undefined;
+  const { effectiveModel: preferredTranslateModel, effectiveStrictModel } =
+    resolveEffectiveAnalysisModel(customApiKey, params.analysisModel, params.strictModel);
   try {
     if (typeof params.inputText !== 'string' || !params.inputText.trim()) {
       throw new ServerGeminiEngineError({
@@ -2241,7 +2351,7 @@ CHỈ TRẢ VỀ 1 OBJECT JSON HỢP LỆ (không kèm lời giải thích ngoà
       preferredTranslateModel,
       clientManagedOverload,
       [],
-      Boolean(params.strictModel)
+      effectiveStrictModel
     );
 
     const { response, modelUsed, autoFallbackUsed, fallbackReason } = translateResult;
@@ -2311,8 +2421,8 @@ export async function serverAutoCastCharacters(
   }
 ) {
   const usedCustomKey = Boolean(customApiKey?.trim());
-  const preferredModel =
-    params.analysisModel === 'auto' ? 'auto' : normalizeModelId(params.analysisModel) || undefined;
+  const { effectiveModel: preferredModel, effectiveStrictModel } =
+    resolveEffectiveAnalysisModel(customApiKey, params.analysisModel, params.strictModel);
   try {
     if (!Array.isArray(params.lines) || params.lines.length === 0) {
       throw new ServerGeminiEngineError({
@@ -2407,7 +2517,7 @@ CHỈ TRẢ VỀ 1 OBJECT JSON HỢP LỆ gồm đúng các trường:
       preferredModel,
       clientManagedOverload,
       [],
-      Boolean(params.strictModel)
+      effectiveStrictModel
     );
 
     const parsed = safeParseGeminiJson<Record<string, unknown>>(response.text, 'phân vai tự động', {
@@ -2443,8 +2553,8 @@ export async function serverDetectMediaSpeakersInline(
   }
 ): Promise<SpeakerDetectionApiResponse> {
   const usedCustomKey = Boolean(customApiKey?.trim());
-  const preferredModel =
-    params.analysisModel === 'auto' ? 'auto' : normalizeModelId(params.analysisModel) || undefined;
+  const { effectiveModel: preferredModel, effectiveStrictModel } =
+    resolveEffectiveAnalysisModel(customApiKey, params.analysisModel, params.strictModel);
   try {
     const cleanBase64 = typeof params.mediaBase64 === 'string' ? sanitizeBase64Payload(params.mediaBase64) : '';
     if (!cleanBase64 || cleanBase64.length < 16) {
@@ -2478,8 +2588,8 @@ export async function serverDetectMediaSpeakersInline(
       return await serverDetectMediaSpeakersFileUpload(customApiKey, {
         buffer: decodedBuffer,
         mimeInfo,
-        analysisModel: params.analysisModel,
-        strictModel: params.strictModel,
+        analysisModel: preferredModel,
+        strictModel: effectiveStrictModel,
         clientManagedOverload: params.clientManagedOverload,
         visualKeyframes: params.visualKeyframes,
       });
@@ -2511,7 +2621,7 @@ export async function serverDetectMediaSpeakersInline(
       preferredModel,
       params.clientManagedOverload ?? true,
       [],
-      Boolean(params.strictModel)
+      effectiveStrictModel
     );
 
     const detectMeta = extractResponseMeta(response);
@@ -2555,8 +2665,8 @@ export async function serverDetectMediaSpeakersFileUpload(
   }
 ): Promise<SpeakerDetectionApiResponse> {
   const usedCustomKey = Boolean(customApiKey?.trim());
-  const preferredModel =
-    params.analysisModel === 'auto' ? 'auto' : normalizeModelId(params.analysisModel) || undefined;
+  const { effectiveModel: preferredModel, effectiveStrictModel } =
+    resolveEffectiveAnalysisModel(customApiKey, params.analysisModel, params.strictModel);
   let uploadedFileName: string | null = null;
   let tempFilePath: string | null = null;
   let client: GoogleGenAI | null = null;
@@ -2613,7 +2723,7 @@ export async function serverDetectMediaSpeakersFileUpload(
       preferredModel,
       params.clientManagedOverload ?? true,
       [],
-      Boolean(params.strictModel)
+      effectiveStrictModel
     );
 
     const detectMeta = extractResponseMeta(response);
@@ -2683,8 +2793,8 @@ export async function serverAnalyzeMediaInline(
   }
 ): Promise<MediaAnalysisApiResponse> {
   const usedCustomKey = Boolean(customApiKey?.trim());
-  const preferredModel =
-    params.analysisModel === 'auto' ? 'auto' : normalizeModelId(params.analysisModel) || undefined;
+  const { effectiveModel: preferredModel, effectiveStrictModel } =
+    resolveEffectiveAnalysisModel(customApiKey, params.analysisModel, params.strictModel);
   let sentPayloadMeta: MediaDiagnosticPayload['sentPayload'] = {
     mimeType: params.mimeType || 'unknown',
     fileSizeMB: 0,
@@ -2727,7 +2837,7 @@ export async function serverAnalyzeMediaInline(
         buffer: decodedBuffer,
         mimeInfo,
         context: params.context,
-        analysisModel: params.analysisModel,
+        analysisModel: preferredModel,
         forcedSpeakerMode: params.forcedSpeakerMode,
         usedAudioExtraction: params.usedAudioExtraction,
         originalFileSizeBytes: params.originalFileSizeBytes ?? decodedBuffer.length,
@@ -2735,7 +2845,7 @@ export async function serverAnalyzeMediaInline(
         clientManagedRescue: params.clientManagedRescue,
         excludeModels: params.excludeModels,
         preferStableFallbackModel: params.preferStableFallbackModel,
-        strictModel: params.strictModel,
+        strictModel: effectiveStrictModel,
         clientManagedOverload: params.clientManagedOverload,
         purpose: params.purpose,
         speakerContextHint: params.speakerContextHint,
@@ -2778,7 +2888,7 @@ export async function serverAnalyzeMediaInline(
       clientManagedRescue: Boolean(params.clientManagedRescue),
       excludeModels: params.excludeModels,
       preferStableFallbackModel: Boolean(params.preferStableFallbackModel),
-      strictModel: Boolean(params.strictModel),
+      strictModel: effectiveStrictModel,
       purpose: params.purpose,
       speakerContextHint: params.speakerContextHint,
       visualKeyframes: params.visualKeyframes,
@@ -2835,8 +2945,8 @@ export async function serverAnalyzeMediaFileUpload(
   }
 ): Promise<MediaAnalysisApiResponse> {
   const usedCustomKey = Boolean(customApiKey?.trim());
-  const preferredModel =
-    params.analysisModel === 'auto' ? 'auto' : normalizeModelId(params.analysisModel) || undefined;
+  const { effectiveModel: preferredModel, effectiveStrictModel } =
+    resolveEffectiveAnalysisModel(customApiKey, params.analysisModel, params.strictModel);
   let uploadedFileName: string | null = null;
   let tempFilePath: string | null = null;
   let client: GoogleGenAI | null = null;
@@ -2905,7 +3015,7 @@ export async function serverAnalyzeMediaFileUpload(
       clientManagedRescue: Boolean(params.clientManagedRescue),
       excludeModels: params.excludeModels,
       preferStableFallbackModel: Boolean(params.preferStableFallbackModel),
-      strictModel: Boolean(params.strictModel),
+      strictModel: effectiveStrictModel,
       purpose: params.purpose,
       speakerContextHint: params.speakerContextHint,
       visualKeyframes: params.visualKeyframes,
@@ -2975,7 +3085,8 @@ export async function serverSynthesizeSingleLineTts(
 }> {
   const usedCustomKey = Boolean(customApiKey?.trim());
   const fallbackModel = 'gemini-3.8-flash-tts';
-  const requestedModel = params.ttsModel;
+  const effectiveStrictModel = usedCustomKey ? Boolean(params.strictModel) : false;
+  const requestedModel = usedCustomKey ? params.ttsModel : ZERO_CONFIG_DEFAULT_TTS_MODEL;
   try {
     if (typeof params.text !== 'string' || !params.text.trim()) {
       throw new ServerGeminiEngineError({
@@ -2983,6 +3094,17 @@ export async function serverSynthesizeSingleLineTts(
         message: 'Thiếu nội dung chữ Khmer cần đọc.',
         detail: 'Ô nội dung thoại đang trống.',
         rawError: '[400] (synthesizeSingleLineTts) Empty text',
+        isRateLimit: false,
+        isInvalidKey: false,
+        isTransientOverload: false,
+      });
+    }
+    if (params.text.length > AI_INPUT_LIMITS.MAX_TTS_LINE_CHARS) {
+      throw new ServerGeminiEngineError({
+        status: 400,
+        message: `Câu thoại quá dài (${params.text.length.toLocaleString('vi-VN')} ký tự). Giới hạn tối đa là ${AI_INPUT_LIMITS.MAX_TTS_LINE_CHARS.toLocaleString('vi-VN')} ký tự mỗi câu.`,
+        detail: `text.length=${params.text.length} vượt MAX_TTS_LINE_CHARS=${AI_INPUT_LIMITS.MAX_TTS_LINE_CHARS}.`,
+        rawError: `[400] (synthesizeSingleLineTts) Text length ${params.text.length} exceeds ${AI_INPUT_LIMITS.MAX_TTS_LINE_CHARS}`,
         isRateLimit: false,
         isInvalidKey: false,
         isTransientOverload: false,
@@ -3042,7 +3164,7 @@ export async function serverSynthesizeSingleLineTts(
       fallbackModel,
       (candidateModel) => buildSingleTtsRequest(candidateModel, cleanedText),
       params.clientManagedOverload ?? true,
-      Boolean(params.strictModel)
+      effectiveStrictModel
     );
 
     let activeResponse = firstResult.response;
@@ -3135,8 +3257,8 @@ export async function serverSynthesizeSingleLineTts(
 export async function serverSynthesizeMultiSpeakerTts(
   customApiKey: string | null,
   params: {
-    lines: Array<{ speaker: string; text: string; style?: string }>;
-    speakers: Array<{ speaker: string; voiceName: string; gender?: string }>;
+    lines: Array<{ speaker: string; speakerId?: string; text: string; style?: string }>;
+    speakers: Array<{ speaker: string; speakerId?: string; voiceName: string; gender?: string }>;
     ttsModel?: TtsModelId | string;
     pureTextOnly?: boolean;
     strictModel?: boolean;
@@ -3152,7 +3274,8 @@ export async function serverSynthesizeMultiSpeakerTts(
 }> {
   const usedCustomKey = Boolean(customApiKey?.trim());
   const fallbackModel = 'gemini-3.8-flash-tts';
-  const requestedModel = params.ttsModel;
+  const effectiveStrictModel = usedCustomKey ? Boolean(params.strictModel) : false;
+  const requestedModel = usedCustomKey ? params.ttsModel : ZERO_CONFIG_DEFAULT_TTS_MODEL;
   try {
     if (!Array.isArray(params.lines) || params.lines.length === 0) {
       throw new ServerGeminiEngineError({
@@ -3160,6 +3283,32 @@ export async function serverSynthesizeMultiSpeakerTts(
         message: 'Kịch bản trống, không thể tạo giọng đọc liền mạch.',
         detail: 'Danh sách câu thoại đang trống.',
         rawError: '[400] (synthesizeMultiSpeakerTts) Empty lines array',
+        isRateLimit: false,
+        isInvalidKey: false,
+        isTransientOverload: false,
+      });
+    }
+    if (params.lines.length > AI_INPUT_LIMITS.MAX_MULTISPEAKER_LINES) {
+      throw new ServerGeminiEngineError({
+        status: 400,
+        message: `Số dòng thoại đa vai vượt quá giới hạn (${params.lines.length}/${AI_INPUT_LIMITS.MAX_MULTISPEAKER_LINES} dòng). Vui lòng chia nhỏ kịch bản.`,
+        detail: `lines.length=${params.lines.length} vượt MAX_MULTISPEAKER_LINES=${AI_INPUT_LIMITS.MAX_MULTISPEAKER_LINES}.`,
+        rawError: `[400] (synthesizeMultiSpeakerTts) Lines count ${params.lines.length} exceeds ${AI_INPUT_LIMITS.MAX_MULTISPEAKER_LINES}`,
+        isRateLimit: false,
+        isInvalidKey: false,
+        isTransientOverload: false,
+      });
+    }
+    const totalMultiChars = params.lines.reduce(
+      (sum, line) => sum + (typeof line?.text === 'string' ? line.text.length : 0),
+      0
+    );
+    if (totalMultiChars > AI_INPUT_LIMITS.MAX_MULTISPEAKER_TOTAL_CHARS) {
+      throw new ServerGeminiEngineError({
+        status: 400,
+        message: `Tổng độ dài hội thoại đa vai quá lớn (${totalMultiChars.toLocaleString('vi-VN')} ký tự). Giới hạn tối đa là ${AI_INPUT_LIMITS.MAX_MULTISPEAKER_TOTAL_CHARS.toLocaleString('vi-VN')} ký tự.`,
+        detail: `totalChars=${totalMultiChars} vượt MAX_MULTISPEAKER_TOTAL_CHARS=${AI_INPUT_LIMITS.MAX_MULTISPEAKER_TOTAL_CHARS}.`,
+        rawError: `[400] (synthesizeMultiSpeakerTts) Total chars ${totalMultiChars} exceeds ${AI_INPUT_LIMITS.MAX_MULTISPEAKER_TOTAL_CHARS}`,
         isRateLimit: false,
         isInvalidKey: false,
         isTransientOverload: false,
@@ -3179,6 +3328,16 @@ export async function serverSynthesizeMultiSpeakerTts(
 
     const client = getTtsClient(customApiKey, 'synthesizeMultiSpeakerTts');
 
+    const sp1IdLower = (
+      typeof params.speakers[0]?.speakerId === 'string' ? params.speakers[0].speakerId : ''
+    )
+      .trim()
+      .toLowerCase();
+    const sp2IdLower = (
+      typeof params.speakers[1]?.speakerId === 'string' ? params.speakers[1].speakerId : ''
+    )
+      .trim()
+      .toLowerCase();
     const sp1Name =
       (typeof params.speakers[0]?.speaker === 'string' ? params.speakers[0].speaker : '').trim() ||
       'Speaker 1';
@@ -3189,6 +3348,32 @@ export async function serverSynthesizeMultiSpeakerTts(
       rawSp2 && rawSp2.toLowerCase() !== sp1Name.toLowerCase()
         ? rawSp2
         : `${rawSp2 || 'Speaker'} 2`;
+    const sp1NameLower = sp1Name.toLowerCase();
+    const sp2NameLower = sp2Name.toLowerCase();
+    const rawSp2Lower = rawSp2.toLowerCase();
+
+    const resolveBySpeakerId = (idLower: string): string | null => {
+      if (!idLower) return null;
+      if (sp1IdLower && sp2IdLower) {
+        if (sp1IdLower === sp2IdLower) return null;
+        if (idLower === sp1IdLower) return sp1Name;
+        if (idLower === sp2IdLower) return sp2Name;
+        return null;
+      }
+      if (sp1IdLower) {
+        if (idLower === sp1IdLower) return sp1Name;
+        if (idLower === 'spk_2' && sp1IdLower !== 'spk_2') return sp2Name;
+        return null;
+      }
+      if (sp2IdLower) {
+        if (idLower === sp2IdLower) return sp2Name;
+        if (idLower === 'spk_1' && sp2IdLower !== 'spk_1') return sp1Name;
+        return null;
+      }
+      if (idLower === 'spk_1') return sp1Name;
+      if (idLower === 'spk_2') return sp2Name;
+      return null;
+    };
 
     const normalizedSpeakers = [
       {
@@ -3209,14 +3394,50 @@ export async function serverSynthesizeMultiSpeakerTts(
 
     const normalizedLines = params.lines
       .map((line) => {
+        const cleanSpId = (typeof line?.speakerId === 'string' ? line.speakerId : '').trim();
         const cleanSp = (typeof line?.speaker === 'string' ? line.speaker : '').trim();
-        const matchedSpeaker =
-          cleanSp.toLowerCase() === sp2Name.toLowerCase() ||
-          (rawSp2 &&
-            cleanSp.toLowerCase() === rawSp2.toLowerCase() &&
-            rawSp2.toLowerCase() !== sp1Name.toLowerCase())
-            ? sp2Name
-            : sp1Name;
+        let matchedSpeaker: string | null = null;
+
+        if (cleanSpId) {
+          matchedSpeaker = resolveBySpeakerId(cleanSpId.toLowerCase());
+          if (!matchedSpeaker) {
+            throw new ServerGeminiEngineError({
+              status: 400,
+              message: `Mã nhân vật "${cleanSpId.slice(0, 80)}" không khớp với 2 nhân vật đã cấu hình (${sp1Name}, ${sp2Name}).`,
+              detail: 'Mã speakerId trong dòng thoại không hợp lệ.',
+              rawError: '[400] (synthesizeMultiSpeakerTts) Unknown speakerId',
+              isRateLimit: false,
+              isInvalidKey: false,
+              isTransientOverload: false,
+            });
+          }
+        } else if (cleanSp) {
+          const cleanSpLower = cleanSp.toLowerCase();
+          matchedSpeaker = resolveBySpeakerId(cleanSpLower);
+          if (!matchedSpeaker) {
+            if (
+              cleanSpLower === sp2NameLower ||
+              (rawSp2Lower && cleanSpLower === rawSp2Lower && rawSp2Lower !== sp1NameLower)
+            ) {
+              matchedSpeaker = sp2Name;
+            } else if (cleanSpLower === sp1NameLower) {
+              matchedSpeaker = sp1Name;
+            }
+          }
+        }
+
+        if (!matchedSpeaker) {
+          throw new ServerGeminiEngineError({
+            status: 400,
+            message: `Nhãn nhân vật "${(cleanSp || '(trống)').slice(0, 80)}" không khớp với 2 nhân vật đã cấu hình (${sp1Name}, ${sp2Name}).`,
+            detail: 'Nhãn nhân vật trong dòng thoại không hợp lệ.',
+            rawError: '[400] (synthesizeMultiSpeakerTts) Unknown speaker label',
+            isRateLimit: false,
+            isInvalidKey: false,
+            isTransientOverload: false,
+          });
+        }
+
         return {
           speaker: matchedSpeaker,
           text: sanitizeTtsText(typeof line?.text === 'string' ? line.text : ''),
@@ -3293,7 +3514,7 @@ export async function serverSynthesizeMultiSpeakerTts(
         };
       },
       params.clientManagedOverload ?? true,
-      Boolean(params.strictModel)
+      effectiveStrictModel
     );
 
     let activeResponse = firstResult.response;
@@ -3419,10 +3640,13 @@ export async function serverTranscribeMediaAudioInline(
   }
 ): Promise<TranscribedMediaStageResult> {
   const usedCustomKey = Boolean(customApiKey?.trim());
-  const model =
-    params.analysisModel && params.analysisModel !== 'auto'
+  const effectiveStrictModel = usedCustomKey ? Boolean(params.strictModel) : false;
+  const effectiveModel = !usedCustomKey
+    ? ZERO_CONFIG_DEFAULT_MODEL
+    : params.analysisModel && params.analysisModel !== 'auto'
       ? normalizeModelId(params.analysisModel) || ANALYSIS_FLASH_MODEL
       : ANALYSIS_FLASH_MODEL;
+  const model = effectiveModel;
 
   let uploadedFileName: string | null = null;
   let tempFilePath: string | null = null;
@@ -3540,7 +3764,7 @@ Chỉ ghi lời người nói thật (bỏ qua nhạc nền/im lặng).`;
           ],
           config: safeTranscribeConfig,
         }),
-      params.clientManagedOverload || Boolean(params.strictModel) ? 1 : 2,
+      params.clientManagedOverload || effectiveStrictModel ? 1 : 2,
       2000
     );
 
@@ -3648,10 +3872,13 @@ export async function serverTranslateTranscriptToKhmer(
   }
 ): Promise<MediaAnalysisApiResponse> {
   const usedCustomKey = Boolean(customApiKey?.trim());
-  const model =
-    params.analysisModel && params.analysisModel !== 'auto'
+  const effectiveStrictModel = usedCustomKey ? Boolean(params.strictModel) : false;
+  const effectiveModel = !usedCustomKey
+    ? ZERO_CONFIG_DEFAULT_MODEL
+    : params.analysisModel && params.analysisModel !== 'auto'
       ? normalizeModelId(params.analysisModel) || ANALYSIS_FLASH_MODEL
       : ANALYSIS_FLASH_MODEL;
+  const model = effectiveModel;
 
   try {
     if (
@@ -3664,6 +3891,21 @@ export async function serverTranslateTranscriptToKhmer(
         message: 'Thiếu danh sách lời thoại gốc để dịch khẩu ngữ Khmer.',
         detail: 'transcript.segments rỗng hoặc không hợp lệ.',
         rawError: '[400] (translateTranscriptToKhmer) Empty transcript segments',
+        isRateLimit: false,
+        isInvalidKey: false,
+        isTransientOverload: false,
+      });
+    }
+    const totalTranscriptChars = params.transcript.segments.reduce(
+      (sum, seg) => sum + (typeof seg?.v === 'string' ? seg.v.length : 0),
+      0
+    );
+    if (totalTranscriptChars > AI_INPUT_LIMITS.MAX_TRANSLATE_CHARS) {
+      throw new ServerGeminiEngineError({
+        status: 400,
+        message: `Nội dung lời thoại cần dịch quá dài (${totalTranscriptChars.toLocaleString('vi-VN')} ký tự). Giới hạn tối đa là ${AI_INPUT_LIMITS.MAX_TRANSLATE_CHARS.toLocaleString('vi-VN')} ký tự mỗi lần dịch.`,
+        detail: `totalTranscriptChars=${totalTranscriptChars} vượt MAX_TRANSLATE_CHARS=${AI_INPUT_LIMITS.MAX_TRANSLATE_CHARS}.`,
+        rawError: `[400] (translateTranscriptToKhmer) Transcript length ${totalTranscriptChars} exceeds ${AI_INPUT_LIMITS.MAX_TRANSLATE_CHARS}`,
         isRateLimit: false,
         isInvalidKey: false,
         isTransientOverload: false,
@@ -3687,16 +3929,23 @@ export async function serverTranslateTranscriptToKhmer(
     const glossaryBlock = buildGlossaryPromptBlock(params.glossary);
     const glossarySection = glossaryBlock ? `\n\n${glossaryBlock}` : '';
 
+    const safeTitle =
+      typeof params.transcript.title === 'string' && params.transcript.title.trim()
+        ? params.transcript.title.trim()
+        : 'Kịch bản lồng tiếng';
+    const safeRelationship =
+      typeof params.transcript.relationship === 'string' ? params.transcript.relationship.trim() : '';
+
     const prompt = `Bạn là chuyên gia biên tập lời thoại lồng tiếng Khmer bản xứ Campuchia.
 Chuyển thể toàn bộ danh sách câu thoại dưới đây sang tiếng Khmer khẩu ngữ tự nhiên 100% (KHÔNG văn sách vở, dùng đúng xưng hô vai vế và từ đệm khẩu ngữ ចាស៎/បាទ/ណា/ហ្មង/អូយ, độ dài mỗi câu khớp thời lượng từ s đến e).
 Bối cảnh: ${contextDesc}
-Vai vế: ${params.transcript.relationship || 'Tự nhiên theo ngữ cảnh'}${hintBlock}${glossarySection}
+Vai vế: ${safeRelationship || 'Tự nhiên theo ngữ cảnh'}${hintBlock}${glossarySection}
 
 GIỮ NGUYÊN CHÍNH XÁC số lượng câu, thứ tự, s, e, p. Trả về DUY NHẤT 1 JSON Object \`{...}\` gọn ở cấp ngoài cùng, TUYỆT ĐỐI KHÔNG bọc trong mảng \`[ {...} ]\`:
 {
-  "title": "${(params.transcript.title || 'Kịch bản lồng tiếng').replace(/"/g, "'")}",
+  "title": ${JSON.stringify(safeTitle)},
   "contextSummary": "Tóm tắt ngắn tiếng Việt",
-  "rel": "${(params.transcript.relationship || '').replace(/"/g, "'")}",
+  "rel": ${JSON.stringify(safeRelationship)},
   "seg": [{"s":"00:00.5","e":"00:03.2","p":"spk_1","k":"Câu tiếng Khmer khẩu ngữ","v":"Nghĩa tiếng Việt rõ ý","m":"Cảm xúc","n":"Ghi chú diễn xuất ngắn"}]
 }
 
@@ -3718,7 +3967,7 @@ ${JSON.stringify(params.transcript.segments)}`;
           contents: [{ role: 'user', parts: [{ text: prompt }] }],
           config: safeTranslateConfig,
         }),
-      params.clientManagedOverload || Boolean(params.strictModel) ? 1 : 2,
+      params.clientManagedOverload || effectiveStrictModel ? 1 : 2,
       2000
     );
 

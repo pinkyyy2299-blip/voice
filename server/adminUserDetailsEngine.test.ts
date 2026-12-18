@@ -256,7 +256,7 @@ test('handleAdminUserDetailsRequest decrypts v2 (AES-256-GCM) and v1_legacy vaul
           true,
           `Expected usage_logs query to select singular detail column, got: ${url}`
         );
-        assert.equal(url.includes('limit=1000'), true);
+        assert.equal(url.includes('limit=20'), true, `Expected limit=20, got: ${url}`);
         return new Response(
           JSON.stringify([
             { id: 'log1', action: 'export_video', video_duration_sec: 40, detail: 'MP4 9:16', created_at: '2026-12-15T11:00:00.000Z' },
@@ -267,10 +267,20 @@ test('handleAdminUserDetailsRequest decrypts v2 (AES-256-GCM) and v1_legacy vaul
         );
       }
       if (url.includes('/rest/v1/vocal_removal_usage')) {
+        assert.equal(url.includes('limit=20'), true, `Expected limit=20, got: ${url}`);
         return new Response(
           JSON.stringify([
             { id: 'v1', created_at: '2026-12-14T12:00:00.000Z', audio_duration_sec: 60 },
           ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/rest/v1/rpc/admin_get_user_usage_summary')) {
+        assert.equal((init?.method || 'GET').toUpperCase(), 'POST');
+        assert.equal(headers.apikey, SERVICE_KEY);
+        assert.deepEqual(JSON.parse(String(init?.body || '{}')), { target_user_id: TARGET_UID });
+        return new Response(
+          JSON.stringify({ total_exports: 142, total_vocal_removals: 37 }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
       }
@@ -301,18 +311,30 @@ test('handleAdminUserDetailsRequest decrypts v2 (AES-256-GCM) and v1_legacy vaul
     assert.equal(res.body.ok, true);
     if (res.body.ok) {
       assert.equal(res.body.profile.email, 'khach@studio.vn');
-      assert.equal(res.body.usage.exportVideoCount, 2);
+      assert.equal(res.body.usage.exportVideoCount, 142);
       assert.equal(res.body.usage.analyzeVideoCount, 1);
       assert.equal(res.body.usage.totalVideoDurationSec, 135);
       assert.equal(res.body.demucs.runs7d, 1);
+      assert.equal(res.body.demucs.runsAll, 37);
       assert.equal(res.body.demucs.estimatedGpuSec, 10.8); // 60 * 0.18
       assert.equal(res.body.vault.vaultFormat, vaultCase.expectedFormat);
       assert.equal(res.body.vault.encryptedAtRest, true);
       assert.equal(res.body.vault.keys.length, 2);
-      assert.equal(res.body.vault.keys[0].key, 'AIzaSyDemoAdminViewKeyOne1234567890');
+      assert.deepEqual(Object.keys(res.body.vault.keys[0]).sort(), [
+        'addedAt',
+        'label',
+        'maskedKey',
+        'status',
+      ]);
+      assert.equal('key' in res.body.vault.keys[0], false);
+      assert.equal(res.body.vault.keys[0].maskedKey, 'AIzaSy...7890');
+      assert.equal(res.body.vault.keys[0].label, 'Key Chính');
       assert.equal(res.body.vault.keys[0].status, 'ready');
+      assert.equal(res.body.vault.keys[0].addedAt, '2026-12-10T08:00:00.000Z');
       assert.equal(res.body.vault.keys[1].status, 'cooldown');
       const serialized = JSON.stringify(res.body);
+      assert.equal(serialized.includes('AIzaSyDemoAdminViewKeyOne1234567890'), false);
+      assert.equal(serialized.includes('AIzaSyDemoAdminViewKeyTwo0987654321'), false);
       assert.equal(serialized.includes(MASTER_SECRET), false);
       assert.equal(serialized.includes(SERVICE_KEY), false);
     }
@@ -431,5 +453,105 @@ test('handleAdminUserDetailsRequest falls back to minimal usage_logs select when
   if (res.body.ok) {
     assert.equal(res.body.usage.exportVideoCount, 1);
     assert.equal(res.body.usage.totalVideoDurationSec, 30);
+  }
+});
+
+test('handleAdminUserDetailsRequest falls back to aggregated counts with console.warn when admin_get_user_usage_summary RPC fails, and supports array/bigint RPC rows', async () => {
+  const prevWarn = console.warn;
+  const warnings: unknown[][] = [];
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args);
+  };
+
+  let rpcMode: 'error' | 'array' | 'throw' = 'error';
+  const mockFetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.endsWith('/auth/v1/user')) {
+      return new Response(JSON.stringify({ id: ADMIN_UID, email: 'admin@studio.vn' }), { status: 200 });
+    }
+    if (url.includes('/rest/v1/profiles') && url.includes(ADMIN_UID)) {
+      return new Response(JSON.stringify([{ role: 'admin', status: 'active' }]), { status: 200 });
+    }
+    if (url.includes('/rest/v1/profiles') && url.includes(TARGET_UID)) {
+      return new Response(
+        JSON.stringify([{ id: TARGET_UID, email: 'u@studio.vn', role: 'user', plan: 'pro', status: 'active', created_at: '2026-12-01T00:00:00Z' }]),
+        { status: 200 }
+      );
+    }
+    if (url.includes('/rest/v1/usage_logs')) {
+      return new Response(
+        JSON.stringify([
+          { id: '1', action: 'export_video', video_duration_sec: 20, detail: '', created_at: '2026-12-15T10:00:00Z' },
+        ]),
+        { status: 200 }
+      );
+    }
+    if (url.includes('/rest/v1/vocal_removal_usage')) {
+      return new Response(
+        JSON.stringify([
+          { id: 'd1', created_at: '2026-12-14T10:00:00Z', audio_duration_sec: 30 },
+          { id: 'd2', created_at: '2026-12-13T10:00:00Z', audio_duration_sec: 30 },
+        ]),
+        { status: 200 }
+      );
+    }
+    if (url.endsWith('/rest/v1/rpc/admin_get_user_usage_summary')) {
+      if (rpcMode === 'throw') throw new Error(`Network failed with ${SERVICE_KEY}`);
+      if (rpcMode === 'error') {
+        return new Response(JSON.stringify({ message: 'function not found' }), { status: 404 });
+      }
+      return new Response(
+        JSON.stringify([{ total_exports: '88', total_vocal_removals: 0 }]),
+        { status: 200 }
+      );
+    }
+    return new Response(JSON.stringify([]), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    rpcMode = 'error';
+    const fallbackRes = await handleAdminUserDetailsRequest({
+      headers: { authorization: 'Bearer admin-jwt' },
+      targetUserId: TARGET_UID,
+      env: BASE_ENV,
+      fetchImpl: mockFetch,
+      nowMs: NOW_MS,
+    });
+    assert.equal(fallbackRes.status, 200);
+    assert.equal(fallbackRes.body.ok, true);
+    if (fallbackRes.body.ok) {
+      assert.equal(fallbackRes.body.usage.exportVideoCount, 1);
+      assert.equal(fallbackRes.body.demucs.runsAll, 2);
+    }
+    assert.equal(warnings.length, 1);
+
+    rpcMode = 'throw';
+    const throwRes = await handleAdminUserDetailsRequest({
+      headers: { authorization: 'Bearer admin-jwt' },
+      targetUserId: TARGET_UID,
+      env: BASE_ENV,
+      fetchImpl: mockFetch,
+      nowMs: NOW_MS,
+    });
+    assert.equal(throwRes.status, 200);
+    assert.equal(warnings.length, 2);
+    assert.equal(JSON.stringify(warnings).includes(SERVICE_KEY), false);
+
+    rpcMode = 'array';
+    const arrayRes = await handleAdminUserDetailsRequest({
+      headers: { authorization: 'Bearer admin-jwt' },
+      targetUserId: TARGET_UID,
+      env: BASE_ENV,
+      fetchImpl: mockFetch,
+      nowMs: NOW_MS,
+    });
+    assert.equal(arrayRes.status, 200);
+    assert.equal(arrayRes.body.ok, true);
+    if (arrayRes.body.ok) {
+      assert.equal(arrayRes.body.usage.exportVideoCount, 88);
+      assert.equal(arrayRes.body.demucs.runsAll, 0);
+    }
+  } finally {
+    console.warn = prevWarn;
   }
 });

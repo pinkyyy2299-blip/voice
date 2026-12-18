@@ -9,7 +9,8 @@
  * - Validates `targetUserId` format before constructing PostgREST queries (always URL-encoded).
  * - Uses `SUPABASE_SERVICE_ROLE_KEY` via `buildSupabaseServiceHeaders` (supports `sb_secret_` & JWT).
  * - Temporarily decrypts `user_api_vault` on the server (supporting both `v2` AES-256-GCM and `v1` legacy)
- *   without ever persisting plaintext keys to DB or writing plaintext keys to logs.
+ *   only to compute masked previews — never returns plaintext API keys in responses, persists them to DB,
+ *   or writes them to logs.
  * - Strictly sets `Cache-Control: no-store, no-cache, must-revalidate` and `Pragma: no-cache`.
  * - Redacts `VAULT_MASTER_SECRET`, `SUPABASE_SERVICE_ROLE_KEY`, and caller tokens from any error output.
  */
@@ -84,13 +85,10 @@ export interface AdminUserDemucsSummary {
 }
 
 export interface AdminUserVaultKeyItem {
-  id: string;
-  label: string;
-  key: string;
   maskedKey: string;
+  label: string;
   status: 'ready' | 'cooldown' | 'invalid';
   addedAt: string;
-  lastError?: string;
 }
 
 export interface AdminUserVaultSummary {
@@ -158,7 +156,7 @@ export function estimateDemucsGpuSecForAudio(audioDurationSec: number): number {
 }
 
 /**
- * Aggregates up to 200 recent `usage_logs` rows for a single user.
+ * Aggregates up to 20 recent `usage_logs` rows for a single user.
  */
 export function aggregateAdminUserUsageLogs(
   rows: readonly RawUsageLogRow[]
@@ -283,6 +281,7 @@ export function normalizeDecryptedVaultForAdmin(decrypted: unknown): {
   };
   const rawKeys = Array.isArray(state.keys) ? state.keys : [];
   const keys: AdminUserVaultKeyItem[] = [];
+  let firstKeyId: string | null = null;
 
   for (let i = 0; i < rawKeys.length; i += 1) {
     const item = rawKeys[i];
@@ -290,6 +289,9 @@ export function normalizeDecryptedVaultForAdmin(decrypted: unknown): {
     const rec = item as Record<string, unknown>;
     const rawKey = typeof rec.key === 'string' ? rec.key.trim() : '';
     if (!rawKey) continue;
+    if (firstKeyId === null) {
+      firstKeyId = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : `key-${i + 1}`;
+    }
     const rawStatus = typeof rec.status === 'string' ? rec.status.trim() : '';
     const status: AdminUserVaultKeyItem['status'] =
       rawStatus === 'invalid'
@@ -298,25 +300,20 @@ export function normalizeDecryptedVaultForAdmin(decrypted: unknown): {
           ? 'cooldown'
           : 'ready';
     keys.push({
-      id: typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : `key-${i + 1}`,
+      maskedKey: maskApiKey(rawKey),
       label:
         typeof rec.label === 'string' && rec.label.trim()
           ? rec.label.trim()
           : `API Key #${i + 1}`,
-      key: rawKey,
-      maskedKey: maskApiKey(rawKey),
       status,
       addedAt: typeof rec.addedAt === 'string' ? rec.addedAt : '',
-      ...(typeof rec.lastError === 'string' && rec.lastError.trim()
-        ? { lastError: rec.lastError.trim() }
-        : {}),
     });
   }
 
   const activeKeyId =
     typeof state.activeKeyId === 'string' && state.activeKeyId.trim()
       ? state.activeKeyId.trim()
-      : keys[0]?.id ?? null;
+      : firstKeyId;
 
   return {
     keys,
@@ -512,7 +509,7 @@ export async function handleAdminUserDetailsRequest(params: {
   const fetchUsageRows = async (): Promise<RawUsageLogRow[]> => {
     try {
       let res = await fetchWithTimeout(
-        `${baseUrl}/rest/v1/usage_logs?user_id=eq.${encodedUserId}&select=id,action,video_duration_sec,detail,created_at&order=created_at.desc&limit=1000`,
+        `${baseUrl}/rest/v1/usage_logs?user_id=eq.${encodedUserId}&select=id,action,video_duration_sec,detail,created_at&order=created_at.desc&limit=20`,
         { method: 'GET', headers: serviceHeaders },
         fetchImpl
       );
@@ -520,7 +517,7 @@ export async function handleAdminUserDetailsRequest(params: {
         const errText = await res.text().catch(() => '');
         if (/42703|PGRST204|column|detail/i.test(errText)) {
           res = await fetchWithTimeout(
-            `${baseUrl}/rest/v1/usage_logs?user_id=eq.${encodedUserId}&select=id,action,video_duration_sec,created_at&order=created_at.desc&limit=1000`,
+            `${baseUrl}/rest/v1/usage_logs?user_id=eq.${encodedUserId}&select=id,action,video_duration_sec,created_at&order=created_at.desc&limit=20`,
             { method: 'GET', headers: serviceHeaders },
             fetchImpl
           );
@@ -539,13 +536,13 @@ export async function handleAdminUserDetailsRequest(params: {
   const fetchDemucsRows = async (): Promise<RawVocalRemovalUsageRow[]> => {
     try {
       let res = await fetchWithTimeout(
-        `${baseUrl}/rest/v1/vocal_removal_usage?user_id=eq.${encodedUserId}&select=id,created_at,audio_duration_sec&order=created_at.desc&limit=1000`,
+        `${baseUrl}/rest/v1/vocal_removal_usage?user_id=eq.${encodedUserId}&select=id,created_at,audio_duration_sec&order=created_at.desc&limit=20`,
         { method: 'GET', headers: serviceHeaders },
         fetchImpl
       );
       if (!res.ok) {
         res = await fetchWithTimeout(
-          `${baseUrl}/rest/v1/vocal_removal_usage?user_id=eq.${encodedUserId}&select=id,created_at&order=created_at.desc&limit=1000`,
+          `${baseUrl}/rest/v1/vocal_removal_usage?user_id=eq.${encodedUserId}&select=id,created_at&order=created_at.desc&limit=20`,
           { method: 'GET', headers: serviceHeaders },
           fetchImpl
         );
@@ -555,6 +552,61 @@ export async function handleAdminUserDetailsRequest(params: {
       return Array.isArray(data) ? (data as RawVocalRemovalUsageRow[]) : [];
     } catch {
       return [];
+    }
+  };
+
+  const parseNonNegativeInt = (raw: unknown): number | null => {
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+      return Math.floor(raw);
+    }
+    if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) {
+      const parsed = Number(raw.trim());
+      return Number.isSafeInteger(parsed) ? parsed : null;
+    }
+    return null;
+  };
+
+  const fetchUsageSummaryRpc = async (): Promise<{
+    totalExports: number | null;
+    totalVocalRemovals: number | null;
+  } | null> => {
+    try {
+      const res = await fetchWithTimeout(
+        `${baseUrl}/rest/v1/rpc/admin_get_user_usage_summary`,
+        {
+          method: 'POST',
+          headers: buildSupabaseServiceHeaders(serviceRoleKey, {
+            'Content-Type': 'application/json',
+          }),
+          body: JSON.stringify({ target_user_id: targetUserId }),
+        },
+        fetchImpl
+      );
+      if (!res.ok) {
+        console.warn('[ADMIN_USER_DETAILS] admin_get_user_usage_summary RPC failed, using fallback counts', {
+          status: res.status,
+        });
+        return null;
+      }
+      const data = (await res.json().catch(() => null)) as unknown;
+      const row = Array.isArray(data) ? data[0] : data;
+      if (!row || typeof row !== 'object') {
+        console.warn('[ADMIN_USER_DETAILS] admin_get_user_usage_summary RPC returned empty payload, using fallback counts');
+        return null;
+      }
+      const rec = row as Record<string, unknown>;
+      const totalExports = parseNonNegativeInt(rec.total_exports);
+      const totalVocalRemovals = parseNonNegativeInt(rec.total_vocal_removals);
+      if (totalExports === null && totalVocalRemovals === null) {
+        console.warn('[ADMIN_USER_DETAILS] admin_get_user_usage_summary RPC missing expected counts, using fallback counts');
+        return null;
+      }
+      return { totalExports, totalVocalRemovals };
+    } catch (err) {
+      console.warn('[ADMIN_USER_DETAILS] admin_get_user_usage_summary RPC error, using fallback counts', {
+        reason: err instanceof Error ? err.name : 'UnknownError',
+      });
+      return null;
     }
   };
 
@@ -580,10 +632,11 @@ export async function handleAdminUserDetailsRequest(params: {
   };
 
   try {
-    const [profileResult, usageRows, demucsRows, vaultRow] = await Promise.all([
+    const [profileResult, usageRows, demucsRows, usageSummaryRpc, vaultRow] = await Promise.all([
       fetchProfileRow(),
       fetchUsageRows(),
       fetchDemucsRows(),
+      fetchUsageSummaryRpc(),
       fetchVaultRow(),
     ]);
 
@@ -719,6 +772,15 @@ export async function handleAdminUserDetailsRequest(params: {
       }
     }
 
+    const usage = aggregateAdminUserUsageLogs(usageRows);
+    const demucs = aggregateAdminUserDemucsUsage(demucsRows, nowMs);
+    if (usageSummaryRpc && usageSummaryRpc.totalExports !== null) {
+      usage.exportVideoCount = usageSummaryRpc.totalExports;
+    }
+    if (usageSummaryRpc && usageSummaryRpc.totalVocalRemovals !== null) {
+      demucs.runsAll = usageSummaryRpc.totalVocalRemovals;
+    }
+
     return {
       status: 200,
       headers: ADMIN_USER_DETAILS_NO_CACHE_HEADERS,
@@ -727,8 +789,8 @@ export async function handleAdminUserDetailsRequest(params: {
         mode: 'supabase',
         fetchedAtIso: new Date(nowMs).toISOString(),
         profile,
-        usage: aggregateAdminUserUsageLogs(usageRows),
-        demucs: aggregateAdminUserDemucsUsage(demucsRows, nowMs),
+        usage,
+        demucs,
         vault,
       },
     };

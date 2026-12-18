@@ -7,6 +7,8 @@ import {
   pollDemucsPredictionById,
   resolveReplicateHardwareRate,
   runDemucsVocalRemoval,
+  signDemucsPollToken,
+  verifyDemucsPollToken,
   wantsBinaryAudioResponse,
 } from './vocalRemovalEngine';
 import { verifyAdminRequest } from './adminAuthGuard';
@@ -713,6 +715,48 @@ test('runDemucsVocalRemoval returns pending predictionId on maxPollMs budget exh
     globalThis.fetch = prevFetch;
     clearDemucsVersionCache();
   }
+});
+
+test('signDemucsPollToken and verifyDemucsPollToken bind predictionId to userId, enforce TTL, and fail closed', () => {
+  const secret = 'test-demucs-poll-secret-32-bytes!';
+  const token = signDemucsPollToken('pred_owner_42', 'user-a', secret, 60_000);
+  const parts = token.split('.');
+  assert.equal(parts.length, 3);
+  const exp = Number(parts[1]);
+
+  // Valid owner before expiry
+  assert.equal(verifyDemucsPollToken(token, 'user-a', secret, exp - 1), 'pred_owner_42');
+  assert.equal(verifyDemucsPollToken(token, 'user-a', secret, exp), 'pred_owner_42');
+
+  // IDOR: different user cannot verify user-a's token
+  assert.equal(verifyDemucsPollToken(token, 'user-b', secret, exp - 1), null);
+
+  // Wrong secret
+  assert.equal(verifyDemucsPollToken(token, 'user-a', 'other-secret', exp - 1), null);
+
+  // Expired token
+  assert.equal(verifyDemucsPollToken(token, 'user-a', secret, exp + 1), null);
+  const expiredToken = signDemucsPollToken('pred_owner_42', 'user-a', secret, -1_000);
+  assert.equal(verifyDemucsPollToken(expiredToken, 'user-a', secret), null);
+
+  // Tampered payload or signature
+  assert.equal(verifyDemucsPollToken(`pred_other_99.${parts[1]}.${parts[2]}`, 'user-a', secret, exp - 1), null);
+  assert.equal(verifyDemucsPollToken(`${parts[0]}.${exp + 5000}.${parts[2]}`, 'user-a', secret, exp - 1), null);
+  const flippedChar = parts[2][0] === 'A' ? 'B' : 'A';
+  assert.equal(
+    verifyDemucsPollToken(`${parts[0]}.${parts[1]}.${flippedChar}${parts[2].slice(1)}`, 'user-a', secret, exp - 1),
+    null
+  );
+  assert.equal(verifyDemucsPollToken(`${parts[0]}.${parts[1]}`, 'user-a', secret, exp - 1), null);
+  assert.equal(verifyDemucsPollToken('', 'user-a', secret), null);
+
+  // Empty/whitespace secret & invalid inputs fail closed
+  assert.throws(() => signDemucsPollToken('pred_owner_42', 'user-a', ''));
+  assert.throws(() => signDemucsPollToken('pred_owner_42', 'user-a', '   '));
+  assert.throws(() => signDemucsPollToken('../escape', 'user-a', secret));
+  assert.throws(() => signDemucsPollToken('pred_owner_42', '   ', secret));
+  assert.equal(verifyDemucsPollToken(token, 'user-a', '', exp - 1), null);
+  assert.equal(verifyDemucsPollToken(token, '', secret, exp - 1), null);
 });
 
 

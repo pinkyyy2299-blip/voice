@@ -1014,7 +1014,7 @@ export async function extractInstrumentalTrack(
           httpRes: Response
         ): Promise<
           | { kind: 'done'; result: InstrumentalExtractionResult }
-          | { kind: 'pending'; predictionId: string }
+          | { kind: 'pending'; predictionId: string; pollToken: string }
           | { kind: 'error'; reason: string }
         > => {
           const resContentType = (httpRes.headers.get('content-type') || '').toLowerCase();
@@ -1044,18 +1044,21 @@ export async function extractInstrumentalTrack(
             ok?: boolean;
             status?: string;
             predictionId?: string;
+            pollToken?: string;
             audioBase64?: string;
             audioUrl?: string;
             mimeType?: string;
             error?: string;
           };
 
-          if (
-            (httpRes.status === 202 || payload?.status === 'processing') &&
-            typeof payload?.predictionId === 'string' &&
-            payload.predictionId.trim()
-          ) {
-            return { kind: 'pending', predictionId: payload.predictionId.trim() };
+          if (httpRes.status === 202 || payload?.status === 'processing') {
+            const pollToken =
+              typeof payload?.pollToken === 'string' ? payload.pollToken.trim() : '';
+            const predictionId =
+              typeof payload?.predictionId === 'string' ? payload.predictionId.trim() : '';
+            if (pollToken || predictionId) {
+              return { kind: 'pending', predictionId, pollToken };
+            }
           }
 
           if (payload?.ok && typeof payload.audioUrl === 'string' && payload.audioUrl.trim()) {
@@ -1141,51 +1144,62 @@ export async function extractInstrumentalTrack(
           let outcome = await decodeDemucsHttpResponse(res);
 
           if (outcome.kind === 'pending') {
-            const pollIntervalMs = Math.max(
-              10,
-              options.pollIntervalMs ?? DEMUCS_ASYNC_POLL_INTERVAL_MS
-            );
-            const maxAsyncPollMs = Math.max(
-              pollIntervalMs,
-              options.maxAsyncPollMs ?? DEMUCS_ASYNC_POLL_MAX_MS
-            );
-            const pollStartedAt = Date.now();
-            const pollHeaders: Record<string, string> = {
-              Accept: 'audio/mpeg, application/json',
-            };
-            if (requestHeaders['Authorization']) {
-              pollHeaders['Authorization'] = requestHeaders['Authorization'];
-            }
-            if (requestHeaders['x-session-token']) {
-              pollHeaders['x-session-token'] = requestHeaders['x-session-token'];
-            }
-            if (requestHeaders['x-local-demo-user']) {
-              pollHeaders['x-local-demo-user'] = requestHeaders['x-local-demo-user'];
-            }
-
-            const pollSeparator = endpoint.includes('?') ? '&' : '?';
-            const pollUrl = `${endpoint}${pollSeparator}id=${encodeURIComponent(outcome.predictionId)}`;
-
-            while (outcome.kind === 'pending') {
-              if (Date.now() - pollStartedAt >= maxAsyncPollMs) {
-                outcome = {
-                  kind: 'error',
-                  reason: `Tách giọng AI Demucs vượt quá thời gian chờ (${Math.round(maxAsyncPollMs / 1000)} giây).`,
-                };
-                break;
+            if (!outcome.pollToken) {
+              outcome = {
+                kind: 'error',
+                reason: 'Phản hồi Demucs thiếu mã xác thực theo dõi tiến trình (pollToken).',
+              };
+            } else {
+              const pollIntervalMs = Math.max(
+                10,
+                options.pollIntervalMs ?? DEMUCS_ASYNC_POLL_INTERVAL_MS
+              );
+              const maxAsyncPollMs = Math.max(
+                pollIntervalMs,
+                options.maxAsyncPollMs ?? DEMUCS_ASYNC_POLL_MAX_MS
+              );
+              const pollStartedAt = Date.now();
+              const pollHeaders: Record<string, string> = {
+                Accept: 'audio/mpeg, application/json',
+              };
+              if (requestHeaders['Authorization']) {
+                pollHeaders['Authorization'] = requestHeaders['Authorization'];
               }
-              await waitWithAbort(pollIntervalMs, options.signal);
-              const pollRes = await fetch(pollUrl, {
-                method: 'GET',
-                headers: pollHeaders,
-                signal: options.signal,
-              });
-              if (!pollRes.ok && pollRes.status !== 202) {
-                const detail = await readServerErrorDetail(pollRes);
-                outcome = { kind: 'error', reason: detail };
-                break;
+              if (requestHeaders['x-session-token']) {
+                pollHeaders['x-session-token'] = requestHeaders['x-session-token'];
               }
-              outcome = await decodeDemucsHttpResponse(pollRes);
+              if (requestHeaders['x-local-demo-user']) {
+                pollHeaders['x-local-demo-user'] = requestHeaders['x-local-demo-user'];
+              }
+
+              const pollSeparator = endpoint.includes('?') ? '&' : '?';
+              let activePollToken = outcome.pollToken;
+
+              while (outcome.kind === 'pending') {
+                if (Date.now() - pollStartedAt >= maxAsyncPollMs) {
+                  outcome = {
+                    kind: 'error',
+                    reason: `Tách giọng AI Demucs vượt quá thời gian chờ (${Math.round(maxAsyncPollMs / 1000)} giây).`,
+                  };
+                  break;
+                }
+                await waitWithAbort(pollIntervalMs, options.signal);
+                const pollUrl = `${endpoint}${pollSeparator}token=${encodeURIComponent(activePollToken)}`;
+                const pollRes = await fetch(pollUrl, {
+                  method: 'GET',
+                  headers: pollHeaders,
+                  signal: options.signal,
+                });
+                if (!pollRes.ok && pollRes.status !== 202) {
+                  const detail = await readServerErrorDetail(pollRes);
+                  outcome = { kind: 'error', reason: detail };
+                  break;
+                }
+                outcome = await decodeDemucsHttpResponse(pollRes);
+                if (outcome.kind === 'pending' && outcome.pollToken) {
+                  activePollToken = outcome.pollToken;
+                }
+              }
             }
           }
 

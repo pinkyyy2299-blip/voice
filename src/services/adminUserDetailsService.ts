@@ -1,5 +1,5 @@
-import type { ApiKeyState, KeyPoolStatus, UsageLogEntry, UserProfile } from '../types';
-import { buildApiKeysBackupJson, maskApiKey } from '../utils/apiKeyManager';
+import type { KeyPoolStatus, UsageLogEntry, UserProfile } from '../types';
+import { maskApiKey } from '../utils/apiKeyManager';
 import { loadAccountVault } from './accountSyncService';
 import { readLocalAccounts } from './authService';
 import { LOCAL_USAGE_LOGS_STORAGE_KEY } from './commercialService';
@@ -54,13 +54,10 @@ export interface AdminUserDemucsDetail {
 }
 
 export interface AdminUserVaultKeyRecord {
-  id: string;
-  label: string;
-  key: string;
   maskedKey: string;
+  label: string;
   status: KeyPoolStatus;
   addedAt: string;
-  lastError?: string;
 }
 
 export interface AdminUserVaultDetail {
@@ -107,13 +104,6 @@ function formatYyyymmdd(date: Date = new Date()): string {
 }
 
 /**
- * Generates standardized backup filename: `khmer-keys-<email-slug>-YYYYMMDD.json`.
- */
-export function buildAdminUserKeysBackupFilename(email: string, now: Date = new Date()): string {
-  return `khmer-keys-${slugifyEmailForFilename(email)}-${formatYyyymmdd(now)}.json`;
-}
-
-/**
  * Generates standardized audit report filename: `khmer-user-report-<email-slug>-YYYYMMDD.json`.
  */
 export function buildAdminUserAuditReportFilename(email: string, now: Date = new Date()): string {
@@ -121,38 +111,14 @@ export function buildAdminUserAuditReportFilename(email: string, now: Date = new
 }
 
 /**
- * Builds a JSON backup string 100% compatible with `buildApiKeysBackupJson` / `ApiKeyManagerModal` restore.
+ * Builds a comprehensive Admin audit report JSON summarizing videos exported, AI costs, and masked API keys.
  */
-export function buildAdminUserKeysBackupJson(details: AdminUserDetailsData): string {
-  const apiKeyState: ApiKeyState = {
-    keys: details.vault.keys.map((item) => ({
-      id: item.id,
-      label: item.label,
-      key: item.key,
-      status: item.status,
-      addedAt: item.addedAt || new Date().toISOString(),
-      ...(item.lastError ? { lastError: item.lastError } : {}),
-    })),
-    activeKeyId: details.vault.activeKeyId || details.vault.keys[0]?.id || 'system',
-    autoRotateOn429: details.vault.autoRotateOn429,
-    systemKeyMeta: { status: 'ready' },
-  };
-  return buildApiKeysBackupJson(apiKeyState);
-}
-
-/**
- * Builds a comprehensive Admin audit report JSON summarizing videos exported, AI costs, and API keys.
- */
-export function buildAdminUserAuditReportJson(
-  details: AdminUserDetailsData,
-  options: { includeRawKeys: boolean }
-): string {
-  const includeRaw = Boolean(options.includeRawKeys);
+export function buildAdminUserAuditReportJson(details: AdminUserDetailsData): string {
   const report = {
     reportVersion: 1,
     exportedAt: new Date().toISOString(),
     sourceMode: details.mode,
-    includeRawKeys: includeRaw,
+    includeRawKeys: false,
     profile: {
       id: details.profile.id,
       email: details.profile.email,
@@ -188,13 +154,10 @@ export function buildAdminUserAuditReportJson(
       totalKeys: details.vault.keys.length,
       autoRotateOn429: details.vault.autoRotateOn429,
       keys: details.vault.keys.map((k) => ({
-        id: k.id,
-        label: k.label,
         maskedKey: k.maskedKey,
-        ...(includeRaw ? { key: k.key } : {}),
+        label: k.label,
         status: k.status,
         addedAt: k.addedAt,
-        ...(k.lastError ? { lastError: k.lastError } : {}),
       })),
     },
   };
@@ -338,13 +301,10 @@ export async function fetchAdminUserDetails(
 
   const loadedVault = await loadAccountVault(cleanUserId);
   const vaultKeys: AdminUserVaultKeyRecord[] = loadedVault.apiKeyState.keys.map((k) => ({
-    id: k.id,
-    label: k.label,
-    key: k.key,
     maskedKey: maskApiKey(k.key),
+    label: k.label,
     status: k.status,
     addedAt: k.addedAt,
-    ...(k.lastError ? { lastError: k.lastError } : {}),
   }));
 
   const userLogs = readLocalUsageLogsForUser(cleanUserId, options?.localUsageLogs);

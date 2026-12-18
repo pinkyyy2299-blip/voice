@@ -20,6 +20,7 @@ import {
   createDecipheriv,
   hkdfSync,
   randomBytes,
+  timingSafeEqual,
 } from 'node:crypto';
 import {
   cleanEnvString,
@@ -191,6 +192,13 @@ function extractBearerToken(headers: HeaderLookupInput): string {
   return match ? match[1].trim() : '';
 }
 
+function safeEqualToken(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
@@ -290,8 +298,16 @@ async function verifyVaultCaller(
     };
   }
 
-  const userJson = (await userRes.json().catch(() => null)) as { id?: string } | null;
+  const userJson = (await userRes.json().catch(() => null)) as {
+    id?: string;
+    email_confirmed_at?: string | null;
+    confirmed_at?: string | null;
+  } | null;
   const userId = typeof userJson?.id === 'string' ? userJson.id.trim() : '';
+  const isEmailConfirmed = Boolean(
+    (typeof userJson?.email_confirmed_at === 'string' && userJson.email_confirmed_at.trim()) ||
+      (typeof userJson?.confirmed_at === 'string' && userJson.confirmed_at.trim())
+  );
   if (!userId) {
     return {
       ok: false,
@@ -343,42 +359,72 @@ async function verifyVaultCaller(
       active_session_token?: string | null;
     }>;
     const profile = Array.isArray(rows) ? rows[0] : null;
-    if (profile) {
-      if (profile.status === 'locked') {
-        return {
-          ok: false,
-          response: {
-            status: 403,
-            body: {
-              ok: false,
-              code: 'ACCOUNT_LOCKED',
-              error: 'Tài khoản của bạn đang bị khóa.',
-            },
+    if (!profile) {
+      return {
+        ok: false,
+        response: {
+          status: 403,
+          body: {
+            ok: false,
+            code: 'FORBIDDEN',
+            error: 'Không tìm thấy hồ sơ tài khoản hợp lệ.',
           },
-        };
-      }
+        },
+      };
+    }
 
-      const isSessionExempt = profile.role === 'admin' || profile.plan === 'agency';
-      const activeDbToken =
-        typeof profile.active_session_token === 'string'
-          ? profile.active_session_token.trim()
-          : '';
-      const clientSessionToken = readHeaderValue(headers, 'x-session-token');
-      if (!isSessionExempt && activeDbToken && (!clientSessionToken || clientSessionToken !== activeDbToken)) {
-        return {
-          ok: false,
-          response: {
-            status: 401,
-            body: {
-              ok: false,
-              code: 'SESSION_REPLACED',
-              error: clientSessionToken
-                ? 'Tài khoản đã được đăng nhập trên thiết bị khác. Vui lòng đăng nhập lại.'
-                : 'Thiếu mã phiên đăng nhập hợp lệ (x-session-token). Vui lòng đăng nhập lại.',
-            },
+    if (profile.status === 'locked') {
+      return {
+        ok: false,
+        response: {
+          status: 403,
+          body: {
+            ok: false,
+            code: 'ACCOUNT_LOCKED',
+            error: 'Tài khoản của bạn đang bị khóa.',
           },
-        };
-      }
+        },
+      };
+    }
+
+    if (profile.role !== 'admin' && !isEmailConfirmed) {
+      return {
+        ok: false,
+        response: {
+          status: 403,
+          body: {
+            ok: false,
+            code: 'EMAIL_NOT_CONFIRMED',
+            error: 'Vui lòng xác minh email trước khi sử dụng Kho API Key.',
+          },
+        },
+      };
+    }
+
+    const isSessionExempt = profile.role === 'admin' || profile.plan === 'agency';
+    const activeDbToken =
+      typeof profile.active_session_token === 'string'
+        ? profile.active_session_token.trim()
+        : '';
+    const clientSessionToken = readHeaderValue(headers, 'x-session-token');
+    if (
+      !isSessionExempt &&
+      activeDbToken &&
+      (!clientSessionToken || !safeEqualToken(clientSessionToken, activeDbToken))
+    ) {
+      return {
+        ok: false,
+        response: {
+          status: 401,
+          body: {
+            ok: false,
+            code: 'SESSION_REPLACED',
+            error: clientSessionToken
+              ? 'Tài khoản đã được đăng nhập trên thiết bị khác. Vui lòng đăng nhập lại.'
+              : 'Thiếu mã phiên đăng nhập hợp lệ (x-session-token). Vui lòng đăng nhập lại.',
+          },
+        },
+      };
     }
   } catch {
     return {

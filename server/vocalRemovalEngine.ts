@@ -8,6 +8,7 @@
  * Vercel Serverless's 4.5 MB payload limit while preserving full music/SFX in `no_vocals`.
  */
 
+import crypto from 'node:crypto';
 import { notifyReplicateOutOfCredit } from './telegramNotifier.ts';
 
 export const MAX_VOCAL_REMOVAL_BYTES = 20 * 1024 * 1024; // 20 MB binary ceiling
@@ -1349,3 +1350,88 @@ export async function fetchReplicateUsageSummary(
     };
   }
 }
+
+const DEFAULT_DEMUCS_POLL_TOKEN_TTL_MS = 15 * 60 * 1000;
+const DEMUCS_POLL_EXP_REGEX = /^\d{1,16}$/;
+
+/**
+ * Signs an HMAC-SHA256 poll token binding a Replicate `predictionId` to its owning `userId`
+ * and an expiration timestamp (`<predictionId>.<exp>.<sig>`).
+ * Fails closed (throws) when `secret`, `userId`, or `predictionId` is missing/invalid.
+ */
+export function signDemucsPollToken(
+  predictionId: string,
+  userId: string,
+  secret: string,
+  ttlMs = DEFAULT_DEMUCS_POLL_TOKEN_TTL_MS
+): string {
+  const cleanPredictionId = typeof predictionId === 'string' ? predictionId.trim() : '';
+  const cleanUserId = typeof userId === 'string' ? userId.trim() : '';
+  const cleanSecret = typeof secret === 'string' ? secret.trim() : '';
+
+  if (!DEMUCS_PREDICTION_ID_REGEX.test(cleanPredictionId)) {
+    throw new Error('Mã tiến trình Demucs (predictionId) không hợp lệ.');
+  }
+  if (!cleanUserId) {
+    throw new Error('Thiếu mã người dùng hợp lệ để ký mã theo dõi Demucs.');
+  }
+  if (!cleanSecret) {
+    throw new Error('DEMUCS_POLL_SECRET chưa được cấu hình trên máy chủ.');
+  }
+
+  const effectiveTtlMs =
+    typeof ttlMs === 'number' && Number.isFinite(ttlMs) ? ttlMs : DEFAULT_DEMUCS_POLL_TOKEN_TTL_MS;
+  const exp = Math.floor(Date.now() + effectiveTtlMs);
+  const payload = `${cleanPredictionId}.${exp}`;
+  const sig = crypto
+    .createHmac('sha256', cleanSecret)
+    .update(`${cleanUserId}:${payload}`)
+    .digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+/**
+ * Verifies an HMAC-SHA256 Demucs poll token for the authenticated `userId` using
+ * constant-time comparison (`crypto.timingSafeEqual`).
+ * Returns the verified `predictionId`, or `null` if invalid, expired, mismatched, or secret is unset.
+ */
+export function verifyDemucsPollToken(
+  token: string,
+  userId: string,
+  secret: string,
+  nowMs = Date.now()
+): string | null {
+  if (typeof token !== 'string' || typeof userId !== 'string' || typeof secret !== 'string') {
+    return null;
+  }
+  const cleanSecret = secret.trim();
+  const cleanUserId = userId.trim();
+  const cleanToken = token.trim();
+  if (!cleanSecret || !cleanUserId || !cleanToken) {
+    return null;
+  }
+
+  const parts = cleanToken.split('.');
+  if (parts.length !== 3) return null;
+  const [predictionId, expStr, sig] = parts;
+  if (!DEMUCS_PREDICTION_ID_REGEX.test(predictionId)) return null;
+  if (!DEMUCS_POLL_EXP_REGEX.test(expStr)) return null;
+  if (!sig) return null;
+
+  const exp = Number(expStr);
+  if (!Number.isSafeInteger(exp) || !Number.isFinite(nowMs) || exp < nowMs) {
+    return null;
+  }
+
+  const expectedSig = crypto
+    .createHmac('sha256', cleanSecret)
+    .update(`${cleanUserId}:${predictionId}.${expStr}`)
+    .digest('base64url');
+  const bufA = Buffer.from(sig, 'utf8');
+  const bufB = Buffer.from(expectedSig, 'utf8');
+  if (bufA.length !== bufB.length || !crypto.timingSafeEqual(bufA, bufB)) {
+    return null;
+  }
+  return predictionId;
+}
+
