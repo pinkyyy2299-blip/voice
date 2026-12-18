@@ -9,6 +9,7 @@ import type {
 export const SYSTEM_KEY_ID = 'system';
 export const API_KEY_STORAGE_KEY = 'khmer_studio_gemini_keys_v1';
 export const DEFAULT_COOLDOWN_SEC = 15 * 60; // 15 minutes default when 429 omits retryDelay
+export const TEST_KEY_429_COOLDOWN_SEC = 60; // 60 seconds default when manual key test hits 429 without retryDelay
 export const MAX_POOL_KEYS = 200;
 
 export const DEFAULT_SYSTEM_KEY_META: SystemKeyMeta = {
@@ -774,6 +775,10 @@ export function estimateKeyPoolDailyCapacity(
 
 export interface ConcurrentKeyTestOptions<TItem, TResult> {
   concurrency?: number;
+  /** Optional minimum pacing delay in milliseconds between consecutive test starts (default 0). */
+  delayBetweenStartsMs?: number;
+  /** Optional sleep implementation for deterministic unit testing. */
+  sleep?: (ms: number) => Promise<void>;
   signal?: AbortSignal;
   onItemComplete?: (
     completed: number,
@@ -784,7 +789,8 @@ export interface ConcurrentKeyTestOptions<TItem, TResult> {
 }
 
 /**
- * Runs asynchronous key health checks with bounded concurrency (capped at 3 concurrent requests).
+ * Runs asynchronous key health checks with bounded concurrency (capped at 3 concurrent requests)
+ * and optional pacing delay between starts to avoid self-inflicted 429 cascades on large vaults.
  */
 export async function runConcurrentKeyTests<TItem, TResult>(
   items: readonly TItem[],
@@ -799,9 +805,38 @@ export async function runConcurrentKeyTests<TItem, TResult>(
     1,
     Math.min(MAX_CONCURRENT_KEY_TESTS, Math.floor(requestedConcurrency), total)
   );
+  const delayBetweenStartsMs =
+    typeof options?.delayBetweenStartsMs === 'number' &&
+    Number.isFinite(options.delayBetweenStartsMs) &&
+    options.delayBetweenStartsMs > 0
+      ? Math.floor(options.delayBetweenStartsMs)
+      : 0;
+  const sleepFn =
+    options?.sleep ??
+    ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+
   const results = new Array<TResult>(total);
   let nextIndex = 0;
   let completed = 0;
+  let startGate: Promise<void> = Promise.resolve();
+
+  const acquireStartSlot = async (itemIndex: number): Promise<boolean> => {
+    if (options?.signal?.aborted) return false;
+    if (delayBetweenStartsMs <= 0 || itemIndex === 0) return true;
+    let releaseNext!: () => void;
+    const prevGate = startGate;
+    startGate = new Promise<void>((resolve) => {
+      releaseNext = resolve;
+    });
+    await prevGate;
+    try {
+      if (options?.signal?.aborted) return false;
+      await sleepFn(delayBetweenStartsMs);
+      return !options?.signal?.aborted;
+    } finally {
+      releaseNext();
+    }
+  };
 
   const worker = async (): Promise<void> => {
     while (true) {
@@ -809,6 +844,9 @@ export async function runConcurrentKeyTests<TItem, TResult>(
       const currentIdx = nextIndex;
       if (currentIdx >= total) return;
       nextIndex += 1;
+
+      const canStart = await acquireStartSlot(currentIdx);
+      if (!canStart) return;
 
       const item = items[currentIdx];
       const result = await tester(item, currentIdx);

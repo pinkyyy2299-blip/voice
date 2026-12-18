@@ -17,6 +17,7 @@ import {
   isPoolKeyInErrorState,
   loadApiKeyState,
   maskApiKey,
+  MAX_CONCURRENT_KEY_TESTS,
   parseApiKeysBackupJson,
   parseBulkApiKeys,
   parseRetryAfterSeconds,
@@ -28,6 +29,7 @@ import {
   summarizeApiKeyVaultCounts,
   summarizePoolHealth,
   SYSTEM_KEY_ID,
+  TEST_KEY_429_COOLDOWN_SEC,
   updatePoolKeyStatus,
 } from './apiKeyManager';
 import { VoicePreviewCache } from './voicePreviewCache';
@@ -452,5 +454,53 @@ test('partitionProblemCustomKeyIds separates invalid (400/403) keys from 429 coo
   assert.equal(counts.customErrorCount, 2);
   assert.equal(counts.totalCount, SAMPLE_STATE.keys.length);
 });
+
+test('TEST_KEY_429_COOLDOWN_SEC is 60s while preserving DEFAULT_COOLDOWN_SEC=900 and MAX_CONCURRENT_KEY_TESTS=3, and runConcurrentKeyTests paces starts with delayBetweenStartsMs', async () => {
+  assert.equal(TEST_KEY_429_COOLDOWN_SEC, 60);
+  assert.equal(DEFAULT_COOLDOWN_SEC, 900);
+  assert.equal(MAX_CONCURRENT_KEY_TESTS, 3);
+
+  const sleeps: number[] = [];
+  const startedOrder: string[] = [];
+  const results = await runConcurrentKeyTests(
+    ['k1', 'k2', 'k3', 'k4'],
+    async (item) => {
+      startedOrder.push(item);
+      return `ok:${item}`;
+    },
+    {
+      concurrency: 1,
+      delayBetweenStartsMs: 350,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    }
+  );
+
+  assert.deepEqual(startedOrder, ['k1', 'k2', 'k3', 'k4']);
+  assert.deepEqual(results, ['ok:k1', 'ok:k2', 'ok:k3', 'ok:k4']);
+  // 4 items paced sequentially -> 3 inter-start sleeps of 350ms
+  assert.deepEqual(sleeps, [350, 350, 350]);
+
+  // AbortSignal stops pacing immediately without running remaining items
+  const controller = new AbortController();
+  const abortedOrder: string[] = [];
+  await runConcurrentKeyTests(
+    ['a1', 'a2', 'a3'],
+    async (item) => {
+      abortedOrder.push(item);
+      if (item === 'a1') controller.abort();
+      return item;
+    },
+    {
+      concurrency: 1,
+      delayBetweenStartsMs: 350,
+      signal: controller.signal,
+      sleep: async () => {},
+    }
+  );
+  assert.deepEqual(abortedOrder, ['a1']);
+});
+
 
 

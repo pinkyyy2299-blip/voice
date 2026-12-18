@@ -40,7 +40,6 @@ import type {
 import {
   type ApiKeyStatusFilter,
   buildApiKeysBackupJson,
-  DEFAULT_COOLDOWN_SEC,
   estimateKeyPoolDailyCapacity,
   filterCustomApiKeys,
   formatCountdownMs,
@@ -54,6 +53,7 @@ import {
   shouldShowSystemKeyInFilter,
   summarizeApiKeyVaultCounts,
   SYSTEM_KEY_ID,
+  TEST_KEY_429_COOLDOWN_SEC,
 } from '../utils/apiKeyManager';
 import {
   clearAllKeyModelQuotas,
@@ -62,7 +62,7 @@ import {
   subscribeKeyModelQuotas,
   type KeyTierBadgeStatus,
 } from '../utils/geminiModelSelector';
-import { testGeminiApiKey } from '../services/studioApi';
+import { fetchZeroConfigStatus, testGeminiApiKey } from '../services/studioApi';
 
 export type ApiKeyModalTab = 'single' | 'bulk';
 
@@ -73,6 +73,7 @@ interface ApiKeyManagerModalProps {
   onClose: () => void;
   apiKeyState: ApiKeyState;
   hasSystemEnvKey: boolean;
+  isAdmin?: boolean;
   onAddKey: (label: string, key: string) => void;
   onBulkAddKeys: (
     added: StoredApiKey[],
@@ -149,6 +150,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   onClose,
   apiKeyState,
   hasSystemEnvKey,
+  isAdmin = false,
   onAddKey,
   onBulkAddKeys,
   onSelectActiveKey,
@@ -194,6 +196,8 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   const [testingKeyId, setTestingKeyId] = useState<string | null>(null);
   const [isBatchTesting, setIsBatchTesting] = useState(false);
   const [batchTestModeLabel, setBatchTestModeLabel] = useState<'all' | 'errors'>('all');
+  const [batchTestIsSequential, setBatchTestIsSequential] = useState(false);
+  const [lastBatch429Count, setLastBatch429Count] = useState(0);
   const [batchProgress, setBatchProgress] = useState<{
     completed: number;
     total: number;
@@ -309,7 +313,14 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     [apiKeyState.keys, nowMs]
   );
 
-  const testableKeyCount = apiKeyState.keys.length + (hasSystemEnvKey ? 1 : 0);
+  const includeSystemInBulkTest =
+    hasSystemEnvKey && apiKeyState.keys.length === 0 && Boolean(isAdmin);
+  const testableKeyCount = apiKeyState.keys.length + (includeSystemInBulkTest ? 1 : 0);
+  const hasAqPrefixKey = useMemo(
+    () => apiKeyState.keys.some((k) => k.key.trim().startsWith('AQ.')),
+    [apiKeyState.keys]
+  );
+  const showSharedQuotaWarning = hasAqPrefixKey || lastBatch429Count >= 5;
 
   const hasAnyPerModelCooldown = useMemo(() => {
     void quotaVersion;
@@ -525,12 +536,38 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   ) => {
     setTestingKeyId(keyId);
     try {
+      if (keyId === SYSTEM_KEY_ID && !isAdmin) {
+        const trialStatus = await fetchZeroConfigStatus();
+        if (trialStatus && trialStatus.enabled && trialStatus.poolKeyCount > 0) {
+          clearKeyModelQuotasForKey(SYSTEM_KEY_ID);
+          onUpdateKeyStatus(SYSTEM_KEY_ID, 'ready');
+          onNotify(
+            'success',
+            'Kho API dùng thử hệ thống sẵn sàng',
+            `${trialStatus.poolKeyCount} Key trên máy chủ · Hạn mức hôm nay: ${trialStatus.dailyUsed}/${trialStatus.dailyLimit} video.`
+          );
+        } else if (trialStatus) {
+          onNotify(
+            'warning',
+            'Kho API dùng thử hệ thống tạm chưa sẵn sàng',
+            'Bạn có thể thêm Gemini API Key cá nhân miễn phí (60 giây) để chạy ngay.'
+          );
+        } else {
+          onNotify(
+            'error',
+            'Không thể kiểm tra Kho API dùng thử hệ thống',
+            'Vui lòng thử lại sau ít giây hoặc thêm Gemini API Key cá nhân.'
+          );
+        }
+        return;
+      }
+
       const res = await testGeminiApiKey(rawKey);
       if (res.ok) {
         onUpdateKeyStatus(keyId, 'ready');
         onNotify('success', `${displayName} sẵn sàng hoạt động`, res.message);
       } else if (res.isRateLimit) {
-        const waitSec = res.retryAfterSec ?? DEFAULT_COOLDOWN_SEC;
+        const waitSec = res.retryAfterSec ?? TEST_KEY_429_COOLDOWN_SEC;
         onUpdateKeyStatus(keyId, 'cooldown', {
           cooldownUntil: Date.now() + waitSec * 1000,
           lastError: res.error,
@@ -581,12 +618,18 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     batchAbortRef.current?.abort();
     const controller = new AbortController();
     batchAbortRef.current = controller;
+    const isLargeBatch = targets.length > 10;
+    const effectiveConcurrency = isLargeBatch ? 1 : MAX_CONCURRENT_KEY_TESTS;
+    const effectiveDelayMs = isLargeBatch ? 350 : 0;
+
     setBatchTestModeLabel(mode);
+    setBatchTestIsSequential(isLargeBatch);
     setIsBatchTesting(true);
     let readyCount = 0;
     let cooldownCount = 0;
     let invalidCount = 0;
     let skippedCount = 0;
+    setLastBatch429Count(0);
     setBatchProgress({
       completed: 0,
       total: targets.length,
@@ -611,7 +654,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
               return 'ready' as const;
             }
             if (res.isRateLimit) {
-              const waitSec = res.retryAfterSec ?? DEFAULT_COOLDOWN_SEC;
+              const waitSec = res.retryAfterSec ?? TEST_KEY_429_COOLDOWN_SEC;
               onUpdateKeyStatus(target.id, 'cooldown', {
                 cooldownUntil: Date.now() + waitSec * 1000,
                 lastError: res.error,
@@ -633,13 +676,15 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
           }
         },
         {
-          concurrency: MAX_CONCURRENT_KEY_TESTS,
+          concurrency: effectiveConcurrency,
+          delayBetweenStartsMs: effectiveDelayMs,
           signal: controller.signal,
           onItemComplete: (completed, total, outcome) => {
             if (outcome === 'ready') readyCount += 1;
             else if (outcome === 'cooldown') cooldownCount += 1;
             else if (outcome === 'invalid') invalidCount += 1;
             else if (outcome === 'skipped') skippedCount += 1;
+            setLastBatch429Count(cooldownCount);
             setBatchProgress({
               completed,
               total,
@@ -657,7 +702,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
         onNotify(
           readyCount > 0 ? 'success' : 'warning',
           `Đã kiểm tra xong ${targets.length} Key`,
-          `Sẵn sàng: ${readyCount} · Đang nghỉ 429: ${cooldownCount} · Key lỗi: ${invalidCount}${skippedSuffix}`
+          `Sẵn sàng: ${readyCount} · Đang nghỉ 429: ${cooldownCount} · Key hỏng: ${invalidCount}${skippedSuffix}`
         );
       }
     } finally {
@@ -670,7 +715,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
 
   const handleTestAllKeys = async () => {
     const targets: Array<{ id: string; rawKey: string | null; label: string }> = [
-      ...(hasSystemEnvKey
+      ...(includeSystemInBulkTest
         ? [
             {
               id: SYSTEM_KEY_ID,
@@ -691,7 +736,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   const handleRecheckErrorKeys = async () => {
     const targets: Array<{ id: string; rawKey: string | null; label: string }> = [];
     if (
-      hasSystemEnvKey &&
+      includeSystemInBulkTest &&
       (vaultCounts.systemStatus === 'cooldown' || vaultCounts.systemStatus === 'invalid')
     ) {
       targets.push({
@@ -935,8 +980,8 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
               </span>
             )}
 
-            {/* Compact Pro / Flash Indicators (Hidden when system key is unconfigured) */}
-            {!isUnconfiguredSystem && proBadge && flashBadge ? (
+            {/* Compact Pro / Flash Indicators (Hidden when system key is unconfigured or for non-admin trial pool row) */}
+            {!isUnconfiguredSystem && !(params.isSystem && !isAdmin) && proBadge && flashBadge ? (
               <div className="hidden md:inline-flex items-center gap-2 pl-1 border-l border-slate-200 dark:border-white/10 shrink-0">
                 {renderCompactTierIndicator('Pro', proBadge)}
                 {renderCompactTierIndicator('Flash', flashBadge)}
@@ -1145,6 +1190,15 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 >
                   Key lỗi: {vaultCounts.errorCount}
                 </button>
+
+                {vaultCounts.errorCount > 0 ? (
+                  <span
+                    data-testid="api-key-error-breakdown"
+                    className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap"
+                  >
+                    429: {vaultCounts.cooldownCount} · Hỏng: {vaultCounts.invalidCount}
+                  </span>
+                ) : null}
               </div>
             </div>
 
@@ -1611,6 +1665,29 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             </label>
           </div>
 
+          {/* Soft non-blocking advisory when AQ. keys exist or >= 5 keys hit 429 in batch test */}
+          {showSharedQuotaWarning ? (
+            <div
+              data-testid="api-key-shared-quota-warning"
+              className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 flex items-start gap-2 text-[11px] text-amber-900 dark:text-amber-200"
+            >
+              <AlertTriangle
+                className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5"
+                aria-hidden="true"
+              />
+              <div className="space-y-0.5 leading-snug">
+                <p className="font-bold">
+                  Lưu ý về hạn mức dùng chung theo Google Cloud Project (429):
+                </p>
+                <p>
+                  {hasAqPrefixKey
+                    ? 'Phát hiện API Key bắt đầu bằng tiền tố AQ. (Vertex/Express). Các Key cùng 1 Google Cloud Project sẽ chia sẻ chung 1 hạn mức RPM/RPD — để chạy mượt không chạm 429 dây chuyền, hãy ưu tiên tạo Key Google AI Studio (AIzaSy...) ở các Project hoặc Gmail khác nhau.'
+                    : `Vừa có ${lastBatch429Count} Key chạm 429 khi kiểm tra. Nếu nhiều Key được tạo trong cùng 1 Google Cloud Project, chúng sẽ dùng chung 1 hạn mức RPM/RPD — nên tạo Key Google AI Studio (AIzaSy...) ở nhiều Project/Gmail tách biệt.`}
+                </p>
+              </div>
+            </div>
+          ) : null}
+
           {/* Compact Batch Test Progress Bar */}
           {batchProgress ? (
             <div
@@ -1620,7 +1697,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                 <span className="font-semibold text-slate-700 dark:text-slate-200">
                   {isBatchTesting
-                    ? `Đang kiểm tra ${batchTestModeLabel === 'errors' ? 'Key lỗi' : 'song song'} (tối đa ${MAX_CONCURRENT_KEY_TESTS} luồng): ${batchProgress.completed}/${batchProgress.total} Key`
+                    ? `Đang kiểm tra ${batchTestModeLabel === 'errors' ? 'Key lỗi' : batchTestIsSequential ? 'tuần tự giãn nhịp chống 429' : `song song (tối đa ${MAX_CONCURRENT_KEY_TESTS} luồng)`}: ${batchProgress.completed}/${batchProgress.total} Key`
                     : `Kết quả kiểm tra (${batchProgress.completed}/${batchProgress.total} Key):`}
                 </span>
                 <div className="flex items-center gap-2 font-mono tabular-nums">
@@ -1631,7 +1708,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                     429: {batchProgress.cooldown}
                   </span>
                   <span className="text-rose-600 dark:text-rose-400">
-                    Lỗi: {batchProgress.invalid}
+                    Hỏng: {batchProgress.invalid}
                   </span>
                   {batchProgress.skipped > 0 ? (
                     <span className="text-slate-600 dark:text-slate-300">
@@ -1676,10 +1753,12 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             {showSystemRow
               ? renderCompactRow({
                   id: SYSTEM_KEY_ID,
-                  label: 'Key mặc định của hệ thống',
-                  hoverTitle: hasSystemEnvKey
-                    ? 'Sử dụng GEMINI_API_KEY cấu hình sẵn trên máy chủ'
-                    : 'Chưa phát hiện biến môi trường GEMINI_API_KEY trên máy chủ',
+                  label: isAdmin ? 'Key mặc định của hệ thống' : 'Kho API dùng thử hệ thống',
+                  hoverTitle: !isAdmin
+                    ? 'Tài khoản dùng thử sử dụng Kho API chung trên máy chủ'
+                    : hasSystemEnvKey
+                      ? 'Sử dụng GEMINI_API_KEY cấu hình sẵn trên máy chủ'
+                      : 'Chưa phát hiện biến môi trường GEMINI_API_KEY trên máy chủ',
                   rawKey: null,
                   poolStatus: apiKeyState.systemKeyMeta?.status ?? 'ready',
                   cooldownUntil: apiKeyState.systemKeyMeta?.cooldownUntil,

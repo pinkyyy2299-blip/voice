@@ -62,6 +62,35 @@ export interface AdminTrialPoolSavePayload {
   clearSystemKeys?: boolean;
 }
 
+export type AdminPoolProbeQuotaType =
+  | 'ok'
+  | 'rpm_429'
+  | 'rpd_429'
+  | 'limit_zero'
+  | 'invalid'
+  | 'error';
+
+export interface AdminTrialPoolProbeItem {
+  maskedKey: string;
+  label: string;
+  httpStatus: number;
+  quotaType: AdminPoolProbeQuotaType;
+  shortReason: string;
+}
+
+export interface AdminTrialPoolProbeResponse {
+  ok: true;
+  action: 'probe';
+  model: string;
+  probedAt: string;
+  enabled: boolean;
+  activeSourceResolved: 'system_pool' | 'admin_vault' | 'env_fallback' | 'none';
+  totalPoolKeys: number;
+  probedCount: number;
+  summary: Record<AdminPoolProbeQuotaType, number>;
+  results: AdminTrialPoolProbeItem[];
+}
+
 async function buildAdminHeaders(adminUser: UserProfile): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
@@ -148,6 +177,39 @@ export async function saveAdminTrialPoolConfig(
       ok: false,
       error:
         err instanceof Error ? err.message : 'Lỗi kết nối máy chủ khi lưu Kho API dùng thử.',
+    };
+  }
+}
+
+export async function probeAdminTrialPoolKeys(
+  adminUser: UserProfile
+): Promise<{ ok: boolean; data?: AdminTrialPoolProbeResponse; error?: string }> {
+  try {
+    const headers = await buildAdminHeaders(adminUser);
+    headers['Content-Type'] = 'application/json';
+    const res = await fetch('/api/admin-trial-pool', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ action: 'probe' }),
+      cache: 'no-store',
+    });
+    const json = (await res.json().catch(() => null)) as
+      | (AdminTrialPoolProbeResponse & { error?: string })
+      | null;
+    if (!res.ok || !json?.ok || !Array.isArray(json.results)) {
+      return {
+        ok: false,
+        error: json?.error || `Chẩn đoán Kho API dùng thử thất bại (HTTP ${res.status}).`,
+      };
+    }
+    return { ok: true, data: json };
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Lỗi kết nối máy chủ khi chẩn đoán Kho API dùng thử.',
     };
   }
 }

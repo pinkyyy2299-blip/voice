@@ -4,6 +4,7 @@ import type { ApiKeyState } from '../types';
 import {
   DEFAULT_COOLDOWN_SEC,
   DEFAULT_SYSTEM_KEY_META,
+  SYSTEM_KEY_ID,
   acquireKeyLease,
   releaseKeyLease,
   resetKeyLoadTracker,
@@ -28,6 +29,7 @@ import {
   resetSystemKeyCooldownGateForTesting,
   setServerHasSystemApiKey,
   StudioApiError,
+  SYSTEM_TRIAL_DAILY_QUOTA_EXHAUSTED_MESSAGE,
   SYSTEM_TRIAL_MAX_SHORT_429_RETRIES,
   SYSTEM_TRIAL_OVERLOAD_MESSAGE,
   synthesizeSingleLineTts,
@@ -58,6 +60,7 @@ import {
   getKeyModelQuotaStatus,
   isKeyModelAvailable,
   isModelDeprioritizedForZeroQuotaSession,
+  markKeyModelUnavailable,
   RPM_COOLDOWN_SEC,
 } from '../utils/geminiModelSelector';
 
@@ -3747,6 +3750,152 @@ test('SYSTEM_KEY_ID 429 countdown is abortable, respects 4 retries / 75s budget,
     resetSystemKeyCooldownGateForTesting();
   }
 });
+
+test('0-BYOK trial mode bails out immediately on pure per-day 429 (no 4x retry loop) and never locks SYSTEM_KEY_ID in client Flash× quota store', async () => {
+  const T0 = 1_790_000_000_000;
+  const emptyState: ApiKeyState = {
+    activeKeyId: SYSTEM_KEY_ID,
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [],
+  };
+
+  resetSystemKeyCooldownGateForTesting();
+  clearAllKeyModelQuotas();
+
+  try {
+    // 1. Even if a stale Flash× unavailable entry existed for SYSTEM_KEY_ID, 0-BYOK trial MUST NOT skip it!
+    markKeyModelUnavailable(SYSTEM_KEY_ID, 'gemini-2.5-flash');
+    let invokedWithStaleQuota = false;
+    const recovered = await executeWithProPriorityAcrossKeys(
+      async (candidate, model) => {
+        invokedWithStaleQuota = true;
+        assert.equal(candidate.id, SYSTEM_KEY_ID);
+        assert.equal(model, 'gemini-2.5-flash');
+        return 'ok-despite-stale-flash-x';
+      },
+      { kind: 'analysis', preferredModel: 'gemini-2.5-flash' },
+      { getKeyState: () => emptyState, now: () => T0 }
+    );
+    assert.equal(invokedWithStaleQuota, true);
+    assert.equal(recovered, 'ok-despite-stale-flash-x');
+
+    // 2. Pure per-day 429 (rateLimitPerDayCount > 0, rateLimitPerMinuteCount === 0) bails out in 1 attempt with ZERO sleeps
+    //    and NEVER calls onMarkKeyStatus(..., 'cooldown') or marks client model quota!
+    clearAllKeyModelQuotas();
+    const markedStatuses: Array<{ keyId: string; status: string }> = [];
+    const sleepsKeyFailover: number[] = [];
+    let keyFailoverAttempts = 0;
+
+    await assert.rejects(
+      () =>
+        executeWithKeyFailover(
+          async () => {
+            keyFailoverAttempts += 1;
+            throw new StudioApiError({
+              message: '429 RESOURCE_EXHAUSTED daily quota',
+              status: 429,
+              isRateLimit: true,
+              poolDiag: {
+                totalKeys: 15,
+                attemptedKeys: 15,
+                rateLimitPerDayCount: 15,
+                rateLimitPerMinuteCount: 0,
+                invalidCount: 0,
+                scope: 'gemini-2.5-flash',
+              },
+            });
+          },
+          {
+            getKeyState: () => emptyState,
+            now: () => T0,
+            sleep: async (ms) => {
+              sleepsKeyFailover.push(ms);
+            },
+            onMarkKeyStatus: (keyId, status) => {
+              markedStatuses.push({ keyId, status });
+            },
+          }
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof StudioApiError);
+        assert.equal(err.status, 429);
+        assert.equal(err.message, SYSTEM_TRIAL_DAILY_QUOTA_EXHAUSTED_MESSAGE);
+        return true;
+      }
+    );
+    assert.equal(keyFailoverAttempts, 1);
+    assert.equal(sleepsKeyFailover.length, 0);
+    assert.equal(markedStatuses.length, 0);
+
+    // 3. Same fast-bail guarantee in executeWithProPriorityAcrossKeys (tiered model failover)
+    const sleepsTiered: number[] = [];
+    let tieredAttempts = 0;
+    await assert.rejects(
+      () =>
+        executeWithProPriorityAcrossKeys(
+          async () => {
+            tieredAttempts += 1;
+            throw new StudioApiError({
+              message: '429 RESOURCE_EXHAUSTED daily quota',
+              status: 429,
+              isRateLimit: true,
+              poolDiag: {
+                totalKeys: 15,
+                attemptedKeys: 15,
+                rateLimitPerDayCount: 15,
+                rateLimitPerMinuteCount: 0,
+                invalidCount: 0,
+                scope: 'gemini-2.5-flash',
+              },
+            });
+          },
+          { kind: 'analysis', preferredModel: 'gemini-2.5-flash' },
+          {
+            getKeyState: () => emptyState,
+            now: () => T0,
+            sleep: async (ms) => {
+              sleepsTiered.push(ms);
+            },
+            onMarkKeyStatus: (keyId, status) => {
+              markedStatuses.push({ keyId, status });
+            },
+          }
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof StudioApiError);
+        assert.equal(err.status, 429);
+        assert.equal(err.message, SYSTEM_TRIAL_DAILY_QUOTA_EXHAUSTED_MESSAGE);
+        return true;
+      }
+    );
+    assert.equal(tieredAttempts, 1);
+    assert.equal(sleepsTiered.length, 0);
+    assert.equal(markedStatuses.length, 0);
+    assert.equal(isKeyModelAvailable(SYSTEM_KEY_ID, 'gemini-2.5-flash', T0), true);
+
+    // 4. Model 404 in 0-BYOK trial mode MUST NOT write unavailable (Flash×) into client quota store for SYSTEM_KEY_ID
+    clearAllKeyModelQuotas();
+    await assert.rejects(() =>
+      executeWithProPriorityAcrossKeys(
+        async () => {
+          throw new StudioApiError({
+            message: 'Model not found',
+            status: 404,
+            isRateLimit: false,
+          });
+        },
+        { kind: 'analysis', preferredModel: 'gemini-2.5-flash' },
+        { getKeyState: () => emptyState, now: () => T0 }
+      )
+    );
+    assert.equal(isKeyModelAvailable(SYSTEM_KEY_ID, 'gemini-2.5-flash', T0), true);
+  } finally {
+    clearAllKeyModelQuotas();
+    resetSystemKeyCooldownGateForTesting();
+  }
+});
+
 
 
 

@@ -206,6 +206,39 @@ export const SYSTEM_TRIAL_SHORT_429_MIN_WAIT_SEC = 3;
 export const SYSTEM_TRIAL_SHORT_429_DEFAULT_WAIT_SEC = 6;
 export const SYSTEM_TRIAL_OVERLOAD_MESSAGE =
   'Kho API dùng thử đang quá tải tạm thời. Vui lòng đợi vài giây rồi bấm Thử lại ngay, hoặc thêm Gemini API Key cá nhân miễn phí để chạy tốc độ cao.';
+export const SYSTEM_TRIAL_DAILY_QUOTA_EXHAUSTED_MESSAGE =
+  'Kho API dùng thử đã hết hạn mức ngày (RPD / limit: 0). Vui lòng thêm Gemini API Key cá nhân miễn phí (60 giây) để chạy tốc độ cao.';
+
+export interface PoolExecutionDiagnosticsDto {
+  totalKeys: number;
+  attemptedKeys: number;
+  rateLimitPerDayCount: number;
+  rateLimitPerMinuteCount: number;
+  invalidCount: number;
+  scope: string;
+}
+
+function parsePoolExecutionDiagnostics(raw: unknown): PoolExecutionDiagnosticsDto | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const toNonNegInt = (val: unknown): number =>
+    typeof val === 'number' && Number.isFinite(val) && val >= 0 ? Math.floor(val) : 0;
+  return {
+    totalKeys: toNonNegInt(rec.totalKeys),
+    attemptedKeys: toNonNegInt(rec.attemptedKeys),
+    rateLimitPerDayCount: toNonNegInt(rec.rateLimitPerDayCount),
+    rateLimitPerMinuteCount: toNonNegInt(rec.rateLimitPerMinuteCount),
+    invalidCount: toNonNegInt(rec.invalidCount),
+    scope: typeof rec.scope === 'string' && rec.scope.trim() ? rec.scope.trim() : 'default',
+  };
+}
+
+function isPureSystemPoolPerDayExhausted(err: StudioApiError): boolean {
+  const diag = err.poolDiag;
+  return Boolean(
+    diag && diag.rateLimitPerDayCount > 0 && diag.rateLimitPerMinuteCount === 0
+  );
+}
 
 export class StudioApiError extends Error {
   status: number;
@@ -235,6 +268,7 @@ export class StudioApiError extends Error {
   candidatesCount?: number | null;
   rawModelTextSnippet?: string;
   attempts?: MediaAnalysisAttemptDiagnostic[];
+  poolDiag?: PoolExecutionDiagnosticsDto;
 
   constructor(params: {
     message: string;
@@ -265,6 +299,7 @@ export class StudioApiError extends Error {
     candidatesCount?: number | null;
     rawModelTextSnippet?: string;
     attempts?: MediaAnalysisAttemptDiagnostic[];
+    poolDiag?: PoolExecutionDiagnosticsDto;
   }) {
     super(params.message);
     this.name = 'StudioApiError';
@@ -295,6 +330,7 @@ export class StudioApiError extends Error {
     this.candidatesCount = params.candidatesCount;
     this.rawModelTextSnippet = params.rawModelTextSnippet;
     this.attempts = params.attempts;
+    this.poolDiag = params.poolDiag;
   }
 }
 
@@ -1151,6 +1187,7 @@ async function parseServerApiError(
     attempts: Array.isArray(body?.attempts)
       ? (body.attempts as MediaAnalysisAttemptDiagnostic[])
       : undefined,
+    poolDiag: parsePoolExecutionDiagnostics(body?.poolDiag),
   });
 }
 
@@ -1514,6 +1551,22 @@ export async function executeWithKeyFailover<T>(
         const latestPoolState = ctx ? ctx.getKeyState() : workingState;
         const isSystemOnlyPool =
           currentCandidate.id === SYSTEM_KEY_ID && latestPoolState.keys.length === 0;
+
+        if (isSystemOnlyPool && isPureSystemPoolPerDayExhausted(apiErr)) {
+          throw new StudioApiError({
+            message: SYSTEM_TRIAL_DAILY_QUOTA_EXHAUSTED_MESSAGE,
+            status: 429,
+            detail: apiErr.detail || SYSTEM_TRIAL_DAILY_QUOTA_EXHAUSTED_MESSAGE,
+            rawError: apiErr.rawError,
+            isRateLimit: true,
+            exhaustedPool: true,
+            triedKeyCount: undefined,
+            earliestRecoveryMs: undefined,
+            modelAttempted: activeModel,
+            poolDiag: apiErr.poolDiag,
+          });
+        }
+
         const isShortSystemTrial429 =
           isSystemOnlyPool &&
           (apiErr.retryAfterSec === undefined ||
@@ -1561,6 +1614,7 @@ export async function executeWithKeyFailover<T>(
             triedKeyCount: undefined,
             earliestRecoveryMs: undefined,
             modelAttempted: activeModel,
+            poolDiag: apiErr.poolDiag,
           });
         }
 
@@ -1584,6 +1638,7 @@ export async function executeWithKeyFailover<T>(
             triedKeyCount: undefined,
             earliestRecoveryMs: undefined,
             modelAttempted: activeModel,
+            poolDiag: apiErr.poolDiag,
           });
         }
 
@@ -1944,10 +1999,12 @@ export async function executeWithProPriorityAcrossKeys<T>(
         if (ctx) {
           workingState = ctx.getKeyState();
         }
-        if (workingState && isKeyGloballyInvalid(workingState, candidate.id)) {
+        const isSystemOnlyCandidate =
+          candidate.id === SYSTEM_KEY_ID && (!workingState || workingState.keys.length === 0);
+        if (!isSystemOnlyCandidate && workingState && isKeyGloballyInvalid(workingState, candidate.id)) {
           continue;
         }
-        if (!isKeyModelAvailable(candidate.id, candidateModel, nowMs)) {
+        if (!isSystemOnlyCandidate && !isKeyModelAvailable(candidate.id, candidateModel, nowMs)) {
           const pairStatus = getKeyModelQuotaStatus(candidate.id, candidateModel, nowMs);
           if (pairStatus.status === 'unavailable') {
             sawModelUnavailable = true;
@@ -2151,6 +2208,30 @@ export async function executeWithProPriorityAcrossKeys<T>(
                 candidate.id === SYSTEM_KEY_ID &&
                 (!workingState || workingState.keys.length === 0) &&
                 orderedCandidates.every((c) => c.id === SYSTEM_KEY_ID);
+
+              if (isSystemOnlyPool && isPureSystemPoolPerDayExhausted(apiErr)) {
+                addDiagnosticLog({
+                  level: 'warn',
+                  category: 'rotation',
+                  message:
+                    'Kho dùng thử đã hết hạn mức ngày (RPD / limit: 0) → dừng ngay không giãn nhịp vô ích',
+                  detail: apiErr.rawError || apiErr.message,
+                });
+                throw new StudioApiError({
+                  message: SYSTEM_TRIAL_DAILY_QUOTA_EXHAUSTED_MESSAGE,
+                  status: 429,
+                  detail: apiErr.detail || SYSTEM_TRIAL_DAILY_QUOTA_EXHAUSTED_MESSAGE,
+                  rawError: apiErr.rawError,
+                  isRateLimit: true,
+                  exhaustedPool: true,
+                  triedKeyCount: undefined,
+                  earliestRecoveryMs: undefined,
+                  triedModels,
+                  modelAttempted: candidateModel,
+                  poolDiag: apiErr.poolDiag,
+                });
+              }
+
               const isShortSystemTrial429 =
                 isSystemOnlyPool &&
                 (apiErr.retryAfterSec === undefined ||
@@ -2207,6 +2288,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
                   earliestRecoveryMs: undefined,
                   triedModels,
                   modelAttempted: candidateModel,
+                  poolDiag: apiErr.poolDiag,
                 });
               }
 
@@ -2231,6 +2313,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
                   earliestRecoveryMs: undefined,
                   triedModels,
                   modelAttempted: candidateModel,
+                  poolDiag: apiErr.poolDiag,
                 });
               }
 
@@ -2358,9 +2441,20 @@ export async function executeWithProPriorityAcrossKeys<T>(
 
               if (isGlobalUnsupported) {
                 for (const c of orderedCandidates) {
+                  if (
+                    c.id === SYSTEM_KEY_ID &&
+                    (!workingState || workingState.keys.length === 0)
+                  ) {
+                    continue;
+                  }
                   markKeyModelUnavailable(c.id, candidateModel, errNowMs, reasonText);
                 }
-              } else {
+              } else if (
+                !(
+                  candidate.id === SYSTEM_KEY_ID &&
+                  (!workingState || workingState.keys.length === 0)
+                )
+              ) {
                 markKeyModelUnavailable(candidate.id, candidateModel, errNowMs, reasonText);
               }
 

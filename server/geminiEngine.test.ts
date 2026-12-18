@@ -1123,7 +1123,10 @@ test('Trial mode (empty customApiKey) runs Model-Outer Key-Inner: tries all keys
   const prevEnvKeys = process.env.GEMINI_API_KEYS;
   resetSystemKeyPoolStateForTesting();
 
-  assert.deepEqual([...TRIAL_ANALYSIS_MODEL_QUEUE], ['gemini-2.5-flash', 'gemini-2.5-flash-lite']);
+  assert.deepEqual(
+    [...TRIAL_ANALYSIS_MODEL_QUEUE],
+    ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash']
+  );
 
   const k1 = 'AIzaSyTrialOuterKeyOne000001';
   const k2 = 'AIzaSyTrialOuterKeyTwo000002';
@@ -1299,3 +1302,106 @@ test('Trial mode (empty customApiKey) runs Model-Outer Key-Inner: tries all keys
     }
   }
 });
+
+test('Trial mode 1-key pool preserves 3-model fallback (2.5-flash -> 2.5-flash-lite -> 2.0-flash) and propagates sanitized poolDiag without short retryAfterSec on pure RPD/limit:0', async () => {
+  const prevEnvKey = process.env.GEMINI_API_KEY;
+  const prevEnvKeys = process.env.GEMINI_API_KEYS;
+  resetSystemKeyPoolStateForTesting();
+
+  const singleKey = 'AIzaSySingleTrialKey00000001';
+  delete process.env.GEMINI_API_KEYS;
+  process.env.GEMINI_API_KEY = singleKey;
+
+  const triedModels: string[] = [];
+  setServerGeminiClientFactoryForTesting(() => ({
+    models: {
+      generateContent: async (req: { model: string }) => {
+        triedModels.push(req.model);
+        if (req.model === 'gemini-2.5-flash' || req.model === 'gemini-2.5-flash-lite') {
+          throw Object.assign(new Error('429 RESOURCE_EXHAUSTED limit: 0'), { status: 429 });
+        }
+        return {
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      title: 'Fallback 2.0 Flash OK',
+                      detectedLanguage: 'Tiếng Việt',
+                      characters: [
+                        { id: 'spk_1', name: 'MC', gender: 'female', ageGroup: 'young', voiceId: 'Kore' },
+                      ],
+                      segments: [
+                        {
+                          speakerId: 'spk_1',
+                          startTime: '00:00.0',
+                          endTime: '00:02.0',
+                          khmerText: 'សួស្តី!',
+                          vietnameseText: 'Xin chào!',
+                        },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      },
+    },
+  }) as never);
+
+  try {
+    const res = await serverAnalyzeMediaInline(null, {
+      mediaBase64: Buffer.alloc(64, 1).toString('base64'),
+      mimeType: 'audio/wav',
+      analysisModel: 'gemini-2.5-flash',
+      strictModel: true,
+    });
+    assert.equal(res.modelUsed, 'gemini-2.0-flash');
+    assert.equal(res.autoFallbackUsed, true);
+    assert.deepEqual(triedModels, ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash']);
+
+    // formatServerGeminiError propagates sanitized poolDiag and omits retryAfterSec on pure per-day 429
+    const pureRpdError = Object.assign(new Error('Kho API dùng thử đã hết lượt ngày'), {
+      code: 'SYSTEM_POOL_RATE_LIMITED',
+      status: 429,
+      isRateLimit: true,
+      retryAfterSec: 12,
+      poolDiag: {
+        totalKeys: 15,
+        attemptedKeys: 15,
+        rateLimitPerDayCount: 15,
+        rateLimitPerMinuteCount: 0,
+        invalidCount: 0,
+        scope: 'gemini-2.5-flash',
+      },
+    });
+    const formattedRpd = formatServerGeminiError(pureRpdError, {
+      operation: 'analyzeMediaInline',
+      contextKind: 'analysis',
+      usedCustomKey: false,
+    });
+    assert.equal(formattedRpd.status, 429);
+    assert.equal(formattedRpd.isRateLimit, true);
+    assert.equal(formattedRpd.retryAfterSec, undefined);
+    assert.equal(formattedRpd.poolDiag?.rateLimitPerDayCount, 15);
+    assert.equal(formattedRpd.poolDiag?.rateLimitPerMinuteCount, 0);
+  } finally {
+    resetSystemKeyPoolStateForTesting();
+    setServerGeminiClientFactoryForTesting(null);
+    if (prevEnvKey === undefined) {
+      delete process.env.GEMINI_API_KEY;
+    } else {
+      process.env.GEMINI_API_KEY = prevEnvKey;
+    }
+    if (prevEnvKeys === undefined) {
+      delete process.env.GEMINI_API_KEYS;
+    } else {
+      process.env.GEMINI_API_KEYS = prevEnvKeys;
+    }
+  }
+});
+

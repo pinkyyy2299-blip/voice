@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import {
   DEFAULT_429_COOLDOWN_MS,
   DEFAULT_TRIAL_KEY_POOL_CONFIG,
+  LARGE_POOL_MAX_ATTEMPTS,
   MAX_POOL_KEYS_PER_REQUEST,
+  PER_DAY_OR_LIMIT_ZERO_429_COOLDOWN_MS,
   TRIAL_POOL_SETTING_ID,
   countReadySystemPoolKeys,
   decryptSystemPoolKeysBundle,
@@ -19,6 +21,8 @@ import {
   invalidateSystemKeyPoolCache,
   parseRawSystemKeyLines,
   resetSystemKeyPoolStateForTesting,
+  resolveEffectivePoolMaxAttempts,
+  type PoolExecutionDiagnostics,
 } from './systemKeyPool.ts';
 import { handleAdminTrialPoolRequest } from './adminTrialPoolEngine.ts';
 import { encryptServerVaultPayload } from './vaultEngine.ts';
@@ -737,4 +741,321 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
     );
     assert.deepEqual(triedKeys, [sharedKey, admin2Key, sysBackupKey, envBackupKey]);
   });
+
+  it('scales max attempts for large pools (>10 keys -> up to 15), isolates per-model healthScope with 2h RPD/limit:0 cooldown, prioritizes vaultStatus ready before cooldown, and enforces deadlineMs', async () => {
+    // 1. Constant and attempt scaling check
+    assert.equal(MAX_POOL_KEYS_PER_REQUEST, 6);
+    assert.equal(LARGE_POOL_MAX_ATTEMPTS, 15);
+    assert.equal(PER_DAY_OR_LIMIT_ZERO_429_COOLDOWN_MS, 2 * 60 * 60 * 1000);
+    assert.equal(resolveEffectivePoolMaxAttempts(4), 4);
+    assert.equal(resolveEffectivePoolMaxAttempts(7), 6);
+    assert.equal(resolveEffectivePoolMaxAttempts(10), 6);
+    assert.equal(resolveEffectivePoolMaxAttempts(12), 12);
+    assert.equal(resolveEffectivePoolMaxAttempts(60), 15);
+    assert.equal(resolveEffectivePoolMaxAttempts(60, 4), 4);
+
+    // 2. Large pool (18 keys) tries up to 15 keys and attaches redacted poolDiag (zero plaintext AIza...)
+    const largeKeys = Array.from({ length: 18 }, (_, i) =>
+      `AIzaSyLargePoolKey${String(i + 1).padStart(2, '0')}AAAAAAAA`
+    );
+    const largeEnv = { GEMINI_API_KEYS: largeKeys.join(',') };
+    const t0 = 1_780_000_000_000;
+    let largeAttempts = 0;
+    let largeError: unknown;
+    await assert.rejects(
+      () =>
+        executeWithSystemKeyPool(
+          async () => {
+            largeAttempts += 1;
+            throw Object.assign(
+              new Error('429 RESOURCE_EXHAUSTED quota exceeded GenerateRequestsPerDayPerProjectPerModel'),
+              { status: 429 }
+            );
+          },
+          {
+            env: largeEnv,
+            nowMs: t0,
+            healthScope: 'gemini-2.5-flash-lite',
+            random: () => 0,
+            sleep: async () => {},
+          }
+        ),
+      (err: unknown) => {
+        largeError = err;
+        return true;
+      }
+    );
+    assert.equal(largeAttempts, 15);
+    const largeRec = largeError as {
+      poolDiag?: PoolExecutionDiagnostics;
+      retryAfterSec?: number;
+      message?: string;
+    };
+    assert.ok(largeRec.poolDiag);
+    assert.equal(largeRec.poolDiag.totalKeys, 18);
+    assert.equal(largeRec.poolDiag.attemptedKeys, 15);
+    assert.equal(largeRec.poolDiag.rateLimitPerDayCount, 15);
+    assert.equal(largeRec.poolDiag.rateLimitPerMinuteCount, 0);
+    assert.equal(largeRec.poolDiag.scope, 'gemini-2.5-flash-lite');
+    // Pure per-day 429 MUST NOT attach a fake short retryAfterSec
+    assert.equal(largeRec.retryAfterSec, undefined);
+    // Zero plaintext keys leaked in error or diagnostics
+    const serializedDiag = JSON.stringify(largeRec.poolDiag);
+    assert.equal(serializedDiag.includes('AIzaSy'), false);
+
+    // 3. Per-model healthScope isolation + 2-hour cooldown for RPD/limit:0
+    // Keys 1..15 are cooled on 'gemini-2.5-flash-lite' for 2 hours, but ALL 18 remain ready on 'gemini-2.5-flash'!
+    assert.equal(
+      countReadySystemPoolKeys(
+        largeKeys.map((key) => ({ key })),
+        t0 + 60 * 60 * 1000, // +1 hour (< 2h)
+        'gemini-2.5-flash-lite'
+      ).ready,
+      3
+    );
+    assert.equal(
+      countReadySystemPoolKeys(
+        largeKeys.map((key) => ({ key })),
+        t0 + 60 * 60 * 1000,
+        'gemini-2.5-flash'
+      ).ready,
+      18
+    );
+    // After 2 hours + 1s, all 18 recover on 'gemini-2.5-flash-lite'
+    assert.equal(
+      countReadySystemPoolKeys(
+        largeKeys.map((key) => ({ key })),
+        t0 + PER_DAY_OR_LIMIT_ZERO_429_COOLDOWN_MS + 1000,
+        'gemini-2.5-flash-lite'
+      ).ready,
+      18
+    );
+
+    // 4. vaultStatus === 'ready' keys are ALWAYS tried before vaultStatus === 'cooldown' keys
+    resetSystemKeyPoolStateForTesting();
+    const coolVaultKey = 'AIzaSyVaultCoolFirst111111111';
+    const readyVaultKey = 'AIzaSyVaultReadySecond2222222';
+    const vaultCipher = encryptServerVaultPayload(MASTER_SECRET, ADMIN_UUID, {
+      keys: [
+        { id: 'c1', label: 'Cooling Key', key: coolVaultKey, status: 'cooldown' },
+        { id: 'r1', label: 'Ready Key', key: readyVaultKey, status: 'active' },
+      ],
+    });
+    const decryptedBoth = await decryptUserVaultActiveKeys({
+      userId: ADMIN_UUID,
+      encryptedKeys: vaultCipher,
+      masterSecret: MASTER_SECRET,
+    });
+    // Non-regression: decryptUserVaultActiveKeys MUST still return both keys!
+    assert.equal(decryptedBoth.length, 2);
+    assert.equal(decryptedBoth[0].vaultStatus, 'cooldown');
+    assert.equal(decryptedBoth[1].vaultStatus, 'ready');
+
+    const vaultFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes(`/rest/v1/admin_settings?id=eq.${TRIAL_POOL_SETTING_ID}`)) {
+        return new Response(
+          JSON.stringify([
+            {
+              value: {
+                ...DEFAULT_TRIAL_KEY_POOL_CONFIG,
+                enabled: true,
+                source: 'admin_vault',
+                adminUserId: ADMIN_UUID,
+              },
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes(`/rest/v1/user_api_vault?user_id=eq.${ADMIN_UUID}`)) {
+        return new Response(JSON.stringify([{ encrypted_keys: vaultCipher }]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const orderSeen: string[] = [];
+    await assert.rejects(() =>
+      executeWithSystemKeyPool(
+        async (apiKey) => {
+          orderSeen.push(apiKey);
+          throw Object.assign(new Error('429 retry in 30s'), { status: 429, retryAfterSec: 30 });
+        },
+        {
+          env: SUPA_BASE_ENV,
+          fetchImpl: vaultFetch,
+          random: () => 0,
+          sleep: async () => {},
+        }
+      )
+    );
+    assert.deepEqual(orderSeen, [readyVaultKey, coolVaultKey]);
+
+    // 5. Wall-clock deadlineMs stops rotation cleanly before hitting Vercel 60s timeout
+    resetSystemKeyPoolStateForTesting();
+    let virtualClock = t0;
+    let deadlineAttempts = 0;
+    let deadlineErr: unknown;
+    await assert.rejects(
+      () =>
+        executeWithSystemKeyPool(
+          async () => {
+            deadlineAttempts += 1;
+            virtualClock += 15_000; // Each call takes 15s -> after 2 calls (30s) >= deadlineMs 25s
+            throw Object.assign(new Error('429 RESOURCE_EXHAUSTED retry in 30s'), {
+              status: 429,
+              retryAfterSec: 30,
+            });
+          },
+          {
+            env: largeEnv,
+            nowMs: t0,
+            clockNowMs: () => virtualClock,
+            deadlineMs: 25_000,
+            random: () => 0,
+            sleep: async () => {},
+          }
+        ),
+      (err: unknown) => {
+        deadlineErr = err;
+        return true;
+      }
+    );
+    assert.equal(deadlineAttempts, 2);
+    const dRec = deadlineErr as { poolDiag?: PoolExecutionDiagnostics };
+    assert.equal(dRec.poolDiag?.attemptedKeys, 2);
+    assert.equal(dRec.poolDiag?.rateLimitPerMinuteCount, 2);
+  });
+
+  it('handleAdminTrialPoolRequest POST action=probe enforces admin auth, samples up to 5 keys, classifies quota types, and strictly redacts AIza/AQ keys', async () => {
+    const prevFetch = globalThis.fetch;
+    let callerRole = 'user';
+    const rawKeys = [
+      'AIzaSyProbeKeyOne111111111111',
+      'AIzaSyProbeKeyTwo222222222222',
+      'AIzaSyProbeKeyThree3333333333',
+      'AQ.Ab8RN6ProbeKeyFour444444444',
+      'AIzaSyProbeKeyFive55555555555',
+      'AIzaSyProbeKeySix666666666666',
+      'AIzaSyProbeKeySeven7777777777',
+    ];
+    const sysCipher = encryptSystemPoolKeysBundle(
+      MASTER_SECRET,
+      rawKeys.map((key, idx) => ({ label: `Probe #${idx + 1}`, key }))
+    );
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/auth/v1/user')) {
+        return new Response(
+          JSON.stringify({ id: ADMIN_UUID, email: 'boss@khmerstudio.vn' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes(`/rest/v1/profiles?id=eq.${ADMIN_UUID}`)) {
+        return new Response(JSON.stringify([{ role: callerRole, status: 'active' }]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes(`/rest/v1/admin_settings?id=eq.${TRIAL_POOL_SETTING_ID}`)) {
+        return new Response(
+          JSON.stringify([
+            {
+              value: {
+                ...DEFAULT_TRIAL_KEY_POOL_CONFIG,
+                enabled: true,
+                source: 'system_pool',
+                encryptedSystemKeys: sysCipher,
+              },
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+
+    globalThis.fetch = mockFetch;
+    try {
+      // Non-admin -> 403 Forbidden
+      const forbidden = await handleAdminTrialPoolRequest({
+        method: 'POST',
+        headers: { authorization: 'Bearer user-jwt' },
+        body: { action: 'probe' },
+        env: SUPA_BASE_ENV,
+        fetchImpl: mockFetch,
+      });
+      assert.equal(forbidden.status, 403);
+
+      // Admin -> probes at most 5 keys and redacts any embedded plaintext keys in raw Gemini errors
+      callerRole = 'admin';
+      const probedKeys: string[] = [];
+      const probeRes = await handleAdminTrialPoolRequest({
+        method: 'POST',
+        headers: { authorization: 'Bearer admin-jwt' },
+        body: { action: 'probe' },
+        env: SUPA_BASE_ENV,
+        fetchImpl: mockFetch,
+        random: () => 0.1,
+        probeSingleKey: async (apiKey) => {
+          probedKeys.push(apiKey);
+          const idx = probedKeys.length - 1;
+          if (idx === 0) return { ok: true, httpStatus: 200 };
+          if (idx === 1) {
+            return {
+              ok: false,
+              httpStatus: 429,
+              rawMessage: `RESOURCE_EXHAUSTED for ${apiKey} retry in 6s`,
+            };
+          }
+          if (idx === 2) {
+            return {
+              ok: false,
+              httpStatus: 429,
+              rawMessage: `GenerateRequestsPerDayPerProjectPerModel exceeded for ${apiKey}`,
+            };
+          }
+          if (idx === 3) {
+            return {
+              ok: false,
+              httpStatus: 429,
+              rawMessage: `Quota exceeded with limit: 0 using key AQ.Ab8RN6ProbeKeyFour444444444`,
+            };
+          }
+          return {
+            ok: false,
+            httpStatus: 400,
+            rawMessage: `API_KEY_INVALID: key ${apiKey} is revoked`,
+          };
+        },
+      });
+
+      assert.equal(probeRes.status, 200);
+      assert.equal(probeRes.headers['Cache-Control'], 'no-store, no-cache, must-revalidate, private');
+      assert.equal(probeRes.body.action, 'probe');
+      assert.equal(probeRes.body.totalPoolKeys, 7);
+      assert.equal(probeRes.body.probedCount, 5);
+      assert.equal(probedKeys.length, 5);
+
+      const summary = probeRes.body.summary as Record<string, number>;
+      assert.equal(summary.ok, 1);
+      assert.equal(summary.rpm_429, 1);
+      assert.equal(summary.rpd_429, 1);
+      assert.equal(summary.limit_zero, 1);
+      assert.equal(summary.invalid, 1);
+
+      const serialized = JSON.stringify(probeRes.body);
+      for (const secret of rawKeys) {
+        assert.equal(serialized.includes(secret), false, `Plaintext key ${secret} leaked in probe output!`);
+      }
+      assert.equal(serialized.includes('AQ.Ab8RN6'), false, 'AQ. key leaked in probe output!');
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
 });
+

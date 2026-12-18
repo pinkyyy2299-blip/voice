@@ -252,6 +252,7 @@ function sendEngineError(
     candidatesCount: formatted.candidatesCount ?? undefined,
     rawModelTextSnippet: formatted.rawModelTextSnippet ?? undefined,
     attempts: formatted.attempts,
+    ...(formatted.poolDiag ? { poolDiag: formatted.poolDiag } : {}),
   });
 }
 

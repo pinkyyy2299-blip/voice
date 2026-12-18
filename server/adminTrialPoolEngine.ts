@@ -13,6 +13,7 @@
  * - Immediately calls `invalidateSystemKeyPoolCache()` on every save.
  */
 
+import { GoogleGenAI } from '@google/genai';
 import {
   cleanEnvString,
   resolveSupabasePublicEnv,
@@ -28,6 +29,7 @@ import {
   extractEnvFallbackKeys,
   getLocalTrialPoolConfigOverride,
   getMaskedSystemPoolKeys,
+  getResolvedSystemPoolEntriesForAdminProbe,
   getTrialPoolPublicPolicy,
   invalidateSystemKeyPoolCache,
   normalizeTrialKeyPoolConfig,
@@ -42,6 +44,31 @@ export const ADMIN_TRIAL_POOL_NO_CACHE_HEADERS: Record<string, string> = {
   'Cache-Control': 'no-store, no-cache, must-revalidate, private',
   Pragma: 'no-cache',
 };
+
+export const ADMIN_TRIAL_POOL_PROBE_MODEL = 'gemini-2.5-flash';
+export const ADMIN_TRIAL_POOL_PROBE_MAX_KEYS = 5;
+const ADMIN_TRIAL_POOL_PROBE_TIMEOUT_MS = 8_000;
+
+export type AdminPoolProbeQuotaType =
+  | 'ok'
+  | 'rpm_429'
+  | 'rpd_429'
+  | 'limit_zero'
+  | 'invalid'
+  | 'error';
+
+export interface AdminPoolProbeResultItem {
+  maskedKey: string;
+  label: string;
+  httpStatus: number;
+  quotaType: AdminPoolProbeQuotaType;
+  shortReason: string;
+}
+
+export type AdminPoolSingleKeyProbeFn = (
+  apiKey: string,
+  model: string
+) => Promise<{ ok: true; httpStatus?: number } | { ok: false; httpStatus: number; rawMessage: string }>;
 
 export interface AdminPoolCandidateSummary {
   id: string;
@@ -58,6 +85,136 @@ export interface AdminTrialPoolHttpResponse {
 
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function sanitizeProbeReason(raw: string, secretsToRedact: readonly string[]): string {
+  let clean = (raw || '').replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  for (const secret of secretsToRedact) {
+    const trimmed = secret.trim();
+    if (trimmed.length >= 8) {
+      clean = clean.split(trimmed).join('[REDACTED]');
+    }
+  }
+  clean = clean
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED]')
+    .replace(/AQ\.[0-9A-Za-z._-]{8,}/g, '[REDACTED]')
+    .replace(/key=[^&\s"']+/gi, 'key=[REDACTED]');
+  return clean.slice(0, 160);
+}
+
+function extractProbeHttpStatus(err: unknown, rawMessage: string): number {
+  if (err && typeof err === 'object') {
+    const rec = err as Record<string, unknown>;
+    if (typeof rec.status === 'number' && rec.status >= 100 && rec.status < 600) {
+      return rec.status;
+    }
+    if (typeof rec.code === 'number' && rec.code >= 100 && rec.code < 600) {
+      return rec.code;
+    }
+  }
+  const match = rawMessage.match(/"code"\s*:\s*(\d{3})\b|\bHTTP\s+(\d{3})\b|\bstatus\s*[:=]\s*(\d{3})\b/i);
+  const num = Number(match?.[1] || match?.[2] || match?.[3]);
+  if (Number.isFinite(num) && num >= 400 && num < 600) return num;
+  if (/RESOURCE_EXHAUSTED|quota|rate limit/i.test(rawMessage)) return 429;
+  if (/API_KEY_INVALID|API key not valid/i.test(rawMessage)) return 400;
+  if (/PERMISSION_DENIED/i.test(rawMessage)) return 403;
+  return 500;
+}
+
+function classifyProbeFailure(
+  httpStatus: number,
+  rawMessage: string,
+  secretsToRedact: readonly string[]
+): { httpStatus: number; quotaType: AdminPoolProbeQuotaType; shortReason: string } {
+  const safeReason = sanitizeProbeReason(rawMessage, secretsToRedact);
+  if (/limit\s*:\s*0/i.test(rawMessage)) {
+    return {
+      httpStatus: httpStatus || 429,
+      quotaType: 'limit_zero',
+      shortReason: safeReason || 'Model trả về limit: 0 (không cấp hạn mức miễn phí).',
+    };
+  }
+  if (httpStatus === 429 || /RESOURCE_EXHAUSTED|quota|rate limit/i.test(rawMessage)) {
+    if (/PerDay|GenerateRequestsPerDay|daily\s*quota|quota.*per\s*day|requests\s*per\s*day/i.test(rawMessage)) {
+      return {
+        httpStatus: 429,
+        quotaType: 'rpd_429',
+        shortReason: safeReason || 'Hết hạn mức ngày (RPD 429).',
+      };
+    }
+    return {
+      httpStatus: 429,
+      quotaType: 'rpm_429',
+      shortReason: safeReason || 'Chạm giới hạn phút (RPM/TPM 429).',
+    };
+  }
+  if (
+    httpStatus === 401 ||
+    httpStatus === 403 ||
+    (httpStatus === 400 && /API_KEY_INVALID|API key not valid|INVALID_ARGUMENT.*key/i.test(rawMessage)) ||
+    /API_KEY_INVALID|API key not valid|API_KEY_SERVICE_BLOCKED|PERMISSION_DENIED/i.test(rawMessage)
+  ) {
+    return {
+      httpStatus: httpStatus || 403,
+      quotaType: 'invalid',
+      shortReason: safeReason || 'API Key không hợp lệ hoặc bị từ chối quyền.',
+    };
+  }
+  return {
+    httpStatus: httpStatus || 500,
+    quotaType: 'error',
+    shortReason: safeReason || 'Lỗi phản hồi hoặc quá thời gian chờ.',
+  };
+}
+
+async function defaultProbeSingleGeminiKey(
+  apiKey: string,
+  model: string
+): Promise<{ ok: true; httpStatus?: number } | { ok: false; httpStatus: number; rawMessage: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ADMIN_TRIAL_POOL_PROBE_TIMEOUT_MS);
+  try {
+    const ai = new GoogleGenAI({
+      apiKey: apiKey.trim(),
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: { 'User-Agent': 'aistudio-build' },
+      },
+    });
+    await ai.models.generateContent({
+      model,
+      contents: 'OK',
+      config: {
+        maxOutputTokens: 4,
+        abortSignal: controller.signal,
+      },
+    });
+    return { ok: true, httpStatus: 200 };
+  } catch (err) {
+    if (controller.signal.aborted) {
+      return { ok: false, httpStatus: 504, rawMessage: 'Quá thời gian chờ 8 giây khi gọi Gemini.' };
+    }
+    const rawMessage = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+    const httpStatus = extractProbeHttpStatus(err, rawMessage);
+    return { ok: false, httpStatus, rawMessage };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function pickRandomSample<T>(
+  items: readonly T[],
+  maxCount: number,
+  randomFn: () => number
+): T[] {
+  const copy = [...items];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const r = randomFn();
+    const safeR = Number.isFinite(r) && r >= 0 ? r % 1 : 0;
+    const j = Math.floor(safeR * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy.slice(0, Math.max(0, maxCount));
+}
 
 async function fetchWithTimeout(
   fetchImpl: typeof fetch,
@@ -226,6 +383,8 @@ export async function handleAdminTrialPoolRequest(params: {
   body?: unknown;
   env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
+  probeSingleKey?: AdminPoolSingleKeyProbeFn;
+  random?: () => number;
 }): Promise<AdminTrialPoolHttpResponse> {
   const env = params.env ?? process.env;
   const fetchImpl = params.fetchImpl ?? fetch;
@@ -329,6 +488,81 @@ export async function handleAdminTrialPoolRequest(params: {
   }
 
   const bodyObj = rawBody as Record<string, unknown>;
+
+  // POST { action: 'probe' }: Live-probe up to 5 random keys from the active shared pool
+  // against `gemini-2.5-flash` and return strictly redacted quota diagnostics.
+  if (method === 'POST' && bodyObj.action === 'probe') {
+    const resolved = await getResolvedSystemPoolEntriesForAdminProbe(env, fetchImpl);
+    const probeFn = params.probeSingleKey ?? defaultProbeSingleGeminiKey;
+    const randomFn = params.random ?? Math.random;
+    const sampled = pickRandomSample(
+      resolved.entries,
+      ADMIN_TRIAL_POOL_PROBE_MAX_KEYS,
+      randomFn
+    );
+    const secretsToRedact = [
+      serviceRoleKey,
+      masterSecret,
+      ...sampled.map((s) => s.apiKey),
+    ].filter(Boolean);
+
+    const results: AdminPoolProbeResultItem[] = await Promise.all(
+      sampled.map(async (entry): Promise<AdminPoolProbeResultItem> => {
+        const probeRes = await probeFn(entry.apiKey, ADMIN_TRIAL_POOL_PROBE_MODEL);
+        if (probeRes.ok) {
+          return {
+            maskedKey: entry.maskedKey,
+            label: entry.label,
+            httpStatus: probeRes.httpStatus ?? 200,
+            quotaType: 'ok',
+            shortReason: 'Phản hồi tốt (gemini-2.5-flash)',
+          };
+        }
+        const classified = classifyProbeFailure(
+          probeRes.httpStatus,
+          probeRes.rawMessage,
+          secretsToRedact
+        );
+        return {
+          maskedKey: entry.maskedKey,
+          label: entry.label,
+          httpStatus: classified.httpStatus,
+          quotaType: classified.quotaType,
+          shortReason: classified.shortReason,
+        };
+      })
+    );
+
+    const summary: Record<AdminPoolProbeQuotaType, number> = {
+      ok: 0,
+      rpm_429: 0,
+      rpd_429: 0,
+      limit_zero: 0,
+      invalid: 0,
+      error: 0,
+    };
+    for (const item of results) {
+      summary[item.quotaType] += 1;
+    }
+
+    return {
+      status: 200,
+      headers: ADMIN_TRIAL_POOL_NO_CACHE_HEADERS,
+      body: {
+        ok: true,
+        action: 'probe',
+        model: ADMIN_TRIAL_POOL_PROBE_MODEL,
+        probedAt: new Date().toISOString(),
+        enabled: resolved.enabled,
+        activeSourceResolved: resolved.activeSourceResolved,
+        totalPoolKeys: resolved.totalPoolKeys,
+        probedCount: results.length,
+        summary,
+        results,
+      },
+    };
+  }
+
   const nextSource =
     bodyObj.source === 'system_pool'
       ? 'system_pool'

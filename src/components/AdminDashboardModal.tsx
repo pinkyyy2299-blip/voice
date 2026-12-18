@@ -66,9 +66,12 @@ import { AdminReplicateUsageTab } from './AdminReplicateUsageTab';
 import { AdminUserDetailDrawer } from './AdminUserDetailDrawer';
 import {
   fetchAdminTrialPoolConfig,
+  probeAdminTrialPoolKeys,
   saveAdminTrialPoolConfig,
+  type AdminPoolProbeQuotaType,
   type AdminTrialPoolCandidate,
   type AdminTrialPoolMaskedKey,
+  type AdminTrialPoolProbeResponse,
   type AdminTrialPoolSource,
 } from '../services/adminTrialPoolService';
 
@@ -148,6 +151,9 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   const [trialPoolEnvKeyCount, setTrialPoolEnvKeyCount] = useState<number>(0);
   const [trialPoolHasMasterSecret, setTrialPoolHasMasterSecret] = useState<boolean>(true);
   const [isSavingTrialPool, setIsSavingTrialPool] = useState(false);
+  const [isProbingTrialPool, setIsProbingTrialPool] = useState(false);
+  const [trialPoolProbeResult, setTrialPoolProbeResult] =
+    useState<AdminTrialPoolProbeResponse | null>(null);
 
   // Tab 2: Accounts search, filter & per-account detail drawer
   const [accountQuery, setAccountQuery] = useState('');
@@ -375,6 +381,33 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
       );
     } finally {
       setIsSavingTrialPool(false);
+    }
+  };
+
+  // Tab 1: Live-probe up to 5 random keys from the active trial shared pool
+  const handleProbeTrialPool = async () => {
+    setIsProbingTrialPool(true);
+    try {
+      const res = await probeAdminTrialPoolKeys(adminUser);
+      if (!res.ok || !res.data) {
+        onNotify('error', 'Chẩn đoán Kho API thất bại', res.error);
+        return;
+      }
+      setTrialPoolProbeResult(res.data);
+      const s = res.data.summary;
+      onNotify(
+        s.ok > 0 ? 'success' : 'warning',
+        `Đã chẩn đoán ${res.data.probedCount}/${res.data.totalPoolKeys} Key thật`,
+        `OK: ${s.ok} · RPM 429: ${s.rpm_429} · RPD 429: ${s.rpd_429} · Limit 0: ${s.limit_zero} · Hỏng: ${s.invalid}`
+      );
+    } catch (err) {
+      onNotify(
+        'error',
+        'Chẩn đoán Kho API thất bại',
+        err instanceof Error ? err.message : 'Lỗi kết nối bất ngờ.'
+      );
+    } finally {
+      setIsProbingTrialPool(false);
     }
   };
 
@@ -1112,20 +1145,146 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
                     Hạn mức ngày tự động đặt lại lúc 00:00 giờ Việt Nam (Asia/Ho_Chi_Minh).
                   </p>
-                  <button
-                    type="submit"
-                    disabled={isSavingTrialPool}
-                    data-testid="admin-trial-pool-save"
-                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors disabled:opacity-60 whitespace-nowrap"
-                  >
-                    {isSavingTrialPool ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                    ) : (
-                      <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                    )}
-                    <span>Lưu cấu hình Kho dùng thử</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isProbingTrialPool || isSavingTrialPool || trialPoolActiveKeyCount === 0}
+                      data-testid="admin-trial-pool-probe-btn"
+                      onClick={() => void handleProbeTrialPool()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-800 dark:text-cyan-300 text-xs font-semibold transition-colors disabled:opacity-50 whitespace-nowrap"
+                    >
+                      {isProbingTrialPool ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Activity className="w-3.5 h-3.5" aria-hidden="true" />
+                      )}
+                      <span>
+                        {isProbingTrialPool ? 'Đang chẩn đoán...' : 'Chẩn đoán 5 Key thật'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="submit"
+                      disabled={isSavingTrialPool}
+                      data-testid="admin-trial-pool-save"
+                      className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors disabled:opacity-60 whitespace-nowrap"
+                    >
+                      {isSavingTrialPool ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                      )}
+                      <span>Lưu cấu hình Kho dùng thử</span>
+                    </button>
+                  </div>
                 </div>
+
+                {trialPoolProbeResult ? (
+                  <div
+                    data-testid="admin-trial-pool-probe-results"
+                    className="rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50/80 dark:bg-slate-900/70 p-3 space-y-2"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <span className="font-bold text-slate-800 dark:text-slate-100">
+                        Kết quả chẩn đoán ({trialPoolProbeResult.probedCount}/{trialPoolProbeResult.totalPoolKeys} Key · {trialPoolProbeResult.model})
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums">
+                        <span className="text-emerald-700 dark:text-emerald-400">
+                          OK: {trialPoolProbeResult.summary.ok}
+                        </span>
+                        <span className="text-amber-700 dark:text-amber-400">
+                          RPM 429: {trialPoolProbeResult.summary.rpm_429}
+                        </span>
+                        <span className="text-orange-700 dark:text-orange-400">
+                          RPD 429: {trialPoolProbeResult.summary.rpd_429}
+                        </span>
+                        <span className="text-rose-700 dark:text-rose-400">
+                          Limit 0: {trialPoolProbeResult.summary.limit_zero}
+                        </span>
+                        <span className="text-rose-700 dark:text-rose-400">
+                          Hỏng: {trialPoolProbeResult.summary.invalid}
+                        </span>
+                      </div>
+                    </div>
+
+                    {trialPoolProbeResult.results.length === 0 ? (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Không có Key hoạt động nào trong Kho để kiểm tra.
+                      </p>
+                    ) : (
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left border-collapse text-[11px]">
+                          <thead>
+                            <tr className="border-b border-slate-200 dark:border-white/10 text-slate-500 dark:text-slate-400">
+                              <th className="py-1.5 pr-2 font-semibold">Key (che)</th>
+                              <th className="py-1.5 pr-2 font-semibold">Nhãn</th>
+                              <th className="py-1.5 pr-2 font-semibold">HTTP</th>
+                              <th className="py-1.5 pr-2 font-semibold">Phân loại</th>
+                              <th className="py-1.5 font-semibold">Chi tiết</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200/70 dark:divide-white/5">
+                            {trialPoolProbeResult.results.map((row, idx) => {
+                              const badgeByQuota: Record<
+                                AdminPoolProbeQuotaType,
+                                { label: string; cls: string }
+                              > = {
+                                ok: {
+                                  label: 'OK',
+                                  cls: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30',
+                                },
+                                rpm_429: {
+                                  label: 'RPM 429',
+                                  cls: 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/30',
+                                },
+                                rpd_429: {
+                                  label: 'RPD 429',
+                                  cls: 'bg-orange-500/15 text-orange-800 dark:text-orange-300 border-orange-500/30',
+                                },
+                                limit_zero: {
+                                  label: 'Limit 0',
+                                  cls: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30',
+                                },
+                                invalid: {
+                                  label: 'Hỏng',
+                                  cls: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30',
+                                },
+                                error: {
+                                  label: 'Lỗi khác',
+                                  cls: 'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30',
+                                },
+                              };
+                              const badge = badgeByQuota[row.quotaType] ?? badgeByQuota.error;
+                              return (
+                                <tr key={`${row.maskedKey}-${idx}`}>
+                                  <td className="py-1.5 pr-2 font-mono text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                                    {row.maskedKey}
+                                  </td>
+                                  <td className="py-1.5 pr-2 text-slate-700 dark:text-slate-300 whitespace-nowrap max-w-[140px] truncate">
+                                    {row.label}
+                                  </td>
+                                  <td className="py-1.5 pr-2 font-mono text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                                    {row.httpStatus}
+                                  </td>
+                                  <td className="py-1.5 pr-2 whitespace-nowrap">
+                                    <span
+                                      className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-semibold ${badge.cls}`}
+                                    >
+                                      {badge.label}
+                                    </span>
+                                  </td>
+                                  <td className="py-1.5 text-slate-600 dark:text-slate-300 max-w-[260px] truncate" title={row.shortReason}>
+                                    {row.shortReason}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                ) : null}
               </form>
             </div>
           ) : null}

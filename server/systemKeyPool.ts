@@ -36,6 +36,7 @@ export const TRIAL_POOL_SETTING_ID = 'trial_key_pool';
 export const SYSTEM_TRIAL_POOL_VAULT_SCOPE = 'system_trial_pool';
 export const SYSTEM_POOL_CACHE_TTL_MS = 3 * 60 * 1000; // 3 minutes
 export const DEFAULT_429_COOLDOWN_MS = 60 * 1000; // 60 seconds (never poison healthy keys for 15 minutes)
+export const PER_DAY_OR_LIMIT_ZERO_429_COOLDOWN_MS = 2 * 60 * 60 * 1000; // 2 hours for RPD / limit: 0
 export const MIN_429_COOLDOWN_MS = 5 * 1000; // 5 seconds
 export const MAX_429_COOLDOWN_MS = 120 * 1000; // 120 seconds
 export const SHORT_COOLDOWN_WAIT_THRESHOLD_MS = 8 * 1000; // auto-wait on server if earliest key recovers in <= 8s
@@ -43,6 +44,9 @@ export const SHORT_COOLDOWN_WAIT_BUFFER_MS = 300;
 export const DEFAULT_FORBIDDEN_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes
 export const DEFAULT_INVALID_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes
 export const MAX_POOL_KEYS_PER_REQUEST = 6;
+export const LARGE_POOL_KEY_THRESHOLD = 10;
+export const LARGE_POOL_MAX_ATTEMPTS = 15;
+export const DEFAULT_POOL_DEADLINE_MS = 36 * 1000; // Stay safely under Vercel's 60s maxDuration
 export const SHORT_RPM_BACKOFF_MAX_RETRY_AFTER_SEC = 8;
 export const SHORT_RPM_BACKOFF_MIN_MS = 1500;
 export const SHORT_RPM_BACKOFF_MAX_MS = 3000;
@@ -55,6 +59,15 @@ export const DEFAULT_TRIAL_MAX_DEMUCS_PER_DAY = 3;
 
 export type TrialPoolSource = 'admin_vault' | 'system_pool';
 export type SystemKeyPoolBucket = 'text' | 'tts';
+
+export interface PoolExecutionDiagnostics {
+  totalKeys: number;
+  attemptedKeys: number;
+  rateLimitPerDayCount: number;
+  rateLimitPerMinuteCount: number;
+  invalidCount: number;
+  scope: string;
+}
 
 export interface TrialKeyPoolConfig {
   enabled: boolean;
@@ -85,6 +98,7 @@ export interface TrialPoolPublicPolicy {
 export interface StoredSystemPoolKey {
   label: string;
   key: string;
+  vaultStatus?: 'ready' | 'cooldown';
 }
 
 export interface SystemPoolKeyEntry {
@@ -92,6 +106,7 @@ export interface SystemPoolKeyEntry {
   label: string;
   apiKey: string;
   source: 'system_pool' | 'admin_vault' | 'env_fallback';
+  vaultStatus?: 'ready' | 'cooldown';
 }
 
 export interface MaskedSystemPoolKey {
@@ -108,6 +123,7 @@ export interface SystemKeyPoolUnavailableError extends Error {
   retryAfterSec?: number;
   detail: string;
   rawError: string;
+  poolDiag?: PoolExecutionDiagnostics;
 }
 
 export const DEFAULT_TRIAL_KEY_POOL_CONFIG: TrialKeyPoolConfig = {
@@ -132,11 +148,13 @@ interface CachedPoolSnapshot {
 interface KeyHealthEntry {
   cooldownUntilMs: number;
   invalidUntilMs: number;
+  isPerDay?: boolean;
 }
 
 let cachedSnapshot: CachedPoolSnapshot | null = null;
 let roundRobinCursor = 0;
 const keyHealthMap = new Map<string, KeyHealthEntry>();
+const keyInvalidMap = new Map<string, number>();
 let localDevConfigOverride: TrialKeyPoolConfig | null = null;
 
 /**
@@ -170,7 +188,33 @@ export function resetSystemKeyPoolStateForTesting(): void {
   cachedSnapshot = null;
   roundRobinCursor = 0;
   keyHealthMap.clear();
+  keyInvalidMap.clear();
   localDevConfigOverride = null;
+}
+
+/**
+ * Resolves how many keys a single server request may try before failing over:
+ * - If an explicit positive `explicitMaxAttempts` is supplied, clamps to `[1, readyCount]`.
+ * - For small/medium pools (`readyCount <= 10`), caps at `MAX_POOL_KEYS_PER_REQUEST` (6).
+ * - For large pools (`readyCount > 10`), allows up to `Math.min(15, readyCount)` so a 60-key
+ *   pool can route past a cluster of keys sharing a rate-limited Google Cloud project.
+ */
+export function resolveEffectivePoolMaxAttempts(
+  readyCount: number,
+  explicitMaxAttempts?: number
+): number {
+  const safeReady = Math.max(0, Math.floor(readyCount));
+  if (safeReady === 0) return 0;
+  if (
+    typeof explicitMaxAttempts === 'number' &&
+    Number.isFinite(explicitMaxAttempts) &&
+    explicitMaxAttempts > 0
+  ) {
+    return Math.max(1, Math.min(Math.floor(explicitMaxAttempts), safeReady));
+  }
+  const cap =
+    safeReady > LARGE_POOL_KEY_THRESHOLD ? LARGE_POOL_MAX_ATTEMPTS : MAX_POOL_KEYS_PER_REQUEST;
+  return Math.max(1, Math.min(cap, safeReady));
 }
 
 export function getLocalTrialPoolConfigOverride(): TrialKeyPoolConfig | null {
@@ -466,7 +510,9 @@ export async function decryptUserVaultActiveKeys(params: {
       typeof rec.label === 'string' && rec.label.trim()
         ? rec.label.trim().slice(0, 60)
         : `Admin Key #${out.length + 1}`;
-    out.push({ label, key: keyVal });
+    const vaultStatus: 'ready' | 'cooldown' =
+      rec.status === 'cooldown' || rec.status === 'rate_limited' ? 'cooldown' : 'ready';
+    out.push({ label, key: keyVal, vaultStatus });
   }
   return out;
 }
@@ -559,6 +605,7 @@ async function fetchSingleAdminVaultKeys(params: {
       label: entry.label,
       apiKey: entry.key,
       source: 'admin_vault' as const,
+      vaultStatus: entry.vaultStatus ?? 'ready',
     }));
   } catch {
     console.warn(
@@ -764,15 +811,64 @@ async function loadResolvedPoolSnapshot(
     appendUniqueKeys(extractEnvFallbackKeys(env), 'env_fallback');
   }
 
+  // Prioritize keys NOT marked `cooldown` in the Admin vault ahead of `cooldown` keys
+  // while keeping all non-invalid keys available as fallback and preserving source order.
+  const prioritizedKeys: SystemPoolKeyEntry[] = [];
+  const vaultCooldownKeys: SystemPoolKeyEntry[] = [];
+  for (const entry of keys) {
+    if (entry.vaultStatus === 'cooldown') {
+      vaultCooldownKeys.push(entry);
+    } else {
+      prioritizedKeys.push(entry);
+    }
+  }
+  const orderedKeys =
+    vaultCooldownKeys.length > 0 ? [...prioritizedKeys, ...vaultCooldownKeys] : keys;
+
   const snapshot: CachedPoolSnapshot = {
     loadedAtMs: nowMs,
     cacheKey,
     config,
-    keys,
+    keys: orderedKeys,
     activeSourceResolved,
   };
   cachedSnapshot = snapshot;
   return snapshot;
+}
+
+/**
+ * Server-internal helper for the Admin-only 5-key live diagnostic probe.
+ * NEVER return raw `apiKey` values from any HTTP endpoint; callers must only return masked previews.
+ */
+export async function getResolvedSystemPoolEntriesForAdminProbe(
+  env: Record<string, string | undefined> = process.env,
+  fetchImpl: typeof fetch = fetch,
+  nowMs: number = Date.now()
+): Promise<{
+  enabled: boolean;
+  activeSourceResolved: ResolvedTrialPoolSource;
+  totalPoolKeys: number;
+  entries: Array<{
+    label: string;
+    apiKey: string;
+    maskedKey: string;
+    source: SystemPoolKeyEntry['source'];
+    vaultStatus?: 'ready' | 'cooldown';
+  }>;
+}> {
+  const snapshot = await loadResolvedPoolSnapshot(env, fetchImpl, nowMs);
+  return {
+    enabled: snapshot.config.enabled,
+    activeSourceResolved: snapshot.activeSourceResolved,
+    totalPoolKeys: snapshot.keys.length,
+    entries: snapshot.keys.map((entry) => ({
+      label: entry.label,
+      apiKey: entry.apiKey,
+      maskedKey: maskApiKey(entry.apiKey),
+      source: entry.source,
+      vaultStatus: entry.vaultStatus,
+    })),
+  };
 }
 
 /**
@@ -819,42 +915,50 @@ export async function hasAvailableSystemPoolKey(
   return policy.enabled && policy.availableKeyCount > 0;
 }
 
-function healthBucketKey(fingerprint: string, bucket: SystemKeyPoolBucket): string {
-  return `${fingerprint}::${bucket}`;
+function normalizeHealthScope(scope: string | undefined): string {
+  const trimmed = (scope || '').trim();
+  return trimmed || 'default';
 }
 
-function isKeyReady(fingerprint: string, bucket: SystemKeyPoolBucket, nowMs: number): boolean {
-  const health = keyHealthMap.get(healthBucketKey(fingerprint, bucket));
+function healthScopeKey(fingerprint: string, scope: string): string {
+  return `${fingerprint}::${normalizeHealthScope(scope)}`;
+}
+
+function isKeyInvalidNow(fingerprint: string, scope: string, nowMs: number): boolean {
+  const globalInvalidUntil = keyInvalidMap.get(fingerprint) ?? 0;
+  if (globalInvalidUntil > nowMs) return true;
+  const health = keyHealthMap.get(healthScopeKey(fingerprint, scope));
+  return Boolean(health && health.invalidUntilMs > nowMs);
+}
+
+function isKeyReady(fingerprint: string, scope: string, nowMs: number): boolean {
+  if (isKeyInvalidNow(fingerprint, scope, nowMs)) return false;
+  const health = keyHealthMap.get(healthScopeKey(fingerprint, scope));
   if (!health) return true;
-  if (health.invalidUntilMs > nowMs) return false;
   if (health.cooldownUntilMs > nowMs) return false;
   return true;
 }
 
-function isKeyInvalidNow(fingerprint: string, bucket: SystemKeyPoolBucket, nowMs: number): boolean {
-  const health = keyHealthMap.get(healthBucketKey(fingerprint, bucket));
-  return Boolean(health && health.invalidUntilMs > nowMs);
-}
-
 function getKeyCooldownRemainingMs(
   fingerprint: string,
-  bucket: SystemKeyPoolBucket,
+  scope: string,
   nowMs: number
 ): number {
-  const health = keyHealthMap.get(healthBucketKey(fingerprint, bucket));
-  if (!health || health.invalidUntilMs > nowMs) return 0;
+  if (isKeyInvalidNow(fingerprint, scope, nowMs)) return 0;
+  const health = keyHealthMap.get(healthScopeKey(fingerprint, scope));
+  if (!health) return 0;
   return Math.max(0, health.cooldownUntilMs - nowMs);
 }
 
 function getEarliestCooldownWaitMs(
   entries: readonly SystemPoolKeyEntry[],
-  bucket: SystemKeyPoolBucket,
+  scope: string,
   nowMs: number
 ): number {
   let minWaitMs = Infinity;
   for (const entry of entries) {
-    if (isKeyInvalidNow(entry.fingerprint, bucket, nowMs)) continue;
-    const rem = getKeyCooldownRemainingMs(entry.fingerprint, bucket, nowMs);
+    if (isKeyInvalidNow(entry.fingerprint, scope, nowMs)) continue;
+    const rem = getKeyCooldownRemainingMs(entry.fingerprint, scope, nowMs);
     if (rem > 0 && rem < minWaitMs) {
       minWaitMs = rem;
     }
@@ -862,51 +966,93 @@ function getEarliestCooldownWaitMs(
   return Number.isFinite(minWaitMs) ? minWaitMs : 0;
 }
 
+function collectScopeCooldownStats(
+  entries: readonly SystemPoolKeyEntry[],
+  scope: string,
+  nowMs: number
+): {
+  rateLimitPerDayCount: number;
+  rateLimitPerMinuteCount: number;
+  invalidCount: number;
+} {
+  let rateLimitPerDayCount = 0;
+  let rateLimitPerMinuteCount = 0;
+  let invalidCount = 0;
+  for (const entry of entries) {
+    if (isKeyInvalidNow(entry.fingerprint, scope, nowMs)) {
+      invalidCount += 1;
+      continue;
+    }
+    const health = keyHealthMap.get(healthScopeKey(entry.fingerprint, scope));
+    if (health && health.cooldownUntilMs > nowMs) {
+      if (health.isPerDay) {
+        rateLimitPerDayCount += 1;
+      } else {
+        rateLimitPerMinuteCount += 1;
+      }
+    }
+  }
+  return { rateLimitPerDayCount, rateLimitPerMinuteCount, invalidCount };
+}
+
 function markKeyCooldown(
   fingerprint: string,
-  bucket: SystemKeyPoolBucket,
+  scope: string,
   nowMs: number,
-  retryAfterSec?: number
+  retryAfterSec?: number,
+  options?: { isPerDayOrLimitZero?: boolean }
 ): void {
-  const waitMs =
-    typeof retryAfterSec === 'number' && Number.isFinite(retryAfterSec) && retryAfterSec > 0
+  const isPerDay = Boolean(options?.isPerDayOrLimitZero);
+  const waitMs = isPerDay
+    ? PER_DAY_OR_LIMIT_ZERO_429_COOLDOWN_MS
+    : typeof retryAfterSec === 'number' && Number.isFinite(retryAfterSec) && retryAfterSec > 0
       ? Math.max(MIN_429_COOLDOWN_MS, Math.min(MAX_429_COOLDOWN_MS, Math.ceil(retryAfterSec * 1000)))
       : DEFAULT_429_COOLDOWN_MS;
-  const mapKey = healthBucketKey(fingerprint, bucket);
+  const mapKey = healthScopeKey(fingerprint, scope);
   const existing = keyHealthMap.get(mapKey) ?? { cooldownUntilMs: 0, invalidUntilMs: 0 };
   existing.cooldownUntilMs = Math.max(existing.cooldownUntilMs, nowMs + waitMs);
+  if (isPerDay) {
+    existing.isPerDay = true;
+  } else if (existing.cooldownUntilMs <= nowMs + MAX_429_COOLDOWN_MS) {
+    existing.isPerDay = false;
+  }
   keyHealthMap.set(mapKey, existing);
 }
 
 function markKeyTemporaryInvalid(fingerprint: string, nowMs: number): void {
   const until = nowMs + DEFAULT_INVALID_COOLDOWN_MS;
-  for (const b of ['text', 'tts'] as const) {
-    const mapKey = healthBucketKey(fingerprint, b);
-    const existing = keyHealthMap.get(mapKey) ?? { cooldownUntilMs: 0, invalidUntilMs: 0 };
-    existing.invalidUntilMs = Math.max(existing.invalidUntilMs, until);
-    keyHealthMap.set(mapKey, existing);
-  }
+  const existingGlobal = keyInvalidMap.get(fingerprint) ?? 0;
+  keyInvalidMap.set(fingerprint, Math.max(existingGlobal, until));
 }
 
 function markKeyForbiddenCooldown(
   fingerprint: string,
-  bucket: SystemKeyPoolBucket,
+  scope: string,
   nowMs: number
 ): void {
-  const mapKey = healthBucketKey(fingerprint, bucket);
+  const mapKey = healthScopeKey(fingerprint, scope);
   const existing = keyHealthMap.get(mapKey) ?? { cooldownUntilMs: 0, invalidUntilMs: 0 };
   existing.cooldownUntilMs = Math.max(existing.cooldownUntilMs, nowMs + DEFAULT_FORBIDDEN_COOLDOWN_MS);
   keyHealthMap.set(mapKey, existing);
 }
 
+const PER_DAY_OR_LIMIT_ZERO_429_REGEX =
+  /limit\s*:\s*0|PerDay|GenerateRequestsPerDay|daily\s*quota|quota.*per\s*day|requests\s*per\s*day/i;
+
 function classifyPoolRotatableError(err: unknown): {
   kind: 'rate_limit' | 'invalid_key' | 'forbidden_rotate' | 'other';
   retryAfterSec?: number;
+  isPerDayOrLimitZero?: boolean;
 } {
   if (!err || typeof err !== 'object') {
     const str = String(err ?? '');
     if (/\b429\b|RESOURCE_EXHAUSTED|quota|rate limit/i.test(str)) {
-      return { kind: 'rate_limit', retryAfterSec: parseRetryAfterSeconds(str) };
+      const isPerDayOrLimitZero = PER_DAY_OR_LIMIT_ZERO_429_REGEX.test(str);
+      return {
+        kind: 'rate_limit',
+        retryAfterSec: isPerDayOrLimitZero ? undefined : parseRetryAfterSeconds(str),
+        isPerDayOrLimitZero,
+      };
     }
     if (/API_KEY_INVALID|API key not valid|API_KEY_SERVICE_BLOCKED/i.test(str)) {
       return { kind: 'invalid_key' };
@@ -919,16 +1065,18 @@ function classifyPoolRotatableError(err: unknown): {
     typeof rec.detail === 'string' ? rec.detail : ''
   } ${typeof rec.rawError === 'string' ? rec.rawError : ''}`;
 
-  const retryAfterSec =
+  const isPerDayOrLimitZero = PER_DAY_OR_LIMIT_ZERO_429_REGEX.test(msg);
+  const rawRetryAfterSec =
     typeof rec.retryAfterSec === 'number' && Number.isFinite(rec.retryAfterSec)
       ? rec.retryAfterSec
       : parseRetryAfterSeconds(msg);
+  const retryAfterSec = isPerDayOrLimitZero ? undefined : rawRetryAfterSec;
 
   if (rec.isRateLimit === true || rec.status === 429 || rec.code === 429) {
-    return { kind: 'rate_limit', retryAfterSec };
+    return { kind: 'rate_limit', retryAfterSec, isPerDayOrLimitZero };
   }
   if (/RESOURCE_EXHAUSTED|rate limit|quota exceeded/i.test(msg)) {
-    return { kind: 'rate_limit', retryAfterSec };
+    return { kind: 'rate_limit', retryAfterSec, isPerDayOrLimitZero };
   }
 
   if (rec.isInvalidKey === true) {
@@ -974,26 +1122,36 @@ function classifyPoolRotatableError(err: unknown): {
 function createPoolUnavailableError(
   operation: string,
   reason: 'disabled_or_empty' | 'all_cooling',
-  earliestWaitMs?: number
+  earliestWaitMs?: number,
+  poolDiag?: PoolExecutionDiagnostics
 ): SystemKeyPoolUnavailableError {
   const isRateLimit = reason === 'all_cooling';
-  const retryAfterSec = isRateLimit
-    ? Math.max(
-        5,
-        Math.min(
-          60,
-          Math.ceil(
-            (typeof earliestWaitMs === 'number' && earliestWaitMs > 0
-              ? earliestWaitMs
-              : DEFAULT_429_COOLDOWN_MS) / 1000
+  const isPurePerDayExhausted = Boolean(
+    isRateLimit &&
+      poolDiag &&
+      poolDiag.rateLimitPerDayCount > 0 &&
+      poolDiag.rateLimitPerMinuteCount === 0
+  );
+  const retryAfterSec =
+    isRateLimit && !isPurePerDayExhausted
+      ? Math.max(
+          5,
+          Math.min(
+            60,
+            Math.ceil(
+              (typeof earliestWaitMs === 'number' && earliestWaitMs > 0
+                ? earliestWaitMs
+                : DEFAULT_429_COOLDOWN_MS) / 1000
+            )
           )
         )
-      )
-    : undefined;
+      : undefined;
   const err = new Error(
-    isRateLimit
-      ? 'Kho API Key dùng chung trên máy chủ đang tạm quá tải (429). Vui lòng thử lại sau ít giây hoặc thêm API Key cá nhân.'
-      : 'Kho API Key dùng thử trên máy chủ chưa sẵn sàng hoặc đang tạm tắt.'
+    isPurePerDayExhausted
+      ? 'Kho API dùng thử đã hết hạn mức ngày (RPD / limit: 0) cho model hiện tại. Vui lòng thêm Gemini API Key cá nhân miễn phí hoặc thử lại sau.'
+      : isRateLimit
+        ? 'Kho API Key dùng chung trên máy chủ đang tạm quá tải (429). Vui lòng thử lại sau ít giây hoặc thêm API Key cá nhân.'
+        : 'Kho API Key dùng thử trên máy chủ chưa sẵn sàng hoặc đang tạm tắt.'
   ) as SystemKeyPoolUnavailableError;
   err.name = 'SystemKeyPoolUnavailableError';
   err.status = isRateLimit ? 429 : 401;
@@ -1004,10 +1162,18 @@ function createPoolUnavailableError(
   if (retryAfterSec !== undefined) {
     err.retryAfterSec = retryAfterSec;
   }
-  err.detail = isRateLimit
-    ? `Toàn bộ Key dùng chung đang nghỉ giải nhiệt (còn ~${retryAfterSec}s). Bạn có thể đợi vài giây hoặc thêm Gemini API Key cá nhân miễn phí.`
-    : 'Vui lòng cấu hình Kho API dùng thử trong trang Admin, thiết lập GEMINI_API_KEY trên máy chủ, hoặc thêm API Key cá nhân.';
-  err.rawError = `[${err.status}] (${operation}) ${err.code}${retryAfterSec ? ` retryAfterSec=${retryAfterSec}` : ''}`;
+  if (poolDiag) {
+    err.poolDiag = { ...poolDiag };
+  }
+  err.detail = isPurePerDayExhausted
+    ? `Các Key dùng chung hiện đang hết hạn mức ngày cho ${poolDiag?.scope || 'model này'}. Hãy thêm Gemini API Key cá nhân miễn phí để chạy tốc độ cao.`
+    : isRateLimit
+      ? `Toàn bộ Key dùng chung đang nghỉ giải nhiệt (còn ~${retryAfterSec}s). Bạn có thể đợi vài giây hoặc thêm Gemini API Key cá nhân miễn phí.`
+      : 'Vui lòng cấu hình Kho API dùng thử trong trang Admin, thiết lập GEMINI_API_KEY trên máy chủ, hoặc thêm API Key cá nhân.';
+  const diagSuffix = poolDiag
+    ? ` scope=${poolDiag.scope} total=${poolDiag.totalKeys} tried=${poolDiag.attemptedKeys} rpd=${poolDiag.rateLimitPerDayCount} rpm=${poolDiag.rateLimitPerMinuteCount} inv=${poolDiag.invalidCount}`
+    : '';
+  err.rawError = `[${err.status}] (${operation}) ${err.code}${retryAfterSec ? ` retryAfterSec=${retryAfterSec}` : ''}${diagSuffix}`;
   return err;
 }
 
@@ -1017,19 +1183,25 @@ function defaultPoolSleep(ms: number): Promise<void> {
 
 /**
  * Executes an async Gemini operation using the server-side System/Admin API Key Pool
- * with separate `text` vs `tts` cooldown buckets, randomized starting index,
- * automatic failover across up to 6 healthy keys on 429 / 403 / invalid-key errors,
- * short-cooldown server wait-and-retry (`earliestWaitMs <= 8s`), and 1-beat RPM backoff.
+ * with per-scope (`healthScope` / `bucket`) cooldown isolation, randomized starting index,
+ * per-day vs RPM 429 classification, dynamic large-pool failover (up to 15 keys when pool > 10),
+ * 36s wall-clock deadline budget, short-cooldown wait-and-retry, and redacted `poolDiag`.
  */
 export async function executeWithSystemKeyPool<T>(
   operationFn: (apiKey: string) => Promise<T>,
   options?: {
     operation?: string;
     bucket?: SystemKeyPoolBucket;
+    /** Optional per-model or per-task health scope (defaults to `bucket` or `'default'`). */
+    healthScope?: string;
     env?: Record<string, string | undefined>;
     fetchImpl?: typeof fetch;
     nowMs?: number;
     maxAttempts?: number;
+    /** Hard wall-clock budget in ms for key rotation within one request (default 36_000). */
+    deadlineMs?: number;
+    /** Optional monotonic clock for deterministic deadline testing (defaults to `Date.now`). */
+    clockNowMs?: () => number;
     random?: () => number;
     sleep?: (ms: number) => Promise<void>;
     /** When true (fallback model pass), tries non-invalid keys even if cooling on primary model. */
@@ -1042,24 +1214,47 @@ export async function executeWithSystemKeyPool<T>(
   const fetchImpl = options?.fetchImpl ?? fetch;
   let effectiveNowMs = options?.nowMs ?? Date.now();
   const operation = options?.operation ?? 'gemini-pool';
-  const bucket: SystemKeyPoolBucket = options?.bucket === 'tts' ? 'tts' : 'text';
+  const scope = normalizeHealthScope(options?.healthScope ?? options?.bucket ?? 'default');
   const randomFn = options?.random ?? Math.random;
   const sleepFn = options?.sleep ?? defaultPoolSleep;
   const ignoreCooldown = Boolean(options?.ignoreRateLimitCooldown);
   const skipCooldownRecord = Boolean(options?.skipRateLimitCooldownRecord);
+  const deadlineMs =
+    typeof options?.deadlineMs === 'number' && Number.isFinite(options.deadlineMs) && options.deadlineMs > 0
+      ? options.deadlineMs
+      : DEFAULT_POOL_DEADLINE_MS;
+  const clockNowMs = options?.clockNowMs ?? Date.now;
+  const loopStartRealMs = clockNowMs();
 
   const snapshot = await loadResolvedPoolSnapshot(env, fetchImpl, effectiveNowMs);
   if (!snapshot.config.enabled || snapshot.keys.length === 0) {
-    throw createPoolUnavailableError(operation, 'disabled_or_empty');
+    throw createPoolUnavailableError(operation, 'disabled_or_empty', undefined, {
+      totalKeys: 0,
+      attemptedKeys: 0,
+      rateLimitPerDayCount: 0,
+      rateLimitPerMinuteCount: 0,
+      invalidCount: 0,
+      scope,
+    });
   }
 
   const allKeys = snapshot.keys;
   let readyKeys = ignoreCooldown
-    ? allKeys.filter((entry) => !isKeyInvalidNow(entry.fingerprint, bucket, effectiveNowMs))
-    : allKeys.filter((entry) => isKeyReady(entry.fingerprint, bucket, effectiveNowMs));
+    ? allKeys.filter((entry) => !isKeyInvalidNow(entry.fingerprint, scope, effectiveNowMs))
+    : allKeys.filter((entry) => isKeyReady(entry.fingerprint, scope, effectiveNowMs));
 
   if (readyKeys.length === 0) {
-    const earliestWaitMs = getEarliestCooldownWaitMs(allKeys, bucket, effectiveNowMs);
+    const earliestWaitMs = getEarliestCooldownWaitMs(allKeys, scope, effectiveNowMs);
+    const scopeStats = collectScopeCooldownStats(allKeys, scope, effectiveNowMs);
+    const allCoolingDiag: PoolExecutionDiagnostics = {
+      totalKeys: allKeys.length,
+      attemptedKeys: 0,
+      rateLimitPerDayCount: scopeStats.rateLimitPerDayCount,
+      rateLimitPerMinuteCount: scopeStats.rateLimitPerMinuteCount,
+      invalidCount: scopeStats.invalidCount,
+      scope,
+    };
+
     if (
       !ignoreCooldown &&
       earliestWaitMs > 0 &&
@@ -1068,59 +1263,100 @@ export async function executeWithSystemKeyPool<T>(
       const waitMs = earliestWaitMs + SHORT_COOLDOWN_WAIT_BUFFER_MS;
       await sleepFn(waitMs);
       effectiveNowMs += waitMs;
-      readyKeys = allKeys.filter((entry) => isKeyReady(entry.fingerprint, bucket, effectiveNowMs));
+      readyKeys = allKeys.filter((entry) => isKeyReady(entry.fingerprint, scope, effectiveNowMs));
       if (readyKeys.length > 0) {
         // Try 1 recovered key cleanly
         const recovered = readyKeys[0];
+        allCoolingDiag.attemptedKeys = 1;
         try {
           return await operationFn(recovered.apiKey);
         } catch (retryErr) {
           const retryClass = classifyPoolRotatableError(retryErr);
           if (retryClass.kind === 'rate_limit') {
-            if (!skipCooldownRecord) {
-              markKeyCooldown(recovered.fingerprint, bucket, effectiveNowMs, retryClass.retryAfterSec);
+            if (retryClass.isPerDayOrLimitZero) {
+              allCoolingDiag.rateLimitPerDayCount += 1;
+            } else {
+              allCoolingDiag.rateLimitPerMinuteCount += 1;
             }
-            const nextWaitMs = getEarliestCooldownWaitMs(allKeys, bucket, effectiveNowMs);
-            if (retryErr && typeof retryErr === 'object' && !(retryErr as { retryAfterSec?: number }).retryAfterSec) {
-              (retryErr as { retryAfterSec?: number }).retryAfterSec = Math.max(
-                5,
-                Math.min(60, Math.ceil((nextWaitMs > 0 ? nextWaitMs : DEFAULT_429_COOLDOWN_MS) / 1000))
-              );
+            if (!skipCooldownRecord) {
+              markKeyCooldown(recovered.fingerprint, scope, effectiveNowMs, retryClass.retryAfterSec, {
+                isPerDayOrLimitZero: retryClass.isPerDayOrLimitZero,
+              });
+            }
+            if (retryErr && typeof retryErr === 'object') {
+              (retryErr as { poolDiag?: PoolExecutionDiagnostics }).poolDiag = {
+                ...allCoolingDiag,
+              };
+              if (retryClass.isPerDayOrLimitZero) {
+                delete (retryErr as { retryAfterSec?: number }).retryAfterSec;
+              } else if (!(retryErr as { retryAfterSec?: number }).retryAfterSec) {
+                const nextWaitMs = getEarliestCooldownWaitMs(allKeys, scope, effectiveNowMs);
+                (retryErr as { retryAfterSec?: number }).retryAfterSec = Math.max(
+                  5,
+                  Math.min(60, Math.ceil((nextWaitMs > 0 ? nextWaitMs : DEFAULT_429_COOLDOWN_MS) / 1000))
+                );
+              }
             }
             throw retryErr;
           }
           if (retryClass.kind === 'forbidden_rotate') {
-            markKeyForbiddenCooldown(recovered.fingerprint, bucket, effectiveNowMs);
+            markKeyForbiddenCooldown(recovered.fingerprint, scope, effectiveNowMs);
           } else if (retryClass.kind === 'invalid_key') {
+            allCoolingDiag.invalidCount += 1;
             markKeyTemporaryInvalid(recovered.fingerprint, effectiveNowMs);
+          }
+          if (retryErr && typeof retryErr === 'object') {
+            (retryErr as { poolDiag?: PoolExecutionDiagnostics }).poolDiag = {
+              ...allCoolingDiag,
+            };
           }
           throw retryErr;
         }
       }
     }
 
-    throw createPoolUnavailableError(operation, 'all_cooling', earliestWaitMs);
+    throw createPoolUnavailableError(operation, 'all_cooling', earliestWaitMs, allCoolingDiag);
   }
 
-  // Randomized starting offset per request prevents parallel Vercel Serverless invocations
-  // from slamming Key #0 simultaneously.
+  // Partition into healthy-in-vault keys vs vault-cooldown fallback keys.
+  // When all keys share the same tier (standard case), `startIdx` is chosen directly on `readyKeys`
+  // using `Math.floor(safeRand * readyKeys.length) % readyKeys.length`.
+  const preferredReadyKeys = readyKeys.filter((entry) => entry.vaultStatus !== 'cooldown');
+  const deprioritizedReadyKeys = readyKeys.filter((entry) => entry.vaultStatus === 'cooldown');
   const rawRand = randomFn();
   const safeRand = Number.isFinite(rawRand) && rawRand >= 0 ? rawRand % 1 : 0;
-  const startIdx = Math.floor(safeRand * readyKeys.length) % readyKeys.length;
-  roundRobinCursor = (startIdx + 1) % Math.max(1, readyKeys.length);
 
-  const orderedCandidates = [
-    ...readyKeys.slice(startIdx),
-    ...readyKeys.slice(0, startIdx),
-  ];
-  const maxAttempts = Math.max(
-    1,
-    Math.min(
-      options?.maxAttempts ?? MAX_POOL_KEYS_PER_REQUEST,
-      MAX_POOL_KEYS_PER_REQUEST,
-      orderedCandidates.length
-    )
+  let orderedCandidates: SystemPoolKeyEntry[];
+  if (preferredReadyKeys.length > 0 && deprioritizedReadyKeys.length > 0) {
+    const startIdx = Math.floor(safeRand * preferredReadyKeys.length) % preferredReadyKeys.length;
+    roundRobinCursor = (startIdx + 1) % Math.max(1, preferredReadyKeys.length);
+    orderedCandidates = [
+      ...preferredReadyKeys.slice(startIdx),
+      ...preferredReadyKeys.slice(0, startIdx),
+      ...deprioritizedReadyKeys,
+    ];
+  } else {
+    const startIdx = Math.floor(safeRand * readyKeys.length) % readyKeys.length;
+    roundRobinCursor = (startIdx + 1) % Math.max(1, readyKeys.length);
+    orderedCandidates = [
+      ...readyKeys.slice(startIdx),
+      ...readyKeys.slice(0, startIdx),
+    ];
+  }
+
+  const maxAttempts = resolveEffectivePoolMaxAttempts(
+    orderedCandidates.length,
+    options?.maxAttempts
   );
+
+  const diag: PoolExecutionDiagnostics = {
+    totalKeys: allKeys.length,
+    attemptedKeys: 0,
+    rateLimitPerDayCount: 0,
+    rateLimitPerMinuteCount: 0,
+    invalidCount: 0,
+    scope,
+  };
 
   let lastError: unknown = null;
   let allTriedWereRateLimit = true;
@@ -1128,18 +1364,34 @@ export async function executeWithSystemKeyPool<T>(
   const triedFingerprints = new Set<string>();
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (attempt > 0 && clockNowMs() - loopStartRealMs >= deadlineMs) {
+      break;
+    }
     const candidate = orderedCandidates[attempt];
     triedFingerprints.add(candidate.fingerprint);
+    diag.attemptedKeys += 1;
     try {
       return await operationFn(candidate.apiKey);
     } catch (err) {
       lastError = err;
       const classification = classifyPoolRotatableError(err);
       if (classification.kind === 'rate_limit') {
+        if (classification.isPerDayOrLimitZero) {
+          diag.rateLimitPerDayCount += 1;
+        } else {
+          diag.rateLimitPerMinuteCount += 1;
+        }
         if (!skipCooldownRecord) {
-          markKeyCooldown(candidate.fingerprint, bucket, effectiveNowMs, classification.retryAfterSec);
+          markKeyCooldown(
+            candidate.fingerprint,
+            scope,
+            effectiveNowMs,
+            classification.retryAfterSec,
+            { isPerDayOrLimitZero: classification.isPerDayOrLimitZero }
+          );
         }
         if (
+          !classification.isPerDayOrLimitZero &&
           typeof classification.retryAfterSec === 'number' &&
           Number.isFinite(classification.retryAfterSec) &&
           classification.retryAfterSec > 0
@@ -1153,10 +1405,11 @@ export async function executeWithSystemKeyPool<T>(
       }
       allTriedWereRateLimit = false;
       if (classification.kind === 'forbidden_rotate') {
-        markKeyForbiddenCooldown(candidate.fingerprint, bucket, effectiveNowMs);
+        markKeyForbiddenCooldown(candidate.fingerprint, scope, effectiveNowMs);
         continue;
       }
       if (classification.kind === 'invalid_key') {
+        diag.invalidCount += 1;
         markKeyTemporaryInvalid(candidate.fingerprint, effectiveNowMs);
         continue;
       }
@@ -1167,11 +1420,14 @@ export async function executeWithSystemKeyPool<T>(
 
   // Gentle 1-beat RPM backoff (1.5-3.0s) if every tried key hit a short RPM 429 (`retryAfterSec <= 8`):
   // pause briefly then try 1 more key before returning 429 to the client.
+  // Never run backoff for pure per-day / limit: 0 exhaustion or when wall-clock budget is nearly spent.
   if (
     allTriedWereRateLimit &&
+    diag.rateLimitPerMinuteCount > 0 &&
     typeof minShortRetryAfterSec === 'number' &&
     minShortRetryAfterSec > 0 &&
-    minShortRetryAfterSec <= SHORT_RPM_BACKOFF_MAX_RETRY_AFTER_SEC
+    minShortRetryAfterSec <= SHORT_RPM_BACKOFF_MAX_RETRY_AFTER_SEC &&
+    clockNowMs() - loopStartRealMs + SHORT_RPM_BACKOFF_MAX_MS < deadlineMs
   ) {
     const jitterRand = randomFn();
     const safeJitter = Number.isFinite(jitterRand) && jitterRand >= 0 ? jitterRand % 1 : 0.5;
@@ -1184,10 +1440,10 @@ export async function executeWithSystemKeyPool<T>(
     const untriedCandidate = allKeys.find(
       (entry) =>
         !triedFingerprints.has(entry.fingerprint) &&
-        !isKeyInvalidNow(entry.fingerprint, bucket, backoffNowMs)
+        !isKeyInvalidNow(entry.fingerprint, scope, backoffNowMs)
     );
     const nonInvalidPool = allKeys.filter(
-      (entry) => !isKeyInvalidNow(entry.fingerprint, bucket, backoffNowMs)
+      (entry) => !isKeyInvalidNow(entry.fingerprint, scope, backoffNowMs)
     );
     const fallbackCandidate =
       untriedCandidate ??
@@ -1198,44 +1454,61 @@ export async function executeWithSystemKeyPool<T>(
         : nonInvalidPool[0]);
 
     if (fallbackCandidate) {
+      diag.attemptedKeys += 1;
       try {
         return await operationFn(fallbackCandidate.apiKey);
       } catch (retryErr) {
         lastError = retryErr;
         const retryClass = classifyPoolRotatableError(retryErr);
         if (retryClass.kind === 'rate_limit') {
+          if (retryClass.isPerDayOrLimitZero) {
+            diag.rateLimitPerDayCount += 1;
+          } else {
+            diag.rateLimitPerMinuteCount += 1;
+          }
           if (!skipCooldownRecord) {
             markKeyCooldown(
               fallbackCandidate.fingerprint,
-              bucket,
+              scope,
               backoffNowMs,
-              retryClass.retryAfterSec
+              retryClass.retryAfterSec,
+              { isPerDayOrLimitZero: retryClass.isPerDayOrLimitZero }
             );
           }
         } else if (retryClass.kind === 'forbidden_rotate') {
-          markKeyForbiddenCooldown(fallbackCandidate.fingerprint, bucket, backoffNowMs);
+          markKeyForbiddenCooldown(fallbackCandidate.fingerprint, scope, backoffNowMs);
         } else if (retryClass.kind === 'invalid_key') {
+          diag.invalidCount += 1;
           markKeyTemporaryInvalid(fallbackCandidate.fingerprint, backoffNowMs);
         }
       }
     }
   }
 
-  const finalEarliestWaitMs = getEarliestCooldownWaitMs(allKeys, bucket, effectiveNowMs);
-  if (
-    allTriedWereRateLimit &&
-    lastError &&
-    typeof lastError === 'object' &&
-    !(lastError as { retryAfterSec?: number }).retryAfterSec &&
-    finalEarliestWaitMs > 0
-  ) {
-    (lastError as { retryAfterSec?: number }).retryAfterSec = Math.max(
-      5,
-      Math.min(60, Math.ceil(finalEarliestWaitMs / 1000))
-    );
+  const finalEarliestWaitMs = getEarliestCooldownWaitMs(allKeys, scope, effectiveNowMs);
+  const isPurePerDayFailure =
+    diag.rateLimitPerDayCount > 0 && diag.rateLimitPerMinuteCount === 0;
+
+  if (lastError && typeof lastError === 'object') {
+    (lastError as { poolDiag?: PoolExecutionDiagnostics }).poolDiag = { ...diag };
+    if (isPurePerDayFailure) {
+      delete (lastError as { retryAfterSec?: number }).retryAfterSec;
+    } else if (
+      allTriedWereRateLimit &&
+      !(lastError as { retryAfterSec?: number }).retryAfterSec &&
+      finalEarliestWaitMs > 0
+    ) {
+      (lastError as { retryAfterSec?: number }).retryAfterSec = Math.max(
+        5,
+        Math.min(60, Math.ceil(finalEarliestWaitMs / 1000))
+      );
+    }
   }
 
-  throw lastError ?? createPoolUnavailableError(operation, 'all_cooling', finalEarliestWaitMs);
+  throw (
+    lastError ??
+    createPoolUnavailableError(operation, 'all_cooling', finalEarliestWaitMs, diag)
+  );
 }
 
 /**
@@ -1244,11 +1517,11 @@ export async function executeWithSystemKeyPool<T>(
 export function countReadySystemPoolKeys(
   entries: readonly { key: string }[],
   nowMs: number = Date.now(),
-  bucket: SystemKeyPoolBucket = 'text'
+  scope: string = 'text'
 ): { total: number; ready: number; coolingOrInvalid: number } {
   let ready = 0;
   for (const entry of entries) {
-    if (isKeyReady(hashKeyFingerprint(entry.key), bucket, nowMs)) {
+    if (isKeyReady(hashKeyFingerprint(entry.key), scope, nowMs)) {
       ready += 1;
     }
   }

@@ -52,7 +52,10 @@ import {
   sanitizeTtsText,
   uint8ArrayToBase64,
 } from '../src/utils/ttsHelpers.ts';
-import { executeWithSystemKeyPool } from './systemKeyPool.ts';
+import {
+  executeWithSystemKeyPool,
+  type PoolExecutionDiagnostics,
+} from './systemKeyPool.ts';
 
 export const SERVER_MAX_INLINE_BYTES = 12 * 1024 * 1024; // 12 MB direct inlineData ceiling (matches browser MAX_DIRECT_INLINE_BYTES)
 
@@ -70,6 +73,7 @@ const ZERO_CONFIG_DEFAULT_TTS_MODEL = 'gemini-2.5-flash-preview-tts';
 export const TRIAL_ANALYSIS_MODEL_QUEUE = [
   'gemini-2.5-flash',
   'gemini-2.5-flash-lite',
+  'gemini-2.0-flash',
 ] as const;
 
 export const TRIAL_TTS_MODEL_QUEUE = [
@@ -125,6 +129,7 @@ export interface FormattedServerGeminiError {
   candidatesCount?: number | null;
   rawModelTextSnippet?: string;
   attempts?: MediaAnalysisAttemptDiagnostic[];
+  poolDiag?: PoolExecutionDiagnostics;
 }
 
 export class ServerGeminiEngineError extends Error {
@@ -144,6 +149,7 @@ export class ServerGeminiEngineError extends Error {
   candidatesCount?: number | null;
   rawModelTextSnippet?: string;
   attempts?: MediaAnalysisAttemptDiagnostic[];
+  poolDiag?: PoolExecutionDiagnostics;
 
   constructor(params: FormattedServerGeminiError) {
     super(params.message);
@@ -164,6 +170,7 @@ export class ServerGeminiEngineError extends Error {
     this.candidatesCount = params.candidatesCount;
     this.rawModelTextSnippet = params.rawModelTextSnippet;
     this.attempts = params.attempts;
+    this.poolDiag = params.poolDiag;
   }
 }
 
@@ -284,6 +291,7 @@ async function runWithGeminiClient<T>(
   operation: string,
   fn: (client: GoogleGenAI) => Promise<T>,
   poolOptions?: {
+    healthScope?: string;
     ignoreRateLimitCooldown?: boolean;
     skipRateLimitCooldownRecord?: boolean;
   }
@@ -305,6 +313,7 @@ async function runWithGeminiClient<T>(
     {
       operation,
       bucket: mode,
+      healthScope: poolOptions?.healthScope ?? mode,
       ignoreRateLimitCooldown: poolOptions?.ignoreRateLimitCooldown,
       skipRateLimitCooldownRecord: poolOptions?.skipRateLimitCooldownRecord,
     }
@@ -349,13 +358,36 @@ function isTrialModelFallbackEligibleError(err: unknown): boolean {
   return false;
 }
 
+function sanitizePoolDiagnostics(raw: unknown): PoolExecutionDiagnostics | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const toCount = (val: unknown): number =>
+    typeof val === 'number' && Number.isFinite(val) && val >= 0 ? Math.floor(val) : 0;
+  const rawScope = typeof rec.scope === 'string' ? rec.scope.trim() : 'default';
+  const safeScope =
+    rawScope
+      .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED]')
+      .replace(/AQ\.[0-9A-Za-z._-]{8,}/g, '[REDACTED]')
+      .slice(0, 80) || 'default';
+  return {
+    totalKeys: toCount(rec.totalKeys),
+    attemptedKeys: toCount(rec.attemptedKeys),
+    rateLimitPerDayCount: toCount(rec.rateLimitPerDayCount),
+    rateLimitPerMinuteCount: toCount(rec.rateLimitPerMinuteCount),
+    invalidCount: toCount(rec.invalidCount),
+    scope: safeScope,
+  };
+}
+
 /**
- * Trial-mode Model-Outer / Key-Inner failover:
- * - Tries ALL healthy keys in the system pool on Model[0] first (strict single model per pass).
- * - Only if every key fails with 429/503/404 on Model[0] does it advance to Model[1].
- * - Fallback model passes run with `ignoreRateLimitCooldown: true` and `skipRateLimitCooldownRecord: true`
- *   so keys cooled on Model[0] can still be tested on Model[1] AND a secondary-model `limit: 0`
- *   error NEVER poisons healthy keys' cooldowns in the shared pool.
+ * Trial-mode Model-Outer / Key-Inner failover with per-model `healthScope`:
+ * - Tries healthy keys in the system pool on Model[0] first (`healthScope = candidateModel`).
+ * - Each model has its own cooldown scope (`${fingerprint}::${candidateModel}`), so a secondary
+ *   model returning `limit: 0` cools ONLY that secondary model for 2h and NEVER poisons the
+ *   primary model or the `text`/`tts` buckets.
+ * - Preserves primary model RPM retryability (`retryAfterSec` & `rateLimitPerMinuteCount`) if
+ *   secondary models fail with `limit: 0`, while propagating pure per-day exhaustion when ALL
+ *   models hit RPD / `limit: 0`.
  */
 async function runTrialModelOuterKeyInner<T>(params: {
   mode: 'text' | 'tts';
@@ -372,6 +404,12 @@ async function runTrialModelOuterKeyInner<T>(params: {
   let sawNotFound = false;
   let sawOverload = false;
   let primaryRetryAfterSec: number | undefined;
+  let primaryPoolDiag: PoolExecutionDiagnostics | undefined;
+  let totalRpmAcrossModels = 0;
+  let totalRpdAcrossModels = 0;
+  let totalAttemptedAcrossModels = 0;
+  let totalInvalidAcrossModels = 0;
+  let knownTotalKeys = 0;
   let lastError: unknown;
 
   for (let modelIdx = 0; modelIdx < queue.length; modelIdx++) {
@@ -382,12 +420,9 @@ async function runTrialModelOuterKeyInner<T>(params: {
         params.mode,
         params.operation,
         (client) => params.fn(client, candidateModel),
-        modelIdx > 0
-          ? {
-              ignoreRateLimitCooldown: true,
-              skipRateLimitCooldownRecord: true,
-            }
-          : undefined
+        {
+          healthScope: candidateModel,
+        }
       );
       const switched = modelIdx > 0;
       return {
@@ -404,20 +439,26 @@ async function runTrialModelOuterKeyInner<T>(params: {
       };
     } catch (err) {
       lastError = attachModelAttempted(err, candidateModel);
+      const errPoolDiag = sanitizePoolDiagnostics(
+        err && typeof err === 'object' ? (err as { poolDiag?: unknown }).poolDiag : undefined
+      );
+      if (errPoolDiag) {
+        knownTotalKeys = Math.max(knownTotalKeys, errPoolDiag.totalKeys);
+        totalAttemptedAcrossModels += errPoolDiag.attemptedKeys;
+        totalRpmAcrossModels += errPoolDiag.rateLimitPerMinuteCount;
+        totalRpdAcrossModels += errPoolDiag.rateLimitPerDayCount;
+        totalInvalidAcrossModels += errPoolDiag.invalidCount;
+        if (modelIdx === 0) {
+          primaryPoolDiag = errPoolDiag;
+        }
+      }
+
       const errRetryAfter =
         err && typeof err === 'object' && typeof (err as { retryAfterSec?: unknown }).retryAfterSec === 'number'
           ? (err as { retryAfterSec: number }).retryAfterSec
           : undefined;
       if (modelIdx === 0 && typeof errRetryAfter === 'number' && Number.isFinite(errRetryAfter) && errRetryAfter > 0) {
         primaryRetryAfterSec = errRetryAfter;
-      } else if (
-        modelIdx > 0 &&
-        primaryRetryAfterSec !== undefined &&
-        lastError &&
-        typeof lastError === 'object' &&
-        !(lastError as { retryAfterSec?: number }).retryAfterSec
-      ) {
-        (lastError as { retryAfterSec?: number }).retryAfterSec = primaryRetryAfterSec;
       }
 
       if (isModelNotFoundError(err)) {
@@ -428,6 +469,25 @@ async function runTrialModelOuterKeyInner<T>(params: {
       if (modelIdx < queue.length - 1 && isTrialModelFallbackEligibleError(err)) {
         continue;
       }
+
+      if (lastError && typeof lastError === 'object') {
+        if (knownTotalKeys > 0 || totalAttemptedAcrossModels > 0 || errPoolDiag) {
+          (lastError as { poolDiag?: PoolExecutionDiagnostics }).poolDiag = {
+            totalKeys: knownTotalKeys,
+            attemptedKeys: totalAttemptedAcrossModels,
+            rateLimitPerDayCount: totalRpdAcrossModels,
+            rateLimitPerMinuteCount: totalRpmAcrossModels,
+            invalidCount: totalInvalidAcrossModels,
+            scope: primaryPoolDiag?.scope || candidateModel,
+          };
+        }
+        if (totalRpmAcrossModels > 0 && primaryRetryAfterSec !== undefined) {
+          (lastError as { retryAfterSec?: number }).retryAfterSec = primaryRetryAfterSec;
+        } else if (totalRpdAcrossModels > 0 && totalRpmAcrossModels === 0) {
+          delete (lastError as { retryAfterSec?: number }).retryAfterSec;
+        }
+      }
+
       throw lastError;
     }
   }
@@ -667,6 +727,7 @@ export function formatServerGeminiError(
   }
 ): FormattedServerGeminiError {
   if (err instanceof ServerGeminiEngineError) {
+    const safePoolDiag = sanitizePoolDiagnostics(err.poolDiag);
     return {
       status: err.status,
       message: err.message,
@@ -685,6 +746,7 @@ export function formatServerGeminiError(
       candidatesCount: err.candidatesCount,
       rawModelTextSnippet: err.rawModelTextSnippet,
       attempts: err.attempts,
+      ...(safePoolDiag ? { poolDiag: safePoolDiag } : {}),
     };
   }
 
@@ -696,7 +758,16 @@ export function formatServerGeminiError(
     (typeof (err as { modelAttempted?: unknown })?.modelAttempted === 'string'
       ? (err as { modelAttempted: string }).modelAttempted
       : undefined) || options.modelAttempted;
+  const attachedPoolDiag = sanitizePoolDiagnostics(
+    err && typeof err === 'object' ? (err as { poolDiag?: unknown }).poolDiag : undefined
+  );
+  const isPurePoolPerDay = Boolean(
+    attachedPoolDiag &&
+      attachedPoolDiag.rateLimitPerDayCount > 0 &&
+      attachedPoolDiag.rateLimitPerMinuteCount === 0
+  );
   const directRetryAfterSec =
+    !isPurePoolPerDay &&
     err &&
     typeof err === 'object' &&
     typeof (err as { retryAfterSec?: unknown }).retryAfterSec === 'number' &&
@@ -704,7 +775,9 @@ export function formatServerGeminiError(
     (err as { retryAfterSec: number }).retryAfterSec > 0
       ? Math.ceil((err as { retryAfterSec: number }).retryAfterSec)
       : undefined;
-  const retryAfterSec = directRetryAfterSec ?? extractRetryAfterSec(fullRawApiMessage);
+  const retryAfterSec = isPurePoolPerDay
+    ? undefined
+    : directRetryAfterSec ?? extractRetryAfterSec(fullRawApiMessage);
   const cleanOriginalMsg = fullRawApiMessage;
 
   const inferredStatus =
@@ -740,10 +813,11 @@ export function formatServerGeminiError(
       isInvalidKey?: boolean;
       retryAfterSec?: number;
     };
-    const poolRetryAfterSec =
-      typeof poolErr.retryAfterSec === 'number' &&
-      Number.isFinite(poolErr.retryAfterSec) &&
-      poolErr.retryAfterSec > 0
+    const poolRetryAfterSec = isPurePoolPerDay
+      ? undefined
+      : typeof poolErr.retryAfterSec === 'number' &&
+          Number.isFinite(poolErr.retryAfterSec) &&
+          poolErr.retryAfterSec > 0
         ? Math.ceil(poolErr.retryAfterSec)
         : retryAfterSec;
     return {
@@ -752,12 +826,13 @@ export function formatServerGeminiError(
       detail:
         poolErr.detail ||
         'Vui lòng cấu hình Kho API dùng thử trong trang Admin, thiết lập GEMINI_API_KEY hoặc thêm Key cá nhân.',
-      rawError: poolErr.rawError || rawError,
+      rawError: sanitizeRawApiError(poolErr.rawError || rawError),
       isRateLimit: Boolean(poolErr.isRateLimit),
       isInvalidKey: Boolean(poolErr.isInvalidKey),
       isTransientOverload: false,
       modelAttempted,
       ...(poolRetryAfterSec !== undefined ? { retryAfterSec: poolRetryAfterSec } : {}),
+      ...(attachedPoolDiag ? { poolDiag: attachedPoolDiag } : {}),
     };
   }
 
@@ -830,16 +905,21 @@ export function formatServerGeminiError(
   if (inferredStatus === 429 || /RESOURCE_EXHAUSTED|quota|rate limit/i.test(rawMessage)) {
     return {
       status: 429,
-      message: 'API Key đã chạm giới hạn lượt gọi (Lỗi 429).',
-      detail: retryAfterSec
-        ? `Cần chờ khoảng ${retryAfterSec} giây trước khi gọi lại, hoặc đổi API Key / Model khác ngay.`
-        : 'Key đã tạm hết hạn mức (mặc định nghỉ 15 phút) — hãy đổi API Key hoặc Model khác.',
+      message: isPurePoolPerDay
+        ? 'Kho API dùng thử đã hết hạn mức ngày (RPD / limit: 0). Vui lòng thêm Gemini API Key cá nhân miễn phí để tiếp tục.'
+        : 'API Key đã chạm giới hạn lượt gọi (Lỗi 429).',
+      detail: isPurePoolPerDay
+        ? 'Các Key dùng chung hiện đều báo hết hạn mức ngày (PerDay / limit: 0). Bạn có thể thêm Gemini API Key cá nhân miễn phí để chạy ngay.'
+        : retryAfterSec
+          ? `Cần chờ khoảng ${retryAfterSec} giây trước khi gọi lại, hoặc đổi API Key / Model khác ngay.`
+          : 'Key đã tạm hết hạn mức (mặc định nghỉ 15 phút) — hãy đổi API Key hoặc Model khác.',
       rawError,
       isRateLimit: true,
       isInvalidKey: false,
       isTransientOverload: false,
       modelAttempted,
-      retryAfterSec,
+      ...(retryAfterSec !== undefined ? { retryAfterSec } : {}),
+      ...(attachedPoolDiag ? { poolDiag: attachedPoolDiag } : {}),
     };
   }
 

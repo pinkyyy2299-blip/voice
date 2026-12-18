@@ -5,7 +5,7 @@ import {
 } from '../server/adminTrialPoolEngine.ts';
 
 export const config = {
-  maxDuration: 20,
+  maxDuration: 30,
 };
 
 const MAX_BODY_BYTES = 256 * 1024; // 256 KB ceiling for Admin trial pool config

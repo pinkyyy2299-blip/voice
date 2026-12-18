@@ -1142,10 +1142,10 @@ export default function App() {
   );
   const [mergeAdjacentTtsEnabled, setMergeAdjacentTtsEnabled] = useState<boolean>(() => {
     try {
-      const saved = window.localStorage.getItem('khmer_studio_merge_adjacent_tts_v1');
-      return saved === 'true';
+      const saved = window.localStorage.getItem('khmer_studio_merge_adjacent_tts_v2');
+      return saved !== 'false';
     } catch {
-      return false;
+      return true;
     }
   });
   const lastAnalysisApiStatsRef = useRef<{ apiCallsUsed: number; analysisCacheHit: boolean }>({
@@ -1270,6 +1270,9 @@ export default function App() {
         if (cancelled) return;
         apiKeyStateRef.current = vault.apiKeyState;
         setApiKeyState(vault.apiKeyState);
+        if (vault.apiKeyState.keys.length === 0) {
+          clearKeyModelQuotasForKey(SYSTEM_KEY_ID);
+        }
         const resolvedAutoAnalyze =
           typeof vault.settings.autoAnalyzeOnDrop === 'boolean'
             ? vault.settings.autoAnalyzeOnDrop
@@ -1450,7 +1453,7 @@ export default function App() {
   useEffect(() => {
     try {
       window.localStorage.setItem(
-        'khmer_studio_merge_adjacent_tts_v1',
+        'khmer_studio_merge_adjacent_tts_v2',
         mergeAdjacentTtsEnabled ? 'true' : 'false'
       );
     } catch {
@@ -9029,6 +9032,7 @@ export default function App() {
             onResetAllStatuses={handleResetAllStatuses}
             syncState={accountSyncState}
             authMode={currentUser.authMode}
+            isAdmin={commercialAccess.isAdmin}
             onNotify={(tone, title, desc) => pushToast(tone, title, desc)}
           />
         ) : null}
