@@ -15,6 +15,7 @@ import {
   Plus,
   QrCode,
   RefreshCw,
+  RotateCcw,
   Search,
   Shield,
   Trash2,
@@ -67,6 +68,7 @@ import { AdminUserDetailDrawer } from './AdminUserDetailDrawer';
 import {
   fetchAdminTrialPoolConfig,
   probeAdminTrialPoolKeys,
+  resetAdminTrialPoolCooldowns,
   saveAdminTrialPoolConfig,
   type AdminPoolProbeQuotaType,
   type AdminTrialPoolCandidate,
@@ -152,6 +154,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   const [trialPoolHasMasterSecret, setTrialPoolHasMasterSecret] = useState<boolean>(true);
   const [isSavingTrialPool, setIsSavingTrialPool] = useState(false);
   const [isProbingTrialPool, setIsProbingTrialPool] = useState(false);
+  const [isResettingTrialPoolCooldowns, setIsResettingTrialPoolCooldowns] = useState(false);
   const [trialPoolProbeResult, setTrialPoolProbeResult] =
     useState<AdminTrialPoolProbeResponse | null>(null);
 
@@ -408,6 +411,34 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
       );
     } finally {
       setIsProbingTrialPool(false);
+    }
+  };
+
+  // Tab 1: Clear all RAM + Supabase cooldown locks for the Trial API Key Pool
+  const handleResetTrialPoolCooldowns = async () => {
+    setIsResettingTrialPoolCooldowns(true);
+    try {
+      const res = await resetAdminTrialPoolCooldowns(adminUser);
+      if (!res.ok || !res.data) {
+        onNotify('error', 'Reset Cooldown Kho thất bại', res.error);
+        return;
+      }
+      if (typeof res.data.availableKeyCount === 'number') {
+        setTrialPoolActiveKeyCount(res.data.availableKeyCount);
+      }
+      onNotify(
+        'success',
+        'Đã xóa toàn bộ Cooldown Kho dùng thử',
+        `Sẵn sàng ${res.data.readyKeyCount}/${res.data.availableKeyCount} Key (đã giải phóng cả bộ nhớ RAM & bảng Supabase).`
+      );
+    } catch (err) {
+      onNotify(
+        'error',
+        'Reset Cooldown Kho thất bại',
+        err instanceof Error ? err.message : 'Lỗi kết nối bất ngờ.'
+      );
+    } finally {
+      setIsResettingTrialPoolCooldowns(false);
     }
   };
 
@@ -1148,7 +1179,12 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      disabled={isProbingTrialPool || isSavingTrialPool || trialPoolActiveKeyCount === 0}
+                      disabled={
+                        isProbingTrialPool ||
+                        isResettingTrialPoolCooldowns ||
+                        isSavingTrialPool ||
+                        trialPoolActiveKeyCount === 0
+                      }
                       data-testid="admin-trial-pool-probe-btn"
                       onClick={() => void handleProbeTrialPool()}
                       className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-800 dark:text-cyan-300 text-xs font-semibold transition-colors disabled:opacity-50 whitespace-nowrap"
@@ -1160,6 +1196,29 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                       )}
                       <span>
                         {isProbingTrialPool ? 'Đang chẩn đoán...' : 'Chẩn đoán 5 Key thật'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={
+                        isResettingTrialPoolCooldowns ||
+                        isProbingTrialPool ||
+                        isSavingTrialPool ||
+                        trialPoolActiveKeyCount === 0
+                      }
+                      data-testid="admin-trial-pool-reset-cooldowns-btn"
+                      onClick={() => void handleResetTrialPoolCooldowns()}
+                      title="Xóa toàn bộ trạng thái khóa tạm (429/RPD) của Kho dùng thử trong RAM và Supabase để tái sử dụng ngay"
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-800 dark:text-amber-300 text-xs font-semibold transition-colors disabled:opacity-50 whitespace-nowrap"
+                    >
+                      {isResettingTrialPoolCooldowns ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                      )}
+                      <span>
+                        {isResettingTrialPoolCooldowns ? 'Đang reset...' : 'Reset Cooldown Kho'}
                       </span>
                     </button>
 

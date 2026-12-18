@@ -3082,16 +3082,11 @@ CHỈ TRẢ VỀ 1 OBJECT JSON HỢP LỆ gồm đúng các trường:
   ]
 }`;
 
-    const autoCastThinkingConfig = buildSafeThinkingConfig(
-      preferredModel && preferredModel !== 'auto' ? preferredModel : ANALYSIS_FLASH_MODEL,
-      'general_analysis'
-    );
     const autoCastConfig: Record<string, unknown> = {
       systemInstruction,
       responseMimeType: 'application/json',
       temperature: 0.2,
       maxOutputTokens: 8192,
-      ...(autoCastThinkingConfig ? { thinkingConfig: autoCastThinkingConfig } : {}),
     };
     const { response, modelUsed, autoFallbackUsed, fallbackReason } = !usedCustomKey
       ? await (async () => {
@@ -3099,30 +3094,22 @@ CHỈ TRẢ VỀ 1 OBJECT JSON HỢP LỆ gồm đúng các trường:
             mode: 'text',
             operation: 'autoCastCharacters',
             modelQueue: TRIAL_ANALYSIS_MODEL_QUEUE,
-            fn: (client, candidateModel) => {
-              const thinkingForCandidate = buildSafeThinkingConfig(
-                candidateModel,
-                'general_analysis'
-              );
-              const candidateConfig: Record<string, unknown> = {
-                systemInstruction,
-                responseMimeType: 'application/json',
-                temperature: 0.2,
-                maxOutputTokens: 8192,
-                ...(thinkingForCandidate ? { thinkingConfig: thinkingForCandidate } : {}),
-              };
-              return generateWithModelFallback(
+            fn: (client, candidateModel) =>
+              generateWithModelFallback(
                 client,
                 {
                   contents: autoCastPrompt,
-                  config: candidateConfig,
+                  config: autoCastConfig,
                 },
                 candidateModel,
                 false,
                 [],
-                true
-              );
-            },
+                true,
+                {
+                  purpose: 'general_analysis',
+                  timeoutMs: GEMINI_INLINE_ANALYSIS_TIMEOUT_MS,
+                }
+              ),
           });
           return {
             response: outer.value.response,
@@ -3145,7 +3132,11 @@ CHỈ TRẢ VỀ 1 OBJECT JSON HỢP LỆ gồm đúng các trường:
               preferredModel,
               clientManagedOverload,
               [],
-              effectiveStrictModel
+              effectiveStrictModel,
+              {
+                purpose: 'general_analysis',
+                timeoutMs: GEMINI_INLINE_ANALYSIS_TIMEOUT_MS,
+              }
             )
         );
 
@@ -3256,7 +3247,11 @@ export async function serverDetectMediaSpeakersInline(
                 candidateModel,
                 false,
                 [],
-                true
+                true,
+                {
+                  purpose: 'general_analysis',
+                  timeoutMs: GEMINI_INLINE_ANALYSIS_TIMEOUT_MS,
+                }
               ),
           });
           return {
@@ -3294,7 +3289,11 @@ export async function serverDetectMediaSpeakersInline(
               preferredModel,
               params.clientManagedOverload ?? true,
               [],
-              effectiveStrictModel
+              effectiveStrictModel,
+              {
+                purpose: 'general_analysis',
+                timeoutMs: GEMINI_INLINE_ANALYSIS_TIMEOUT_MS,
+              }
             )
         );
 
@@ -3403,7 +3402,11 @@ export async function serverDetectMediaSpeakersFileUpload(
           targetModel,
           managedOverload,
           [],
-          strictForRun
+          strictForRun,
+          {
+            purpose: 'general_analysis',
+            timeoutMs: GEMINI_INLINE_ANALYSIS_TIMEOUT_MS,
+          }
         );
       } catch (attemptErr) {
         attemptFailed = true;
@@ -4688,7 +4691,7 @@ Chỉ ghi lời người nói thật (bỏ qua nhạc nền/im lặng).`;
         ? `EMPTY_RESPONSE (candidatesCount=${extracted.candidatesCount}, finishReason=${extracted.finishReason ?? 'NONE'}${extracted.blockReason ? `, blockReason=${extracted.blockReason}` : ''})`
         : `TRANSCRIBE_ZERO_SEGMENTS (finishReason=${extracted.finishReason ?? 'NONE'}, candidatesCount=${extracted.candidatesCount})`;
       const diagRaw = formatMediaDiagnosticsRawError({
-        model,
+        model: transcribeModelUsed,
         httpStatus: 502,
         rawErrorMessage: reasonTag,
         apiFinishReason: extracted.finishReason,
@@ -4708,14 +4711,14 @@ Chỉ ghi lời người nói thật (bỏ qua nhạc nền/im lặng).`;
       throw new ServerGeminiEngineError({
         status: 502,
         message: 'Bước nghe & tách lời thoại (Stage 1A) không nhận được câu thoại.',
-        detail: reasonTag,
+        detail: `${reasonTag} (model=${transcribeModelUsed})`,
         rawError: diagRaw,
         rawErrorMessage: reasonTag,
         isRateLimit: false,
         isInvalidKey: false,
         isTransientOverload: false,
         isEmptyModelResponse: true,
-        modelAttempted: model,
+        modelAttempted: transcribeModelUsed,
         apiFinishReason: extracted.finishReason,
         blockReason: extracted.blockReason,
         candidatesCount: extracted.candidatesCount,

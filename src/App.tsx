@@ -539,6 +539,8 @@ export default function App() {
   hasSystemEnvKeyRef.current = hasSystemEnvKey;
   const [hasVocalRemovalApi, setHasVocalRemovalApi] = useState<boolean | undefined>(undefined);
   const [zeroConfigStatus, setZeroConfigStatus] = useState<ZeroConfigTrialStatus | null>(null);
+  const zeroConfigStatusRef = useRef<ZeroConfigTrialStatus | null>(null);
+  zeroConfigStatusRef.current = zeroConfigStatus;
 
   const openApiKeyModal = useCallback(
     (tab: ApiKeyModalTab = 'single', options?: { expandGuide?: boolean }) => {
@@ -4304,7 +4306,7 @@ export default function App() {
             const isSystemTrialPool = isSystemTrialPoolForMedia;
             const livePool = summarizePoolHealth(apiKeyStateRef.current, Date.now());
             const effectiveChunkReady = isSystemTrialPool
-              ? Math.max(1, zeroConfigStatus?.poolKeyCount ?? livePool.ready)
+              ? Math.max(1, zeroConfigStatusRef.current?.poolKeyCount ?? livePool.ready)
               : livePool.ready;
             const maxChunkWorkers = isSystemTrialPool
               ? computeTrialAwareConcurrency(effectiveChunkReady, true)
@@ -4458,7 +4460,7 @@ export default function App() {
               addDiagnosticLog({
                 level: 'success',
                 category: 'media',
-                message: `Đoạn 1/${chunks.length} (Khóa nhân vật${activeTranslationQuality === 'pro' ? ' · Khẩu ngữ Pro 2 tầng' : chunk0UsedVisualFrames ? ` + ${visualKeyframes.length} khung hình` : ' · thuần âm thanh'}) hoàn tất bằng ${chunk0Res.modelUsed || 'auto'}`,
+                message: `Đoạn 1/${chunks.length} (Khóa nhân vật${activeTranslationQuality === 'pro' ? ' · Khẩu ngữ Pro 2 tầng' : chunk0UsedVisualFrames ? ` + ${effectiveVisualKeyframes.length} khung hình` : ' · thuần âm thanh'}) hoàn tất bằng ${chunk0Res.modelUsed || 'auto'}`,
                 durationMs: Math.max(0, performance.now() - chunk0StartedAt),
               });
 
@@ -4540,7 +4542,7 @@ export default function App() {
                     const liveReady = summarizePoolHealth(apiKeyStateRef.current, Date.now()).ready;
                     if (apiKeyStateRef.current.keys.length === 0) {
                       return computeTrialAwareConcurrency(
-                        Math.max(1, zeroConfigStatus?.poolKeyCount ?? liveReady),
+                        Math.max(1, zeroConfigStatusRef.current?.poolKeyCount ?? liveReady),
                         true
                       );
                     }
@@ -6624,7 +6626,7 @@ export default function App() {
 
           const liveHealth = summarizePoolHealth(apiKeyStateRef.current, Date.now());
           const effectiveReadyCount = isSystemTrialPool
-            ? Math.max(1, zeroConfigStatus?.poolKeyCount ?? liveHealth.ready)
+            ? Math.max(1, zeroConfigStatusRef.current?.poolKeyCount ?? liveHealth.ready)
             : liveHealth.ready;
           const concurrency = computeTrialAwareConcurrency(effectiveReadyCount, isSystemTrialPool);
           const launchStaggerMs = computeTrialAwareLaunchStaggerMs(
@@ -6914,7 +6916,7 @@ export default function App() {
                 const liveReady = summarizePoolHealth(apiKeyStateRef.current, Date.now()).ready;
                 if (apiKeyStateRef.current.keys.length === 0) {
                   return computeTrialAwareConcurrency(
-                    Math.max(1, zeroConfigStatus?.poolKeyCount ?? liveReady),
+                    Math.max(1, zeroConfigStatusRef.current?.poolKeyCount ?? liveReady),
                     true
                   );
                 }
@@ -7398,6 +7400,7 @@ export default function App() {
           lineTimingMetricsOverride: renderOutcome.lineTimingMetrics,
         });
         if (exportOutcome.ok) {
+          setActiveStep(3);
           const totalSec = ((performance.now() - autoPilotStartedAt) / 1000).toFixed(1);
           pushToast(
             'success',
@@ -7430,6 +7433,7 @@ export default function App() {
           mergedTtsGroups: renderOutcome.mergedTtsGroups,
         };
         lastStageTimingRef.current = timingSummary;
+        setActiveStep(3);
         setProgress({
           stage: 'done',
           message: `Auto-Pilot hoàn tất xuất ${wavName} trong ${(totalMs / 1000).toFixed(1)}s!`,
@@ -7617,11 +7621,14 @@ export default function App() {
             ? activeGlossaryEntries.map((g) => `${g.source}=>${g.target}`).join('|')
             : undefined;
         const activeQuality = translationQualityRef.current;
+        const prewarmForcedMode = manualModeOverrideForMediaRef.current
+          ? mapVoiceModeToDetectedMode(voiceMode)
+          : undefined;
         const cacheKey = await buildAnalysisCacheKey(
           new Uint8Array(base64ToArrayBuffer(prepared.base64)),
           {
             context: selectedContext,
-            forcedSpeakerMode: 'auto',
+            forcedSpeakerMode: prewarmForcedMode || 'auto',
             glossaryFingerprint,
             translationQuality: activeQuality,
           }
@@ -7637,6 +7644,7 @@ export default function App() {
             mediaBase64: prepared.base64,
             mimeType: prepared.mimeType,
             analysisModel: 'auto',
+            forcedSpeakerMode: prewarmForcedMode,
             mediaDurationSec: durationSec > 0 ? durationSec : undefined,
             loadBalance: 'round_robin',
             signal: prewarmSignal,
@@ -7656,6 +7664,7 @@ export default function App() {
             mimeType: prepared.mimeType,
             context: selectedContext,
             analysisModel: 'auto',
+            forcedSpeakerMode: prewarmForcedMode,
             usedAudioExtraction: prepared.extractedAudio,
             originalFileSizeBytes: prepared.originalSizeBytes,
             responseFormat: 'json_markdown',
@@ -7685,9 +7694,19 @@ export default function App() {
           };
         }
 
-        const builtCheck = buildCastAndLinesFromMediaAnalysis(finalRes);
+        const builtCheck = buildCastAndLinesFromMediaAnalysis(finalRes, {
+          forcedSpeakerMode: prewarmForcedMode,
+        });
         if (builtCheck.lines.length > 0) {
-          await saveCachedAnalysisToDb(cacheKey, finalRes);
+          const cachePayload: MediaAnalysisApiResponse =
+            prewarmForcedMode === 'single'
+              ? {
+                  ...finalRes,
+                  detectedMode: 'single',
+                  speakerCount: 1,
+                }
+              : finalRes;
+          await saveCachedAnalysisToDb(cacheKey, cachePayload);
           addDiagnosticLog({
             level: 'info',
             category: 'media',
@@ -7698,7 +7717,7 @@ export default function App() {
         // Best-effort background lookahead — never disrupt current active video
       }
     },
-    [selectedContext]
+    [selectedContext, voiceMode]
   );
 
   const handleStartBatchQueue = async () => {
@@ -7731,28 +7750,26 @@ export default function App() {
       return;
     }
 
-    // Capture Studio state snapshot so Batch processing never clobbers a user's open Studio media session
-    const studioSnapshot = Boolean(mediaFile)
-      ? {
-          userId: currentUserRef.current?.id ?? null,
-          voiceMode,
-          characters,
-          lines,
-          relationshipSummary,
-          scriptTitle,
-          contextSummary,
-          castingRationale,
-          aiSpeakerBadge,
-          lineTimingMetrics,
-          mediaDurationSec,
-          mediaError,
-          mediaRawError,
-          videoTimeSync: mixerSettings.videoTimeSync,
-          activeStep,
-          subtitleEditScope,
-          selectedSubtitleSegmentId,
-        }
-      : null;
+    // Always capture Studio state snapshot so Batch processing never clobbers an open media session or text script
+    const studioSnapshot = {
+      userId: currentUserRef.current?.id ?? null,
+      voiceMode,
+      characters,
+      lines,
+      relationshipSummary,
+      scriptTitle,
+      contextSummary,
+      castingRationale,
+      aiSpeakerBadge,
+      lineTimingMetrics,
+      mediaDurationSec,
+      mediaError,
+      mediaRawError,
+      videoTimeSync: mixerSettings.videoTimeSync,
+      activeStep,
+      subtitleEditScope,
+      selectedSubtitleSegmentId,
+    };
 
     batchCancelRef.current = false;
     batchPrewarmAbortRef.current?.abort();

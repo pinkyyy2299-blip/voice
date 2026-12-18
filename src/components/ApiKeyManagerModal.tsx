@@ -621,8 +621,8 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     const controller = new AbortController();
     batchAbortRef.current = controller;
     const isLargeBatch = targets.length > 10;
-    const effectiveConcurrency = isLargeBatch ? 1 : MAX_CONCURRENT_KEY_TESTS;
-    const effectiveDelayMs = isLargeBatch ? 250 : 0;
+    const effectiveConcurrency = isLargeBatch ? 3 : MAX_CONCURRENT_KEY_TESTS;
+    const effectiveDelayMs = isLargeBatch ? 150 : 0;
 
     // Interleave test order by stride 8 when >10 keys so adjacent keys from the same Gmail are never hit back-to-back
     const orderedTargets = (() => {
@@ -1161,9 +1161,16 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
 
               <h2
                 id="api-key-modal-title"
+                title={
+                  apiKeyState.keys.length > 0 && hasSystemEnvKey
+                    ? `${apiKeyState.keys.length} Key cá nhân + 1 dòng Key Hệ thống dự phòng (kiểm tra hàng loạt chỉ quét Key cá nhân)`
+                    : undefined
+                }
                 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white whitespace-nowrap"
               >
-                Kho API Key ({vaultCounts.totalCount})
+                {apiKeyState.keys.length > 0 && hasSystemEnvKey
+                  ? `Kho API Key (${apiKeyState.keys.length} cá nhân)`
+                  : `Kho API Key (${vaultCounts.totalCount})`}
               </h2>
 
               {/* 3 Interactive Filter Pills */}
@@ -1717,7 +1724,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                 <span className="font-semibold text-slate-700 dark:text-slate-200">
                   {isBatchTesting
-                    ? `Đang kiểm tra ${batchTestModeLabel === 'errors' ? 'Key lỗi' : batchTestIsSequential ? 'tuần tự giãn nhịp chống 429' : `song song (tối đa ${MAX_CONCURRENT_KEY_TESTS} luồng)`}: ${batchProgress.completed}/${batchProgress.total} Key`
+                    ? `Đang kiểm tra ${batchTestModeLabel === 'errors' ? 'Key lỗi' : batchTestIsSequential ? 'song song giãn nhịp (3 luồng · chống 429)' : `song song (tối đa ${MAX_CONCURRENT_KEY_TESTS} luồng)`}: ${batchProgress.completed}/${batchProgress.total} Key`
                     : `Kết quả kiểm tra (${batchProgress.completed}/${batchProgress.total} Key):`}
                 </span>
                 <div className="flex items-center gap-2 font-mono tabular-nums">
@@ -1836,9 +1843,16 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
           <div className="flex flex-wrap items-center gap-3 min-w-0">
             <span
               data-testid="api-key-footer-count"
+              title={
+                apiKeyState.keys.length > 0 && hasSystemEnvKey
+                  ? `Danh sách gồm ${apiKeyState.keys.length} Key cá nhân và 1 dòng Key Hệ thống dự phòng.`
+                  : undefined
+              }
               className="font-mono tabular-nums font-bold text-slate-800 dark:text-slate-100"
             >
-              Hiển thị {footerVisibleCount} / {totalPoolRows} Key
+              {apiKeyState.keys.length > 0 && hasSystemEnvKey
+                ? `Hiển thị ${footerVisibleCount} / ${totalPoolRows} dòng (${apiKeyState.keys.length} Key cá nhân + 1 Hệ thống)`
+                : `Hiển thị ${footerVisibleCount} / ${totalPoolRows} Key`}
             </span>
 
             <span

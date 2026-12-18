@@ -31,6 +31,7 @@ import {
   encryptServerVaultPayload,
 } from './vaultEngine.ts';
 import { buildSupabaseServiceHeaders } from './supabaseServerAuth.ts';
+import { notifyTrialPoolLowHealth } from './telegramNotifier.ts';
 
 export const TRIAL_POOL_SETTING_ID = 'trial_key_pool';
 export const SYSTEM_TRIAL_POOL_VAULT_SCOPE = 'system_trial_pool';
@@ -1445,6 +1446,31 @@ export async function executeWithSystemKeyPool<T>(
     );
   };
 
+  const checkAndNotifyLowPoolHealth = (
+    poolEntries: SystemPoolKeyEntry[],
+    targetScope: string,
+    ts: number
+  ) => {
+    if (poolEntries.length < 5) return;
+    const readyCount = poolEntries.filter((entry) =>
+      isKeyReady(entry.fingerprint, targetScope, ts)
+    ).length;
+    if (readyCount / poolEntries.length < 0.2) {
+      void notifyTrialPoolLowHealth(
+        {
+          readyKeys: readyCount,
+          totalKeys: poolEntries.length,
+          scope: targetScope,
+        },
+        env,
+        fetchImpl,
+        ts
+      ).catch(() => {
+        // Best-effort low-health alert — never disrupt request execution
+      });
+    }
+  };
+
   const snapshot = await loadResolvedPoolSnapshot(env, fetchImpl, effectiveNowMs);
   if (!snapshot.config.enabled || snapshot.keys.length === 0) {
     throw createPoolUnavailableError(operation, 'disabled_or_empty', undefined, {
@@ -1510,6 +1536,7 @@ export async function executeWithSystemKeyPool<T>(
                   reason: retryClass.isLimitZero ? 'limit_zero' : 'rpd_429',
                   nowMs: effectiveNowMs,
                 });
+                checkAndNotifyLowPoolHealth(allKeys, scope, effectiveNowMs);
               }
             }
             if (retryErr && typeof retryErr === 'object') {
@@ -1540,6 +1567,7 @@ export async function executeWithSystemKeyPool<T>(
               reason: 'invalid',
               nowMs: effectiveNowMs,
             });
+            checkAndNotifyLowPoolHealth(allKeys, scope, effectiveNowMs);
           }
           if (retryErr && typeof retryErr === 'object') {
             (retryErr as { poolDiag?: PoolExecutionDiagnostics }).poolDiag = {
@@ -1651,6 +1679,7 @@ export async function executeWithSystemKeyPool<T>(
               reason: classification.isLimitZero ? 'limit_zero' : 'rpd_429',
               nowMs: effectiveNowMs,
             });
+            checkAndNotifyLowPoolHealth(allKeys, scope, effectiveNowMs);
           }
         }
         if (
@@ -1681,6 +1710,7 @@ export async function executeWithSystemKeyPool<T>(
           reason: 'invalid',
           nowMs: effectiveNowMs,
         });
+        checkAndNotifyLowPoolHealth(allKeys, scope, effectiveNowMs);
         continue;
       }
       // Non-key error (e.g., invalid user input, model not found, content safety) -> propagate directly
@@ -1752,6 +1782,7 @@ export async function executeWithSystemKeyPool<T>(
                 reason: retryClass.isLimitZero ? 'limit_zero' : 'rpd_429',
                 nowMs: backoffNowMs,
               });
+              checkAndNotifyLowPoolHealth(allKeys, scope, backoffNowMs);
             }
           }
         } else if (retryClass.kind === 'forbidden_rotate') {
@@ -1766,6 +1797,7 @@ export async function executeWithSystemKeyPool<T>(
             reason: 'invalid',
             nowMs: backoffNowMs,
           });
+          checkAndNotifyLowPoolHealth(allKeys, scope, backoffNowMs);
         }
       }
     }

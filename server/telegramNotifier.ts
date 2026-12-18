@@ -11,11 +11,14 @@
 
 export const TELEGRAM_ALERT_TIMEOUT_MS = 2_500;
 const REPLICATE_402_ALERT_COOLDOWN_MS = 10 * 60 * 1000; // 10 min dedupe window
+export const TRIAL_POOL_LOW_HEALTH_COOLDOWN_MS = 30 * 60 * 1000; // 30 min dedupe window
 
 let lastReplicate402AlertAtMs = 0;
+let lastTrialPoolLowHealthAlertAtMs = 0;
 
 export function resetTelegramAlertCooldownsForTesting(): void {
   lastReplicate402AlertAtMs = 0;
+  lastTrialPoolLowHealthAlertAtMs = 0;
 }
 
 export interface TelegramSendResult {
@@ -45,6 +48,12 @@ export interface VietqrAnomalyTelegramPayload {
   provider?: string;
   referenceId?: string;
   detail?: string;
+}
+
+export interface TrialPoolLowHealthTelegramPayload {
+  readyKeys: number;
+  totalKeys: number;
+  scope: string;
 }
 
 function cleanSecret(raw: string | undefined): string {
@@ -267,5 +276,45 @@ export async function notifyVietqrWebhookAnomaly(
     await sendTelegramAlert(message, env, fetchImpl, timeoutMs);
   } catch {
     // Never propagate Telegram notification errors into webhook processing
+  }
+}
+
+export function buildTrialPoolLowHealthMessage(
+  payload: TrialPoolLowHealthTelegramPayload
+): string {
+  const safeTotal = Number.isFinite(payload.totalKeys) ? Math.max(0, Math.round(payload.totalKeys)) : 0;
+  const safeReady = Number.isFinite(payload.readyKeys)
+    ? Math.max(0, Math.min(safeTotal || Math.round(payload.readyKeys), Math.round(payload.readyKeys)))
+    : 0;
+  const healthPct = safeTotal > 0 ? Math.round((safeReady / safeTotal) * 100) : 0;
+  const safeScope = sanitizeTelegramText(payload.scope || 'unknown').slice(0, 64);
+  return [
+    '[CẢNH BÁO] Kho API dùng thử sắp cạn (< 20% Key sẵn sàng)',
+    `• Model / Phạm vi: ${safeScope}`,
+    `• Key sẵn sàng: ${safeReady}/${safeTotal} (${healthPct}%)`,
+    '• Hành động: Mở Admin Dashboard → Kho API dùng thử để kiểm tra, bổ sung Key hoặc bấm "Reset Cooldown Kho".',
+  ].join('\n');
+}
+
+export async function notifyTrialPoolLowHealth(
+  payload: TrialPoolLowHealthTelegramPayload,
+  env: Record<string, string | undefined> = process.env,
+  fetchImpl: typeof fetch = fetch,
+  nowMs: number = Date.now(),
+  timeoutMs: number = TELEGRAM_ALERT_TIMEOUT_MS
+): Promise<void> {
+  if (!isTelegramConfigured(env)) return;
+  if (
+    lastTrialPoolLowHealthAlertAtMs > 0 &&
+    nowMs - lastTrialPoolLowHealthAlertAtMs < TRIAL_POOL_LOW_HEALTH_COOLDOWN_MS
+  ) {
+    return;
+  }
+  lastTrialPoolLowHealthAlertAtMs = nowMs;
+  try {
+    const message = buildTrialPoolLowHealthMessage(payload);
+    await sendTelegramAlert(message, env, fetchImpl, timeoutMs);
+  } catch {
+    // Never propagate Telegram notification errors into API key pool execution
   }
 }

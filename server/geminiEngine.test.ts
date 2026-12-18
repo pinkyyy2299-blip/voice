@@ -15,6 +15,7 @@ import {
   serverAnalyzeMediaFileUpload,
   serverAnalyzeMediaInline,
   serverAutoCastCharacters,
+  serverDetectMediaSpeakersInline,
   serverListAvailableAnalysisModels,
   serverSynthesizeMultiSpeakerTts,
   serverSynthesizeSingleLineTts,
@@ -1924,6 +1925,121 @@ test('serverAnalyzeMediaInline with analysisModel="auto" attaches MINIMAL thinki
       { model: 'gemini-3.0-flash', thinkingConfig: { thinkingLevel: 'MINIMAL' } },
       { model: 'gemini-2.5-flash', thinkingConfig: { thinkingBudget: 0 } },
     ]);
+  } finally {
+    setServerGeminiClientFactoryForTesting(null);
+    if (prevEnvKeys === undefined) delete process.env.GEMINI_API_KEYS;
+    else process.env.GEMINI_API_KEYS = prevEnvKeys;
+    resetSystemKeyPoolStateForTesting();
+  }
+});
+
+test('serverDetectMediaSpeakersInline with analysisModel=auto locks minimal/zero thinkingConfig on Trial & BYOK, and serverTranscribeMediaAudioInline logs actual transcribeModelUsed on zero segments', async () => {
+  resetSystemKeyPoolStateForTesting();
+  const prevEnvKeys = process.env.GEMINI_API_KEYS;
+  process.env.GEMINI_API_KEYS = 'AIzaSyQuickScanThinkingTestKey0001';
+
+  const seenCalls: Array<{ model: string; thinkingConfig?: unknown }> = [];
+
+  setServerGeminiClientFactoryForTesting(() => ({
+    models: {
+      generateContent: async (req: { model: string; config?: Record<string, unknown> }) => {
+        seenCalls.push({
+          model: req.model,
+          thinkingConfig: req.config?.thinkingConfig,
+        });
+        if (req.model === 'gemini-3.0-flash') {
+          const err = new Error('models/gemini-3.0-flash is not found') as Error & { status?: number };
+          err.status = 404;
+          throw err;
+        }
+        return {
+          text: JSON.stringify({
+            detectedMode: 'single',
+            speakerCount: 1,
+            confidence: 'high',
+            summary: '1 người thuyết minh',
+            speakers: [{ id: 'spk_1', gender: 'female', ageGroup: 'young' }],
+          }),
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      detectedMode: 'single',
+                      speakerCount: 1,
+                      confidence: 'high',
+                      summary: '1 người thuyết minh',
+                      speakers: [{ id: 'spk_1', gender: 'female', ageGroup: 'young' }],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      },
+    },
+  }) as never);
+
+  try {
+    // 1) Trial mode (analysisModel = 'auto') -> gemini-3.8-flash gets { thinkingLevel: 'MINIMAL' }
+    const trialScan = await serverDetectMediaSpeakersInline(null, {
+      mediaBase64: Buffer.alloc(64, 5).toString('base64'),
+      mimeType: 'audio/wav',
+      analysisModel: 'auto',
+    });
+    assert.equal(trialScan.modelUsed, 'gemini-3.8-flash');
+    assert.deepEqual(seenCalls[0], {
+      model: 'gemini-3.8-flash',
+      thinkingConfig: { thinkingLevel: 'MINIMAL' },
+    });
+
+    // 2) BYOK mode (analysisModel = 'auto') -> gemini-3.0-flash (404) -> gemini-2.5-flash gets { thinkingBudget: 0 }
+    seenCalls.length = 0;
+    const byokScan = await serverDetectMediaSpeakersInline('AIzaSyQuickScanByokKey0002', {
+      mediaBase64: Buffer.alloc(64, 6).toString('base64'),
+      mimeType: 'audio/wav',
+      analysisModel: 'auto',
+    });
+    assert.equal(byokScan.modelUsed, 'gemini-2.5-flash');
+    assert.deepEqual(seenCalls, [
+      { model: 'gemini-3.0-flash', thinkingConfig: { thinkingLevel: 'MINIMAL' } },
+      { model: 'gemini-2.5-flash', thinkingConfig: { thinkingBudget: 0 } },
+    ]);
+
+    // 3) serverTranscribeMediaAudioInline zero-segment error logs transcribeModelUsed (gemini-3.8-flash), not initial fallback model
+    setServerGeminiClientFactoryForTesting(() => ({
+      models: {
+        generateContent: async () => ({
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: {
+                parts: [{ text: JSON.stringify({ detectedMode: 'single', segments: [] }) }],
+              },
+            },
+          ],
+        }),
+      },
+    }) as never);
+
+    await assert.rejects(
+      () =>
+        serverTranscribeMediaAudioInline(null, {
+          mediaBase64: Buffer.alloc(64, 7).toString('base64'),
+          mimeType: 'audio/wav',
+          analysisModel: 'auto',
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof ServerGeminiEngineError);
+        assert.equal(err.modelAttempted, 'gemini-3.8-flash');
+        assert.match(err.detail || '', /gemini-3\.8-flash/);
+        assert.match(err.rawError || '', /gemini-3\.8-flash/);
+        return true;
+      }
+    );
   } finally {
     setServerGeminiClientFactoryForTesting(null);
     if (prevEnvKeys === undefined) delete process.env.GEMINI_API_KEYS;

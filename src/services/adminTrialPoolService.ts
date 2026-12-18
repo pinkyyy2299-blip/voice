@@ -104,6 +104,14 @@ export interface AdminTrialPoolProbeResponse {
   results: AdminTrialPoolProbeItem[];
 }
 
+export interface AdminTrialPoolResetCooldownsResponse {
+  ok: true;
+  action: 'reset-cooldowns';
+  cleared: boolean;
+  availableKeyCount: number;
+  readyKeyCount: number;
+}
+
 async function buildAdminHeaders(adminUser: UserProfile): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
@@ -223,6 +231,39 @@ export async function probeAdminTrialPoolKeys(
         err instanceof Error
           ? err.message
           : 'Lỗi kết nối máy chủ khi chẩn đoán Kho API dùng thử.',
+    };
+  }
+}
+
+export async function resetAdminTrialPoolCooldowns(
+  adminUser: UserProfile
+): Promise<{ ok: boolean; data?: AdminTrialPoolResetCooldownsResponse; error?: string }> {
+  try {
+    const headers = await buildAdminHeaders(adminUser);
+    headers['Content-Type'] = 'application/json';
+    const res = await fetch('/api/admin-trial-pool', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ action: 'reset-cooldowns' }),
+      cache: 'no-store',
+    });
+    const json = (await res.json().catch(() => null)) as
+      | (AdminTrialPoolResetCooldownsResponse & { error?: string })
+      | null;
+    if (!res.ok || !json?.ok) {
+      return {
+        ok: false,
+        error: json?.error || `Reset Cooldown Kho API thất bại (HTTP ${res.status}).`,
+      };
+    }
+    return { ok: true, data: json };
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Lỗi kết nối máy chủ khi xóa Cooldown Kho API dùng thử.',
     };
   }
 }

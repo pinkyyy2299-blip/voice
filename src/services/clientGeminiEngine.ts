@@ -2333,16 +2333,11 @@ CHỈ TRẢ VỀ 1 OBJECT JSON HỢP LỆ gồm đúng các trường:
   ]
 }`;
 
-    const autoCastThinkingConfig = buildSafeThinkingConfig(
-      preferredModel && preferredModel !== 'auto' ? preferredModel : ANALYSIS_FLASH_MODEL,
-      'general_analysis'
-    );
     const autoCastConfig: Record<string, unknown> = {
       systemInstruction,
       responseMimeType: 'application/json',
       temperature: 0.2,
       maxOutputTokens: 8192,
-      ...(autoCastThinkingConfig ? { thinkingConfig: autoCastThinkingConfig } : {}),
       ...(params.signal ? { abortSignal: params.signal } : {}),
     };
     const { response, modelUsed, autoFallbackUsed, fallbackReason } = await generateWithModelFallback(
@@ -2354,7 +2349,11 @@ CHỈ TRẢ VỀ 1 OBJECT JSON HỢP LỆ gồm đúng các trường:
       preferredModel,
       clientManagedOverload,
       [],
-      Boolean(params.strictModel)
+      Boolean(params.strictModel),
+      {
+        purpose: 'general_analysis',
+        timeoutMs: GEMINI_INLINE_ANALYSIS_TIMEOUT_MS,
+      }
     );
 
     const parsed = safeParseGeminiJson<Record<string, unknown>>(response.text, 'phân vai tự động', {
@@ -2460,7 +2459,11 @@ export async function clientDetectMediaSpeakersInline(
       preferredModel,
       params.clientManagedOverload ?? true,
       [],
-      Boolean(params.strictModel)
+      Boolean(params.strictModel),
+      {
+        purpose: 'general_analysis',
+        timeoutMs: GEMINI_INLINE_ANALYSIS_TIMEOUT_MS,
+      }
     );
 
     const detectMeta = extractResponseMeta(response);
@@ -2565,7 +2568,11 @@ export async function clientDetectMediaSpeakersFileUpload(
       preferredModel,
       params.clientManagedOverload ?? true,
       [],
-      Boolean(params.strictModel)
+      Boolean(params.strictModel),
+      {
+        purpose: 'general_analysis',
+        timeoutMs: GEMINI_INLINE_ANALYSIS_TIMEOUT_MS,
+      }
     );
 
     const detectMeta = extractResponseMeta(response);

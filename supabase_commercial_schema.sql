@@ -606,6 +606,13 @@ create policy "Admins manage admin settings"
   using (public.is_admin_user())
   with check (public.is_admin_user());
 
+-- system_key_cooldowns: strictly active Admins & service_role ONLY
+drop policy if exists "Admins manage system key cooldowns" on public.system_key_cooldowns;
+create policy "Admins manage system key cooldowns"
+  on public.system_key_cooldowns for all
+  using (public.is_admin_user())
+  with check (public.is_admin_user());
+
 -- ============================================================================
 -- RPC 1: Register Single Active Session Token
 -- ============================================================================
