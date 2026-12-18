@@ -204,11 +204,10 @@ export type ServerGeminiClientFactory = (
   httpOptions: typeof AISTUDIO_BUILD_HTTP_OPTIONS
 ) => GoogleGenAI;
 
-// Lazy-initialized caches for the server's default GEMINI_API_KEY so startup never warns when unset.
-let cachedDefaultTextKey: string | null = null;
-let cachedDefaultTextAi: GoogleGenAI | null = null;
-let cachedDefaultTtsKey: string | null = null;
-let cachedDefaultTtsAi: GoogleGenAI | null = null;
+// Bounded LRU cache (max 100 clients keyed by `${mode}:${apiKey}`) so rotating across 69+ keys
+// reuses GoogleGenAI instances and HTTP keep-alive connections without unbounded memory growth.
+const POOL_CLIENT_LRU_MAX = 100;
+const poolClientLruCache = new Map<string, GoogleGenAI>();
 
 const defaultServerClientFactory: ServerGeminiClientFactory = (apiKey, _mode, httpOptions) => {
   const cleanKey = apiKey.trim();
@@ -227,10 +226,7 @@ export function setServerGeminiClientFactoryForTesting(
   factory: ServerGeminiClientFactory | null
 ): void {
   activeClientFactory = factory ?? defaultServerClientFactory;
-  cachedDefaultTextKey = null;
-  cachedDefaultTextAi = null;
-  cachedDefaultTtsKey = null;
-  cachedDefaultTtsAi = null;
+  poolClientLruCache.clear();
 }
 
 function createMissingServerApiKeyError(operation: string): ServerGeminiEngineError {
@@ -261,16 +257,35 @@ function resolveEffectiveApiKey(customApiKey: string | null, operation: string):
   return { apiKey: envKey, usedCustomKey: false };
 }
 
+function getPoolClientForKey(apiKey: string, mode: 'text' | 'tts'): GoogleGenAI {
+  if (activeClientFactory !== defaultServerClientFactory) {
+    return activeClientFactory(apiKey, mode, AISTUDIO_BUILD_HTTP_OPTIONS);
+  }
+  const cacheKey = `${mode}:${apiKey}`;
+  const existing = poolClientLruCache.get(cacheKey);
+  if (existing) {
+    // Refresh recency in LRU order
+    poolClientLruCache.delete(cacheKey);
+    poolClientLruCache.set(cacheKey, existing);
+    return existing;
+  }
+  const created = activeClientFactory(apiKey, mode, AISTUDIO_BUILD_HTTP_OPTIONS);
+  poolClientLruCache.set(cacheKey, created);
+  if (poolClientLruCache.size > POOL_CLIENT_LRU_MAX) {
+    const oldestKey = poolClientLruCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      poolClientLruCache.delete(oldestKey);
+    }
+  }
+  return created;
+}
+
 function getTextClient(customApiKey: string | null, operation: string): GoogleGenAI {
   const { apiKey, usedCustomKey } = resolveEffectiveApiKey(customApiKey, operation);
   if (usedCustomKey || activeClientFactory !== defaultServerClientFactory) {
     return activeClientFactory(apiKey, 'text', AISTUDIO_BUILD_HTTP_OPTIONS);
   }
-  if (!cachedDefaultTextAi || cachedDefaultTextKey !== apiKey) {
-    cachedDefaultTextKey = apiKey;
-    cachedDefaultTextAi = activeClientFactory(apiKey, 'text', AISTUDIO_BUILD_HTTP_OPTIONS);
-  }
-  return cachedDefaultTextAi;
+  return getPoolClientForKey(apiKey, 'text');
 }
 
 function getTtsClient(customApiKey: string | null, operation: string): GoogleGenAI {
@@ -278,29 +293,7 @@ function getTtsClient(customApiKey: string | null, operation: string): GoogleGen
   if (usedCustomKey || activeClientFactory !== defaultServerClientFactory) {
     return activeClientFactory(apiKey, 'tts', AISTUDIO_BUILD_HTTP_OPTIONS);
   }
-  if (!cachedDefaultTtsAi || cachedDefaultTtsKey !== apiKey) {
-    cachedDefaultTtsKey = apiKey;
-    cachedDefaultTtsAi = activeClientFactory(apiKey, 'tts', AISTUDIO_BUILD_HTTP_OPTIONS);
-  }
-  return cachedDefaultTtsAi;
-}
-
-function getPoolClientForKey(apiKey: string, mode: 'text' | 'tts'): GoogleGenAI {
-  if (activeClientFactory !== defaultServerClientFactory) {
-    return activeClientFactory(apiKey, mode, AISTUDIO_BUILD_HTTP_OPTIONS);
-  }
-  if (mode === 'tts') {
-    if (!cachedDefaultTtsAi || cachedDefaultTtsKey !== apiKey) {
-      cachedDefaultTtsKey = apiKey;
-      cachedDefaultTtsAi = activeClientFactory(apiKey, 'tts', AISTUDIO_BUILD_HTTP_OPTIONS);
-    }
-    return cachedDefaultTtsAi;
-  }
-  if (!cachedDefaultTextAi || cachedDefaultTextKey !== apiKey) {
-    cachedDefaultTextKey = apiKey;
-    cachedDefaultTextAi = activeClientFactory(apiKey, 'text', AISTUDIO_BUILD_HTTP_OPTIONS);
-  }
-  return cachedDefaultTextAi;
+  return getPoolClientForKey(apiKey, 'tts');
 }
 
 /**
@@ -2658,7 +2651,7 @@ export async function serverTestGeminiApiKey(customApiKey: string | null): Promi
   modelAttempted?: string;
   retryAfterSec?: number;
 }> {
-  const probeModel = ANALYSIS_FLASH_MODEL;
+  const probeModel = ZERO_CONFIG_DEFAULT_MODEL;
   const usedCustomKey = Boolean(customApiKey?.trim());
   try {
     await runWithGeminiClient(customApiKey, 'text', 'testGeminiApiKey', async (client) => {
@@ -4497,15 +4490,16 @@ export async function serverTranscribeMediaAudioInline(
 
     const modeRule =
       params.forcedSpeakerMode === 'single'
-        ? 'BẮT BUỘC 1 người nói (`detectedMode: "single"`, mọi câu gán `p: "spk_1"`).'
+        ? 'BẮT BUỘC 1 người nói (`detectedMode: "single"`, `speakerCount: 1`, duy nhất 1 nhân vật `spk_1`, mọi câu gán `p: "spk_1"`).'
         : params.forcedSpeakerMode === 'duo'
           ? 'BẮT BUỘC 2 người nói (`detectedMode: "duo"`, tách `spk_1` và `spk_2`).'
-          : 'Tự phát hiện 1 giọng (`"single"`) hay >=2 giọng đối đáp (`"duo"`, gom tối đa 2 vai chính).';
+          : 'MẶC ĐỊNH LÀ "single" (chỉ 1 nhân vật "spk_1") TRỪ KHI nghe rõ 2 giọng người thật hoàn toàn khác nhau luân phiên đối đáp thực sự (khi đó mới dùng `"duo"`, gom tối đa 2 vai chính).';
     const hintBlock = params.speakerContextHint
       ? `\nGiữ nhất quán ID & tên nhân vật từ đoạn trước: ${params.speakerContextHint}`
       : '';
 
     const prompt = `Nghe kỹ âm thanh đính kèm, CHỈ bóc băng lời thoại gốc (CHƯA cần dịch Khmer), bắt chính xác timestamp (MM:SS.S) và phân vai nhân vật.
+${SPEAKER_DETECTION_STRICT_RULES}
 ${modeRule}${hintBlock}
 Chọn voiceId phù hợp giọng gốc từ: ${VALID_GEMINI_VOICES_LIST}.
 

@@ -16,6 +16,7 @@ import {
   serverListAvailableAnalysisModels,
   serverSynthesizeMultiSpeakerTts,
   serverSynthesizeSingleLineTts,
+  serverTestGeminiApiKey,
   serverTranscribeMediaAudioInline,
   serverTranslateTranscriptToKhmer,
   serverTranslateVietnameseToKhmer,
@@ -1724,6 +1725,116 @@ test('TRIAL_TTS_MODEL_QUEUE rotates 3-way (0->1->2->0) across all 3 Flash TTS mo
     } else {
       process.env.GEMINI_API_KEYS = prevEnvKeys;
     }
+  }
+});
+
+test('serverTestGeminiApiKey probes gemini-3.8-flash and falls back to models.list({ pageSize: 1 }) on 404', async () => {
+  const probedGetModels: string[] = [];
+  let listPageSizeSeen: number | undefined;
+  let simulate404 = false;
+
+  setServerGeminiClientFactoryForTesting(() => ({
+    models: {
+      get: async (req: { model: string }) => {
+        probedGetModels.push(req.model);
+        if (simulate404) {
+          throw Object.assign(new Error(`models/${req.model} is not found`), { status: 404 });
+        }
+        return { name: `models/${req.model}` };
+      },
+      list: async (req?: { config?: { pageSize?: number } }) => {
+        listPageSizeSeen = req?.config?.pageSize;
+        return (async function* () {
+          yield { name: 'models/gemini-3.8-flash' };
+        })();
+      },
+    },
+  }) as never);
+
+  try {
+    // 1. Happy path probes gemini-3.8-flash directly
+    const okRes = await serverTestGeminiApiKey('AIzaSyTestKeyProbe38Flash001');
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.status, 200);
+    assert.deepEqual(probedGetModels, ['gemini-3.8-flash']);
+    assert.equal(listPageSizeSeen, undefined);
+
+    // 2. 404 on gemini-3.8-flash falls back cleanly to models.list({ config: { pageSize: 1 } })
+    simulate404 = true;
+    const fallbackRes = await serverTestGeminiApiKey('AIzaSyTestKeyProbe38Flash002');
+    assert.equal(fallbackRes.ok, true);
+    assert.equal(fallbackRes.status, 200);
+    assert.deepEqual(probedGetModels, ['gemini-3.8-flash', 'gemini-3.8-flash']);
+    assert.equal(listPageSizeSeen, 1);
+  } finally {
+    setServerGeminiClientFactoryForTesting(null);
+  }
+});
+
+test('serverTranscribeMediaAudioInline (Stage 1A Pro) embeds default single-speaker and anti-hallucination rules in prompt', async () => {
+  const capturedPrompts: string[] = [];
+
+  setServerGeminiClientFactoryForTesting(() => ({
+    models: {
+      generateContent: async (req: { contents?: unknown }) => {
+        capturedPrompts.push(JSON.stringify(req.contents));
+        return {
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      detectedMode: 'single',
+                      speakerCount: 1,
+                      speakersSummary: '1 giọng nữ',
+                      detectedLanguage: 'Tiếng Việt',
+                      title: 'Stage 1A Single',
+                      contextSummary: 'Review 1 người nói',
+                      rel: 'Độc thoại',
+                      ch: [
+                        {
+                          id: 'spk_1',
+                          n: 'Người thuyết minh',
+                          g: 'female',
+                          a: 'young',
+                          ar: '22-28 tuổi',
+                          r: 'Reviewer',
+                          v: 'Zephyr',
+                          t: 'Tươi sáng',
+                        },
+                      ],
+                      seg: [{ s: '00:00.2', e: '00:02.0', p: 'spk_1', v: 'Xin chào mọi người!' }],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      },
+    },
+  }) as never);
+
+  try {
+    const res = await serverTranscribeMediaAudioInline('AIzaSyStage1ATestKey000001', {
+      mediaBase64: Buffer.alloc(64, 2).toString('base64'),
+      mimeType: 'audio/wav',
+    });
+    assert.equal(res.detectedMode, 'single');
+    assert.equal(capturedPrompts.length, 1);
+    const promptJson = capturedPrompts[0];
+    assert.ok(
+      promptJson.includes('MẶC ĐỊNH LÀ \\"single\\"'),
+      'Stage 1A prompt must enforce default "single" speaker rule'
+    );
+    assert.ok(
+      promptJson.includes('CHỐNG ẢO GIÁC HÌNH ẢNH & NHẠC NỀN'),
+      'Stage 1A prompt must include anti-visual/BGM hallucination rules from SPEAKER_DETECTION_STRICT_RULES'
+    );
+  } finally {
+    setServerGeminiClientFactoryForTesting(null);
   }
 });
 

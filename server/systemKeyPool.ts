@@ -1319,29 +1319,47 @@ export async function executeWithSystemKeyPool<T>(
   }
 
   // Partition into healthy-in-vault keys vs vault-cooldown fallback keys.
-  // When all keys share the same tier (standard case), `startIdx` is chosen directly on `readyKeys`
-  // using `Math.floor(safeRand * readyKeys.length) % readyKeys.length`.
+  // - In real production (no custom `options.random` injected) with >10 healthy keys:
+  //   apply Fisher-Yates shuffle inside the healthy (`vaultStatus !== 'cooldown'`) tier so we
+  //   avoid hammering consecutive keys created under the same Gmail, while strictly keeping
+  //   healthy keys ahead of vault-cooldown keys.
+  // - When `options.random` IS injected (or <=10 keys): preserve deterministic circular startIdx.
   const preferredReadyKeys = readyKeys.filter((entry) => entry.vaultStatus !== 'cooldown');
   const deprioritizedReadyKeys = readyKeys.filter((entry) => entry.vaultStatus === 'cooldown');
-  const rawRand = randomFn();
-  const safeRand = Number.isFinite(rawRand) && rawRand >= 0 ? rawRand % 1 : 0;
+  const hasExplicitRandom = typeof options?.random === 'function';
 
   let orderedCandidates: SystemPoolKeyEntry[];
-  if (preferredReadyKeys.length > 0 && deprioritizedReadyKeys.length > 0) {
-    const startIdx = Math.floor(safeRand * preferredReadyKeys.length) % preferredReadyKeys.length;
-    roundRobinCursor = (startIdx + 1) % Math.max(1, preferredReadyKeys.length);
-    orderedCandidates = [
-      ...preferredReadyKeys.slice(startIdx),
-      ...preferredReadyKeys.slice(0, startIdx),
-      ...deprioritizedReadyKeys,
-    ];
+  if (!hasExplicitRandom && preferredReadyKeys.length > 10) {
+    const shuffledPreferred = [...preferredReadyKeys];
+    for (let i = shuffledPreferred.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const tmp = shuffledPreferred[i];
+      shuffledPreferred[i] = shuffledPreferred[j];
+      shuffledPreferred[j] = tmp;
+    }
+    orderedCandidates =
+      deprioritizedReadyKeys.length > 0
+        ? [...shuffledPreferred, ...deprioritizedReadyKeys]
+        : shuffledPreferred;
   } else {
-    const startIdx = Math.floor(safeRand * readyKeys.length) % readyKeys.length;
-    roundRobinCursor = (startIdx + 1) % Math.max(1, readyKeys.length);
-    orderedCandidates = [
-      ...readyKeys.slice(startIdx),
-      ...readyKeys.slice(0, startIdx),
-    ];
+    const rawRand = randomFn();
+    const safeRand = Number.isFinite(rawRand) && rawRand >= 0 ? rawRand % 1 : 0;
+    if (preferredReadyKeys.length > 0 && deprioritizedReadyKeys.length > 0) {
+      const startIdx = Math.floor(safeRand * preferredReadyKeys.length) % preferredReadyKeys.length;
+      roundRobinCursor = (startIdx + 1) % Math.max(1, preferredReadyKeys.length);
+      orderedCandidates = [
+        ...preferredReadyKeys.slice(startIdx),
+        ...preferredReadyKeys.slice(0, startIdx),
+        ...deprioritizedReadyKeys,
+      ];
+    } else {
+      const startIdx = Math.floor(safeRand * readyKeys.length) % readyKeys.length;
+      roundRobinCursor = (startIdx + 1) % Math.max(1, readyKeys.length);
+      orderedCandidates = [
+        ...readyKeys.slice(startIdx),
+        ...readyKeys.slice(0, startIdx),
+      ];
+    }
   }
 
   const maxAttempts = resolveEffectivePoolMaxAttempts(

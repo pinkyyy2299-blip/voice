@@ -172,6 +172,7 @@ export interface AvailableModelsApiResponse {
 
 export interface TestKeyApiResponse {
   ok: boolean;
+  code?: string;
   message?: string;
   error?: string;
   detail?: string;
@@ -3208,6 +3209,7 @@ async function testGeminiApiKeyViaServerProxy(
           isVercel404,
           result: {
             ok: false,
+            code: typeof data.code === 'string' ? data.code : undefined,
             error: data.error || `Kiểm tra API Key thất bại (HTTP ${res.status}).`,
             detail: data.detail,
             rawError: data.rawError,

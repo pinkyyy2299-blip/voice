@@ -621,7 +621,8 @@ app.get('/api/public-config', (_req: Request, res: Response) => {
 
 const MAX_ROUTER_CONTEXT_CHARS = 64;
 const MAX_ROUTER_SPEAKER_HINT_CHARS = 800;
-const KEY_CHECK_RATE_LIMIT_MAX_REQ = 30;
+const KEY_CHECK_RATE_LIMIT_ACTIVE_MAX_REQ = 120;
+const KEY_CHECK_RATE_LIMIT_EXPIRED_MAX_REQ = 30;
 const KEY_CHECK_RATE_LIMIT_WINDOW_MS = 60_000;
 const KEY_CHECK_RATE_LIMIT_MAP_MAX_KEYS = 500;
 
@@ -641,6 +642,7 @@ function clampExpressRouterSpeakerHint(raw: unknown): string | undefined {
 
 function checkExpressKeyCheckRateLimit(
   userId: string,
+  maxReq: number,
   nowMs = Date.now()
 ): { allowed: true } | { allowed: false; retryAfterSec: number } {
   const cutoff = nowMs - KEY_CHECK_RATE_LIMIT_WINDOW_MS;
@@ -656,7 +658,7 @@ function checkExpressKeyCheckRateLimit(
   }
   const existing = expressKeyCheckRateLimitHits.get(userId) ?? [];
   const recent = existing.filter((t) => t > cutoff);
-  if (recent.length >= KEY_CHECK_RATE_LIMIT_MAX_REQ) {
+  if (recent.length >= maxReq) {
     expressKeyCheckRateLimitHits.set(userId, recent);
     const oldest = recent[0] ?? nowMs;
     const retryAfterSec = Math.max(
@@ -678,18 +680,23 @@ app.post('/api/test-key', requireActiveAiUser, async (req: Request, res: Respons
     res.status(401).json({ ok: false, error: 'Phiên xác thực không hợp lệ.' });
     return;
   }
-  const rateCheck = checkExpressKeyCheckRateLimit(auth.userId);
-  if (rateCheck.allowed === false) {
-    res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('Retry-After', String(rateCheck.retryAfterSec));
-    res.status(429).json({
-      ok: false,
-      code: 'KEY_CHECK_RATE_LIMITED',
-      error: `Bạn đang kiểm tra API Key quá nhanh (tối đa ${KEY_CHECK_RATE_LIMIT_MAX_REQ} lượt/phút). Vui lòng thử lại sau ${rateCheck.retryAfterSec} giây.`,
-      isRateLimit: true,
-      retryAfterSec: rateCheck.retryAfterSec,
-    });
-    return;
+  if (auth.role !== 'admin') {
+    const maxReq = auth.isExpired
+      ? KEY_CHECK_RATE_LIMIT_EXPIRED_MAX_REQ
+      : KEY_CHECK_RATE_LIMIT_ACTIVE_MAX_REQ;
+    const rateCheck = checkExpressKeyCheckRateLimit(auth.userId, maxReq);
+    if (rateCheck.allowed === false) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Retry-After', String(rateCheck.retryAfterSec));
+      res.status(429).json({
+        ok: false,
+        code: 'KEY_CHECK_RATE_LIMITED',
+        error: `Bạn đang kiểm tra API Key quá nhanh (tối đa ${maxReq} lượt/phút). Vui lòng thử lại sau ${rateCheck.retryAfterSec} giây.`,
+        isRateLimit: true,
+        retryAfterSec: rateCheck.retryAfterSec,
+      });
+      return;
+    }
   }
   const customApiKey = extractRequestApiKey(req);
   if (!customApiKey && auth.role !== 'admin') {
@@ -730,18 +737,23 @@ app.post('/api/models/list', requireActiveAiUser, async (req: Request, res: Resp
     res.status(401).json({ ok: false, error: 'Phiên xác thực không hợp lệ.' });
     return;
   }
-  const rateCheck = checkExpressKeyCheckRateLimit(auth.userId);
-  if (rateCheck.allowed === false) {
-    res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('Retry-After', String(rateCheck.retryAfterSec));
-    res.status(429).json({
-      ok: false,
-      code: 'KEY_CHECK_RATE_LIMITED',
-      error: `Bạn đang kiểm tra API Key quá nhanh (tối đa ${KEY_CHECK_RATE_LIMIT_MAX_REQ} lượt/phút). Vui lòng thử lại sau ${rateCheck.retryAfterSec} giây.`,
-      isRateLimit: true,
-      retryAfterSec: rateCheck.retryAfterSec,
-    });
-    return;
+  if (auth.role !== 'admin') {
+    const maxReq = auth.isExpired
+      ? KEY_CHECK_RATE_LIMIT_EXPIRED_MAX_REQ
+      : KEY_CHECK_RATE_LIMIT_ACTIVE_MAX_REQ;
+    const rateCheck = checkExpressKeyCheckRateLimit(auth.userId, maxReq);
+    if (rateCheck.allowed === false) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Retry-After', String(rateCheck.retryAfterSec));
+      res.status(429).json({
+        ok: false,
+        code: 'KEY_CHECK_RATE_LIMITED',
+        error: `Bạn đang kiểm tra API Key quá nhanh (tối đa ${maxReq} lượt/phút). Vui lòng thử lại sau ${rateCheck.retryAfterSec} giây.`,
+        isRateLimit: true,
+        retryAfterSec: rateCheck.retryAfterSec,
+      });
+      return;
+    }
   }
   const customApiKey = extractRequestApiKey(req);
   if (!customApiKey && auth.role !== 'admin') {
@@ -1325,6 +1337,9 @@ function redactServerErrorText(input: string): string {
       out = out.split(val).join('[REDACTED]');
     }
   }
+  out = out
+    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED]')
+    .replace(/AQ\.[0-9A-Za-z._-]{8,}/g, '[REDACTED]');
   return out;
 }
 

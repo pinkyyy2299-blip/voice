@@ -392,6 +392,7 @@ export interface ActiveUserAuthSuccess {
   email: string;
   role: 'admin' | 'user';
   plan?: 'free' | 'pro' | 'agency';
+  isExpired?: boolean;
   mode: 'supabase' | 'local';
 }
 
@@ -975,19 +976,17 @@ export async function verifyActiveUserRequest(
 
   // Step 4: Enforce subscription/trial expiration for non-admin accounts
   // (active admins, lifetime Pro/Agency with null expires_at, and explicit `allowExpired` routes like `test-key` are exempt)
-  if (role !== 'admin' && options.allowExpired !== true) {
-    const isLifetimePaidPlan = (plan === 'pro' || plan === 'agency') && !expiresAtRaw;
-    if (!isLifetimePaidPlan) {
-      const expiresMs = expiresAtRaw ? Date.parse(expiresAtRaw) : NaN;
-      if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) {
-        return {
-          ok: false,
-          status: 403,
-          code: 'PLAN_EXPIRED',
-          error: 'Tài khoản đã hết hạn sử dụng. Vui lòng gia hạn gói để tiếp tục sử dụng dịch vụ.',
-        };
-      }
-    }
+  const isLifetimePaidPlan = (plan === 'pro' || plan === 'agency') && !expiresAtRaw;
+  const expiresMs = expiresAtRaw ? Date.parse(expiresAtRaw) : NaN;
+  const isPlanExpired =
+    role !== 'admin' && !isLifetimePaidPlan && (!Number.isFinite(expiresMs) || expiresMs <= nowMs);
+  if (isPlanExpired && options.allowExpired !== true) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'PLAN_EXPIRED',
+      error: 'Tài khoản đã hết hạn sử dụng. Vui lòng gia hạn gói để tiếp tục sử dụng dịch vụ.',
+    };
   }
 
   const verifiedAuth: ActiveUserAuthSuccess = {
@@ -996,6 +995,7 @@ export async function verifyActiveUserRequest(
     email,
     role,
     plan,
+    ...(isPlanExpired ? { isExpired: true } : {}),
     mode: 'supabase',
   };
 

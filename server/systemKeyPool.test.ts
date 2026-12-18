@@ -1097,5 +1097,145 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
       globalThis.fetch = prevFetch;
     }
   });
+
+  it('executeWithSystemKeyPool on >10-key pool keeps deterministic order with options.random and shuffles healthy keys diversely (ready before cooldown) by default', async () => {
+    resetSystemKeyPoolStateForTesting();
+    const prevMaster = process.env.VAULT_MASTER_SECRET;
+    process.env.VAULT_MASTER_SECRET = MASTER_SECRET;
+
+    const healthyKeys = Array.from(
+      { length: 14 },
+      (_, i) => `AIzaSyLargePoolHealthyKey${String(i).padStart(4, '0')}`
+    );
+    const cooldownKeys = [
+      'AIzaSyLargePoolCooldownKey0001',
+      'AIzaSyLargePoolCooldownKey0002',
+    ];
+    const vaultPayload = [
+      ...healthyKeys.map((k, i) => ({
+        id: `h_${i}`,
+        label: `Healthy ${i}`,
+        key: k,
+        status: 'active',
+      })),
+      ...cooldownKeys.map((k, i) => ({
+        id: `c_${i}`,
+        label: `Cooldown ${i}`,
+        key: k,
+        status: 'cooldown',
+        cooldownUntil: Date.now() + 300_000,
+      })),
+    ];
+
+    const adminId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const encryptedVault = encryptServerVaultPayload(MASTER_SECRET, adminId, {
+      keys: vaultPayload,
+    });
+
+    const mockFetch: typeof fetch = (async (input) => {
+      const url = String(input);
+      if (url.includes('/rest/v1/admin_settings')) {
+        return new Response(
+          JSON.stringify([
+            {
+              value: {
+                enabled: true,
+                source: 'admin_vault',
+                adminUserId: adminId,
+                encryptedSystemKeys: null,
+              },
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/rest/v1/user_api_vault')) {
+        return new Response(
+          JSON.stringify([{ encrypted_keys: encryptedVault }]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('[]', { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      // 1. With explicit options.random -> strictly deterministic circular order starting at index 3
+      const deterministicTried: string[] = [];
+      await assert.rejects(() =>
+        executeWithSystemKeyPool(
+          async (apiKey) => {
+            deterministicTried.push(apiKey);
+            throw Object.assign(new Error('429 RESOURCE_EXHAUSTED'), { status: 429 });
+          },
+          {
+            operation: 'deterministic-large-pool-test',
+            bucket: 'text',
+            env: SUPA_BASE_ENV,
+            fetchImpl: mockFetch,
+            random: () => 3 / 14 + 0.001,
+            maxAttempts: 5,
+            skipRateLimitCooldownRecord: true,
+          }
+        )
+      );
+      assert.deepEqual(deterministicTried, healthyKeys.slice(3, 8));
+
+      // 2. Without options.random (real production default) -> Fisher-Yates shuffles healthy keys diversely
+      //    and strictly keeps healthy keys ahead of vault-cooldown keys!
+      resetSystemKeyPoolStateForTesting();
+      const firstKeysSeen = new Set<string>();
+      let sawNonSequentialOrder = false;
+      for (let run = 0; run < 12; run++) {
+        const attempted: string[] = [];
+        await assert.rejects(() =>
+          executeWithSystemKeyPool(
+            async (apiKey) => {
+              attempted.push(apiKey);
+              throw Object.assign(new Error('429 RESOURCE_EXHAUSTED'), { status: 429 });
+            },
+            {
+              operation: 'production-shuffle-large-pool-test',
+              bucket: 'text',
+              env: SUPA_BASE_ENV,
+              fetchImpl: mockFetch,
+              maxAttempts: 16,
+              skipRateLimitCooldownRecord: true,
+            }
+          )
+        );
+        assert.equal(attempted.length, 16);
+        // First 14 MUST all be healthyKeys (ready strictly before vault-cooldown)
+        const first14 = attempted.slice(0, 14);
+        const last2 = attempted.slice(14);
+        assert.equal(
+          first14.every((k) => healthyKeys.includes(k)),
+          true,
+          'Healthy keys must always precede vault-cooldown keys after Fisher-Yates shuffle'
+        );
+        assert.deepEqual(last2, cooldownKeys);
+        firstKeysSeen.add(first14[0]);
+
+        // Check whether this ordering is NOT a pure circular shift of healthyKeys
+        const idx0 = healthyKeys.indexOf(first14[0]);
+        const expectedCircular = [...healthyKeys.slice(idx0), ...healthyKeys.slice(0, idx0)];
+        if (first14.some((k, i) => k !== expectedCircular[i])) {
+          sawNonSequentialOrder = true;
+        }
+      }
+      assert.equal(
+        sawNonSequentialOrder,
+        true,
+        'Production >10-key pool without options.random must Fisher-Yates shuffle instead of purely circular stepping'
+      );
+      assert.ok(
+        firstKeysSeen.size >= 3,
+        `Expected diverse starting keys across 12 runs, got ${firstKeysSeen.size}`
+      );
+    } finally {
+      resetSystemKeyPoolStateForTesting();
+      if (prevMaster === undefined) delete process.env.VAULT_MASTER_SECRET;
+      else process.env.VAULT_MASTER_SECRET = prevMaster;
+    }
+  });
 });
 

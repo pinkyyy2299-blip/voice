@@ -4039,6 +4039,7 @@ export default function App() {
 
       let result: MediaAnalysisApiResponse | null = null;
       let built: ReturnType<typeof buildCastAndLinesFromMediaAnalysis> | null = null;
+      let effectiveFinalForcedMode: 'single' | 'duo' | undefined = forcedSpeakerMode;
       let rescueWavPayload: PreparedMediaPayload | null = prepared.extractedAudio
         ? prepared
         : null;
@@ -4492,6 +4493,7 @@ export default function App() {
               if (builtStitched.lines.length > 0) {
                 result = stitched;
                 built = builtStitched;
+                effectiveFinalForcedMode = effectivePhaseBForcedMode;
               }
             } catch (chunkErr) {
               if (isAbortError(chunkErr) || signal.aborted) {
@@ -4976,11 +4978,59 @@ export default function App() {
           ...(snappedSegments ? { segments: snappedSegments } : {}),
           ...(snappedLines ? { lines: snappedLines } : {}),
         };
-        const rebuiltSnapped = buildCastAndLinesFromMediaAnalysis(snappedResult);
+        const rebuiltSnapped = buildCastAndLinesFromMediaAnalysis(snappedResult, {
+          forcedSpeakerMode: effectiveFinalForcedMode,
+        });
         if (rebuiltSnapped.lines.length > 0) {
           result = snappedResult;
           built = rebuiltSnapped;
         }
+      }
+
+      // Normalize cached result to strictly 1 speaker when single-speaker lock was active
+      if (!analysisCacheHit && result && effectiveFinalForcedMode === 'single') {
+        const primaryRawChar =
+          Array.isArray(result.characters) && result.characters.length > 0
+            ? result.characters[0]
+            : undefined;
+        const builtPrimaryChar = built.characters[0];
+        const primarySpeakerId =
+          primaryRawChar?.id?.trim() || builtPrimaryChar?.id || 'spk_1';
+        const primarySpeakerName =
+          primaryRawChar?.name?.trim() || builtPrimaryChar?.name || 'Người thuyết minh';
+        const normalizedSingleChar = primaryRawChar
+          ? { ...primaryRawChar, id: primarySpeakerId, name: primarySpeakerName }
+          : {
+              id: primarySpeakerId,
+              name: primarySpeakerName,
+              gender: builtPrimaryChar?.gender === 'Nam' ? 'male' : 'female',
+              ageGroup: 'young',
+              voiceId: builtPrimaryChar?.voiceId || 'Kore',
+            };
+        result = {
+          ...result,
+          detectedMode: 'single',
+          speakerCount: 1,
+          characters: [normalizedSingleChar],
+          ...(Array.isArray(result.segments)
+            ? {
+                segments: result.segments.map((seg) => ({
+                  ...seg,
+                  speakerId: primarySpeakerId,
+                  characterName: primarySpeakerName,
+                })),
+              }
+            : {}),
+          ...(Array.isArray(result.lines)
+            ? {
+                lines: result.lines.map((line) => ({
+                  ...line,
+                  speakerId: primarySpeakerId,
+                  characterName: primarySpeakerName,
+                })),
+              }
+            : {}),
+        };
       }
 
       // Persist fresh analysis result to IndexedDB for 0ms repeat hits (0 API calls)

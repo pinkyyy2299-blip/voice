@@ -316,11 +316,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   const includeSystemInBulkTest =
     hasSystemEnvKey && apiKeyState.keys.length === 0 && Boolean(isAdmin);
   const testableKeyCount = apiKeyState.keys.length + (includeSystemInBulkTest ? 1 : 0);
-  const hasAqPrefixKey = useMemo(
-    () => apiKeyState.keys.some((k) => k.key.trim().startsWith('AQ.')),
-    [apiKeyState.keys]
-  );
-  const showSharedQuotaWarning = hasAqPrefixKey || lastBatch429Count >= 5;
+  const showSharedQuotaWarning = lastBatch429Count >= 5;
 
   const hasAnyPerModelCooldown = useMemo(() => {
     void quotaVersion;
@@ -566,6 +562,12 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
       if (res.ok) {
         onUpdateKeyStatus(keyId, 'ready');
         onNotify('success', `${displayName} sẵn sàng hoạt động`, res.message);
+      } else if (res.code === 'KEY_CHECK_RATE_LIMITED') {
+        onNotify(
+          'warning',
+          'Đang kiểm tra API Key quá nhanh',
+          res.error || 'Vui lòng chờ vài giây rồi thử lại — trạng thái Key được giữ nguyên.'
+        );
       } else if (res.isRateLimit) {
         const waitSec = res.retryAfterSec ?? TEST_KEY_429_COOLDOWN_SEC;
         onUpdateKeyStatus(keyId, 'cooldown', {
@@ -620,7 +622,20 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     batchAbortRef.current = controller;
     const isLargeBatch = targets.length > 10;
     const effectiveConcurrency = isLargeBatch ? 1 : MAX_CONCURRENT_KEY_TESTS;
-    const effectiveDelayMs = isLargeBatch ? 350 : 0;
+    const effectiveDelayMs = isLargeBatch ? 250 : 0;
+
+    // Interleave test order by stride 8 when >10 keys so adjacent keys from the same Gmail are never hit back-to-back
+    const orderedTargets = (() => {
+      if (!isLargeBatch) return targets;
+      const stride = 8;
+      const interleaved: typeof targets = [];
+      for (let offset = 0; offset < stride; offset++) {
+        for (let idx = offset; idx < targets.length; idx += stride) {
+          interleaved.push(targets[idx]);
+        }
+      }
+      return interleaved;
+    })();
 
     setBatchTestModeLabel(mode);
     setBatchTestIsSequential(isLargeBatch);
@@ -629,10 +644,11 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     let cooldownCount = 0;
     let invalidCount = 0;
     let skippedCount = 0;
+    let proxyRateLimitSkippedCount = 0;
     setLastBatch429Count(0);
     setBatchProgress({
       completed: 0,
-      total: targets.length,
+      total: orderedTargets.length,
       ready: 0,
       cooldown: 0,
       invalid: 0,
@@ -641,7 +657,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
 
     try {
       await runConcurrentKeyTests(
-        targets,
+        orderedTargets,
         async (target) => {
           if (controller.signal.aborted) {
             return 'aborted' as const;
@@ -652,6 +668,11 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             if (res.ok) {
               onUpdateKeyStatus(target.id, 'ready');
               return 'ready' as const;
+            }
+            if (res.code === 'KEY_CHECK_RATE_LIMITED') {
+              // Proxy rate limit on /api/test-key: NEVER mark the real API Key as cooldown; keep its true status untouched
+              proxyRateLimitSkippedCount += 1;
+              return 'skipped' as const;
             }
             if (res.isRateLimit) {
               const waitSec = res.retryAfterSec ?? TEST_KEY_429_COOLDOWN_SEC;
@@ -699,10 +720,14 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
 
       if (!controller.signal.aborted) {
         const skippedSuffix = skippedCount > 0 ? ` · Tạm lỗi/Bỏ qua: ${skippedCount}` : '';
+        const rateLimitHint =
+          proxyRateLimitSkippedCount > 0
+            ? ` (${proxyRateLimitSkippedCount} Key tạm bỏ qua do vượt nhịp kiểm tra của máy chủ — giữ nguyên trạng thái gốc)`
+            : '';
         onNotify(
           readyCount > 0 ? 'success' : 'warning',
-          `Đã kiểm tra xong ${targets.length} Key`,
-          `Sẵn sàng: ${readyCount} · Đang nghỉ 429: ${cooldownCount} · Key hỏng: ${invalidCount}${skippedSuffix}`
+          `Đã kiểm tra xong ${orderedTargets.length} Key`,
+          `Sẵn sàng: ${readyCount} · Đang nghỉ 429: ${cooldownCount} · Key hỏng: ${invalidCount}${skippedSuffix}${rateLimitHint}`
         );
       }
     } finally {
@@ -1665,7 +1690,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             </label>
           </div>
 
-          {/* Soft non-blocking advisory when AQ. keys exist or >= 5 keys hit 429 in batch test */}
+          {/* Soft non-blocking advisory when >= 5 keys hit 429 in batch test */}
           {showSharedQuotaWarning ? (
             <div
               data-testid="api-key-shared-quota-warning"
@@ -1676,13 +1701,8 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 aria-hidden="true"
               />
               <div className="space-y-0.5 leading-snug">
-                <p className="font-bold">
-                  Lưu ý về hạn mức dùng chung theo Google Cloud Project (429):
-                </p>
                 <p>
-                  {hasAqPrefixKey
-                    ? 'Phát hiện API Key bắt đầu bằng tiền tố AQ. (Vertex/Express). Các Key cùng 1 Google Cloud Project sẽ chia sẻ chung 1 hạn mức RPM/RPD — để chạy mượt không chạm 429 dây chuyền, hãy ưu tiên tạo Key Google AI Studio (AIzaSy...) ở các Project hoặc Gmail khác nhau.'
-                    : `Vừa có ${lastBatch429Count} Key chạm 429 khi kiểm tra. Nếu nhiều Key được tạo trong cùng 1 Google Cloud Project, chúng sẽ dùng chung 1 hạn mức RPM/RPD — nên tạo Key Google AI Studio (AIzaSy...) ở nhiều Project/Gmail tách biệt.`}
+                  Nhiều Key vừa chạm 429 khi kiểm tra nhanh — nếu các Project tạo chung trong 1 tài khoản Gmail hoặc vừa kiểm tra liên tiếp từ 1 IP, hãy chờ 1 phút rồi bấm Reset tất cả.
                 </p>
               </div>
             </div>
