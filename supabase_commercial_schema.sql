@@ -281,6 +281,16 @@ create table if not exists public.user_api_vault (
 alter table public.user_api_vault
   add column if not exists key_count integer not null default 0;
 
+do $$
+begin
+  alter table public.user_api_vault drop constraint if exists chk_user_api_vault_size;
+  alter table public.user_api_vault
+    add constraint chk_user_api_vault_size
+    check (octet_length(encrypted_keys) <= 262144);
+exception
+  when others then null;
+end $$;
+
 -- 3. License Keys Table (supports up to 36,500 days for Lifetime Keys)
 create table if not exists public.license_keys (
   id uuid primary key default gen_random_uuid(),
@@ -443,6 +453,19 @@ values (
 )
 on conflict (id) do nothing;
 
+-- 11. System Key Long-Term Cooldowns Table (Cross-container RPD / limit:0 / invalid sync for Vercel; SHA-256 hash only)
+create table if not exists public.system_key_cooldowns (
+  key_hash text not null,
+  model_scope text not null,
+  cooldown_until timestamptz not null,
+  reason text not null default 'rpd_429',
+  updated_at timestamptz not null default now(),
+  primary key (key_hash, model_scope)
+);
+
+create index if not exists idx_system_key_cooldowns_until
+  on public.system_key_cooldowns (cooldown_until desc);
+
 -- Enable Supabase Realtime on payment_orders for instant auto-unlock upon webhook/admin approval
 do $$
 begin
@@ -481,6 +504,7 @@ alter table public.pricing_plans enable row level security;
 alter table public.payment_orders enable row level security;
 alter table public.vocal_removal_usage enable row level security;
 alter table public.admin_settings enable row level security;
+alter table public.system_key_cooldowns enable row level security;
 
 -- profiles: users read own row; admins read & update all rows
 drop policy if exists "Users read own profile" on public.profiles;

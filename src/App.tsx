@@ -687,6 +687,11 @@ export default function App() {
   const [analysisStartedAtMs, setAnalysisStartedAtMs] = useState<number | null>(null);
   const mediaJobSeqRef = useRef(0);
   const manualModeOverrideForMediaRef = useRef(false);
+  const [isManualVoiceModeLocked, setIsManualVoiceModeLocked] = useState(false);
+  const setManualVoiceModeLock = useCallback((locked: boolean) => {
+    manualModeOverrideForMediaRef.current = locked;
+    setIsManualVoiceModeLocked(locked);
+  }, []);
   const preparedMediaCacheRef = useRef<{
     file: File;
     payload: PreparedMediaPayload;
@@ -3253,7 +3258,7 @@ export default function App() {
       setAiSpeakerBadge(null);
     }
     // Lock user's explicit 1-speaker / 2-speaker choice even if chosen BEFORE dropping a video
-    manualModeOverrideForMediaRef.current = true;
+    setManualVoiceModeLock(true);
     if (nextMode === voiceMode) return;
 
     previewPlayer.stop();
@@ -3276,6 +3281,77 @@ export default function App() {
           ? 'Đã chuyển sang chế độ 1 Người nói (Đơn thoại / Kể chuyện / Review).'
           : 'Đã chuyển sang chế độ 2 Người nói (Hội thoại / Đối đáp).',
     });
+  };
+
+  // Unlock manual 1/2-speaker lock so AI can auto-detect speakers on the next video
+  const handleUnlockManualVoiceMode = () => {
+    setManualVoiceModeLock(false);
+    pushToast(
+      'info',
+      'Đã mở khóa tự động nhận diện người nói',
+      'Video tiếp theo sẽ để AI tự quét 1 hay 2 người nói.'
+    );
+  };
+
+  // 1-Click Step 3 action: collapse a 2-speaker script cleanly into a single chosen character
+  const handleCollapseToSingleSpeaker = (keepCharacterId: string) => {
+    const kept =
+      characters.find((c) => c.id === keepCharacterId) ?? characters[0];
+    if (!kept) return;
+
+    mediaJobSeqRef.current += 1;
+    setIsDetectingSpeakers(false);
+    previewPlayer.stop();
+    pauseWaveformPlayer();
+    setPlayingAudioKey(null);
+    setPlayingPreviewCharacterId(null);
+
+    const nextCharacters: CharacterProfile[] = [kept];
+    const nextLines: DialogueLine[] = lines.map((line) => {
+      const { voiceOverride: _removedVoiceOverride, ...rest } = line;
+      return {
+        ...rest,
+        characterId: kept.id,
+        characterName: kept.name,
+      };
+    });
+
+    setCharacters(nextCharacters);
+    setVoiceMode('single');
+    setManualVoiceModeLock(true);
+    setLines(nextLines);
+    setLineTimingMetrics({});
+    setAiSpeakerBadge(null);
+    setCastingRationale('');
+
+    const rec = activeRecordRef.current;
+    if (
+      rec &&
+      rec.scriptSnapshot.lines.some((sl) =>
+        nextLines.some((l) => l.id === sl.id)
+      )
+    ) {
+      const updatedSnapshot = cloneScriptSnapshot({
+        ...rec.scriptSnapshot,
+        voiceMode: 'single',
+        characters: nextCharacters,
+        lines: nextLines,
+        lineTimingMetrics: {},
+      });
+      setHistory((prev) =>
+        prev.map((item) =>
+          item.id === rec.id
+            ? { ...item, scriptSnapshot: updatedSnapshot, lineTimingMetrics: {} }
+            : item
+        )
+      );
+      void updateRecordingScriptSnapshotInDb(rec.id, updatedSnapshot);
+    }
+
+    pushToast(
+      'success',
+      `Đã gom toàn bộ ${nextLines.length} câu thoại về 1 giọng: ${kept.name} (${kept.gender}).`
+    );
   };
 
   // Step 1: Translate Vietnamese -> Natural Spoken Khmer JSON
@@ -3483,7 +3559,7 @@ export default function App() {
 
     const jobSeq = ++mediaJobSeqRef.current;
     if (options?.forceRescan) {
-      manualModeOverrideForMediaRef.current = false;
+      setManualVoiceModeLock(false);
     }
 
     setIsDetectingSpeakers(true);
@@ -3544,7 +3620,7 @@ export default function App() {
       const nextVisible = getVisibleCharactersForMode(built.characters, built.voiceMode);
 
       // Synchronized update order: voiceMode -> characters -> lines (never wiped) -> AI badge
-      manualModeOverrideForMediaRef.current = false;
+      setManualVoiceModeLock(false);
       setVoiceMode(built.voiceMode);
       setCharacters(built.characters);
       setRelationshipSummary(built.relationshipSummary || '');
@@ -3596,6 +3672,11 @@ export default function App() {
       return;
     }
 
+    // Start prewarming FFmpeg WASM (~31MB) in background as soon as a valid video is dropped in Step 1
+    if (isVideoMedia(file.name, file.type)) {
+      triggerDeferredFfmpegPrewarm(true);
+    }
+
     // Cancel any previous in-flight speaker scan or video muxing for an older file
     if (videoExportAbortRef.current) {
       videoExportAbortRef.current.abort();
@@ -3643,7 +3724,7 @@ export default function App() {
     mediaJobSeqRef.current += 1;
     setIsDetectingSpeakers(false);
     setAiSpeakerBadge(null);
-    manualModeOverrideForMediaRef.current = false;
+    setManualVoiceModeLock(false);
     clearInstrumentalTrackCache(mediaFile);
     preparedMediaCacheRef.current = null;
     visualKeyframesCacheRef.current = null;
@@ -8634,6 +8715,8 @@ export default function App() {
               viewMode="batch"
               voiceMode={voiceMode}
               onChangeVoiceMode={handleChangeVoiceMode}
+              isManualVoiceModeLocked={isManualVoiceModeLocked}
+              onUnlockManualVoiceMode={handleUnlockManualVoiceMode}
               activeTab={step1Tab}
               onChangeTab={setStep1Tab}
               vietnameseInput={vietnameseInput}
@@ -8812,6 +8895,8 @@ export default function App() {
               viewMode="studio"
               voiceMode={voiceMode}
               onChangeVoiceMode={handleChangeVoiceMode}
+              isManualVoiceModeLocked={isManualVoiceModeLocked}
+              onUnlockManualVoiceMode={handleUnlockManualVoiceMode}
               activeTab={step1Tab}
               onChangeTab={setStep1Tab}
               vietnameseInput={vietnameseInput}
@@ -8964,6 +9049,7 @@ export default function App() {
                   defaultPauseSec={mixerSettings.linePauseSec}
                   onExportProject={handleExportProject}
                   onImportProjectFile={handleImportProjectFile}
+                  onCollapseToSingleSpeaker={handleCollapseToSingleSpeaker}
                   onNotify={(tone, title, desc) => pushToast(tone, title, desc)}
                 />
               </div>

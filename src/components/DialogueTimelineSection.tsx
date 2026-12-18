@@ -17,6 +17,7 @@ import {
   Sparkles,
   Subtitles,
   Trash2,
+  User,
   Volume2,
   X,
 } from 'lucide-react';
@@ -72,6 +73,7 @@ interface DialogueTimelineSectionProps {
   defaultPauseSec?: number;
   onExportProject?: () => void;
   onImportProjectFile?: (file: File) => void;
+  onCollapseToSingleSpeaker?: (keepCharacterId: string) => void;
   onNotify?: (
     tone: 'success' | 'error' | 'info' | 'warning',
     title: string,
@@ -105,6 +107,7 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = R
   defaultPauseSec = 0.5,
   onExportProject,
   onImportProjectFile,
+  onCollapseToSingleSpeaker,
   onNotify,
 }) => {
   const isSingle = voiceMode === 'single';
@@ -112,10 +115,12 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = R
   const [speakerFilter, setSpeakerFilter] = useState<string>('all');
   const [pacingOnly, setPacingOnly] = useState(false);
   const [isSubtitlePanelOpen, setIsSubtitlePanelOpen] = useState(false);
+  const [isCollapseMenuOpen, setIsCollapseMenuOpen] = useState(false);
   const [subtitleFormat, setSubtitleFormat] = useState<SubtitleFormat>('srt');
   const [subtitleLangMode, setSubtitleLangMode] =
     useState<SubtitleLanguageMode>('khmer');
   const projectFileInputRef = useRef<HTMLInputElement | null>(null);
+  const collapseMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (
@@ -124,7 +129,33 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = R
     ) {
       setSpeakerFilter('all');
     }
+    if (voiceMode === 'single' || characters.length < 2) {
+      setIsCollapseMenuOpen(false);
+    }
   }, [characters, speakerFilter, voiceMode]);
+
+  useEffect(() => {
+    if (!isCollapseMenuOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (
+        collapseMenuRef.current &&
+        !collapseMenuRef.current.contains(e.target as Node)
+      ) {
+        setIsCollapseMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsCollapseMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isCollapseMenuOpen]);
 
   const linePacingMap = useMemo(() => {
     const map = new Map<string, boolean>();
@@ -277,6 +308,56 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = R
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
+          {voiceMode === 'dual' && characters.length >= 2 && onCollapseToSingleSpeaker ? (
+            <div ref={collapseMenuRef} className="relative">
+              <button
+                type="button"
+                data-testid="collapse-to-single-speaker-btn"
+                aria-expanded={isCollapseMenuOpen}
+                aria-haspopup="menu"
+                onClick={() => setIsCollapseMenuOpen((v) => !v)}
+                title="Gom toàn bộ kịch bản về 1 người nói duy nhất (0đ API)"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap ${
+                  isCollapseMenuOpen
+                    ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-800 dark:text-cyan-200'
+                    : 'bg-white dark:bg-[#0B1120] hover:bg-slate-100 dark:hover:bg-[#16213A] border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200'
+                }`}
+              >
+                <User className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" aria-hidden="true" />
+                <span>Gom về 1 giọng</span>
+              </button>
+
+              {isCollapseMenuOpen ? (
+                <div
+                  role="menu"
+                  aria-label="Chọn nhân vật giữ lại khi gom về 1 giọng"
+                  className="absolute right-0 mt-1.5 w-64 rounded-xl bg-white dark:bg-[#0E182D] border border-slate-200 dark:border-white/15 shadow-lg dark:shadow-[0_12px_32px_rgba(2,6,23,0.65)] p-1.5 z-30 space-y-1"
+                >
+                  <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                    Chọn nhân vật giữ lại
+                  </div>
+                  {characters.slice(0, 2).map((char, idx) => (
+                    <button
+                      key={char.id}
+                      type="button"
+                      role="menuitem"
+                      data-testid={`collapse-keep-char-${idx}`}
+                      onClick={() => {
+                        setIsCollapseMenuOpen(false);
+                        onCollapseToSingleSpeaker(char.id);
+                      }}
+                      className="w-full text-left px-2.5 py-2 rounded-lg text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-cyan-500/12 hover:text-cyan-800 dark:hover:text-cyan-200 transition-colors flex items-center justify-between gap-2"
+                    >
+                      <span className="truncate">
+                        {`Giữ Nhân vật ${idx + 1} (${char.name} · ${char.gender})`}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
           <button
             type="button"
             data-testid="open-subtitle-export-button"

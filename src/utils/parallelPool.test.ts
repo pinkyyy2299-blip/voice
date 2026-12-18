@@ -9,9 +9,12 @@ import {
   SINGLE_KEY_LAUNCH_STAGGER_MS,
   SYSTEM_TRIAL_LARGE_POOL_KEY_THRESHOLD,
   SYSTEM_TRIAL_LARGE_POOL_LAUNCH_STAGGER_MS,
-  SYSTEM_TRIAL_LOW_POOL_LAUNCH_STAGGER_MS,
   SYSTEM_TRIAL_MAX_CONCURRENCY,
+  SYSTEM_TRIAL_MID_POOL_KEY_THRESHOLD,
   SYSTEM_TRIAL_MIN_LAUNCH_STAGGER_MS,
+  SYSTEM_TRIAL_STAGGER_XL_KEY_THRESHOLD,
+  SYSTEM_TRIAL_XL_POOL_KEY_THRESHOLD,
+  SYSTEM_TRIAL_XL_POOL_LAUNCH_STAGGER_MS,
 } from './parallelPool';
 
 test('computeTtsConcurrency enforces strictly 1 sequential stream for 1 key (250ms stagger) and max 1 per distinct key up to 6', () => {
@@ -28,26 +31,44 @@ test('computeTtsConcurrency enforces strictly 1 sequential stream for 1 key (250
   assert.equal(computeTtsLaunchStaggerMs(3), 0);
 });
 
-test('computeTrialAwareConcurrency & stagger enforce 1/1200ms (<=2 keys), 2/900ms (3..9 keys), and 2/700ms (>=10 keys)', () => {
-  assert.equal(SYSTEM_TRIAL_MAX_CONCURRENCY, 2);
-  assert.equal(SYSTEM_TRIAL_LOW_POOL_LAUNCH_STAGGER_MS, 1200);
-  assert.equal(SYSTEM_TRIAL_MIN_LAUNCH_STAGGER_MS, 900);
+test('computeTrialAwareConcurrency & stagger enforce 4/3/2/1 concurrency (>=40/>=20/>=10/<10) and 350/550/900ms stagger (>=30/>=10/<10)', () => {
+  assert.equal(SYSTEM_TRIAL_MAX_CONCURRENCY, 4);
   assert.equal(SYSTEM_TRIAL_LARGE_POOL_KEY_THRESHOLD, 10);
-  assert.equal(SYSTEM_TRIAL_LARGE_POOL_LAUNCH_STAGGER_MS, 700);
+  assert.equal(SYSTEM_TRIAL_MID_POOL_KEY_THRESHOLD, 20);
+  assert.equal(SYSTEM_TRIAL_XL_POOL_KEY_THRESHOLD, 40);
+  assert.equal(SYSTEM_TRIAL_STAGGER_XL_KEY_THRESHOLD, 30);
+  assert.equal(SYSTEM_TRIAL_MIN_LAUNCH_STAGGER_MS, 900);
+  assert.equal(SYSTEM_TRIAL_LARGE_POOL_LAUNCH_STAGGER_MS, 550);
+  assert.equal(SYSTEM_TRIAL_XL_POOL_LAUNCH_STAGGER_MS, 350);
+
+  // Shared trial pool concurrency tiers
   assert.equal(computeTrialAwareConcurrency(1, true), 1);
-  assert.equal(computeTrialAwareConcurrency(2, true), 1);
-  assert.equal(computeTrialAwareConcurrency(3, true), 2);
+  assert.equal(computeTrialAwareConcurrency(9, true), 1);
   assert.equal(computeTrialAwareConcurrency(10, true), 2);
-  assert.equal(computeTrialAwareConcurrency(58, true), 2);
+  assert.equal(computeTrialAwareConcurrency(19, true), 2);
+  assert.equal(computeTrialAwareConcurrency(20, true), 3);
+  assert.equal(computeTrialAwareConcurrency(39, true), 3);
+  assert.equal(computeTrialAwareConcurrency(40, true), 4);
+  assert.equal(computeTrialAwareConcurrency(69, true), 4);
+
+  // BYOK concurrency remains unchanged
+  assert.equal(computeTrialAwareConcurrency(1, false), 1);
+  assert.equal(computeTrialAwareConcurrency(3, false), 3);
   assert.equal(computeTrialAwareConcurrency(6, false), 6);
-  assert.equal(computeTrialAwareLaunchStaggerMs(1, true), 1200);
-  assert.equal(computeTrialAwareLaunchStaggerMs(2, true, 200), 1200);
-  assert.equal(computeTrialAwareLaunchStaggerMs(2, true, 1500), 1500);
-  assert.equal(computeTrialAwareLaunchStaggerMs(3, true), 900);
+  assert.equal(computeTrialAwareConcurrency(12, false), 6);
+
+  // Shared trial pool stagger tiers
+  assert.equal(computeTrialAwareLaunchStaggerMs(1, true), 900);
   assert.equal(computeTrialAwareLaunchStaggerMs(9, true, 200), 900);
-  assert.equal(computeTrialAwareLaunchStaggerMs(10, true, 200), 700);
-  assert.equal(computeTrialAwareLaunchStaggerMs(58, true, 200), 700);
+  assert.equal(computeTrialAwareLaunchStaggerMs(10, true, 200), 550);
+  assert.equal(computeTrialAwareLaunchStaggerMs(29, true, 200), 550);
+  assert.equal(computeTrialAwareLaunchStaggerMs(30, true, 200), 350);
+  assert.equal(computeTrialAwareLaunchStaggerMs(69, true, 200), 350);
+
+  // BYOK stagger passthrough
   assert.equal(computeTrialAwareLaunchStaggerMs(10, false, 200), 200);
+  assert.equal(computeTrialAwareLaunchStaggerMs(1, false), 250);
+  assert.equal(computeTrialAwareLaunchStaggerMs(4, false), 0);
 });
 
 test('runAdaptiveParallelPool executes concurrently up to limit, preserves exact item order, and reports progress', async () => {

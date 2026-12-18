@@ -55,6 +55,8 @@ import type { ZeroConfigTrialStatus } from '../services/studioApi';
 interface ScriptTranslatorSectionProps {
   voiceMode: VoiceMode;
   onChangeVoiceMode: (mode: VoiceMode) => void;
+  isManualVoiceModeLocked?: boolean;
+  onUnlockManualVoiceMode?: () => void;
   activeTab: Step1InputTab;
   onChangeTab: (tab: Step1InputTab) => void;
   vietnameseInput: string;
@@ -161,6 +163,8 @@ const MEDIA_PROGRESS_STEPS: Array<{ step: 1 | 2 | 3; shortLabel: string }> = [
 export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = ({
   voiceMode,
   onChangeVoiceMode,
+  isManualVoiceModeLocked = false,
+  onUnlockManualVoiceMode,
   activeTab,
   onChangeTab,
   vietnameseInput,
@@ -1432,9 +1436,33 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
 
           {/* Core Choice 1: Voice Mode (1 Speaker vs 2 Speakers) */}
           <div className="space-y-2">
-            <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 block">
-              Số người nói
-            </span>
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                Số người nói
+              </span>
+              {isManualVoiceModeLocked ? (
+                <div
+                  data-testid="manual-voice-mode-lock-badge"
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-amber-500/12 border border-amber-500/35 text-[11px] font-semibold text-amber-800 dark:text-amber-200"
+                >
+                  <Lock className="w-3 h-3 shrink-0" aria-hidden="true" />
+                  <span>
+                    Đang khóa tay: {voiceMode === 'single' ? '1 Người nói' : '2 Người nói'}
+                  </span>
+                  {onUnlockManualVoiceMode ? (
+                    <button
+                      type="button"
+                      data-testid="unlock-manual-voice-mode-btn"
+                      onClick={onUnlockManualVoiceMode}
+                      title="Mở khóa để AI tự nhận diện số người nói cho video tiếp theo"
+                      className="ml-0.5 px-1.5 py-0.5 rounded bg-amber-600/15 hover:bg-amber-600/25 dark:bg-amber-400/20 dark:hover:bg-amber-400/30 text-[10px] font-bold text-amber-900 dark:text-amber-100 transition-colors"
+                    >
+                      Tự động
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
             <div
               role="radiogroup"
               aria-label="Chọn chế độ giọng đọc"

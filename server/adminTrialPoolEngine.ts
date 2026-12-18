@@ -24,6 +24,7 @@ import { buildSupabaseServiceHeaders, redactSupabaseSecrets } from './supabaseSe
 import {
   DEFAULT_TRIAL_KEY_POOL_CONFIG,
   TRIAL_POOL_SETTING_ID,
+  clearSystemKeyCooldownsInSupabase,
   decryptUserVaultActiveKeys,
   encryptSystemPoolKeysBundle,
   extractEnvFallbackKeys,
@@ -525,6 +526,23 @@ export async function handleAdminTrialPoolRequest(params: {
 
   const bodyObj = rawBody as Record<string, unknown>;
 
+  // POST { action: 'reset-cooldowns' }: Clear stale long-term cooldowns in Supabase & server RAM
+  if (method === 'POST' && bodyObj.action === 'reset-cooldowns') {
+    await clearSystemKeyCooldownsInSupabase(env, fetchImpl);
+    const policy = await getTrialPoolPublicPolicy(env, fetchImpl);
+    return {
+      status: 200,
+      headers: ADMIN_TRIAL_POOL_NO_CACHE_HEADERS,
+      body: {
+        ok: true,
+        action: 'reset-cooldowns',
+        cleared: true,
+        availableKeyCount: policy.availableKeyCount,
+        readyKeyCount: policy.readyKeyCount,
+      },
+    };
+  }
+
   // POST { action: 'probe' }: Live-probe up to 5 random keys from the active shared pool
   // against `gemini-3.8-flash` (Text), immediately fallback to `gemini-3.5-flash-lite` on 429/404,
   // AND check `gemini-3.8-flash-tts` (TTS) on every non-invalid key so Admin sees real Text + TTS health.
@@ -889,8 +907,9 @@ export async function handleAdminTrialPoolRequest(params: {
     setLocalTrialPoolConfigOverride(nextConfig);
   }
 
-  // Immediately clear server RAM pool cache so new keys/quotas take effect right away
+  // Immediately clear server RAM pool cache and best-effort purge stale DB cooldowns so new keys/quotas take effect right away
   invalidateSystemKeyPoolCache();
+  await clearSystemKeyCooldownsInSupabase(env, fetchImpl);
 
   const admins: AdminPoolCandidateSummary[] = hasSupabaseBackend
     ? await fetchActiveAdminVaultSummaries({

@@ -34,9 +34,13 @@ import { buildSupabaseServiceHeaders } from './supabaseServerAuth.ts';
 
 export const TRIAL_POOL_SETTING_ID = 'trial_key_pool';
 export const SYSTEM_TRIAL_POOL_VAULT_SCOPE = 'system_trial_pool';
-export const SYSTEM_POOL_CACHE_TTL_MS = 3 * 60 * 1000; // 3 minutes
+export const SYSTEM_POOL_CACHE_TTL_MS = 60 * 1000; // 60 seconds (syncs cross-container RPD cooldowns)
 export const DEFAULT_429_COOLDOWN_MS = 60 * 1000; // 60 seconds (never poison healthy keys for 15 minutes)
 export const PER_DAY_OR_LIMIT_ZERO_429_COOLDOWN_MS = 2 * 60 * 60 * 1000; // 2 hours for RPD / limit: 0
+export const LONG_TERM_COOLDOWN_PERSIST_MIN_MS = 15 * 60 * 1000; // Only persist cooldowns >= 15 min to Supabase
+export const COOLDOWN_DB_READ_TIMEOUT_MS = 2_000;
+export const COOLDOWN_DB_WRITE_TIMEOUT_MS = 800;
+export const INVALID_KEY_COOLDOWN_SCOPE = '__invalid__';
 export const MIN_429_COOLDOWN_MS = 5 * 1000; // 5 seconds
 export const MAX_429_COOLDOWN_MS = 120 * 1000; // 120 seconds
 export const SHORT_COOLDOWN_WAIT_THRESHOLD_MS = 8 * 1000; // auto-wait on server if earliest key recovers in <= 8s
@@ -226,8 +230,16 @@ export function setLocalTrialPoolConfigOverride(config: TrialKeyPoolConfig | nul
   invalidateSystemKeyPoolCache();
 }
 
+/**
+ * Computes full 64-char SHA-256 hex digest of an API key (used as `key_hash` in `system_key_cooldowns`).
+ * Plaintext API keys are NEVER written to cooldown tables.
+ */
+export function hashKeySha256(apiKey: string): string {
+  return createHash('sha256').update(apiKey.trim(), 'utf8').digest('hex');
+}
+
 function hashKeyFingerprint(apiKey: string): string {
-  return createHash('sha256').update(apiKey.trim(), 'utf8').digest('hex').slice(0, 16);
+  return hashKeySha256(apiKey).slice(0, 16);
 }
 
 function clampInt(raw: unknown, fallback: number, min: number, max: number): number {
@@ -517,6 +529,174 @@ export async function decryptUserVaultActiveKeys(params: {
   return out;
 }
 
+interface RemoteCooldownRow {
+  key_hash?: unknown;
+  model_scope?: unknown;
+  cooldown_until?: unknown;
+}
+
+interface SupabaseCooldownSyncContext {
+  baseUrl: string;
+  serviceRoleKey: string;
+  fetchImpl: typeof fetch;
+}
+
+function resolveSupabaseCooldownSyncContext(
+  env: Record<string, string | undefined>,
+  fetchImpl: typeof fetch
+): SupabaseCooldownSyncContext | null {
+  const { supabaseUrl, supabaseAnonKey } = resolveSupabasePublicEnv(
+    env as Record<string, unknown>
+  );
+  const supaConfig = validateSupabaseConfig(supabaseUrl, supabaseAnonKey);
+  const serviceRoleKey = cleanEnvString(env.SUPABASE_SERVICE_ROLE_KEY);
+  if (!supaConfig.valid || !serviceRoleKey) {
+    return null;
+  }
+  return {
+    baseUrl: supaConfig.url.replace(/\/+$/, ''),
+    serviceRoleKey,
+    fetchImpl,
+  };
+}
+
+/**
+ * Fail-open reader: fetches active long-term cooldowns from `public.system_key_cooldowns`
+ * (max 2000ms timeout). Missing table, HTTP errors, or timeouts are silently ignored.
+ */
+async function fetchRemoteSystemKeyCooldownsFromSupabase(
+  baseUrl: string,
+  serviceRoleKey: string,
+  fetchImpl: typeof fetch,
+  nowMs: number
+): Promise<RemoteCooldownRow[]> {
+  try {
+    const nowIso = new Date(nowMs).toISOString();
+    const url = `${baseUrl}/rest/v1/system_key_cooldowns?cooldown_until=gt.${encodeURIComponent(
+      nowIso
+    )}&select=key_hash,model_scope,cooldown_until`;
+    const res = await fetchWithTimeout(
+      fetchImpl,
+      url,
+      {
+        method: 'GET',
+        headers: buildSupabaseServiceHeaders(serviceRoleKey),
+      },
+      COOLDOWN_DB_READ_TIMEOUT_MS
+    );
+    if (!res.ok) return [];
+    const rows = (await res.json().catch(() => [])) as unknown;
+    return Array.isArray(rows) ? (rows as RemoteCooldownRow[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function hydrateRemoteCooldownRowsIntoRam(
+  rows: readonly RemoteCooldownRow[],
+  nowMs: number
+): void {
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
+    const rawHash = typeof row.key_hash === 'string' ? row.key_hash.trim().toLowerCase() : '';
+    const rawScope = typeof row.model_scope === 'string' ? row.model_scope.trim() : '';
+    const rawUntil = typeof row.cooldown_until === 'string' ? row.cooldown_until.trim() : '';
+    if (rawHash.length < 16 || !rawScope || !rawUntil) continue;
+    const untilMs = Date.parse(rawUntil);
+    if (!Number.isFinite(untilMs) || untilMs <= nowMs) continue;
+
+    const fp = rawHash.slice(0, 16);
+    if (rawScope === INVALID_KEY_COOLDOWN_SCOPE || rawScope === 'invalid') {
+      const existingGlobal = keyInvalidMap.get(fp) ?? 0;
+      keyInvalidMap.set(fp, Math.max(existingGlobal, untilMs));
+      continue;
+    }
+
+    const mapKey = healthScopeKey(fp, rawScope);
+    const existing = keyHealthMap.get(mapKey) ?? { cooldownUntilMs: 0, invalidUntilMs: 0 };
+    existing.cooldownUntilMs = Math.max(existing.cooldownUntilMs, untilMs);
+    existing.isPerDay = true;
+    keyHealthMap.set(mapKey, existing);
+  }
+}
+
+/**
+ * Fail-open writer: persists ONLY long-term cooldowns (>= 15 min: RPD / limit:0 / invalid key)
+ * using SHA-256 `key_hash` (never plaintext) with strict 800ms timeout.
+ */
+async function persistLongTermCooldownToSupabase(
+  ctx: SupabaseCooldownSyncContext | null,
+  params: {
+    apiKey: string;
+    modelScope: string;
+    cooldownUntilMs: number;
+    durationMs: number;
+    reason: 'rpd_429' | 'limit_zero' | 'invalid';
+    nowMs: number;
+  }
+): Promise<void> {
+  if (!ctx) return;
+  if (params.durationMs < LONG_TERM_COOLDOWN_PERSIST_MIN_MS && params.reason !== 'invalid') {
+    return;
+  }
+  const keyHash = hashKeySha256(params.apiKey);
+  const modelScope = normalizeHealthScope(params.modelScope);
+  try {
+    await fetchWithTimeout(
+      ctx.fetchImpl,
+      `${ctx.baseUrl}/rest/v1/system_key_cooldowns?on_conflict=key_hash,model_scope`,
+      {
+        method: 'POST',
+        headers: buildSupabaseServiceHeaders(ctx.serviceRoleKey, {
+          'Content-Type': 'application/json',
+          Prefer: 'resolution=merge-duplicates,return=minimal',
+        }),
+        body: JSON.stringify({
+          key_hash: keyHash,
+          model_scope: modelScope,
+          cooldown_until: new Date(params.cooldownUntilMs).toISOString(),
+          reason: params.reason,
+          updated_at: new Date(params.nowMs).toISOString(),
+        }),
+      },
+      COOLDOWN_DB_WRITE_TIMEOUT_MS
+    );
+  } catch {
+    // Fail-open: never disrupt request execution when cooldown sync fails or times out
+  }
+}
+
+/**
+ * Clears both in-RAM cooldown maps and remote `public.system_key_cooldowns` rows (best-effort)
+ * alongside `invalidateSystemKeyPoolCache()`. Called when Admin saves pool settings or resets cooldowns.
+ */
+export async function clearSystemKeyCooldownsInSupabase(
+  env: Record<string, string | undefined> = process.env,
+  fetchImpl: typeof fetch = fetch
+): Promise<void> {
+  keyHealthMap.clear();
+  keyInvalidMap.clear();
+  invalidateSystemKeyPoolCache();
+
+  const ctx = resolveSupabaseCooldownSyncContext(env, fetchImpl);
+  if (!ctx) return;
+  try {
+    await fetchWithTimeout(
+      ctx.fetchImpl,
+      `${ctx.baseUrl}/rest/v1/system_key_cooldowns?key_hash=not.is.null`,
+      {
+        method: 'DELETE',
+        headers: buildSupabaseServiceHeaders(ctx.serviceRoleKey, {
+          Prefer: 'return=minimal',
+        }),
+      },
+      COOLDOWN_DB_READ_TIMEOUT_MS
+    );
+  } catch {
+    // Best-effort only
+  }
+}
+
 async function fetchTrialKeyPoolConfigFromSupabase(
   baseUrl: string,
   serviceRoleKey: string,
@@ -735,6 +915,11 @@ async function loadResolvedPoolSnapshot(
     );
   }
 
+  // Run fail-open remote cooldown hydration in parallel with config & vault loading (0 added latency when fast)
+  const remoteCooldownsPromise: Promise<RemoteCooldownRow[]> = hasSupabaseBackend
+    ? fetchRemoteSystemKeyCooldownsFromSupabase(baseUrl, serviceRoleKey, fetchImpl, nowMs)
+    : Promise.resolve([]);
+
   const config: TrialKeyPoolConfig = hasSupabaseBackend
     ? await fetchTrialKeyPoolConfigFromSupabase(baseUrl, serviceRoleKey, fetchImpl)
     : localDevConfigOverride
@@ -824,6 +1009,11 @@ async function loadResolvedPoolSnapshot(
   }
   const orderedKeys =
     vaultCooldownKeys.length > 0 ? [...prioritizedKeys, ...vaultCooldownKeys] : keys;
+
+  const remoteCooldownRows = await remoteCooldownsPromise;
+  if (remoteCooldownRows.length > 0) {
+    hydrateRemoteCooldownRowsIntoRam(remoteCooldownRows, nowMs);
+  }
 
   const snapshot: CachedPoolSnapshot = {
     loadedAtMs: nowMs,
@@ -1038,11 +1228,13 @@ function markKeyForbiddenCooldown(
 
 const PER_DAY_OR_LIMIT_ZERO_429_REGEX =
   /limit\s*:\s*0|PerDay|GenerateRequestsPerDay|daily\s*quota|quota.*per\s*day|requests\s*per\s*day/i;
+const LIMIT_ZERO_REGEX = /limit\s*:\s*0/i;
 
 function classifyPoolRotatableError(err: unknown): {
   kind: 'rate_limit' | 'invalid_key' | 'forbidden_rotate' | 'other';
   retryAfterSec?: number;
   isPerDayOrLimitZero?: boolean;
+  isLimitZero?: boolean;
 } {
   if (!err || typeof err !== 'object') {
     const str = String(err ?? '');
@@ -1052,6 +1244,7 @@ function classifyPoolRotatableError(err: unknown): {
         kind: 'rate_limit',
         retryAfterSec: isPerDayOrLimitZero ? undefined : parseRetryAfterSeconds(str),
         isPerDayOrLimitZero,
+        isLimitZero: LIMIT_ZERO_REGEX.test(str),
       };
     }
     if (/API_KEY_INVALID|API key not valid|API_KEY_SERVICE_BLOCKED/i.test(str)) {
@@ -1066,6 +1259,7 @@ function classifyPoolRotatableError(err: unknown): {
   } ${typeof rec.rawError === 'string' ? rec.rawError : ''}`;
 
   const isPerDayOrLimitZero = PER_DAY_OR_LIMIT_ZERO_429_REGEX.test(msg);
+  const isLimitZero = LIMIT_ZERO_REGEX.test(msg);
   const rawRetryAfterSec =
     typeof rec.retryAfterSec === 'number' && Number.isFinite(rec.retryAfterSec)
       ? rec.retryAfterSec
@@ -1073,10 +1267,10 @@ function classifyPoolRotatableError(err: unknown): {
   const retryAfterSec = isPerDayOrLimitZero ? undefined : rawRetryAfterSec;
 
   if (rec.isRateLimit === true || rec.status === 429 || rec.code === 429) {
-    return { kind: 'rate_limit', retryAfterSec, isPerDayOrLimitZero };
+    return { kind: 'rate_limit', retryAfterSec, isPerDayOrLimitZero, isLimitZero };
   }
   if (/RESOURCE_EXHAUSTED|rate limit|quota exceeded/i.test(msg)) {
-    return { kind: 'rate_limit', retryAfterSec, isPerDayOrLimitZero };
+    return { kind: 'rate_limit', retryAfterSec, isPerDayOrLimitZero, isLimitZero };
   }
 
   if (rec.isInvalidKey === true) {
@@ -1226,6 +1420,31 @@ export async function executeWithSystemKeyPool<T>(
   const clockNowMs = options?.clockNowMs ?? Date.now;
   const loopStartRealMs = clockNowMs();
 
+  const cooldownSyncCtx = resolveSupabaseCooldownSyncContext(env, fetchImpl);
+  const pendingCooldownDbWrites: Promise<void>[] = [];
+  const scheduleLongTermCooldownPersist = (params: {
+    apiKey: string;
+    modelScope: string;
+    durationMs: number;
+    reason: 'rpd_429' | 'limit_zero' | 'invalid';
+    nowMs: number;
+  }) => {
+    if (!cooldownSyncCtx) return;
+    if (params.durationMs < LONG_TERM_COOLDOWN_PERSIST_MIN_MS && params.reason !== 'invalid') {
+      return;
+    }
+    pendingCooldownDbWrites.push(
+      persistLongTermCooldownToSupabase(cooldownSyncCtx, {
+        apiKey: params.apiKey,
+        modelScope: params.modelScope,
+        cooldownUntilMs: params.nowMs + params.durationMs,
+        durationMs: params.durationMs,
+        reason: params.reason,
+        nowMs: params.nowMs,
+      })
+    );
+  };
+
   const snapshot = await loadResolvedPoolSnapshot(env, fetchImpl, effectiveNowMs);
   if (!snapshot.config.enabled || snapshot.keys.length === 0) {
     throw createPoolUnavailableError(operation, 'disabled_or_empty', undefined, {
@@ -1238,6 +1457,7 @@ export async function executeWithSystemKeyPool<T>(
     });
   }
 
+  try {
   const allKeys = snapshot.keys;
   let readyKeys = ignoreCooldown
     ? allKeys.filter((entry) => !isKeyInvalidNow(entry.fingerprint, scope, effectiveNowMs))
@@ -1282,6 +1502,15 @@ export async function executeWithSystemKeyPool<T>(
               markKeyCooldown(recovered.fingerprint, scope, effectiveNowMs, retryClass.retryAfterSec, {
                 isPerDayOrLimitZero: retryClass.isPerDayOrLimitZero,
               });
+              if (retryClass.isPerDayOrLimitZero) {
+                scheduleLongTermCooldownPersist({
+                  apiKey: recovered.apiKey,
+                  modelScope: scope,
+                  durationMs: PER_DAY_OR_LIMIT_ZERO_429_COOLDOWN_MS,
+                  reason: retryClass.isLimitZero ? 'limit_zero' : 'rpd_429',
+                  nowMs: effectiveNowMs,
+                });
+              }
             }
             if (retryErr && typeof retryErr === 'object') {
               (retryErr as { poolDiag?: PoolExecutionDiagnostics }).poolDiag = {
@@ -1304,6 +1533,13 @@ export async function executeWithSystemKeyPool<T>(
           } else if (retryClass.kind === 'invalid_key') {
             allCoolingDiag.invalidCount += 1;
             markKeyTemporaryInvalid(recovered.fingerprint, effectiveNowMs);
+            scheduleLongTermCooldownPersist({
+              apiKey: recovered.apiKey,
+              modelScope: INVALID_KEY_COOLDOWN_SCOPE,
+              durationMs: DEFAULT_INVALID_COOLDOWN_MS,
+              reason: 'invalid',
+              nowMs: effectiveNowMs,
+            });
           }
           if (retryErr && typeof retryErr === 'object') {
             (retryErr as { poolDiag?: PoolExecutionDiagnostics }).poolDiag = {
@@ -1407,6 +1643,15 @@ export async function executeWithSystemKeyPool<T>(
             classification.retryAfterSec,
             { isPerDayOrLimitZero: classification.isPerDayOrLimitZero }
           );
+          if (classification.isPerDayOrLimitZero) {
+            scheduleLongTermCooldownPersist({
+              apiKey: candidate.apiKey,
+              modelScope: scope,
+              durationMs: PER_DAY_OR_LIMIT_ZERO_429_COOLDOWN_MS,
+              reason: classification.isLimitZero ? 'limit_zero' : 'rpd_429',
+              nowMs: effectiveNowMs,
+            });
+          }
         }
         if (
           !classification.isPerDayOrLimitZero &&
@@ -1429,6 +1674,13 @@ export async function executeWithSystemKeyPool<T>(
       if (classification.kind === 'invalid_key') {
         diag.invalidCount += 1;
         markKeyTemporaryInvalid(candidate.fingerprint, effectiveNowMs);
+        scheduleLongTermCooldownPersist({
+          apiKey: candidate.apiKey,
+          modelScope: INVALID_KEY_COOLDOWN_SCOPE,
+          durationMs: DEFAULT_INVALID_COOLDOWN_MS,
+          reason: 'invalid',
+          nowMs: effectiveNowMs,
+        });
         continue;
       }
       // Non-key error (e.g., invalid user input, model not found, content safety) -> propagate directly
@@ -1492,12 +1744,28 @@ export async function executeWithSystemKeyPool<T>(
               retryClass.retryAfterSec,
               { isPerDayOrLimitZero: retryClass.isPerDayOrLimitZero }
             );
+            if (retryClass.isPerDayOrLimitZero) {
+              scheduleLongTermCooldownPersist({
+                apiKey: fallbackCandidate.apiKey,
+                modelScope: scope,
+                durationMs: PER_DAY_OR_LIMIT_ZERO_429_COOLDOWN_MS,
+                reason: retryClass.isLimitZero ? 'limit_zero' : 'rpd_429',
+                nowMs: backoffNowMs,
+              });
+            }
           }
         } else if (retryClass.kind === 'forbidden_rotate') {
           markKeyForbiddenCooldown(fallbackCandidate.fingerprint, scope, backoffNowMs);
         } else if (retryClass.kind === 'invalid_key') {
           diag.invalidCount += 1;
           markKeyTemporaryInvalid(fallbackCandidate.fingerprint, backoffNowMs);
+          scheduleLongTermCooldownPersist({
+            apiKey: fallbackCandidate.apiKey,
+            modelScope: INVALID_KEY_COOLDOWN_SCOPE,
+            durationMs: DEFAULT_INVALID_COOLDOWN_MS,
+            reason: 'invalid',
+            nowMs: backoffNowMs,
+          });
         }
       }
     }
@@ -1527,6 +1795,11 @@ export async function executeWithSystemKeyPool<T>(
     lastError ??
     createPoolUnavailableError(operation, 'all_cooling', finalEarliestWaitMs, diag)
   );
+  } finally {
+    if (pendingCooldownDbWrites.length > 0) {
+      await Promise.allSettled(pendingCooldownDbWrites);
+    }
+  }
 }
 
 /**

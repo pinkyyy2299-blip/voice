@@ -18,6 +18,7 @@ import {
   getVietnamDateString,
   getVietnamDayStartIso,
   hasAvailableSystemPoolKey,
+  hashKeySha256,
   invalidateSystemKeyPoolCache,
   parseRawSystemKeyLines,
   resetSystemKeyPoolStateForTesting,
@@ -1235,6 +1236,265 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
       resetSystemKeyPoolStateForTesting();
       if (prevMaster === undefined) delete process.env.VAULT_MASTER_SECRET;
       else process.env.VAULT_MASTER_SECRET = prevMaster;
+    }
+  });
+
+  it('persists SHA-256 key_hash to system_key_cooldowns on RPD/limit:0 429 (never plaintext) and skips DB writes for short 60s RPM 429', async () => {
+    resetSystemKeyPoolStateForTesting();
+    const keyRpd = 'AIzaSyPersistRpdKey111111111111111';
+    const keyAqLimitZero = 'AQ.Ab8RN6LimitZeroKey222222222222';
+    const keyHealthy = 'AIzaSyPersistHealthyKey33333333333';
+
+    const encryptedSystemKeys = encryptSystemPoolKeysBundle(MASTER_SECRET, [
+      { label: 'RPD Key', key: keyRpd },
+      { label: 'AQ Limit0 Key', key: keyAqLimitZero },
+      { label: 'Healthy Key', key: keyHealthy },
+    ]);
+
+    const cooldownPosts: Array<{ url: string; rawBody: string; body: Record<string, unknown> }> = [];
+    const mockFetch: typeof fetch = (async (input, init) => {
+      const url = String(input);
+      const method = (init?.method || 'GET').toUpperCase();
+      if (url.includes('/rest/v1/admin_settings')) {
+        return new Response(
+          JSON.stringify([
+            {
+              value: {
+                ...DEFAULT_TRIAL_KEY_POOL_CONFIG,
+                enabled: true,
+                source: 'system_pool',
+                encryptedSystemKeys,
+              },
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/rest/v1/system_key_cooldowns') && method === 'POST') {
+        const rawBody = typeof init?.body === 'string' ? init.body : '';
+        cooldownPosts.push({
+          url,
+          rawBody,
+          body: JSON.parse(rawBody || '{}') as Record<string, unknown>,
+        });
+        return new Response('', { status: 201 });
+      }
+      if (url.includes('/rest/v1/system_key_cooldowns') && method === 'GET') {
+        return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    const nowMs = Date.parse('2026-06-01T10:00:00.000Z');
+
+    // 1. Short 60s RPM 429 must NOT write to system_key_cooldowns
+    const rpmRes = await executeWithSystemKeyPool(
+      async (apiKey) => {
+        if (apiKey === keyRpd) {
+          throw Object.assign(
+            new Error('429 RESOURCE_EXHAUSTED: GenerateRequestsPerMinute exceeded, retry in 25s'),
+            { status: 429, isRateLimit: true, retryAfterSec: 25 }
+          );
+        }
+        return `ok:${apiKey}`;
+      },
+      {
+        operation: 'rpm-no-db-write',
+        healthScope: 'gemini-3.8-flash',
+        env: SUPA_BASE_ENV,
+        fetchImpl: mockFetch,
+        nowMs,
+        random: () => 0,
+      }
+    );
+    assert.equal(rpmRes, `ok:${keyAqLimitZero}`);
+    assert.equal(cooldownPosts.length, 0, 'Short RPM 429 must NEVER trigger a DB write to system_key_cooldowns');
+
+    // 2. RPD 429 and limit: 0 MUST write SHA-256 key_hash (never plaintext AIza/AQ.)
+    resetSystemKeyPoolStateForTesting();
+    const rpdRes = await executeWithSystemKeyPool(
+      async (apiKey) => {
+        if (apiKey === keyRpd) {
+          throw Object.assign(
+            new Error('429 RESOURCE_EXHAUSTED: GenerateRequestsPerDayPerProjectPerModel exceeded'),
+            { status: 429, isRateLimit: true }
+          );
+        }
+        if (apiKey === keyAqLimitZero) {
+          throw Object.assign(
+            new Error('429 RESOURCE_EXHAUSTED: quota exceeded, limit: 0 for free tier'),
+            { status: 429, isRateLimit: true }
+          );
+        }
+        return `ok:${apiKey}`;
+      },
+      {
+        operation: 'rpd-db-write',
+        healthScope: 'gemini-3.8-flash',
+        env: SUPA_BASE_ENV,
+        fetchImpl: mockFetch,
+        nowMs,
+        random: () => 0,
+      }
+    );
+    assert.equal(rpdRes, `ok:${keyHealthy}`);
+    assert.equal(cooldownPosts.length, 2, 'Expected 2 long-term cooldown upserts (RPD + limit: 0)');
+    for (const post of cooldownPosts) {
+      assert.ok(post.url.includes('on_conflict=key_hash,model_scope'));
+      assert.equal(post.rawBody.includes('AIza'), false, 'Plaintext AIza key must NEVER be written to DB');
+      assert.equal(post.rawBody.includes('AQ.'), false, 'Plaintext AQ. key must NEVER be written to DB');
+      assert.equal(typeof post.body.key_hash, 'string');
+      assert.equal((post.body.key_hash as string).length, 64, 'key_hash must be full 64-char SHA-256 hex');
+      assert.equal(post.body.model_scope, 'gemini-3.8-flash');
+    }
+    assert.equal(cooldownPosts[0].body.key_hash, hashKeySha256(keyRpd));
+    assert.equal(cooldownPosts[0].body.reason, 'rpd_429');
+    assert.equal(cooldownPosts[1].body.key_hash, hashKeySha256(keyAqLimitZero));
+    assert.equal(cooldownPosts[1].body.reason, 'limit_zero');
+  });
+
+  it('cold-start container hydrates system_key_cooldowns to skip RPD-exhausted keys, fails open on 404/timeout, and Admin reset-cooldowns clears them', async () => {
+    resetSystemKeyPoolStateForTesting();
+    const keyExhausted = 'AIzaSyColdStartExhaustedKey111111';
+    const keyFresh = 'AIzaSyColdStartFreshKey2222222222';
+    const encryptedSystemKeys = encryptSystemPoolKeysBundle(MASTER_SECRET, [
+      { label: 'Exhausted', key: keyExhausted },
+      { label: 'Fresh', key: keyFresh },
+    ]);
+
+    const nowMs = Date.parse('2026-06-01T12:00:00.000Z');
+    const futureIso = new Date(nowMs + 90 * 60 * 1000).toISOString();
+    let cooldownMode: 'active' | 'not_found' | 'throw' = 'active';
+    let deleteCooldownCalls = 0;
+
+    const mockFetch: typeof fetch = (async (input, init) => {
+      const url = String(input);
+      const method = (init?.method || 'GET').toUpperCase();
+      if (url.includes('/rest/v1/admin_settings')) {
+        return new Response(
+          JSON.stringify([
+            {
+              value: {
+                ...DEFAULT_TRIAL_KEY_POOL_CONFIG,
+                enabled: true,
+                source: 'system_pool',
+                encryptedSystemKeys,
+              },
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/rest/v1/system_key_cooldowns') && method === 'DELETE') {
+        deleteCooldownCalls += 1;
+        return new Response('', { status: 204 });
+      }
+      if (url.includes('/rest/v1/system_key_cooldowns') && method === 'GET') {
+        if (cooldownMode === 'not_found') {
+          return new Response('relation "public.system_key_cooldowns" does not exist', { status: 404 });
+        }
+        if (cooldownMode === 'throw') {
+          throw new Error('AbortError: timeout');
+        }
+        return new Response(
+          JSON.stringify([
+            {
+              key_hash: hashKeySha256(keyExhausted),
+              model_scope: 'gemini-3.8-flash-tts',
+              cooldown_until: futureIso,
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    // 1. Fresh cold-start container skips keyExhausted immediately without wasting an API call
+    const triedActive: string[] = [];
+    const activeRes = await executeWithSystemKeyPool(
+      async (apiKey) => {
+        triedActive.push(apiKey);
+        return `used:${apiKey}`;
+      },
+      {
+        operation: 'cold-start-hydrate',
+        healthScope: 'gemini-3.8-flash-tts',
+        env: SUPA_BASE_ENV,
+        fetchImpl: mockFetch,
+        nowMs,
+        random: () => 0,
+      }
+    );
+    assert.equal(activeRes, `used:${keyFresh}`);
+    assert.deepEqual(triedActive, [keyFresh]);
+
+    // 2. Fail-open when system_key_cooldowns table returns 404
+    resetSystemKeyPoolStateForTesting();
+    cooldownMode = 'not_found';
+    const failOpen404 = await executeWithSystemKeyPool(
+      async (apiKey) => `used:${apiKey}`,
+      {
+        operation: 'fail-open-404',
+        healthScope: 'gemini-3.8-flash-tts',
+        env: SUPA_BASE_ENV,
+        fetchImpl: mockFetch,
+        nowMs,
+        random: () => 0,
+      }
+    );
+    assert.equal(failOpen404, `used:${keyExhausted}`);
+
+    // 3. Fail-open when system_key_cooldowns fetch throws/times out
+    resetSystemKeyPoolStateForTesting();
+    cooldownMode = 'throw';
+    const failOpenTimeout = await executeWithSystemKeyPool(
+      async (apiKey) => `used:${apiKey}`,
+      {
+        operation: 'fail-open-timeout',
+        healthScope: 'gemini-3.8-flash-tts',
+        env: SUPA_BASE_ENV,
+        fetchImpl: mockFetch,
+        nowMs,
+        random: () => 0,
+      }
+    );
+    assert.equal(failOpenTimeout, `used:${keyExhausted}`);
+
+    // 4. Admin POST { action: 'reset-cooldowns' } deletes remote cooldowns & clears RAM
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = (async (input, init) => {
+      const url = String(input);
+      if (url.includes('/auth/v1/user')) {
+        return new Response(JSON.stringify({ id: ADMIN_UUID, email: 'admin@test.dev' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/rest/v1/profiles')) {
+        return new Response(JSON.stringify([{ role: 'admin', status: 'active' }]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return mockFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      const resetRes = await handleAdminTrialPoolRequest({
+        method: 'POST',
+        headers: { authorization: 'Bearer valid-admin-jwt' },
+        body: { action: 'reset-cooldowns' },
+        env: SUPA_BASE_ENV,
+        fetchImpl: mockFetch,
+      });
+      assert.equal(resetRes.status, 200);
+      assert.equal(resetRes.body.ok, true);
+      assert.equal(resetRes.body.action, 'reset-cooldowns');
+      assert.equal(resetRes.body.cleared, true);
+      assert.equal(deleteCooldownCalls, 1, 'Expected DELETE on system_key_cooldowns');
+    } finally {
+      globalThis.fetch = prevFetch;
     }
   });
 });
