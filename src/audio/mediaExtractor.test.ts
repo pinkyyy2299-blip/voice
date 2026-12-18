@@ -357,4 +357,66 @@ test('prepareMediaPayloadForAnalysis always decodes <10MB video in browser to pr
   }
 });
 
+test('buildCastAndLinesFromMediaAnalysis reassigns Khmer polite-particle lines (ចាស៎ vs បាទ) in 2-speaker Male/Female scripts', () => {
+  const res = buildCastAndLinesFromMediaAnalysis({
+    speakerMode: 'duo',
+    title: 'Tiểu phẩm đối đáp',
+    characters: [
+      {
+        id: 'spk_1',
+        name: 'Anh Nam',
+        gender: 'Nam',
+        ageGroup: 'Thanh niên',
+        voiceName: 'Puck',
+      },
+      {
+        id: 'spk_2',
+        name: 'Chị Nữ',
+        gender: 'Nữ',
+        ageGroup: 'Thanh niên',
+        voiceName: 'Kore',
+      },
+    ],
+    lines: [
+      {
+        speakerId: 'spk_1',
+        characterName: 'Anh Nam',
+        startTime: '00:01.0',
+        endTime: '00:04.0',
+        khmerText: 'ចាស៎ អូនយល់ហើយបង!',
+        vietnameseMeaning: 'Dạ em hiểu rồi anh!',
+      },
+      {
+        speakerId: 'spk_2',
+        characterName: 'Chị Nữ',
+        startTime: '00:04.5',
+        endTime: '00:07.5',
+        khmerText: 'បាទ អរគុណច្រើនអូន!',
+        vietnameseMeaning: 'Vâng cảm ơn em nhiều!',
+      },
+      {
+        speakerId: 'spk_1',
+        characterName: 'Anh Nam',
+        startTime: '00:08.0',
+        endTime: '00:10.5',
+        khmerText: 'ថ្ងៃនេះមេឃស្រឡះល្អណាស់។',
+        vietnameseMeaning: 'Hôm nay trời quang đãng quá.',
+      },
+    ],
+  });
+
+  assert.equal(res.voiceMode, 'dual');
+  const maleChar = res.characters.find((c) => c.gender === 'Nam');
+  const femaleChar = res.characters.find((c) => c.gender === 'Nữ');
+  assert.ok(maleChar && femaleChar);
+
+  // Line 0 had ចាស៎ (no បាទ) misassigned to Male -> must flip to Female
+  assert.equal(res.lines[0].characterId, femaleChar.id);
+  // Line 1 had បាទ (no ចាស) misassigned to Female -> must flip to Male
+  assert.equal(res.lines[1].characterId, maleChar.id);
+  // Line 2 has no gendered polite particle -> must remain on Male
+  assert.equal(res.lines[2].characterId, maleChar.id);
+});
+
+
 

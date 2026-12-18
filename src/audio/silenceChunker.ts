@@ -574,30 +574,90 @@ export function mergeChunkedMediaResponses(
 
   const forcedSpeakerMode = options?.forcedSpeakerMode;
   const ordered = [...chunkResults].sort((a, b) => a.offsetSeconds - b.offsetSeconds);
-  const firstNorm = normalizeMediaAnalysisPayload(ordered[0].response);
-  const canonicalChars =
+  const normalizedChunks = ordered.map((item) => normalizeMediaAnalysisPayload(item.response));
+  const firstNorm = normalizedChunks[0];
+  let canonicalChars =
     forcedSpeakerMode === 'single'
       ? firstNorm.characters.slice(0, 1)
       : [...firstNorm.characters];
+  let canonicalRewrittenByGender = false;
+
+  if (forcedSpeakerMode !== 'single') {
+    let firstActiveMale: (typeof firstNorm.characters)[number] | null = null;
+    let firstActiveFemale: (typeof firstNorm.characters)[number] | null = null;
+
+    for (const normChunk of normalizedChunks) {
+      if (firstActiveMale && firstActiveFemale) break;
+      const localById = new Map<string, (typeof normChunk.characters)[number]>();
+      const localByName = new Map<string, (typeof normChunk.characters)[number]>();
+      for (const ch of normChunk.characters) {
+        if (ch.id) localById.set(ch.id.trim().toLowerCase(), ch);
+        if (ch.name) localByName.set(ch.name.trim().toLowerCase(), ch);
+      }
+      for (const seg of normChunk.segments) {
+        const sid = (seg.speakerId || '').trim().toLowerCase();
+        const sname = (seg.characterName || '').trim().toLowerCase();
+        const matchedCh =
+          (sid ? localById.get(sid) : undefined) ??
+          (sname ? localByName.get(sname) : undefined) ??
+          (normChunk.characters.length === 1 ? normChunk.characters[0] : undefined);
+        if (!matchedCh) continue;
+        const g = normalizeSpeakerGender(matchedCh.gender);
+        if (g === 'male' && !firstActiveMale) {
+          firstActiveMale = matchedCh;
+        } else if (g === 'female' && !firstActiveFemale) {
+          firstActiveFemale = matchedCh;
+        }
+        if (firstActiveMale && firstActiveFemale) break;
+      }
+    }
+
+    if (firstActiveMale && firstActiveFemale && canonicalChars.length >= 2) {
+      const g0 = normalizeSpeakerGender(canonicalChars[0].gender);
+      const g1 = normalizeSpeakerGender(canonicalChars[1].gender);
+      if (g0 && g0 === g1) {
+        canonicalChars = [
+          { ...firstActiveMale, id: 'spk_1' },
+          { ...firstActiveFemale, id: 'spk_2' },
+        ];
+        canonicalRewrittenByGender = true;
+      }
+    }
+  }
+
   const mergedSegments: NonNullable<MediaAnalysisApiResponse['segments']> = [];
   let prevMergedStartSec: number | null = null;
   let prevMergedEndSec: number | null = null;
 
   for (let chunkIdx = 0; chunkIdx < ordered.length; chunkIdx++) {
     const item = ordered[chunkIdx];
-    const norm = normalizeMediaAnalysisPayload(item.response);
+    const norm = normalizedChunks[chunkIdx];
 
     // Adopt second speaker if chunk 2+ introduces a second voice not present in chunk 1
-    // (NEVER adopt a second speaker when locked to single-speaker mode)
-    if (
-      forcedSpeakerMode !== 'single' &&
-      canonicalChars.length < 2 &&
-      norm.characters.length > canonicalChars.length
-    ) {
+    // (including single-character monologue chunks of the opposite gender).
+    // NEVER adopt a second speaker when locked to single-speaker mode.
+    if (forcedSpeakerMode !== 'single' && canonicalChars.length < 2) {
       for (const ch of norm.characters) {
         if (canonicalChars.length >= 2) break;
         const chGender = normalizeSpeakerGender(ch.gender);
         const chAge = normalizeSpeakerAgeGroup(ch.ageGroup);
+
+        if (canonicalChars.length === 0) {
+          canonicalChars.push({ ...ch, id: ch.id || 'spk_1' });
+          continue;
+        }
+
+        const primaryGender = normalizeSpeakerGender(canonicalChars[0].gender);
+        if (chGender && primaryGender && chGender !== primaryGender) {
+          canonicalChars.push({ ...ch, id: 'spk_2' });
+          continue;
+        }
+
+        // For same-gender speakers, only adopt when the chunk itself has multiple distinct speakers
+        if (norm.characters.length <= canonicalChars.length) {
+          continue;
+        }
+
         const alreadyPresent = canonicalChars.some((existing) => {
           const exGender = normalizeSpeakerGender(existing.gender);
           const exAge = normalizeSpeakerAgeGroup(existing.ageGroup);
@@ -609,7 +669,6 @@ export function mergeChunkedMediaResponses(
           return existing.id.toLowerCase() === ch.id.toLowerCase();
         });
         if (!alreadyPresent) {
-          // Ensure adopted canonical speaker has a distinct ID
           const adoptedId = canonicalChars.some((c) => c.id.toLowerCase() === ch.id.toLowerCase())
             ? `spk_${canonicalChars.length + 1}`
             : ch.id;
@@ -622,8 +681,12 @@ export function mergeChunkedMediaResponses(
     // so parallel chunks that invert spk_1/spk_2 NEVER swap Male/Female voices!
     const localIdToCanonical = new Map<string, (typeof canonicalChars)[number]>();
     const localNameToCanonical = new Map<string, (typeof canonicalChars)[number]>();
+    const shouldRunSemanticMapper =
+      (chunkIdx > 0 || canonicalRewrittenByGender) &&
+      canonicalChars.length > 0 &&
+      norm.characters.length > 0;
 
-    if (chunkIdx > 0 && canonicalChars.length > 0 && norm.characters.length > 0) {
+    if (shouldRunSemanticMapper) {
       const usedCanonicalIds = new Set<string>();
       const canonicalGenders = canonicalChars.map((c) => normalizeSpeakerGender(c.gender));
       const hasDistinctCanonicalGenders =
@@ -653,13 +716,23 @@ export function mergeChunkedMediaResponses(
           if (exactGA) return exactGA;
         }
 
-        // (b) Exact gender match (decisive whenever canonical speakers have distinct genders)
+        // (b) Exact gender match (strictly decisive whenever canonical speakers have distinct genders:
+        // never let a second male local character spill into the unused female canonical slot!)
         if (localGender) {
-          const genderMatches = searchPool.filter(
+          const genderMatchesInUnused = searchPool.filter(
             (c) => normalizeSpeakerGender(c.gender) === localGender
           );
-          if (genderMatches.length === 1 || (hasDistinctCanonicalGenders && genderMatches.length > 0)) {
-            return genderMatches[0];
+          if (
+            genderMatchesInUnused.length === 1 ||
+            (hasDistinctCanonicalGenders && genderMatchesInUnused.length > 0)
+          ) {
+            return genderMatchesInUnused[0];
+          }
+          if (hasDistinctCanonicalGenders) {
+            const strictGenderCanonical = canonicalChars.find(
+              (c) => normalizeSpeakerGender(c.gender) === localGender
+            );
+            if (strictGenderCanonical) return strictGenderCanonical;
           }
         }
 
@@ -749,11 +822,10 @@ export function mergeChunkedMediaResponses(
 
     for (const seg of norm.segments) {
       // Map chunk speaker cleanly onto canonical character roster
-      let matched: (typeof canonicalChars)[number] | undefined =
-        chunkIdx > 0
-          ? localIdToCanonical.get(seg.speakerId.toLowerCase()) ??
-            localNameToCanonical.get(seg.characterName.toLowerCase())
-          : undefined;
+      let matched: (typeof canonicalChars)[number] | undefined = shouldRunSemanticMapper
+        ? localIdToCanonical.get(seg.speakerId.toLowerCase()) ??
+          localNameToCanonical.get(seg.characterName.toLowerCase())
+        : undefined;
 
       if (!matched) {
         matched = canonicalChars.find(

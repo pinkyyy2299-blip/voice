@@ -641,6 +641,7 @@ export default async function handler(
           speakerContextHint,
           strictModel,
           mediaDurationSec,
+          visualKeyframes,
         } = body as {
           mediaBase64?: string;
           mimeType?: string;
@@ -649,6 +650,7 @@ export default async function handler(
           speakerContextHint?: string;
           strictModel?: boolean;
           mediaDurationSec?: number;
+          visualKeyframes?: VisualKeyframe[];
         };
 
         const approxTranscribeBytes =
@@ -679,6 +681,7 @@ export default async function handler(
           speakerContextHint: clampRouterSpeakerHint(speakerContextHint),
           strictModel: Boolean(strictModel || strictModelHeader),
           clientManagedOverload,
+          visualKeyframes: Array.isArray(visualKeyframes) ? visualKeyframes : undefined,
         });
         sendJson(res, 200, result);
       } catch (err) {

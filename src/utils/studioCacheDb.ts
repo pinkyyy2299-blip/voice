@@ -108,7 +108,7 @@ export async function computeSha256Hex(input: Uint8Array | ArrayBuffer | string)
   return `fb_${bytes.byteLength.toString(16)}_${h1.toString(16)}_${h2.toString(16)}`;
 }
 
-export const ANALYSIS_PROMPT_VERSION = 'v4';
+export const ANALYSIS_PROMPT_VERSION = 'v5';
 export const ANALYSIS_CACHE_FLOW_ID = 'unified_v1';
 export type TranslationQualityMode = 'fast' | 'pro';
 

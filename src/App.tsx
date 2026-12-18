@@ -303,6 +303,7 @@ import {
 import {
   blobToBase64,
   extractMono16kWavFromFile,
+  extractVideoFramesAtTimesBase64,
   extractVideoKeyframesBase64,
   isVideoMedia,
   MAX_DIRECT_INLINE_BYTES,
@@ -541,6 +542,7 @@ export default function App() {
   const [zeroConfigStatus, setZeroConfigStatus] = useState<ZeroConfigTrialStatus | null>(null);
   const zeroConfigStatusRef = useRef<ZeroConfigTrialStatus | null>(null);
   zeroConfigStatusRef.current = zeroConfigStatus;
+  const videoTtsModelRotationRef = useRef(0);
 
   const openApiKeyModal = useCallback(
     (tab: ApiKeyModalTab = 'single', options?: { expandGuide?: boolean }) => {
@@ -1729,15 +1731,11 @@ export default function App() {
       if (!line.khmerText.trim()) continue;
       const resolved = resolveLineEffectiveVoice(line, voiceMode, visibleCharacters);
       const voiceProfileStyle = resolveCharacterLiveActingPrompt(resolved.character);
-      const effectiveTierModel: TtsModelId =
-        mixerSettings.ttsModel === 'auto' && isShortTtsExclamation(line.khmerText)
-          ? 'gemini-3.8-flash-lite-tts'
-          : mixerSettings.ttsModel;
       const segKey = buildTtsSegmentCacheKey({
         khmerText: line.khmerText,
         voiceName: resolved.voiceId,
         speakingRate: mixerSettings.playbackSpeed,
-        ttsModel: effectiveTierModel,
+        ttsModel: mixerSettings.ttsModel,
         emotion: line.emotion,
         actingNote: line.actingNote,
         voiceProfileStyle,
@@ -4163,10 +4161,7 @@ export default function App() {
       ): string => {
         const parts: string[] = [];
         const chars = Array.isArray(sliceRes.characters) ? sliceRes.characters : [];
-        const isSingleSlice =
-          lockedSingleMode ||
-          sliceRes.detectedMode === 'single' ||
-          chars.length === 1;
+        const isSingleSlice = lockedSingleMode;
 
         if (isSingleSlice) {
           const primary = chars[0];
@@ -4190,7 +4185,7 @@ export default function App() {
           parts.push(
             `Video này CHỈ CÓ 1 NGƯỜI NÓI DUY NHẤT (spk_1, giới tính ${genderLabel}). BẮT BUỘC giữ detectedMode="single", speakerCount=1 và gán 100% câu thoại cho spk_1; TUYỆT ĐỐI KHÔNG tự tạo nhân vật thứ 2.`
           );
-          return parts.join(' | ').replace(/\s+/g, ' ').trim().slice(0, 620);
+          return parts.join(' | ').replace(/\s+/g, ' ').trim().slice(0, 780);
         }
 
         if (chars.length > 0) {
@@ -4214,7 +4209,7 @@ export default function App() {
             })
             .filter(Boolean)
             .join('; ');
-          if (castText) parts.push(`KHÓA HỒ SƠ NHÂN VẬT TỪ ĐOẠN 1: ${castText}`);
+          if (castText) parts.push(`HỒ SƠ NHÂN VẬT TỪ ĐOẠN 1: ${castText}`);
         }
         if (sliceRes.relationship?.trim()) {
           parts.push(`Mối quan hệ & xưng hô: ${sliceRes.relationship.trim()}`);
@@ -4223,9 +4218,9 @@ export default function App() {
           parts.push(`Bối cảnh: ${sliceRes.contextSummary.trim()}`);
         }
         parts.push(
-          'BẮT BUỘC giữ đúng ID (spk_1/spk_2), giới tính, độ tuổi, vai vế và đại từ xưng hô Khmer cho các nhân vật cũ ở đoạn tiếp theo; KHÔNG đảo vai hay đổi giới tính.'
+          "Giữ nhất quán ID & giới tính cho nhân vật cũ từ Đoạn 1; NHƯNG nếu đoạn tiếp theo có nhân vật mới khác giới tính đang nói trực tiếp trên hình hoặc lời thoại xưng hô rõ giới tính (ví dụ nhân vật nữ xưng Em/អូន/ចាស/ចាស៎ hoặc nhân vật nam xưng Anh/បង/បាទ), BẮT BUỘC khai báo thêm nhân vật khác giới tính đó (gender:'female' + giọng nữ hoặc gender:'male' + giọng nam) thay vì ép gán vào giọng cũ."
         );
-        return parts.join(' | ').replace(/\s+/g, ' ').trim().slice(0, 620);
+        return parts.join(' | ').replace(/\s+/g, ' ').trim().slice(0, 780);
       };
 
       const runProTwoTierInlineAnalysis = async (params: {
@@ -4234,6 +4229,7 @@ export default function App() {
         speakerContextHint?: string;
         mediaDurationSec?: number;
         forcedSpeakerModeOverride?: 'single' | 'duo';
+        visualKeyframes?: VisualKeyframe[];
         loadBalance?: 'round_robin';
         workerSignal?: AbortSignal;
         timeoutMs?: number;
@@ -4247,6 +4243,7 @@ export default function App() {
           forcedSpeakerMode: params.forcedSpeakerModeOverride ?? forcedSpeakerMode,
           speakerContextHint: params.speakerContextHint,
           mediaDurationSec: params.mediaDurationSec,
+          visualKeyframes: params.visualKeyframes,
           loadBalance: params.loadBalance,
           signal: activeSig,
           timeoutMs: params.timeoutMs,
@@ -4345,23 +4342,68 @@ export default function App() {
             sawRateLimitInRenderRef.current = false;
 
             try {
-              // Phase A: Run Chunk 0 FIRST (with visual keyframes) to lock character roster & Khmer pronouns
+              // Extract 1 mid-point JPEG frame per chunk in a single video load pass so every chunk sees who is actually speaking
+              const chunkFrames: Array<VisualKeyframe | null> = isVideoMedia(
+                targetFile.name,
+                targetFile.type
+              )
+                ? await extractVideoFramesAtTimesBase64(
+                    targetFile,
+                    chunks.map((c) => c.offsetSeconds + c.durationSeconds * 0.5)
+                  )
+                : chunks.map(() => null);
+              if (signal.aborted) return { ok: false };
+
+              // Phase A: Run Chunk 0 FIRST (with mid-chunk visual keyframe) to seed character roster & Khmer pronouns
               const chunk0 = chunks[0];
               const chunk0StartedAt = performance.now();
               const chunk0Base64 = await blobToBase64(chunk0.wavBlob);
               if (signal.aborted) return { ok: false };
-              let chunk0UsedVisualFrames =
-                activeTranslationQuality !== 'pro' && effectiveVisualKeyframes.length > 0;
+              const chunk0VisualFrames = chunkFrames[0]
+                ? [chunkFrames[0]]
+                : effectiveVisualKeyframes;
+              let chunk0UsedVisualFrames = chunk0VisualFrames.length > 0;
               let chunk0Res: MediaAnalysisApiResponse;
               if (activeTranslationQuality === 'pro') {
-                chunk0Res = await runProTwoTierInlineAnalysis({
-                  mediaBase64: chunk0Base64,
-                  mimeType: chunk0.mimeType,
-                  mediaDurationSec: chunk0.durationSeconds,
-                  loadBalance: 'round_robin',
-                  workerSignal: signal,
-                  timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
-                });
+                try {
+                  chunk0Res = await runProTwoTierInlineAnalysis({
+                    mediaBase64: chunk0Base64,
+                    mimeType: chunk0.mimeType,
+                    mediaDurationSec: chunk0.durationSeconds,
+                    visualKeyframes:
+                      chunk0VisualFrames.length > 0 ? chunk0VisualFrames : undefined,
+                    loadBalance: 'round_robin',
+                    workerSignal: signal,
+                    timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
+                  });
+                } catch (chunk0ProErr) {
+                  if (
+                    !signal.aborted &&
+                    !isAbortError(chunk0ProErr) &&
+                    chunk0ProErr instanceof StudioApiError &&
+                    chunk0ProErr.isTransientOverload &&
+                    chunk0VisualFrames.length > 0
+                  ) {
+                    chunk0UsedVisualFrames = false;
+                    addDiagnosticLog({
+                      level: 'warn',
+                      category: 'media',
+                      message: `Đoạn 1/${chunks.length} (Pro) gặp quá tải 503 khi kèm ${chunk0VisualFrames.length} khung hình → tự động gỡ ảnh để cứu hộ thuần âm thanh`,
+                      detail: chunk0ProErr.rawError || chunk0ProErr.message,
+                    });
+                    chunk0Res = await runProTwoTierInlineAnalysis({
+                      mediaBase64: chunk0Base64,
+                      mimeType: chunk0.mimeType,
+                      mediaDurationSec: chunk0.durationSeconds,
+                      visualKeyframes: undefined,
+                      loadBalance: 'round_robin',
+                      workerSignal: signal,
+                      timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
+                    });
+                  } else {
+                    throw chunk0ProErr;
+                  }
+                }
               } else {
                 analysisApiCallsUsed += 1;
                 try {
@@ -4375,7 +4417,7 @@ export default function App() {
                     responseFormat: 'json_markdown',
                     purpose: 'analyze_short_combined',
                     visualKeyframes:
-                      effectiveVisualKeyframes.length > 0 ? effectiveVisualKeyframes : undefined,
+                      chunk0VisualFrames.length > 0 ? chunk0VisualFrames : undefined,
                     mediaDurationSec: chunk0.durationSeconds,
                     glossary: glossaryRef.current,
                     loadBalance: 'round_robin',
@@ -4388,18 +4430,18 @@ export default function App() {
                     !isAbortError(chunk0Err) &&
                     chunk0Err instanceof StudioApiError &&
                     chunk0Err.isTransientOverload &&
-                    effectiveVisualKeyframes.length > 0
+                    chunk0VisualFrames.length > 0
                   ) {
                     chunk0UsedVisualFrames = false;
                     addDiagnosticLog({
                       level: 'warn',
                       category: 'media',
-                      message: `Đoạn 1/${chunks.length} gặp quá tải 503 khi kèm ${effectiveVisualKeyframes.length} khung hình → tự động gỡ ảnh để cứu hộ thuần âm thanh`,
+                      message: `Đoạn 1/${chunks.length} gặp quá tải 503 khi kèm ${chunk0VisualFrames.length} khung hình → tự động gỡ ảnh để cứu hộ thuần âm thanh`,
                       detail: chunk0Err.rawError || chunk0Err.message,
                     });
                     setMediaStepLabel(
                       isAdminUser
-                        ? `2/3: Đoạn 1/${chunks.length} gặp 503 -> Tự gỡ ${effectiveVisualKeyframes.length} khung hình, đang cứu hộ thuần âm thanh...`
+                        ? `2/3: Đoạn 1/${chunks.length} gặp 503 -> Tự gỡ ${chunk0VisualFrames.length} khung hình, đang cứu hộ thuần âm thanh...`
                         : `2/3: Đang tối ưu tốc độ nhận diện phần 1/${chunks.length}...`
                     );
                     setProgress({
@@ -4434,24 +4476,9 @@ export default function App() {
               }
               if (signal.aborted) return { ok: false };
 
-              const chunk0SegmentsRaw = Array.isArray(chunk0Res.segments)
-                ? chunk0Res.segments
-                : Array.isArray(chunk0Res.lines)
-                  ? chunk0Res.lines
-                  : [];
-              const chunk0CharsRaw = Array.isArray(chunk0Res.characters)
-                ? chunk0Res.characters
-                : [];
-              const chunk0SpeakerKeys = new Set(
-                chunk0SegmentsRaw
-                  .map((s) => (s.speakerId || s.characterName || '').trim().toLowerCase())
-                  .filter(Boolean)
-              );
-              const chunk0IsStrictlySingle =
-                (chunk0Res.detectedMode === 'single' || chunk0CharsRaw.length <= 1) &&
-                chunk0SpeakerKeys.size <= 1;
-              const effectivePhaseBForcedMode: 'single' | 'duo' | undefined =
-                forcedSpeakerMode ?? (chunk0IsStrictlySingle ? 'single' : undefined);
+              // Only lock Phase B when user explicitly locked speaker mode at Step 1; leave undefined in Auto mode
+              // so female/male speakers appearing in later chunks of long skits are never forced into Chunk 0's single voice.
+              const effectivePhaseBForcedMode: 'single' | 'duo' | undefined = forcedSpeakerMode;
 
               const firstChunkContextHint = buildLockedSpeakerContextHint(
                 chunk0Res,
@@ -4460,7 +4487,7 @@ export default function App() {
               addDiagnosticLog({
                 level: 'success',
                 category: 'media',
-                message: `Đoạn 1/${chunks.length} (Khóa nhân vật${activeTranslationQuality === 'pro' ? ' · Khẩu ngữ Pro 2 tầng' : chunk0UsedVisualFrames ? ` + ${effectiveVisualKeyframes.length} khung hình` : ' · thuần âm thanh'}) hoàn tất bằng ${chunk0Res.modelUsed || 'auto'}`,
+                message: `Đoạn 1/${chunks.length} (Khóa nhân vật${activeTranslationQuality === 'pro' ? ' · Khẩu ngữ Pro 2 tầng' : ''}${chunk0UsedVisualFrames ? ` + ${chunk0VisualFrames.length} khung hình` : ' · thuần âm thanh'}) hoàn tất bằng ${chunk0Res.modelUsed || 'auto'}`,
                 durationMs: Math.max(0, performance.now() - chunk0StartedAt),
               });
 
@@ -4484,43 +4511,118 @@ export default function App() {
                 totalSteps: 3,
               });
 
-              // Phase B: Run remaining Chunks 1..N in parallel with locked character roster (no keyframes resent)
+              // Phase B: Run remaining Chunks 1..N in parallel with 1 mid-chunk keyframe each (+ 503 pure-audio rescue)
               const remainingChunks = chunks.slice(1);
               const restOutcome = await runAdaptiveParallelPool(
                 remainingChunks,
                 async (slice, _idx, workerSignal) => {
                   const sliceStartedAt = performance.now();
                   const sliceBase64 = await blobToBase64(slice.wavBlob);
+                  const sliceFrame = chunkFrames[slice.chunkIndex];
+                  const sliceVisualFrames = sliceFrame ? [sliceFrame] : undefined;
                   let sliceRes: MediaAnalysisApiResponse;
                   if (activeTranslationQuality === 'pro') {
-                    sliceRes = await runProTwoTierInlineAnalysis({
-                      mediaBase64: sliceBase64,
-                      mimeType: slice.mimeType,
-                      speakerContextHint: firstChunkContextHint || undefined,
-                      mediaDurationSec: slice.durationSeconds,
-                      forcedSpeakerModeOverride: effectivePhaseBForcedMode,
-                      loadBalance: 'round_robin',
-                      workerSignal,
-                      timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
-                    });
+                    try {
+                      sliceRes = await runProTwoTierInlineAnalysis({
+                        mediaBase64: sliceBase64,
+                        mimeType: slice.mimeType,
+                        speakerContextHint: firstChunkContextHint || undefined,
+                        mediaDurationSec: slice.durationSeconds,
+                        forcedSpeakerModeOverride: effectivePhaseBForcedMode,
+                        visualKeyframes: sliceVisualFrames,
+                        loadBalance: 'round_robin',
+                        workerSignal,
+                        timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
+                      });
+                    } catch (sliceProErr) {
+                      if (
+                        !workerSignal.aborted &&
+                        !signal.aborted &&
+                        !isAbortError(sliceProErr) &&
+                        sliceProErr instanceof StudioApiError &&
+                        sliceProErr.isTransientOverload &&
+                        sliceVisualFrames &&
+                        sliceVisualFrames.length > 0
+                      ) {
+                        addDiagnosticLog({
+                          level: 'warn',
+                          category: 'media',
+                          message: `Đoạn ${slice.chunkIndex + 1}/${chunks.length} (Pro) gặp quá tải 503 khi kèm khung hình → tự động gỡ ảnh để cứu hộ thuần âm thanh`,
+                          detail: sliceProErr.rawError || sliceProErr.message,
+                        });
+                        sliceRes = await runProTwoTierInlineAnalysis({
+                          mediaBase64: sliceBase64,
+                          mimeType: slice.mimeType,
+                          speakerContextHint: firstChunkContextHint || undefined,
+                          mediaDurationSec: slice.durationSeconds,
+                          forcedSpeakerModeOverride: effectivePhaseBForcedMode,
+                          visualKeyframes: undefined,
+                          loadBalance: 'round_robin',
+                          workerSignal,
+                          timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
+                        });
+                      } else {
+                        throw sliceProErr;
+                      }
+                    }
                   } else {
                     analysisApiCallsUsed += 1;
-                    sliceRes = await analyzeMediaInline({
-                      mediaBase64: sliceBase64,
-                      mimeType: slice.mimeType,
-                      context: selectedContext,
-                      analysisModel: 'auto',
-                      forcedSpeakerMode: effectivePhaseBForcedMode,
-                      usedAudioExtraction: true,
-                      responseFormat: 'json_markdown',
-                      purpose: 'analyze_short_combined',
-                      speakerContextHint: firstChunkContextHint || undefined,
-                      mediaDurationSec: slice.durationSeconds,
-                      glossary: glossaryRef.current,
-                      loadBalance: 'round_robin',
-                      signal: workerSignal,
-                      timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
-                    });
+                    try {
+                      sliceRes = await analyzeMediaInline({
+                        mediaBase64: sliceBase64,
+                        mimeType: slice.mimeType,
+                        context: selectedContext,
+                        analysisModel: 'auto',
+                        forcedSpeakerMode: effectivePhaseBForcedMode,
+                        usedAudioExtraction: true,
+                        responseFormat: 'json_markdown',
+                        purpose: 'analyze_short_combined',
+                        speakerContextHint: firstChunkContextHint || undefined,
+                        visualKeyframes: sliceVisualFrames,
+                        mediaDurationSec: slice.durationSeconds,
+                        glossary: glossaryRef.current,
+                        loadBalance: 'round_robin',
+                        signal: workerSignal,
+                        timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
+                      });
+                    } catch (sliceErr) {
+                      if (
+                        !workerSignal.aborted &&
+                        !signal.aborted &&
+                        !isAbortError(sliceErr) &&
+                        sliceErr instanceof StudioApiError &&
+                        sliceErr.isTransientOverload &&
+                        sliceVisualFrames &&
+                        sliceVisualFrames.length > 0
+                      ) {
+                        addDiagnosticLog({
+                          level: 'warn',
+                          category: 'media',
+                          message: `Đoạn ${slice.chunkIndex + 1}/${chunks.length} gặp quá tải 503 khi kèm khung hình → tự động gỡ ảnh để cứu hộ thuần âm thanh`,
+                          detail: sliceErr.rawError || sliceErr.message,
+                        });
+                        analysisApiCallsUsed += 1;
+                        sliceRes = await analyzeMediaInline({
+                          mediaBase64: sliceBase64,
+                          mimeType: slice.mimeType,
+                          context: selectedContext,
+                          analysisModel: 'auto',
+                          forcedSpeakerMode: effectivePhaseBForcedMode,
+                          usedAudioExtraction: true,
+                          responseFormat: 'json_markdown',
+                          purpose: 'analyze_short_combined',
+                          speakerContextHint: firstChunkContextHint || undefined,
+                          visualKeyframes: undefined,
+                          mediaDurationSec: slice.durationSeconds,
+                          glossary: glossaryRef.current,
+                          loadBalance: 'round_robin',
+                          signal: workerSignal,
+                          timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
+                        });
+                      } else {
+                        throw sliceErr;
+                      }
+                    }
                   }
                   addDiagnosticLog({
                     level: 'success',
@@ -4635,6 +4737,8 @@ export default function App() {
               mimeType: prepared.mimeType,
               mediaDurationSec:
                 resolvedDurationForStrategy > 0 ? resolvedDurationForStrategy : undefined,
+              visualKeyframes:
+                effectiveVisualKeyframes.length > 0 ? effectiveVisualKeyframes : undefined,
               workerSignal: signal,
             });
           } else {
@@ -5725,16 +5829,11 @@ export default function App() {
 
     const resolved = resolveLineEffectiveVoice(line, voiceMode, visibleCharacters);
     const voiceProfileStyle = resolveCharacterLiveActingPrompt(resolved.character);
-    const isShortLine = isShortTtsExclamation(line.khmerText);
-    const effectiveTierModel: TtsModelId =
-      mixerSettings.ttsModel === 'auto' && isShortLine
-        ? 'gemini-3.8-flash-lite-tts'
-        : mixerSettings.ttsModel;
     const segCacheKey = buildTtsSegmentCacheKey({
       khmerText: line.khmerText,
       voiceName: resolved.voiceId,
       speakingRate: mixerSettings.playbackSpeed,
-      ttsModel: effectiveTierModel,
+      ttsModel: mixerSettings.ttsModel,
       emotion: line.emotion,
       actingNote: line.actingNote,
       voiceProfileStyle,
@@ -5742,7 +5841,7 @@ export default function App() {
     const persistentCacheKey = buildPersistentTtsCacheKey({
       khmerText: line.khmerText,
       voiceName: resolved.voiceId,
-      ttsModel: effectiveTierModel,
+      ttsModel: mixerSettings.ttsModel,
       emotion: line.emotion,
       actingNote: line.actingNote,
       voiceProfileStyle,
@@ -5806,8 +5905,8 @@ export default function App() {
         voiceName: resolved.voiceId,
         gender: resolved.character.gender,
         style,
-        ttsModel: effectiveTierModel,
-        preferFlashTts: isShortLine,
+        ttsModel: mixerSettings.ttsModel,
+        preferFlashTts: false,
       });
       recordUsedTtsModel(res.modelUsed, res.autoFallbackUsed, res.fallbackReason);
 
@@ -6499,16 +6598,12 @@ export default function App() {
           );
           const voiceProfileStyle = resolveCharacterLiveActingPrompt(resolved.character);
           const isShortLine = isShortTtsExclamation(line.khmerText);
-          const effectiveTierModel: TtsModelId =
-            activeTtsModel === 'auto' && isShortLine
-              ? 'gemini-3.8-flash-lite-tts'
-              : activeTtsModel;
 
           const segCacheKey = buildTtsSegmentCacheKey({
             khmerText: line.khmerText,
             voiceName: resolved.voiceId,
             speakingRate: activeSpeakingRate,
-            ttsModel: effectiveTierModel,
+            ttsModel: activeTtsModel,
             emotion: line.emotion,
             actingNote: line.actingNote,
             voiceProfileStyle,
@@ -6516,7 +6611,7 @@ export default function App() {
           const persistentCacheKey = buildPersistentTtsCacheKey({
             khmerText: line.khmerText,
             voiceName: resolved.voiceId,
-            ttsModel: effectiveTierModel,
+            ttsModel: activeTtsModel,
             emotion: line.emotion,
             actingNote: line.actingNote,
             voiceProfileStyle,
@@ -6602,6 +6697,30 @@ export default function App() {
           //    - In 0-Key System Trial Pool mode, cap at maxBatchLines=3 & adjacent same-speaker lines only
           //      to minimize RMS split failures and avoid wasting double API calls (1 batch + N retries).
           const isSystemTrialPool = apiKeyStateRef.current.keys.length === 0;
+          // Pin ONE consistent TTS model for all batches/lines of this video so tone/timbre never shifts mid-video
+          const TRIAL_VIDEO_TTS_ROTATION: readonly TtsModelId[] = [
+            'gemini-3.8-flash-tts',
+            'gemini-2.5-flash-preview-tts',
+            'gemini-3.8-flash-lite-tts',
+          ];
+          let pinnedVideoTtsModel: TtsModelId =
+            activeTtsModel === 'auto'
+              ? isSystemTrialPool
+                ? TRIAL_VIDEO_TTS_ROTATION[
+                    videoTtsModelRotationRef.current++ % TRIAL_VIDEO_TTS_ROTATION.length
+                  ]
+                : 'gemini-3.8-flash-tts'
+              : activeTtsModel;
+          const syncPinnedVideoTtsModel = (resolvedModel?: string) => {
+            if (
+              resolvedModel &&
+              resolvedModel !== pinnedVideoTtsModel &&
+              TTS_MODEL_OPTIONS.some((opt) => opt.id === resolvedModel && opt.id !== 'auto')
+            ) {
+              pinnedVideoTtsModel = resolvedModel as TtsModelId;
+            }
+          };
+
           const useSpeakerBatching = mergeAdjacentTtsEnabled || isSystemTrialPool;
           const batchPlans: SpeakerBatchPlan<UncachedLineTtsTask>[] = useSpeakerBatching
             ? buildSpeakerBatchPlans(
@@ -6706,15 +6825,13 @@ export default function App() {
                 voiceName: task.voiceId,
                 gender: task.gender,
                 style: task.style,
-                ttsModel:
-                  activeTtsModel === 'auto' && task.isShortExclamation
-                    ? 'gemini-3.8-flash-lite-tts'
-                    : activeTtsModel,
-                preferFlashTts: task.isShortExclamation,
+                ttsModel: pinnedVideoTtsModel,
+                preferFlashTts: false,
                 loadBalance: 'round_robin',
                 signal: activeSignal,
               });
               ttsApiCallsUsed += 1;
+              syncPinnedVideoTtsModel(res.modelUsed);
               recordUsedTtsModel(res.modelUsed, res.autoFallbackUsed, res.fallbackReason);
               const decoded = decodeBase64GeminiAudio(res.audioBase64, res.sampleRate);
               const trimmed = trimAudioBufferSilence(decoded, { threshold: 0.01 });
@@ -6807,15 +6924,13 @@ export default function App() {
                   voiceName: leadTask.voiceId,
                   gender: leadTask.gender,
                   style: batchStyle,
-                  ttsModel:
-                    activeTtsModel === 'auto' && batch.isAllShortExclamations
-                      ? 'gemini-3.8-flash-lite-tts'
-                      : activeTtsModel,
-                  preferFlashTts: batch.isAllShortExclamations,
+                  ttsModel: pinnedVideoTtsModel,
+                  preferFlashTts: false,
                   loadBalance: 'round_robin',
                   signal: workerSignal,
                 });
                 ttsApiCallsUsed += 1;
+                syncPinnedVideoTtsModel(res.modelUsed);
                 recordUsedTtsModel(res.modelUsed, res.autoFallbackUsed, res.fallbackReason);
 
                 const batchBuffer = decodeBase64GeminiAudio(res.audioBase64, res.sampleRate);

@@ -936,6 +936,7 @@ app.post(
       speakerContextHint,
       strictModel,
       mediaDurationSec,
+      visualKeyframes,
     } = (req.body ?? {}) as {
       mediaBase64?: string;
       mimeType?: string;
@@ -944,6 +945,7 @@ app.post(
       speakerContextHint?: string;
       strictModel?: boolean;
       mediaDurationSec?: number;
+      visualKeyframes?: VisualKeyframe[];
     };
 
     const approxTranscribeBytes =
@@ -974,6 +976,7 @@ app.post(
       speakerContextHint: clampExpressRouterSpeakerHint(speakerContextHint),
       strictModel: Boolean(strictModel || isStrictModelHeader(req)),
       clientManagedOverload: isClientManagedOverloadRequest(req),
+      visualKeyframes: Array.isArray(visualKeyframes) ? visualKeyframes : undefined,
     });
     res.json(result);
   } catch (err) {

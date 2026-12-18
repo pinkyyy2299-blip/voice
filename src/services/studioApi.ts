@@ -3479,7 +3479,7 @@ export function synthesizeSingleLineTts(params: {
 }): Promise<TtsApiResponse> {
   const { loadBalance, signal, preferFlashTts, ...payload } = params;
   const ttsPurpose: ModelTaskPurpose =
-    preferFlashTts || isShortTtsExclamation(payload.text)
+    preferFlashTts === true || (preferFlashTts !== false && isShortTtsExclamation(payload.text))
       ? 'tts_short'
       : 'tts_main';
 
@@ -3805,6 +3805,7 @@ export function transcribeMediaAudioInline(params: {
   forcedSpeakerMode?: SpeakerDetectionMode;
   speakerContextHint?: string;
   mediaDurationSec?: number;
+  visualKeyframes?: VisualKeyframe[];
   loadBalance?: 'round_robin';
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -3821,6 +3822,7 @@ export function transcribeMediaAudioInline(params: {
             analysisModel: selectedModel,
             forcedSpeakerMode: params.forcedSpeakerMode,
             speakerContextHint: params.speakerContextHint,
+            visualKeyframes: params.visualKeyframes,
             strictModel: true,
             clientManagedOverload: true,
             signal: sig,
@@ -3835,6 +3837,7 @@ export function transcribeMediaAudioInline(params: {
               forcedSpeakerMode: params.forcedSpeakerMode,
               speakerContextHint: params.speakerContextHint,
               mediaDurationSec: params.mediaDurationSec,
+              visualKeyframes: params.visualKeyframes,
               strictModel: true,
             },
             apiKey,

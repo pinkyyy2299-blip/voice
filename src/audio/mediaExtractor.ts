@@ -930,3 +930,147 @@ export async function extractVideoKeyframesBase64(
     }
   }
 }
+
+/**
+ * Extracts 1 lightweight JPEG frame at each timestamp in `targetTimesSec` (clamped into
+ * `[0.05, duration - 0.05]`) by loading `<video>` ONCE.
+ * Strictly bounded by `totalTimeoutMs` (default 3000ms) and fails open by returning
+ * an array of `null` with the exact same length as `targetTimesSec` for audio files,
+ * SSR/Node environments, or seek/decode errors.
+ */
+export async function extractVideoFramesAtTimesBase64(
+  file: File,
+  targetTimesSec: number[],
+  options?: {
+    maxWidth?: number;
+    quality?: number;
+    totalTimeoutMs?: number;
+  }
+): Promise<Array<VisualKeyframe | null>> {
+  if (!Array.isArray(targetTimesSec) || targetTimesSec.length === 0) {
+    return [];
+  }
+
+  const results: Array<VisualKeyframe | null> = new Array(targetTimesSec.length).fill(null);
+
+  if (
+    typeof window === 'undefined' ||
+    typeof document === 'undefined' ||
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function' ||
+    !file ||
+    !isVideoMedia(file.name, file.type)
+  ) {
+    return results;
+  }
+
+  const maxWidth = Math.max(160, Math.min(640, Math.round(options?.maxWidth ?? 320)));
+  const quality = Math.max(0.35, Math.min(0.85, options?.quality ?? 0.5));
+  const totalTimeoutMs = Math.max(600, Math.min(8000, Math.round(options?.totalTimeoutMs ?? 3000)));
+  const deadline = Date.now() + totalTimeoutMs;
+
+  const objectUrl = URL.createObjectURL(file);
+  const video = document.createElement('video');
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = 'auto';
+  video.crossOrigin = 'anonymous';
+
+  const waitForEvent = (eventName: string, timeoutMs: number): Promise<boolean> =>
+    new Promise((resolve) => {
+      if (timeoutMs <= 50) {
+        resolve(false);
+        return;
+      }
+      let settled = false;
+      const done = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        video.removeEventListener(eventName, onOk);
+        video.removeEventListener('error', onErr);
+        resolve(ok);
+      };
+      const onOk = () => done(true);
+      const onErr = () => done(false);
+      const timer = window.setTimeout(() => done(false), timeoutMs);
+      video.addEventListener(eventName, onOk, { once: true });
+      video.addEventListener(eventName, onErr, { once: true });
+    });
+
+  try {
+    const metadataReady = waitForEvent('loadedmetadata', Math.max(200, deadline - Date.now()));
+    video.src = objectUrl;
+    video.load();
+    const okMeta = await metadataReady;
+    if (!okMeta) return results;
+
+    const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+    const rawW = video.videoWidth || 0;
+    const rawH = video.videoHeight || 0;
+    if (duration <= 0.1 || rawW <= 0 || rawH <= 0) {
+      return results;
+    }
+
+    const scale = rawW > maxWidth ? maxWidth / rawW : 1;
+    const targetW = Math.max(16, Math.round(rawW * scale));
+    const targetH = Math.max(16, Math.round(rawH * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return results;
+
+    const minT = 0.05;
+    const maxT = Math.max(minT, duration - 0.05);
+
+    for (let i = 0; i < targetTimesSec.length; i++) {
+      const remaining = deadline - Date.now();
+      if (remaining < 150) break;
+
+      const rawTime = targetTimesSec[i];
+      const safeTime = Number.isFinite(rawTime)
+        ? Math.max(minT, Math.min(maxT, rawTime))
+        : minT;
+
+      const seekPromise = waitForEvent('seeked', Math.min(900, remaining));
+      try {
+        video.currentTime = safeTime;
+      } catch {
+        break;
+      }
+      const seekOk = await seekPromise;
+      if (!seekOk) continue;
+
+      try {
+        ctx.drawImage(video, 0, 0, targetW, targetH);
+        const dataUrl = canvas.toDataURL('image/jpeg', quality);
+        const commaIdx = dataUrl.indexOf(',');
+        const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1).trim() : '';
+        if (base64.length >= 100 && base64.length <= 350_000) {
+          results[i] = { base64, mimeType: 'image/jpeg' };
+        }
+      } catch {
+        // Ignore tainted/unreadable frame and leave slot null
+      }
+    }
+
+    return results;
+  } catch {
+    return results;
+  } finally {
+    try {
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+    } catch {
+      // ignore cleanup error
+    }
+    try {
+      URL.revokeObjectURL(objectUrl);
+    } catch {
+      // ignore cleanup error
+    }
+  }
+}

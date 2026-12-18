@@ -1873,6 +1873,7 @@ const SPEAKER_DETECTION_STRICT_RULES = `NHẬN DIỆN NGƯỜI NÓI (Audio + Khu
 
 const MULTI_SIGNAL_CHARACTER_ANALYSIS_RULES = `HỒ SƠ NHÂN VẬT CHUẨN XÁC (Âm sắc giọng + Khung hình + Xưng hô gốc):
 - PHÂN BIỆT VOICE-OVER VS NÓI TRỰC TIẾP: Nếu người trên hình khác giọng đọc thuyết minh (voice-over), LUÔN ưu tiên GIỚI TÍNH và ĐỘ TUỔI theo ÂM SẮC GIỌNG NÓI THỰC TẾ; dùng khung hình để xác nhận bối cảnh, nghề nghiệp, vai vế (socialRole) khi nhân vật nói trực tiếp.
+- NGOẠI LỆ TIỂU PHẨM / PHIM NGẮN LỒNG TIẾNG 1 GIỌNG: Nếu video là tiểu phẩm/phim ngắn/tình huống nhiều nhân vật Nam & Nữ đối đáp trực tiếp trên màn hình (nhân vật nữ nói chuyện, mấp máy môi, xưng hô anh–em / bạn trai–bạn gái / vợ–chồng / បង–អូន / បាទ–ចាស៎) nhưng âm thanh nguồn do 1 giọng AI/thuyết minh đọc hộ cả nam lẫn nữ, PHẢI chọn \`detectedMode: "duo"\` với 1 vai Nam (\`spk_1\`) và 1 vai Nữ (\`spk_2\`), gán đúng giới tính theo nhân vật đang nói trên hình và xưng hô lời thoại (tuyệt đối không gán giọng Nam cho câu của nhân vật nữ nói 'em/អូន/ចាស/ចាស៎'). Nếu chỉ là video review/quảng cáo 1 người dẫn chuyện không có đối đáp vai diễn thì vẫn giữ \`detectedMode: "single"\`.
 - CHỐNG NHẦM GIỚI TÍNH GIỌNG RANH GIỚI (nữ trầm / nam thanh / trẻ em): Đối chiếu chéo âm sắc giọng với từ xưng hô trong lời nói (Việt: anh/chú/ông/em/chị/cô/bà; Thái: ครับ/ค่ะ/พี่/น้อง; Trung: 哥/姐/叔/阿姨; Khmer: បាទ/ចាស៎). KHÓA CỨNG GIỚI TÍNH: gender CHỈ "male" | "female", cấm chọn giọng trái giới.
 - 2 NGƯỜI CÙNG GIỚI: Nếu 2 người cùng giới đối đáp, BẮT BUỘC detectedMode="duo" và chọn 2 voiceId TƯƠNG PHẢN RÕ RỆT (Nam: Puck & Charon hoặc Orus & Puck; Nữ: Zephyr & Kore hoặc Leda & Aoede).
 - ageGroup: CHỈ "child" (5–14) | "young" (15–30) | "middle" (31–55) | "elder" (56+).
@@ -4500,6 +4501,7 @@ export async function serverTranscribeMediaAudioInline(
     speakerContextHint?: string;
     strictModel?: boolean;
     clientManagedOverload?: boolean;
+    visualKeyframes?: VisualKeyframe[];
   }
 ): Promise<TranscribedMediaStageResult> {
   const usedCustomKey = Boolean(customApiKey?.trim());
@@ -4552,9 +4554,16 @@ export async function serverTranscribeMediaAudioInline(
       ? `\nGiữ nhất quán ID & tên nhân vật từ đoạn trước: ${params.speakerContextHint}`
       : '';
 
+    const keyframeParts = buildKeyframeInlineParts(params.visualKeyframes);
+    const keyframeHint =
+      keyframeParts.length > 0
+        ? '\nĐã đính kèm khung hình đại diện của đoạn video để nhận diện chính xác nhân vật đang nói trên hình (Nam/Nữ, vai vế, đối đáp tiểu phẩm).'
+        : '';
+
     const prompt = `Nghe kỹ âm thanh đính kèm, CHỈ bóc băng lời thoại gốc (CHƯA cần dịch Khmer), bắt chính xác timestamp (MM:SS.S) và phân vai nhân vật.
 ${SPEAKER_DETECTION_STRICT_RULES}
-${modeRule}${hintBlock}
+${MULTI_SIGNAL_CHARACTER_ANALYSIS_RULES}
+${modeRule}${keyframeHint}${hintBlock}
 Chọn voiceId phù hợp giọng gốc từ: ${VALID_GEMINI_VOICES_LIST}.
 
 Trả về DUY NHẤT 1 JSON Object \`{...}\` siêu gọn ở cấp ngoài cùng, TUYỆT ĐỐI KHÔNG bọc trong mảng \`[ {...} ]\`:
@@ -4625,7 +4634,7 @@ Chỉ ghi lời người nói thật (bỏ qua nhạc nền/im lặng).`;
                 contents: [
                   {
                     role: 'user',
-                    parts: [mediaPart, { text: prompt }],
+                    parts: [mediaPart, ...keyframeParts, { text: prompt }],
                   },
                 ],
                 config: candidateTranscribeConfig,

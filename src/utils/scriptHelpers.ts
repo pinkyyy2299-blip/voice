@@ -613,7 +613,6 @@ export function estimateTtsApiCalls(params: {
       const resolved = resolveLineEffectiveVoice(line, voiceMode, visibleCharacters);
       const voiceProfileStyle = resolveCharacterLiveActingPrompt(resolved.character);
       const isShort = isShortTtsExclamation(line.khmerText);
-      const effectiveTierModel = isShort ? 'gemini-3.8-flash-lite-tts' : ttsModel;
 
       let isCached = false;
       if (cachedKeys && cachedKeys.size > 0) {
@@ -626,18 +625,6 @@ export function estimateTtsApiCalls(params: {
           actingNote: line.actingNote,
           voiceProfileStyle,
         });
-        const tierSegmentKey =
-          effectiveTierModel !== ttsModel
-            ? buildTtsSegmentCacheKey({
-                khmerText: line.khmerText,
-                voiceName: resolved.voiceId,
-                speakingRate,
-                ttsModel: effectiveTierModel,
-                emotion: line.emotion,
-                actingNote: line.actingNote,
-                voiceProfileStyle,
-              })
-            : segmentKey;
         const legacyKey = buildLineAudioCacheKey({
           khmerText: line.khmerText,
           voiceId: resolved.voiceId,
@@ -646,11 +633,7 @@ export function estimateTtsApiCalls(params: {
           ttsModel,
           voiceProfileStyle,
         });
-        if (
-          cachedKeys.has(segmentKey) ||
-          cachedKeys.has(tierSegmentKey) ||
-          cachedKeys.has(legacyKey)
-        ) {
+        if (cachedKeys.has(segmentKey) || cachedKeys.has(legacyKey)) {
           cachedLineCount++;
           isCached = true;
         }
@@ -1145,6 +1128,19 @@ export function buildCastAndLinesFromMediaAnalysis(
   const byLowerName = new Map<string, CharacterProfile>();
   characters.forEach((ch) => byLowerName.set(ch.name.trim().toLowerCase(), ch));
 
+  const maleCharacters = characters.filter((c) => c.gender === 'Nam');
+  const femaleCharacters = characters.filter((c) => c.gender === 'Nữ');
+  const pairMaleChar =
+    voiceMode === 'dual' && maleCharacters.length === 1 && femaleCharacters.length === 1
+      ? maleCharacters[0]
+      : null;
+  const pairFemaleChar =
+    voiceMode === 'dual' && maleCharacters.length === 1 && femaleCharacters.length === 1
+      ? femaleCharacters[0]
+      : null;
+  const femalePoliteParticleRe = /(^|[\s,!.?។])(ចាស៎|ចាស)(?=[\s,!.?។]|$)/;
+  const malePoliteParticleRe = /(^|[\s,!.?។])បាទ(?=[\s,!.?។]|$)/;
+
   const now = Date.now();
   const lines: DialogueLine[] = rawSegments
     .filter((item) =>
@@ -1185,6 +1181,23 @@ export function buildCastAndLinesFromMediaAnalysis(
         item.vietnameseMeaning ||
         ''
       ).trim();
+
+      // Post-check Khmer polite gender particles in 2-speaker Male/Female scripts
+      if (pairMaleChar && pairFemaleChar && effectiveKhmerText) {
+        if (
+          matched.id === pairMaleChar.id &&
+          !effectiveKhmerText.includes('បាទ') &&
+          femalePoliteParticleRe.test(effectiveKhmerText)
+        ) {
+          matched = pairFemaleChar;
+        } else if (
+          matched.id === pairFemaleChar.id &&
+          !effectiveKhmerText.includes('ចាស') &&
+          malePoliteParticleRe.test(effectiveKhmerText)
+        ) {
+          matched = pairMaleChar;
+        }
+      }
 
       return {
         id: `media_line_${now}_${idx}`,

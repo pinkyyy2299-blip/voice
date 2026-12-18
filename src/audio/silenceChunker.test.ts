@@ -425,4 +425,148 @@ test('mergeChunkedMediaResponses Single-Speaker Dominance Guard collapses 10 mal
   assert.ok(hardLockedSingle.segments?.every((s) => s.speakerId === 'spk_1'));
 });
 
+test('mergeChunkedMediaResponses adopts opposite-gender single-speaker monologue in later chunk as spk_2', () => {
+  const chunk0MaleSegments = Array.from({ length: 5 }, (_, i) => ({
+    speakerId: 'spk_1',
+    characterName: 'Anh Nam',
+    startTime: `00:${String(i * 4).padStart(2, '0')}.0`,
+    endTime: `00:${String(i * 4 + 3).padStart(2, '0')}.0`,
+    khmerText: `បាទ សួស្តី ប្រយោគប្រុស ${i + 1}`,
+    vietnameseText: `Lời thoại nam ${i + 1}`,
+  }));
+
+  const chunk1FemaleMonologueSegments = Array.from({ length: 5 }, (_, i) => ({
+    speakerId: 'spk_1',
+    characterName: 'Chị Nữ',
+    startTime: `00:${String(i * 4).padStart(2, '0')}.0`,
+    endTime: `00:${String(i * 4 + 3).padStart(2, '0')}.0`,
+    khmerText: `ចាស៎ បង ប្រយោគស្រី ${i + 1}`,
+    vietnameseText: `Lời thoại nữ ${i + 1}`,
+  }));
+
+  const merged = mergeChunkedMediaResponses([
+    {
+      offsetSeconds: 0,
+      durationSeconds: 22,
+      response: {
+        detectedMode: 'single',
+        characters: [
+          { id: 'spk_1', name: 'Anh Nam', gender: 'male', ageGroup: 'young', voiceId: 'Fenrir' },
+        ],
+        segments: chunk0MaleSegments,
+      },
+    },
+    {
+      offsetSeconds: 22,
+      durationSeconds: 22,
+      response: {
+        detectedMode: 'single',
+        characters: [
+          { id: 'spk_1', name: 'Chị Nữ', gender: 'female', ageGroup: 'young', voiceId: 'Kore' },
+        ],
+        segments: chunk1FemaleMonologueSegments,
+      },
+    },
+  ]);
+
+  assert.equal(merged.detectedMode, 'duo');
+  assert.equal(merged.speakerCount, 2);
+  assert.equal(merged.characters?.length, 2);
+  assert.equal(merged.characters?.[0].id, 'spk_1');
+  assert.equal(merged.characters?.[0].gender, 'male');
+  assert.equal(merged.characters?.[1].id, 'spk_2');
+  assert.equal(merged.characters?.[1].gender, 'female');
+  assert.equal(merged.segments?.length, 10);
+
+  const maleLines = merged.segments?.filter((s) => s.speakerId === 'spk_1') || [];
+  const femaleLines = merged.segments?.filter((s) => s.speakerId === 'spk_2') || [];
+  assert.equal(maleLines.length, 5);
+  assert.equal(femaleLines.length, 5);
+  assert.ok(femaleLines.every((s) => s.khmerText.includes('ចាស៎')));
+});
+
+test('mergeChunkedMediaResponses normalizes same-gender Chunk 0 (Nam + Nam) when later chunks contain real Female lines', () => {
+  const chunk0TwoMales = Array.from({ length: 6 }, (_, i) => ({
+    speakerId: i % 2 === 0 ? 'spk_1' : 'spk_2',
+    characterName: i % 2 === 0 ? 'Người dẫn chuyện' : 'Anh Bạn',
+    startTime: `00:${String(i * 3).padStart(2, '0')}.0`,
+    endTime: `00:${String(i * 3 + 2).padStart(2, '0')}.5`,
+    khmerText: `បាទ ប្រយោគប្រុស ${i + 1}`,
+    vietnameseText: `Thoại nam ${i + 1}`,
+  }));
+
+  const chunk1Female = Array.from({ length: 3 }, (_, i) => ({
+    speakerId: 'spk_1',
+    characterName: 'Cô Gái',
+    startTime: `00:${String(i * 4).padStart(2, '0')}.0`,
+    endTime: `00:${String(i * 4 + 3).padStart(2, '0')}.0`,
+    khmerText: `ចាស៎ អូននិយាយ ${i + 1}`,
+    vietnameseText: `Thoại nữ đoạn 2 câu ${i + 1}`,
+  }));
+
+  const chunk2Female = Array.from({ length: 3 }, (_, i) => ({
+    speakerId: 'spk_2',
+    characterName: 'Cô Gái',
+    startTime: `00:${String(i * 4).padStart(2, '0')}.0`,
+    endTime: `00:${String(i * 4 + 3).padStart(2, '0')}.0`,
+    khmerText: `ចាស អូនយល់ហើយ ${i + 1}`,
+    vietnameseText: `Thoại nữ đoạn 3 câu ${i + 1}`,
+  }));
+
+  const merged = mergeChunkedMediaResponses([
+    {
+      offsetSeconds: 0,
+      durationSeconds: 20,
+      response: {
+        detectedMode: 'duo',
+        characters: [
+          { id: 'spk_1', name: 'Người dẫn chuyện', gender: 'male', ageGroup: 'young', voiceId: 'Fenrir' },
+          { id: 'spk_2', name: 'Anh Bạn', gender: 'male', ageGroup: 'middle', voiceId: 'Puck' },
+        ],
+        segments: chunk0TwoMales,
+      },
+    },
+    {
+      offsetSeconds: 20,
+      durationSeconds: 15,
+      response: {
+        detectedMode: 'single',
+        characters: [
+          { id: 'spk_1', name: 'Cô Gái', gender: 'female', ageGroup: 'young', voiceId: 'Kore' },
+        ],
+        segments: chunk1Female,
+      },
+    },
+    {
+      offsetSeconds: 35,
+      durationSeconds: 15,
+      response: {
+        detectedMode: 'duo',
+        characters: [
+          { id: 'spk_1', name: 'Người dẫn chuyện', gender: 'male', ageGroup: 'young', voiceId: 'Fenrir' },
+          { id: 'spk_2', name: 'Cô Gái', gender: 'female', ageGroup: 'young', voiceId: 'Kore' },
+        ],
+        segments: chunk2Female,
+      },
+    },
+  ]);
+
+  assert.equal(merged.detectedMode, 'duo');
+  assert.equal(merged.speakerCount, 2);
+  assert.equal(merged.characters?.length, 2);
+  assert.equal(merged.characters?.[0].id, 'spk_1');
+  assert.equal(merged.characters?.[0].gender, 'male');
+  assert.equal(merged.characters?.[1].id, 'spk_2');
+  assert.equal(merged.characters?.[1].gender, 'female');
+  assert.equal(merged.segments?.length, 12);
+
+  const spk1Lines = merged.segments?.filter((s) => s.speakerId === 'spk_1') || [];
+  const spk2Lines = merged.segments?.filter((s) => s.speakerId === 'spk_2') || [];
+  assert.equal(spk1Lines.length, 6);
+  assert.equal(spk2Lines.length, 6);
+  assert.ok(spk1Lines.every((s) => s.khmerText.includes('បាទ')));
+  assert.ok(spk2Lines.every((s) => s.khmerText.includes('ចាស')));
+});
+
+
 
