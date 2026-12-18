@@ -129,7 +129,11 @@ test('handleVaultHttpRequest enforces locked/session guards, upgrades v1 legacy 
 
     if (url.endsWith('/auth/v1/user')) {
       return new Response(
-        JSON.stringify({ id: 'uid-vault-1', email: 'vault@khmerstudio.vn' }),
+        JSON.stringify({
+          id: 'uid-vault-1',
+          email: 'vault@khmerstudio.vn',
+          email_confirmed_at: '2026-04-01T00:00:00.000Z',
+        }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
@@ -261,7 +265,11 @@ test('handleVaultHttpRequest fails closed (502) on profile query error and rejec
     const url = String(input);
     if (url.endsWith('/auth/v1/user')) {
       return new Response(
-        JSON.stringify({ id: 'uid-vault-strict', email: 'strict@khmerstudio.vn' }),
+        JSON.stringify({
+          id: 'uid-vault-strict',
+          email: 'strict@khmerstudio.vn',
+          email_confirmed_at: '2026-04-01T00:00:00.000Z',
+        }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }
@@ -295,7 +303,11 @@ test('handleVaultHttpRequest fails closed (502) on profile query error and rejec
       const url = String(input);
       if (url.endsWith('/auth/v1/user')) {
         return new Response(
-          JSON.stringify({ id: 'uid-vault-strict', email: 'strict@khmerstudio.vn' }),
+          JSON.stringify({
+            id: 'uid-vault-strict',
+            email: 'strict@khmerstudio.vn',
+            email_confirmed_at: '2026-04-01T00:00:00.000Z',
+          }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
       }
@@ -321,7 +333,11 @@ test('handleVaultHttpRequest fails closed (502) on profile query error and rejec
       const url = String(input);
       if (url.endsWith('/auth/v1/user')) {
         return new Response(
-          JSON.stringify({ id: 'uid-vault-strict', email: 'strict@khmerstudio.vn' }),
+          JSON.stringify({
+            id: 'uid-vault-strict',
+            email: 'strict@khmerstudio.vn',
+            email_confirmed_at: '2026-04-01T00:00:00.000Z',
+          }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
       }

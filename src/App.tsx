@@ -308,6 +308,7 @@ import {
   prepareOriginalMediaPayload,
   SilentMediaError,
   validateMediaFile,
+  VERCEL_PROXY_SAFE_BINARY_BYTES,
   type PreparedMediaPayload,
 } from './audio/mediaExtractor';
 import { addDiagnosticLog } from './utils/diagnosticsLog';
@@ -686,6 +687,7 @@ export default function App() {
   const preparedMediaCacheRef = useRef<{
     file: File;
     payload: PreparedMediaPayload;
+    compactForServerProxy: boolean;
   } | null>(null);
   const visualKeyframesCacheRef = useRef<{
     file: File;
@@ -2988,6 +2990,8 @@ export default function App() {
     setCachedPreviewKeys(new Set());
     setCastingRationale('');
     setMixerSettings({ ...DEFAULT_MIXER_SETTINGS });
+    setCustomBgmList([]);
+    setUploadError(null);
     setExportedVideo(null);
     setExportError(null);
     setProgress({
@@ -3346,11 +3350,21 @@ export default function App() {
   const getOrPrepareMediaPayload = async (
     targetFile: File
   ): Promise<PreparedMediaPayload> => {
-    if (preparedMediaCacheRef.current?.file === targetFile) {
+    const compactForServerProxy = apiKeyStateRef.current.keys.length === 0;
+    if (
+      preparedMediaCacheRef.current?.file === targetFile &&
+      preparedMediaCacheRef.current.compactForServerProxy === compactForServerProxy
+    ) {
       return preparedMediaCacheRef.current.payload;
     }
-    const prepared = await prepareMediaPayloadForAnalysis(targetFile);
-    preparedMediaCacheRef.current = { file: targetFile, payload: prepared };
+    const prepared = await prepareMediaPayloadForAnalysis(targetFile, {
+      compactForServerProxy,
+    });
+    preparedMediaCacheRef.current = {
+      file: targetFile,
+      payload: prepared,
+      compactForServerProxy,
+    };
     if (prepared.durationSec && prepared.durationSec > 0) {
       setMediaDurationSec(prepared.durationSec);
     }
@@ -3361,12 +3375,18 @@ export default function App() {
   const buildExtractedWavFallbackPayload = async (
     targetFile: File
   ): Promise<PreparedMediaPayload> => {
-    const extracted = await extractMono16kWavFromFile(targetFile);
+    const compactForServerProxy = apiKeyStateRef.current.keys.length === 0;
+    const effectiveInlineCeilingBytes = compactForServerProxy
+      ? VERCEL_PROXY_SAFE_BINARY_BYTES
+      : MAX_DIRECT_INLINE_BYTES;
+    const extracted = await extractMono16kWavFromFile(targetFile, {
+      maxWavBytes: compactForServerProxy ? VERCEL_PROXY_SAFE_BINARY_BYTES : undefined,
+    });
     if (extracted.durationSec && extracted.durationSec > 0) {
       setMediaDurationSec(extracted.durationSec);
     }
     const fallbackPayload: PreparedMediaPayload =
-      extracted.sizeBytes <= MAX_DIRECT_INLINE_BYTES
+      extracted.sizeBytes <= effectiveInlineCeilingBytes
         ? {
             transport: 'inline',
             base64: await blobToBase64(extracted.wavBlob),
@@ -3386,7 +3406,11 @@ export default function App() {
             payloadSizeBytes: extracted.sizeBytes,
             durationSec: extracted.durationSec,
           };
-    preparedMediaCacheRef.current = { file: targetFile, payload: fallbackPayload };
+    preparedMediaCacheRef.current = {
+      file: targetFile,
+      payload: fallbackPayload,
+      compactForServerProxy,
+    };
     return fallbackPayload;
   };
 
@@ -7193,7 +7217,9 @@ export default function App() {
         const poolHealth = summarizePoolHealth(apiKeyStateRef.current, Date.now());
         if (poolHealth.ready < 2) return;
 
-        const prepared = await prepareMediaPayloadForAnalysis(nextFile);
+        const prepared = await prepareMediaPayloadForAnalysis(nextFile, {
+          compactForServerProxy: apiKeyStateRef.current.keys.length === 0,
+        });
         if (prewarmSignal.aborted || batchCancelRef.current || prepared.transport !== 'inline') {
           return;
         }
@@ -7333,6 +7359,29 @@ export default function App() {
       pushToast('info', 'Không có video nào đang chờ trong hàng đợi.');
       return;
     }
+
+    // Capture Studio state snapshot so Batch processing never clobbers a user's open Studio media session
+    const studioSnapshot = Boolean(mediaFile)
+      ? {
+          userId: currentUserRef.current?.id ?? null,
+          voiceMode,
+          characters,
+          lines,
+          relationshipSummary,
+          scriptTitle,
+          contextSummary,
+          castingRationale,
+          aiSpeakerBadge,
+          lineTimingMetrics,
+          mediaDurationSec,
+          mediaError,
+          mediaRawError,
+          videoTimeSync: mixerSettings.videoTimeSync,
+          activeStep,
+          subtitleEditScope,
+          selectedSubtitleSegmentId,
+        }
+      : null;
 
     batchCancelRef.current = false;
     batchPrewarmAbortRef.current?.abort();
@@ -7549,6 +7598,32 @@ export default function App() {
       isBatchPausedRef.current = false;
       setIsBatchPaused(false);
       resolveBatchPauseWaiters();
+
+      // Restore Studio state snapshot if user had an open media file in Studio and is still in the same account
+      if (
+        studioSnapshot &&
+        (currentUserRef.current?.id ?? null) === studioSnapshot.userId
+      ) {
+        setVoiceMode(studioSnapshot.voiceMode);
+        setCharacters(studioSnapshot.characters);
+        setLines(studioSnapshot.lines);
+        setRelationshipSummary(studioSnapshot.relationshipSummary);
+        setScriptTitle(studioSnapshot.scriptTitle);
+        setContextSummary(studioSnapshot.contextSummary);
+        setCastingRationale(studioSnapshot.castingRationale);
+        setAiSpeakerBadge(studioSnapshot.aiSpeakerBadge);
+        setLineTimingMetrics(studioSnapshot.lineTimingMetrics);
+        setMediaDurationSec(studioSnapshot.mediaDurationSec);
+        setMediaError(studioSnapshot.mediaError);
+        setMediaRawError(studioSnapshot.mediaRawError);
+        setMixerSettings((prev) => ({
+          ...prev,
+          videoTimeSync: studioSnapshot.videoTimeSync,
+        }));
+        setActiveStep(studioSnapshot.activeStep);
+        setSubtitleEditScope(studioSnapshot.subtitleEditScope);
+        setSelectedSubtitleSegmentId(studioSnapshot.selectedSubtitleSegmentId);
+      }
     }
   };
 

@@ -555,3 +555,84 @@ test('handleAdminUserDetailsRequest falls back to aggregated counts with console
     console.warn = prevWarn;
   }
 });
+
+test('handleAdminUserDetailsRequest merges full 11-field admin_get_user_usage_summary RPC into usage and demucs including recomputed totals & cost', async () => {
+  const mockFetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.endsWith('/auth/v1/user')) {
+      return new Response(JSON.stringify({ id: ADMIN_UID, email: 'admin@studio.vn' }), { status: 200 });
+    }
+    if (url.includes('/rest/v1/profiles') && url.includes(ADMIN_UID)) {
+      return new Response(JSON.stringify([{ role: 'admin', status: 'active' }]), { status: 200 });
+    }
+    if (url.includes('/rest/v1/profiles') && url.includes(TARGET_UID)) {
+      return new Response(
+        JSON.stringify([{ id: TARGET_UID, email: 'vip@studio.vn', role: 'user', plan: 'agency', status: 'active', created_at: '2026-12-01T00:00:00Z' }]),
+        { status: 200 }
+      );
+    }
+    if (url.includes('/rest/v1/usage_logs')) {
+      return new Response(
+        JSON.stringify([
+          { id: '1', action: 'export_video', video_duration_sec: 15, detail: '', created_at: '2026-12-15T10:00:00Z' },
+        ]),
+        { status: 200 }
+      );
+    }
+    if (url.includes('/rest/v1/vocal_removal_usage')) {
+      return new Response(
+        JSON.stringify([{ id: 'd1', created_at: '2026-12-14T10:00:00Z', audio_duration_sec: 30 }]),
+        { status: 200 }
+      );
+    }
+    if (url.endsWith('/rest/v1/rpc/admin_get_user_usage_summary')) {
+      return new Response(
+        JSON.stringify({
+          total_exports: 120,
+          analyze_video_count: 85,
+          translate_script_count: 40,
+          generate_tts_count: 210,
+          total_actions: 455,
+          total_video_duration_sec: '9876.5',
+          total_vocal_removals: 64,
+          demucs_runs_7d: 12,
+          demucs_runs_30d: 48,
+          demucs_total_audio_duration_sec: 3600.4,
+          demucs_estimated_gpu_sec: '720.5',
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response(JSON.stringify([]), { status: 200 });
+  }) as typeof fetch;
+
+  const res = await handleAdminUserDetailsRequest({
+    headers: { authorization: 'Bearer admin-jwt' },
+    targetUserId: TARGET_UID,
+    env: BASE_ENV,
+    fetchImpl: mockFetch,
+    nowMs: NOW_MS,
+  });
+
+  assert.equal(res.status, 200);
+  assert.equal(res.body.ok, true);
+  if (res.body.ok) {
+    assert.equal(res.body.usage.exportVideoCount, 120);
+    assert.equal(res.body.usage.analyzeVideoCount, 85);
+    assert.equal(res.body.usage.translateScriptCount, 40);
+    assert.equal(res.body.usage.generateTtsCount, 210);
+    assert.equal(res.body.usage.totalAiRuns, 335);
+    assert.equal(res.body.usage.totalActions, 455);
+    assert.equal(res.body.usage.totalVideoDurationSec, 9876.5);
+
+    assert.equal(res.body.demucs.runsAll, 64);
+    assert.equal(res.body.demucs.runs7d, 12);
+    assert.equal(res.body.demucs.runs30d, 48);
+    assert.equal(res.body.demucs.totalAudioDurationSec, 3600.4);
+    assert.equal(res.body.demucs.estimatedGpuSec, 720.5);
+    const expectedUsd = Math.round(720.5 * res.body.demucs.rateUsdPerSec * 1_000_000) / 1_000_000;
+    assert.equal(res.body.demucs.estimatedCostUsd, expectedUsd);
+    assert.equal(res.body.demucs.estimatedCostVnd, Math.round(expectedUsd * res.body.demucs.vndPerUsd));
+  }
+});
+

@@ -1353,6 +1353,35 @@ export async function fetchReplicateUsageSummary(
 
 const DEFAULT_DEMUCS_POLL_TOKEN_TTL_MS = 15 * 60 * 1000;
 const DEMUCS_POLL_EXP_REGEX = /^\d{1,16}$/;
+const DEMUCS_POLL_HKDF_SALT = 'khmer-ai-voice-studio:demucs-poll-secret:v1';
+const DEMUCS_POLL_HKDF_INFO = 'demucs-poll-token-hmac-sha256';
+
+/**
+ * Resolves the HMAC signing secret for Demucs async poll tokens.
+ * Prefers `DEMUCS_POLL_SECRET` directly; otherwise derives a domain-separated 32-byte key
+ * from `SUPABASE_SERVICE_ROLE_KEY` via HKDF-SHA256 so the raw service-role key is never reused directly.
+ */
+export function resolveDemucsPollSecret(
+  env: Record<string, string | undefined> = process.env
+): string {
+  const explicit = typeof env.DEMUCS_POLL_SECRET === 'string' ? env.DEMUCS_POLL_SECRET.trim() : '';
+  if (explicit) {
+    return explicit;
+  }
+  const serviceRoleKey =
+    typeof env.SUPABASE_SERVICE_ROLE_KEY === 'string' ? env.SUPABASE_SERVICE_ROLE_KEY.trim() : '';
+  if (!serviceRoleKey) {
+    return '';
+  }
+  const derived = crypto.hkdfSync(
+    'sha256',
+    Buffer.from(serviceRoleKey, 'utf8'),
+    Buffer.from(DEMUCS_POLL_HKDF_SALT, 'utf8'),
+    Buffer.from(DEMUCS_POLL_HKDF_INFO, 'utf8'),
+    32
+  );
+  return Buffer.from(derived).toString('hex');
+}
 
 /**
  * Signs an HMAC-SHA256 poll token binding a Replicate `predictionId` to its owning `userId`

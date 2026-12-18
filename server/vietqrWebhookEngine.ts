@@ -97,7 +97,7 @@ export const VIETQR_ORDER_CODE_FALLBACK_REGEX = /KVS[ABCDEFGHJKLMNPQRSTUVWXYZ234
 
 const AUTHORIZATION_SECRET_REGEX = /^(?:apikey|api[_-]?key|bearer)\s*:?\s+(.+)$/i;
 const SUPABASE_RPC_TIMEOUT_MS = 7_000;
-const TELEGRAM_WEBHOOK_ALERT_TIMEOUT_MS = 1_500;
+export const TELEGRAM_WEBHOOK_ALERT_TIMEOUT_MS = 1_500;
 
 function isFetchHeadersLike(headers: WebhookHeaderInput): headers is Headers {
   return (
@@ -454,7 +454,8 @@ export async function processVietqrWebhookRequest(
           detail: 'Không thể kết nối Supabase để xác nhận đơn thanh toán.',
         },
         env,
-        fetchImpl
+        fetchImpl,
+        TELEGRAM_WEBHOOK_ALERT_TIMEOUT_MS
       );
       if (pendingTelegramAlerts.length > 0) {
         await Promise.allSettled(pendingTelegramAlerts);
@@ -485,7 +486,8 @@ export async function processVietqrWebhookRequest(
           detail: `Supabase RPC HTTP ${rpcRes.status}${supabaseDetail?.message ? ` — ${supabaseDetail.message}` : ''}`,
         },
         env,
-        fetchImpl
+        fetchImpl,
+        TELEGRAM_WEBHOOK_ALERT_TIMEOUT_MS
       );
       if (pendingTelegramAlerts.length > 0) {
         await Promise.allSettled(pendingTelegramAlerts);
@@ -562,7 +564,8 @@ export async function processVietqrWebhookRequest(
                 : 'Số tiền chuyển khoản thấp hơn giá trị đơn hàng.',
           },
           env,
-          fetchImpl
+          fetchImpl,
+          TELEGRAM_WEBHOOK_ALERT_TIMEOUT_MS
         );
       }
       details.push({

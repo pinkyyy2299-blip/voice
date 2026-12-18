@@ -5,6 +5,7 @@ import {
   DEMUCS_DEFAULT_GPU_RATE_USD_PER_SEC,
   fetchReplicateUsageSummary,
   pollDemucsPredictionById,
+  resolveDemucsPollSecret,
   resolveReplicateHardwareRate,
   runDemucsVocalRemoval,
   signDemucsPollToken,
@@ -758,6 +759,36 @@ test('signDemucsPollToken and verifyDemucsPollToken bind predictionId to userId,
   assert.equal(verifyDemucsPollToken(token, 'user-a', '', exp - 1), null);
   assert.equal(verifyDemucsPollToken(token, '', secret, exp - 1), null);
 });
+
+test('resolveDemucsPollSecret prefers DEMUCS_POLL_SECRET, derives HKDF-SHA256 32-byte key from SUPABASE_SERVICE_ROLE_KEY, and fails closed when empty', () => {
+  assert.equal(resolveDemucsPollSecret({}), '');
+  assert.equal(
+    resolveDemucsPollSecret({
+      DEMUCS_POLL_SECRET: '  explicit-poll-secret-xyz  ',
+      SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_should_not_override',
+    }),
+    'explicit-poll-secret-xyz'
+  );
+
+  const serviceKey = 'sb_secret_test_service_role_key_abcdef123456';
+  const derived1 = resolveDemucsPollSecret({ SUPABASE_SERVICE_ROLE_KEY: serviceKey });
+  const derived2 = resolveDemucsPollSecret({ SUPABASE_SERVICE_ROLE_KEY: serviceKey });
+  assert.equal(derived1.length, 64); // 32 bytes hex-encoded
+  assert.equal(derived1, derived2);
+  assert.notEqual(derived1, serviceKey);
+  assert.equal(derived1.includes(serviceKey), false);
+
+  const derivedOther = resolveDemucsPollSecret({
+    SUPABASE_SERVICE_ROLE_KEY: 'sb_secret_different_service_role_key',
+  });
+  assert.notEqual(derived1, derivedOther);
+
+  // Derived secret works seamlessly with sign/verify
+  const signed = signDemucsPollToken('pred_hkdf_123', 'user-hkdf', derived1, 60_000);
+  assert.equal(verifyDemucsPollToken(signed, 'user-hkdf', derived1), 'pred_hkdf_123');
+  assert.equal(verifyDemucsPollToken(signed, 'user-hkdf', serviceKey), null);
+});
+
 
 
 

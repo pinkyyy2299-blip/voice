@@ -25,6 +25,7 @@ export const MEDIA_ACCEPT_ATTRIBUTE =
 export const MEDIA_EXTRACT_THRESHOLD_BYTES = 10 * 1024 * 1024; // 10 MB legacy threshold (kept for compatibility)
 export const AUDIO_CHUNKING_EXTRACT_THRESHOLD_BYTES = 400 * 1024; // 400 KB: decode audio files > 400KB via Web Audio so >40s clips also split into 25–35s chunks
 export const MAX_DIRECT_INLINE_BYTES = 12 * 1024 * 1024; // 12 MB raw (~16 MB Base64, safely < 20 MB Gemini inlineData limit)
+export const VERCEL_PROXY_SAFE_BINARY_BYTES = Math.floor(2.6 * 1024 * 1024); // 2.6 MB raw (~3.47 MB Base64, safely < 4.2 MB Vercel /api/ai JSON ceiling)
 export const WAV_ADAPTIVE_DOWNSAMPLE_CEILING_BYTES = Math.floor(11.5 * 1024 * 1024); // 11.5 MB: auto-step WAV down 16kHz -> 12kHz -> 8kHz
 export const MAX_ORIGINAL_VIDEO_RETRY_BYTES = 12 * 1024 * 1024; // 12 MB ceiling for automatic original-video retry when extracted audio yields 0 lines
 export const MAX_UPLOAD_MEDIA_BYTES = 60 * 1024 * 1024; // 60 MB ceiling for Files API fallback
@@ -237,13 +238,20 @@ export function isValidWavHeader(buffer: ArrayBuffer | Uint8Array): boolean {
 
 /**
  * Chooses the optimal WAV sample rate (16kHz -> 12kHz -> 8kHz) so Mono 16-bit PCM WAV
- * stays under `WAV_ADAPTIVE_DOWNSAMPLE_CEILING_BYTES` (11.5 MB) whenever possible.
+ * stays under `ceilingBytes` (default 11.5 MB, or 2.6 MB in 0-Config Vercel proxy mode) whenever possible.
  */
-export function selectAdaptiveWavSampleRate(durationSec: number): number {
+export function selectAdaptiveWavSampleRate(
+  durationSec: number,
+  ceilingBytes: number = WAV_ADAPTIVE_DOWNSAMPLE_CEILING_BYTES
+): number {
   const safeDur = Math.max(0.1, Number.isFinite(durationSec) ? durationSec : 0.1);
+  const safeCeiling =
+    Number.isFinite(ceilingBytes) && ceilingBytes > 0
+      ? ceilingBytes
+      : WAV_ADAPTIVE_DOWNSAMPLE_CEILING_BYTES;
   for (const rate of WAV_FALLBACK_SAMPLE_RATES) {
     const estimatedBytes = Math.ceil(safeDur * rate) * 2 + 44;
-    if (estimatedBytes <= WAV_ADAPTIVE_DOWNSAMPLE_CEILING_BYTES) {
+    if (estimatedBytes <= safeCeiling) {
       return rate;
     }
   }
@@ -252,10 +260,13 @@ export function selectAdaptiveWavSampleRate(durationSec: number): number {
 
 /**
  * Extracts audio from a video or audio File in-browser using Web Audio API,
- * resamples to compact Mono 16-bit PCM WAV (16kHz, automatically stepping down to 12kHz / 8kHz if > 11.5 MB),
+ * resamples to compact Mono 16-bit PCM WAV (16kHz, automatically stepping down to 12kHz / 8kHz if > ceiling),
  * validates RMS/peak amplitude + RIFF/WAVE header so silent/corrupted audio never triggers HTTP 400.
  */
-export async function extractMono16kWavFromFile(file: File): Promise<ExtractedAudioResult> {
+export async function extractMono16kWavFromFile(
+  file: File,
+  options?: { maxWavBytes?: number }
+): Promise<ExtractedAudioResult> {
   const arrayBuffer = await file.arrayBuffer();
   const AudioCtx =
     window.AudioContext ||
@@ -282,7 +293,7 @@ export async function extractMono16kWavFromFile(file: File): Promise<ExtractedAu
   // Cache original decoded AudioBuffer in session RAM so Step 3/preview never decodes the file twice
   seedDecodedAudioCache(file, decoded);
 
-  const chosenSampleRate = selectAdaptiveWavSampleRate(decoded.duration);
+  const chosenSampleRate = selectAdaptiveWavSampleRate(decoded.duration, options?.maxWavBytes);
   const targetFrames = Math.max(1, Math.ceil(decoded.duration * chosenSampleRate));
   const offlineCtx = new OfflineAudioContext(1, targetFrames, chosenSampleRate);
 
@@ -396,12 +407,21 @@ export async function prepareOriginalMediaPayload(
  * - Any final payload <= 1.5MB -> `inlineData`; any payload > 1.5MB -> Gemini Files API (`ai.files.upload`).
  */
 export async function prepareMediaPayloadForAnalysis(
-  file: File
+  file: File,
+  options?: { compactForServerProxy?: boolean }
 ): Promise<PreparedMediaPayload> {
   const validation = validateMediaFile(file);
   if (!validation.ok) {
     throw new Error(validation.error);
   }
+
+  const compactForServerProxy = Boolean(options?.compactForServerProxy);
+  const effectiveInlineCeilingBytes = compactForServerProxy
+    ? VERCEL_PROXY_SAFE_BINARY_BYTES
+    : MAX_DIRECT_INLINE_BYTES;
+  const effectiveWavCeilingBytes = compactForServerProxy
+    ? VERCEL_PROXY_SAFE_BINARY_BYTES
+    : WAV_ADAPTIVE_DOWNSAMPLE_CEILING_BYTES;
 
   const hasBrowserAudioDecode =
     typeof window !== 'undefined' &&
@@ -417,7 +437,7 @@ export async function prepareMediaPayloadForAnalysis(
     (validation.isVideo || file.size > AUDIO_CHUNKING_EXTRACT_THRESHOLD_BYTES);
 
   if (!shouldExtractAudioFirst) {
-    if (file.size <= MAX_DIRECT_INLINE_BYTES) {
+    if (file.size <= effectiveInlineCeilingBytes) {
       const base64 = await blobToBase64(file);
       return {
         transport: 'inline',
@@ -491,7 +511,7 @@ export async function prepareMediaPayloadForAnalysis(
         }
       }
 
-      if (ffmpegAudio.sizeBytes <= MAX_DIRECT_INLINE_BYTES) {
+      if (ffmpegAudio.sizeBytes <= effectiveInlineCeilingBytes) {
         const base64 = await blobToBase64(ffmpegAudio.blob);
         return {
           transport: 'inline',
@@ -534,10 +554,15 @@ export async function prepareMediaPayloadForAnalysis(
   // 1. Native Web Audio OfflineAudioContext FIRST (C++ decoder is 5-10x faster than FFmpeg WASM,
   //    rejects mute videos in <0.5s, produces monoSamples for RMS chunker, and seeds decoded audio cache for Step 3).
   try {
-    const extracted = await extractMono16kWavFromFile(file);
+    const extracted = await extractMono16kWavFromFile(file, {
+      maxWavBytes: effectiveWavCeilingBytes,
+    });
 
-    // Fits comfortably under 11.5 MB WAV / 12 MB inline ceiling -> send directly via inlineData without touching FFmpeg!
-    if (extracted.sizeBytes <= WAV_ADAPTIVE_DOWNSAMPLE_CEILING_BYTES && extracted.sizeBytes <= MAX_DIRECT_INLINE_BYTES) {
+    // Fits comfortably under the effective WAV / inline ceiling -> send directly via inlineData without touching FFmpeg!
+    if (
+      extracted.sizeBytes <= effectiveWavCeilingBytes &&
+      extracted.sizeBytes <= effectiveInlineCeilingBytes
+    ) {
       const base64 = await blobToBase64(extracted.wavBlob);
       return {
         transport: 'inline',
@@ -553,7 +578,7 @@ export async function prepareMediaPayloadForAnalysis(
       };
     }
 
-    // Even 8kHz WAV exceeded 11.5 MB -> try FFmpeg 32kbps MP3 to keep payload compact & inline-eligible
+    // Even 8kHz WAV exceeded ceiling -> try FFmpeg 32kbps MP3 to keep payload compact & inline-eligible
     const compressedFallback = await tryFfmpegMp3Fallback(
       extracted.durationSec,
       extracted.monoSamples,
@@ -563,7 +588,7 @@ export async function prepareMediaPayloadForAnalysis(
       return compressedFallback;
     }
 
-    if (extracted.sizeBytes <= MAX_DIRECT_INLINE_BYTES) {
+    if (extracted.sizeBytes <= effectiveInlineCeilingBytes) {
       const base64 = await blobToBase64(extracted.wavBlob);
       return {
         transport: 'inline',
@@ -610,7 +635,7 @@ export async function prepareMediaPayloadForAnalysis(
     }
 
     // 3. Final fallback: send original file cleanly when browser codec decoding fails
-    if (file.size <= MAX_DIRECT_INLINE_BYTES) {
+    if (file.size <= effectiveInlineCeilingBytes) {
       const base64 = await blobToBase64(file);
       return {
         transport: 'inline',

@@ -8,6 +8,7 @@ import {
   MAX_DIRECT_BINARY_RESPONSE_BYTES,
   parseVocalRemovalInput,
   pollDemucsPredictionById,
+  resolveDemucsPollSecret,
   runDemucsVocalRemoval,
   signDemucsPollToken,
   verifyDemucsPollToken,
@@ -165,10 +166,7 @@ export default async function handler(
   res: VercelLikeResponse
 ): Promise<void> {
   const startedAt = Date.now();
-  const pollSecret =
-    process.env.DEMUCS_POLL_SECRET?.trim() ||
-    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
-    '';
+  const pollSecret = resolveDemucsPollSecret(process.env);
 
   if (req.method !== 'POST' && req.method !== 'GET') {
     res.setHeader('Allow', 'GET, POST');
@@ -224,12 +222,20 @@ export default async function handler(
     return;
   }
 
-  // Step 2: Check server configuration before charging quota
+  // Step 2: Check server configuration (Replicate token & poll secret) before charging quota
   if (!process.env.REPLICATE_API_TOKEN?.trim()) {
     sendJson(res, 501, {
       ok: false,
       code: 'VOCAL_API_NOT_CONFIGURED',
       error: 'REPLICATE_API_TOKEN chưa được cấu hình.',
+    });
+    return;
+  }
+  if (!pollSecret) {
+    sendJson(res, 503, {
+      ok: false,
+      code: 'POLL_SECRET_NOT_CONFIGURED',
+      error: 'Máy chủ chưa cấu hình DEMUCS_POLL_SECRET để ký mã theo dõi tiến trình.',
     });
     return;
   }

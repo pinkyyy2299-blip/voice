@@ -2265,6 +2265,17 @@ export async function serverTranslateVietnameseToKhmer(
         isTransientOverload: false,
       });
     }
+    if (params.inputText.length > AI_INPUT_LIMITS.MAX_TRANSLATE_CHARS) {
+      throw new ServerGeminiEngineError({
+        status: 400,
+        message: `Nội dung tiếng Việt cần dịch quá dài (${params.inputText.length.toLocaleString('vi-VN')} ký tự). Giới hạn tối đa là ${AI_INPUT_LIMITS.MAX_TRANSLATE_CHARS.toLocaleString('vi-VN')} ký tự mỗi lần dịch.`,
+        detail: `inputText.length=${params.inputText.length} vượt MAX_TRANSLATE_CHARS=${AI_INPUT_LIMITS.MAX_TRANSLATE_CHARS}.`,
+        rawError: `[400] (translateVietnameseToKhmer) Input length ${params.inputText.length} exceeds ${AI_INPUT_LIMITS.MAX_TRANSLATE_CHARS}`,
+        isRateLimit: false,
+        isInvalidKey: false,
+        isTransientOverload: false,
+      });
+    }
 
     const client = getTextClient(customApiKey, 'translateVietnameseToKhmer');
     const mode = params.voiceMode === 'single' ? 'single' : 'dual';

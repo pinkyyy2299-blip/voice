@@ -14,6 +14,7 @@ import {
   stripBase64DataUrlPrefix,
   uint8ArrayToBase64,
   validateMediaFile,
+  VERCEL_PROXY_SAFE_BINARY_BYTES,
 } from './mediaExtractor';
 import { encodeWav16BitPcm } from './wavEncoder';
 import {
@@ -186,6 +187,21 @@ test('prepareMediaPayloadForAnalysis supports direct inlineData up to 12MB and r
   assert.equal(selectAdaptiveWavSampleRate(180), 16000);
   assert.equal(selectAdaptiveWavSampleRate(420), 12000);
   assert.equal(selectAdaptiveWavSampleRate(600), 8000);
+
+  // 0-Config Vercel server-proxy mode lowers ceiling to 2.6 MB binary (~3.47 MB Base64 < 4.2 MB limit)
+  assert.equal(VERCEL_PROXY_SAFE_BINARY_BYTES, Math.floor(2.6 * 1024 * 1024));
+  assert.equal(selectAdaptiveWavSampleRate(60, VERCEL_PROXY_SAFE_BINARY_BYTES), 16000);
+  assert.equal(selectAdaptiveWavSampleRate(90, VERCEL_PROXY_SAFE_BINARY_BYTES), 12000);
+  assert.equal(selectAdaptiveWavSampleRate(120, VERCEL_PROXY_SAFE_BINARY_BYTES), 8000);
+
+  const over26MbBytes = new Uint8Array(3 * 1024 * 1024);
+  const over26MbFile = new File([over26MbBytes], 'clip_3mb.wav', { type: 'audio/wav' });
+  const defaultPrepared = await prepareMediaPayloadForAnalysis(over26MbFile);
+  assert.equal(defaultPrepared.transport, 'inline');
+  const compactPrepared = await prepareMediaPayloadForAnalysis(over26MbFile, {
+    compactForServerProxy: true,
+  });
+  assert.equal(compactPrepared.transport, 'files_api');
 });
 
 test('encodeWav16BitPcm outputs valid 44-byte RIFF/WAVE 16kHz mono 16-bit PCM header and handles NaN safely', () => {

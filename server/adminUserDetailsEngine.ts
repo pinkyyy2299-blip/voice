@@ -566,9 +566,29 @@ export async function handleAdminUserDetailsRequest(params: {
     return null;
   };
 
+  const parseNonNegativeNumber = (raw: unknown): number | null => {
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+      return raw;
+    }
+    if (typeof raw === 'string' && /^\d+(?:\.\d+)?$/.test(raw.trim())) {
+      const parsed = Number(raw.trim());
+      return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+    }
+    return null;
+  };
+
   const fetchUsageSummaryRpc = async (): Promise<{
     totalExports: number | null;
+    analyzeVideoCount: number | null;
+    translateScriptCount: number | null;
+    generateTtsCount: number | null;
+    totalActions: number | null;
+    totalVideoDurationSec: number | null;
     totalVocalRemovals: number | null;
+    demucsRuns7d: number | null;
+    demucsRuns30d: number | null;
+    demucsTotalAudioDurationSec: number | null;
+    demucsEstimatedGpuSec: number | null;
   } | null> => {
     try {
       const res = await fetchWithTimeout(
@@ -595,13 +615,25 @@ export async function handleAdminUserDetailsRequest(params: {
         return null;
       }
       const rec = row as Record<string, unknown>;
-      const totalExports = parseNonNegativeInt(rec.total_exports);
-      const totalVocalRemovals = parseNonNegativeInt(rec.total_vocal_removals);
-      if (totalExports === null && totalVocalRemovals === null) {
+      const summary = {
+        totalExports: parseNonNegativeInt(rec.total_exports),
+        analyzeVideoCount: parseNonNegativeInt(rec.analyze_video_count),
+        translateScriptCount: parseNonNegativeInt(rec.translate_script_count),
+        generateTtsCount: parseNonNegativeInt(rec.generate_tts_count),
+        totalActions: parseNonNegativeInt(rec.total_actions),
+        totalVideoDurationSec: parseNonNegativeNumber(rec.total_video_duration_sec),
+        totalVocalRemovals: parseNonNegativeInt(rec.total_vocal_removals),
+        demucsRuns7d: parseNonNegativeInt(rec.demucs_runs_7d),
+        demucsRuns30d: parseNonNegativeInt(rec.demucs_runs_30d),
+        demucsTotalAudioDurationSec: parseNonNegativeNumber(rec.demucs_total_audio_duration_sec),
+        demucsEstimatedGpuSec: parseNonNegativeNumber(rec.demucs_estimated_gpu_sec),
+      };
+      const hasAnyValue = Object.values(summary).some((v) => v !== null);
+      if (!hasAnyValue) {
         console.warn('[ADMIN_USER_DETAILS] admin_get_user_usage_summary RPC missing expected counts, using fallback counts');
         return null;
       }
-      return { totalExports, totalVocalRemovals };
+      return summary;
     } catch (err) {
       console.warn('[ADMIN_USER_DETAILS] admin_get_user_usage_summary RPC error, using fallback counts', {
         reason: err instanceof Error ? err.name : 'UnknownError',
@@ -774,11 +806,47 @@ export async function handleAdminUserDetailsRequest(params: {
 
     const usage = aggregateAdminUserUsageLogs(usageRows);
     const demucs = aggregateAdminUserDemucsUsage(demucsRows, nowMs);
-    if (usageSummaryRpc && usageSummaryRpc.totalExports !== null) {
-      usage.exportVideoCount = usageSummaryRpc.totalExports;
-    }
-    if (usageSummaryRpc && usageSummaryRpc.totalVocalRemovals !== null) {
-      demucs.runsAll = usageSummaryRpc.totalVocalRemovals;
+    if (usageSummaryRpc) {
+      if (usageSummaryRpc.totalExports !== null) {
+        usage.exportVideoCount = usageSummaryRpc.totalExports;
+      }
+      if (usageSummaryRpc.analyzeVideoCount !== null) {
+        usage.analyzeVideoCount = usageSummaryRpc.analyzeVideoCount;
+      }
+      if (usageSummaryRpc.translateScriptCount !== null) {
+        usage.translateScriptCount = usageSummaryRpc.translateScriptCount;
+      }
+      if (usageSummaryRpc.generateTtsCount !== null) {
+        usage.generateTtsCount = usageSummaryRpc.generateTtsCount;
+      }
+      usage.totalAiRuns =
+        usage.analyzeVideoCount + usage.translateScriptCount + usage.generateTtsCount;
+      if (usageSummaryRpc.totalActions !== null) {
+        usage.totalActions = usageSummaryRpc.totalActions;
+      }
+      if (usageSummaryRpc.totalVideoDurationSec !== null) {
+        usage.totalVideoDurationSec = Math.round(usageSummaryRpc.totalVideoDurationSec * 10) / 10;
+      }
+
+      if (usageSummaryRpc.totalVocalRemovals !== null) {
+        demucs.runsAll = usageSummaryRpc.totalVocalRemovals;
+      }
+      if (usageSummaryRpc.demucsRuns7d !== null) {
+        demucs.runs7d = usageSummaryRpc.demucsRuns7d;
+      }
+      if (usageSummaryRpc.demucsRuns30d !== null) {
+        demucs.runs30d = usageSummaryRpc.demucsRuns30d;
+      }
+      if (usageSummaryRpc.demucsTotalAudioDurationSec !== null) {
+        demucs.totalAudioDurationSec =
+          Math.round(usageSummaryRpc.demucsTotalAudioDurationSec * 10) / 10;
+      }
+      if (usageSummaryRpc.demucsEstimatedGpuSec !== null) {
+        demucs.estimatedGpuSec = Math.round(usageSummaryRpc.demucsEstimatedGpuSec * 100) / 100;
+        demucs.estimatedCostUsd =
+          Math.round(demucs.estimatedGpuSec * demucs.rateUsdPerSec * 1_000_000) / 1_000_000;
+        demucs.estimatedCostVnd = Math.round(demucs.estimatedCostUsd * demucs.vndPerUsd);
+      }
     }
 
     return {

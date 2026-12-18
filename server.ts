@@ -33,6 +33,7 @@ import {
   hasConfiguredVocalRemovalApi,
   parseVocalRemovalInput,
   pollDemucsPredictionById,
+  resolveDemucsPollSecret,
   runDemucsVocalRemoval,
   signDemucsPollToken,
   verifyDemucsPollToken,
@@ -301,6 +302,16 @@ app.post(
       return;
     }
 
+    const pollSecret = resolveDemucsPollSecret(process.env);
+    if (!pollSecret) {
+      res.status(503).json({
+        ok: false,
+        code: 'POLL_SECRET_NOT_CONFIGURED',
+        error: 'Máy chủ chưa cấu hình DEMUCS_POLL_SECRET để ký mã theo dõi tiến trình.',
+      });
+      return;
+    }
+
     const parsed = parseVocalRemovalInput({
       rawBuffer: Buffer.isBuffer(req.body) ? req.body : null,
       jsonBody:
@@ -361,18 +372,6 @@ app.post(
     }
 
     if ('pending' in result && result.pending === true) {
-      const pollSecret =
-        process.env.DEMUCS_POLL_SECRET?.trim() ||
-        process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
-        '';
-      if (!pollSecret) {
-        res.status(503).json({
-          ok: false,
-          code: 'POLL_SECRET_NOT_CONFIGURED',
-          error: 'Máy chủ chưa cấu hình DEMUCS_POLL_SECRET để ký mã theo dõi tiến trình.',
-        });
-        return;
-      }
       const pollToken = signDemucsPollToken(result.predictionId, auth.userId, pollSecret);
       res.status(202).json({
         ok: true,
@@ -437,10 +436,7 @@ app.get('/api/remove-vocals', async (req: Request, res: Response) => {
     return;
   }
 
-  const pollSecret =
-    process.env.DEMUCS_POLL_SECRET?.trim() ||
-    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
-    '';
+  const pollSecret = resolveDemucsPollSecret(process.env);
   const rawToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
   const predictionId = verifyDemucsPollToken(rawToken, auth.userId, pollSecret);
   if (!predictionId) {

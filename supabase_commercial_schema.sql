@@ -330,6 +330,8 @@ create table if not exists public.usage_logs (
 );
 
 create index if not exists idx_usage_logs_created_at on public.usage_logs (created_at desc);
+create index if not exists idx_usage_logs_user_created on public.usage_logs (user_id, created_at desc);
+create index if not exists idx_usage_logs_user_action on public.usage_logs (user_id, action);
 
 -- 6. VietQR Payment Settings Table (Singleton 'default' row)
 create table if not exists public.payment_settings (
@@ -402,6 +404,7 @@ alter table public.payment_orders add column if not exists gateway_tx_id text;
 create index if not exists idx_payment_orders_user_created on public.payment_orders (user_id, created_at desc);
 create index if not exists idx_payment_orders_created_at on public.payment_orders (created_at desc);
 create index if not exists idx_payment_orders_code on public.payment_orders (order_code);
+create index if not exists idx_payment_orders_upper_code on public.payment_orders (upper(order_code));
 create unique index if not exists idx_payment_orders_gateway_tx_id_unique
   on public.payment_orders (gateway_tx_id)
   where gateway_tx_id is not null;
@@ -1333,6 +1336,116 @@ end;
 $$;
 
 -- ============================================================================
+-- RPC 8: Admin User Usage & Demucs Cost Summary (service_role ONLY)
+-- Aggregates all-time usage_logs & vocal_removal_usage metrics per user in one query.
+-- ============================================================================
+create or replace function public.admin_get_user_usage_summary(target_user_id uuid)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_total_exports bigint := 0;
+  v_analyze_video_count bigint := 0;
+  v_translate_script_count bigint := 0;
+  v_generate_tts_count bigint := 0;
+  v_total_actions bigint := 0;
+  v_total_video_duration_sec numeric := 0;
+  v_total_vocal_removals bigint := 0;
+  v_demucs_runs_7d bigint := 0;
+  v_demucs_runs_30d bigint := 0;
+  v_demucs_total_audio_duration_sec numeric := 0;
+  v_demucs_estimated_gpu_sec numeric := 0;
+begin
+  if target_user_id is null then
+    return jsonb_build_object(
+      'total_exports', 0,
+      'analyze_video_count', 0,
+      'translate_script_count', 0,
+      'generate_tts_count', 0,
+      'total_actions', 0,
+      'total_video_duration_sec', 0,
+      'total_vocal_removals', 0,
+      'demucs_runs_7d', 0,
+      'demucs_runs_30d', 0,
+      'demucs_total_audio_duration_sec', 0,
+      'demucs_estimated_gpu_sec', 0
+    );
+  end if;
+
+  select
+    count(*) filter (where action = 'export_video'),
+    count(*) filter (where action = 'analyze_video'),
+    count(*) filter (where action = 'translate_script'),
+    count(*) filter (where action = 'generate_tts'),
+    count(*),
+    round(
+      coalesce(
+        sum(case when video_duration_sec is not null and video_duration_sec > 0 then video_duration_sec else 0 end),
+        0
+      )::numeric,
+      1
+    )
+  into
+    v_total_exports,
+    v_analyze_video_count,
+    v_translate_script_count,
+    v_generate_tts_count,
+    v_total_actions,
+    v_total_video_duration_sec
+  from public.usage_logs
+  where user_id = target_user_id;
+
+  select
+    count(*),
+    count(*) filter (where created_at >= now() - interval '7 days'),
+    count(*) filter (where created_at >= now() - interval '30 days'),
+    round(
+      coalesce(
+        sum(case when audio_duration_sec is not null and audio_duration_sec > 0 then audio_duration_sec else 0 end),
+        0
+      )::numeric,
+      1
+    ),
+    round(
+      coalesce(
+        sum(
+          greatest(
+            4.0,
+            (case when audio_duration_sec is not null and audio_duration_sec > 0 then audio_duration_sec else 0 end) * 0.18
+          )
+        ),
+        0
+      )::numeric,
+      2
+    )
+  into
+    v_total_vocal_removals,
+    v_demucs_runs_7d,
+    v_demucs_runs_30d,
+    v_demucs_total_audio_duration_sec,
+    v_demucs_estimated_gpu_sec
+  from public.vocal_removal_usage
+  where user_id = target_user_id;
+
+  return jsonb_build_object(
+    'total_exports', coalesce(v_total_exports, 0),
+    'analyze_video_count', coalesce(v_analyze_video_count, 0),
+    'translate_script_count', coalesce(v_translate_script_count, 0),
+    'generate_tts_count', coalesce(v_generate_tts_count, 0),
+    'total_actions', coalesce(v_total_actions, 0),
+    'total_video_duration_sec', coalesce(v_total_video_duration_sec, 0),
+    'total_vocal_removals', coalesce(v_total_vocal_removals, 0),
+    'demucs_runs_7d', coalesce(v_demucs_runs_7d, 0),
+    'demucs_runs_30d', coalesce(v_demucs_runs_30d, 0),
+    'demucs_total_audio_duration_sec', coalesce(v_demucs_total_audio_duration_sec, 0),
+    'demucs_estimated_gpu_sec', coalesce(v_demucs_estimated_gpu_sec, 0)
+  );
+end;
+$$;
+
+-- ============================================================================
 -- EXPLICIT RPC EXECUTION GRANTS (Least Privilege)
 -- ============================================================================
 grant execute on function
@@ -1358,6 +1471,12 @@ revoke all on function public.consume_zero_config_trial(uuid, text, integer, boo
 from public, anon, authenticated;
 
 grant execute on function public.consume_zero_config_trial(uuid, text, integer, boolean, integer, integer)
+to service_role;
+
+revoke all on function public.admin_get_user_usage_summary(uuid)
+from public, anon, authenticated;
+
+grant execute on function public.admin_get_user_usage_summary(uuid)
 to service_role;
 
 -- ============================================================================

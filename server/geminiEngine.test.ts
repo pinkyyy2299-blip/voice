@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  AI_INPUT_LIMITS,
   AISTUDIO_BUILD_HTTP_OPTIONS,
   callGenerateContentWithThinkingFallback,
   formatServerGeminiError,
   sanitizeConfigForModel,
   SERVER_MAX_INLINE_BYTES,
+  ServerGeminiEngineError,
   serverAnalyzeMediaFileUpload,
   serverAnalyzeMediaInline,
   serverAutoCastCharacters,
@@ -168,7 +170,11 @@ test('serverSynthesizeSingleLineTts enforces strict TTS config (no systemInstruc
 
     assert.equal(callNum, 2);
     assert.equal(out.modelUsed, 'gemini-2.5-flash-preview-tts');
-    assert.deepEqual(capturedCalls[0].configKeys.sort(), ['responseModalities', 'speechConfig']);
+    assert.deepEqual(capturedCalls[0].configKeys.sort(), [
+      'abortSignal',
+      'responseModalities',
+      'speechConfig',
+    ]);
     assert.equal(capturedCalls[0].voiceName, 'Puck');
     assert.equal(capturedCalls[0].text, 'សួស្តី "បងប្អូន"!');
     assert.equal(capturedCalls[1].text, 'សួស្តី បងប្អូន');
@@ -1080,3 +1086,29 @@ test('callGenerateContentWithThinkingFallback streams non-TTS models, keeps unar
   );
 });
 
+test('serverTranslateVietnameseToKhmer rejects inputText exceeding AI_INPUT_LIMITS.MAX_TRANSLATE_CHARS with HTTP 400', async () => {
+  let clientInvoked = false;
+  setServerGeminiClientFactoryForTesting(() => {
+    clientInvoked = true;
+    throw new Error('Gemini client must not be called for oversized inputText');
+  });
+
+  try {
+    const oversizedText = 'a'.repeat(AI_INPUT_LIMITS.MAX_TRANSLATE_CHARS + 1);
+    await assert.rejects(
+      () =>
+        serverTranslateVietnameseToKhmer('test-key', {
+          inputText: oversizedText,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof ServerGeminiEngineError);
+        assert.equal(err.status, 400);
+        assert.ok(err.message.includes('quá dài'));
+        return true;
+      }
+    );
+    assert.equal(clientInvoked, false);
+  } finally {
+    setServerGeminiClientFactoryForTesting(null);
+  }
+});

@@ -11,7 +11,10 @@ import {
   resetTelegramAlertCooldownsForTesting,
   sendTelegramAlert,
 } from './telegramNotifier.ts';
-import { processVietqrWebhookRequest } from './vietqrWebhookEngine.ts';
+import {
+  processVietqrWebhookRequest,
+  TELEGRAM_WEBHOOK_ALERT_TIMEOUT_MS,
+} from './vietqrWebhookEngine.ts';
 
 describe('telegramNotifier', () => {
   beforeEach(() => {
@@ -171,7 +174,7 @@ describe('telegramNotifier', () => {
     assert.match(formatted, /SEPAY/);
   });
 
-  it('still returns HTTP 200 from VietQR webhook when Telegram times out after 2500ms', async () => {
+  it(`still returns HTTP 200 from VietQR webhook when Telegram times out after ${TELEGRAM_WEBHOOK_ALERT_TIMEOUT_MS}ms`, async () => {
     let aborted = false;
     const mockFetch: typeof fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : input.toString();
@@ -216,7 +219,11 @@ describe('telegramNotifier', () => {
     assert.equal(response.payload.ok, true);
     assert.equal(response.payload.confirmedCount, 1);
     assert.equal(aborted, true);
-    assert.ok(elapsed >= 2000 && elapsed < 5000, `Expected ~2.5s timeout, got ${elapsed}ms`);
+    assert.ok(
+      elapsed >= Math.floor(TELEGRAM_WEBHOOK_ALERT_TIMEOUT_MS * 0.8) &&
+        elapsed < TELEGRAM_WEBHOOK_ALERT_TIMEOUT_MS + 2_500,
+      `Expected ~${TELEGRAM_WEBHOOK_ALERT_TIMEOUT_MS}ms timeout, got ${elapsed}ms`
+    );
   });
 
   it('skips VietQR Telegram alert when order was already paid', async () => {
