@@ -3231,7 +3231,12 @@ test('concurrent Auto-Wait workers stagger wakeup delays (+1500ms per waiter slo
         }
         return 'okA';
       },
-      { kind: 'tts', purpose: 'tts_main', preferredModel: 'gemini-3.8-flash-tts', excludeModels: ['gemini-3.8-flash-lite-tts'] },
+      {
+        kind: 'tts',
+        purpose: 'tts_main',
+        preferredModel: 'gemini-3.8-flash-tts',
+        excludeModels: ['gemini-3.8-flash-lite-tts', 'gemini-2.5-flash-preview-tts'],
+      },
       { getKeyState: () => state, now: () => clockA, sleep: makeWorkerSleep('A') }
     );
 
@@ -3249,7 +3254,12 @@ test('concurrent Auto-Wait workers stagger wakeup delays (+1500ms per waiter slo
         }
         return 'okB';
       },
-      { kind: 'tts', purpose: 'tts_main', preferredModel: 'gemini-3.8-flash-tts', excludeModels: ['gemini-3.8-flash-lite-tts'] },
+      {
+        kind: 'tts',
+        purpose: 'tts_main',
+        preferredModel: 'gemini-3.8-flash-tts',
+        excludeModels: ['gemini-3.8-flash-lite-tts', 'gemini-2.5-flash-preview-tts'],
+      },
       { getKeyState: () => state, now: () => clockB, sleep: makeWorkerSleep('B') }
     );
 

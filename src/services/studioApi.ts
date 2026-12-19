@@ -2357,13 +2357,18 @@ export async function executeWithProPriorityAcrossKeys<T>(
                 candidateModel,
                 errNowMs
               );
+              const raw429Text = `${apiErr.message} ${apiErr.detail} ${apiErr.rawError ?? ''}`;
               let cooldownSec = classifyCooldownSeconds(
-                `${apiErr.message} ${apiErr.detail} ${apiErr.rawError ?? ''}`,
+                raw429Text,
                 apiErr.retryAfterSec
               );
+              const isExplicitPerDay429 =
+                /PerDay|GenerateRequestsPerDay|requests[\s_-]*per[\s_-]*day|\brpd\b/i.test(
+                  raw429Text
+                );
               if (
-                pair429Count >= 2 &&
-                (!apiErr.retryAfterSec || apiErr.retryAfterSec > 90)
+                isExplicitPerDay429 ||
+                (pair429Count >= 3 && (!apiErr.retryAfterSec || apiErr.retryAfterSec > 90))
               ) {
                 cooldownSec = Math.max(cooldownSec, DAILY_COOLDOWN_SEC);
               }

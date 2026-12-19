@@ -1152,7 +1152,14 @@ test('Trial mode (empty customApiKey) runs Model-Outer Key-Inner: tries all keys
   assert.equal(ZERO_CONFIG_DEFAULT_TTS_MODEL, 'gemini-3.8-flash-tts');
   assert.deepEqual(
     [...TRIAL_ANALYSIS_MODEL_QUEUE],
-    ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.6-flash']
+    [
+      'gemini-3.8-flash',
+      'gemini-2.5-flash',
+      'gemini-2.5-flash-lite',
+      'gemini-3.5-flash-lite',
+      'gemini-3.1-flash-lite',
+      'gemini-3.6-flash',
+    ]
   );
 
   const k1 = 'AIzaSyTrialOuterKeyOne000001';
@@ -1237,14 +1244,14 @@ test('Trial mode (empty customApiKey) runs Model-Outer Key-Inner: tries all keys
   }) as never);
 
   try {
-    // 1. Analysis tries ALL 3 keys on gemini-3.8-flash BEFORE ever calling gemini-3.5-flash-lite
+    // 1. Analysis tries ALL 3 keys on gemini-3.8-flash BEFORE ever calling gemini-2.5-flash
     const analysisRes = await serverAnalyzeMediaInline(null, {
       mediaBase64: Buffer.alloc(64, 1).toString('base64'),
       mimeType: 'audio/wav',
       analysisModel: 'gemini-3.8-flash',
       strictModel: true,
     });
-    assert.equal(analysisRes.modelUsed, 'gemini-3.5-flash-lite');
+    assert.equal(analysisRes.modelUsed, 'gemini-2.5-flash');
     assert.equal(analysisRes.autoFallbackUsed, true);
     assert.equal(analysisCalls.length, 4);
     assert.deepEqual(
@@ -1252,7 +1259,7 @@ test('Trial mode (empty customApiKey) runs Model-Outer Key-Inner: tries all keys
       ['gemini-3.8-flash', 'gemini-3.8-flash', 'gemini-3.8-flash']
     );
     assert.equal(new Set(analysisCalls.slice(0, 3).map((c) => c.key)).size, 3);
-    assert.equal(analysisCalls[3].model, 'gemini-3.5-flash-lite');
+    assert.equal(analysisCalls[3].model, 'gemini-2.5-flash');
 
     // 2. TTS tries ALL 3 keys on gemini-2.5-flash-preview-tts BEFORE calling gemini-3.8-flash-tts
     //    AND because text & tts buckets are isolated, all 3 keys are still ready for TTS!
@@ -1347,6 +1354,8 @@ test('Trial mode 1-key pool preserves 4-model fallback (3.8-flash -> 3.5-flash-l
         triedModels.push(req.model);
         if (
           req.model === 'gemini-3.8-flash' ||
+          req.model === 'gemini-2.5-flash' ||
+          req.model === 'gemini-2.5-flash-lite' ||
           req.model === 'gemini-3.5-flash-lite' ||
           req.model === 'gemini-3.1-flash-lite'
         ) {
@@ -1396,6 +1405,8 @@ test('Trial mode 1-key pool preserves 4-model fallback (3.8-flash -> 3.5-flash-l
     assert.equal(res.autoFallbackUsed, true);
     assert.deepEqual(triedModels, [
       'gemini-3.8-flash',
+      'gemini-2.5-flash',
+      'gemini-2.5-flash-lite',
       'gemini-3.5-flash-lite',
       'gemini-3.1-flash-lite',
       'gemini-3.6-flash',
@@ -1491,6 +1502,8 @@ test('Trial mode NEVER lets a secondary 404 overwrite an earlier 429 (preserves 
     );
     assert.deepEqual(triedPartA, [
       'gemini-3.8-flash',
+      'gemini-2.5-flash',
+      'gemini-2.5-flash-lite',
       'gemini-3.5-flash-lite',
       'gemini-3.1-flash-lite',
       'gemini-3.6-flash',
@@ -1509,10 +1522,10 @@ test('Trial mode NEVER lets a secondary 404 overwrite an earlier 429 (preserves 
               retryAfterSec: 17,
             });
           }
-          if (req.model === 'gemini-3.5-flash-lite') {
+          if (req.model === 'gemini-2.5-flash') {
             throw Object.assign(
               new Error(
-                'This model models/gemini-3.5-flash-lite is no longer available. Please update your code to use models/gemini-3.9-flash for the latest features.'
+                'This model models/gemini-2.5-flash is no longer available. Please update your code to use models/gemini-3.9-flash for the latest features.'
               ),
               { status: 404 }
             );
@@ -1558,7 +1571,7 @@ test('Trial mode NEVER lets a secondary 404 overwrite an earlier 429 (preserves 
     });
     assert.equal(recovered.modelUsed, 'gemini-3.9-flash');
     assert.equal(recovered.autoFallbackUsed, true);
-    assert.deepEqual(triedPartB, ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.9-flash']);
+    assert.deepEqual(triedPartB, ['gemini-3.8-flash', 'gemini-2.5-flash', 'gemini-3.9-flash']);
   } finally {
     resetSystemKeyPoolStateForTesting();
     setServerGeminiClientFactoryForTesting(null);

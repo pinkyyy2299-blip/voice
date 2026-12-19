@@ -1497,5 +1497,184 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
       globalThis.fetch = prevFetch;
     }
   });
+
+  it('keeps 429 containing PerMinute or retry in 18s (even with generic daily wording) as RPM without DB write and preserves retryAfterSec', async () => {
+    resetSystemKeyPoolStateForTesting();
+    const keyOnly = 'AIzaSyRpmGuardSingleKey00000001';
+    const encryptedSystemKeys = encryptSystemPoolKeysBundle(MASTER_SECRET, [
+      { label: 'Single RPM Key', key: keyOnly },
+    ]);
+
+    const cooldownPosts: Array<{ url: string; body: string }> = [];
+    const mockFetch: typeof fetch = (async (input, init) => {
+      const url = String(input);
+      const method = (init?.method || 'GET').toUpperCase();
+      if (url.includes('/rest/v1/admin_settings')) {
+        return new Response(
+          JSON.stringify([
+            {
+              value: {
+                ...DEFAULT_TRIAL_KEY_POOL_CONFIG,
+                enabled: true,
+                source: 'system_pool',
+                encryptedSystemKeys,
+              },
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/rest/v1/system_key_cooldowns') && method === 'POST') {
+        cooldownPosts.push({ url, body: typeof init?.body === 'string' ? init.body : '' });
+        return new Response('', { status: 201 });
+      }
+      return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+
+    const nowMs = Date.parse('2026-06-02T09:00:00.000Z');
+
+    // Case 1: 429 message mentions generic "daily quota" doc link alongside PerMinute & retry in 18s
+    let errPerMinute: unknown;
+    await assert.rejects(
+      () =>
+        executeWithSystemKeyPool(
+          async () => {
+            throw Object.assign(
+              new Error(
+                '429 RESOURCE_EXHAUSTED: GenerateRequestsPerMinute exceeded. See daily quota guidelines. Please retry in 18s.'
+              ),
+              { status: 429, isRateLimit: true }
+            );
+          },
+          {
+            operation: 'rpm-per-minute-guard',
+            healthScope: 'gemini-3.8-flash-tts',
+            env: SUPA_BASE_ENV,
+            fetchImpl: mockFetch,
+            nowMs,
+            random: () => 0,
+            sleep: async () => {},
+          }
+        ),
+      (err: unknown) => {
+        errPerMinute = err;
+        return true;
+      }
+    );
+    const rec1 = errPerMinute as {
+      retryAfterSec?: number;
+      poolDiag?: PoolExecutionDiagnostics;
+    };
+    assert.equal(rec1.retryAfterSec, 18);
+    assert.equal(rec1.poolDiag?.rateLimitPerMinuteCount, 1);
+    assert.equal(rec1.poolDiag?.rateLimitPerDayCount, 0);
+    assert.equal(cooldownPosts.length, 0, 'PerMinute 429 must NEVER persist to system_key_cooldowns');
+    // Key recovers after 19s (not locked for 2 hours!)
+    assert.equal(
+      countReadySystemPoolKeys([{ key: keyOnly }], nowMs + 19_000, 'gemini-3.8-flash-tts').ready,
+      1
+    );
+
+    // Case 2: 429 with short retry in 18s + generic "daily quota" text (no PerDay/RPD/limit:0) -> still RPM!
+    resetSystemKeyPoolStateForTesting();
+    let errShortRetry: unknown;
+    await assert.rejects(
+      () =>
+        executeWithSystemKeyPool(
+          async () => {
+            throw Object.assign(
+              new Error('429 RESOURCE_EXHAUSTED: daily quota info, retry in 18s'),
+              { status: 429, isRateLimit: true }
+            );
+          },
+          {
+            operation: 'rpm-short-retry-guard',
+            healthScope: 'gemini-3.8-flash',
+            env: SUPA_BASE_ENV,
+            fetchImpl: mockFetch,
+            nowMs,
+            random: () => 0,
+            sleep: async () => {},
+          }
+        ),
+      (err: unknown) => {
+        errShortRetry = err;
+        return true;
+      }
+    );
+    const rec2 = errShortRetry as {
+      retryAfterSec?: number;
+      poolDiag?: PoolExecutionDiagnostics;
+    };
+    assert.equal(rec2.retryAfterSec, 18);
+    assert.equal(rec2.poolDiag?.rateLimitPerMinuteCount, 1);
+    assert.equal(rec2.poolDiag?.rateLimitPerDayCount, 0);
+    assert.equal(cooldownPosts.length, 0, 'Short retry-in-18s 429 must NEVER persist to system_key_cooldowns');
+  });
+
+  it('deducts a key from getTrialPoolPublicPolicy().readyKeyCount when all 3 TTS scopes are RPD-locked', async () => {
+    resetSystemKeyPoolStateForTesting();
+    const keyExhaustedTts = 'AIzaSyAllThreeTtsRpdKey000001';
+    const keyHealthy = 'AIzaSyHealthyRemainingKey0002';
+    const env = {
+      GEMINI_API_KEYS: `${keyExhaustedTts},${keyHealthy}`,
+    };
+    const nowMs = Date.parse('2026-06-02T11:00:00.000Z');
+
+    // Initially both keys are ready
+    const initialPolicy = await getTrialPoolPublicPolicy(env, fetch, nowMs);
+    assert.equal(initialPolicy.availableKeyCount, 2);
+    assert.equal(initialPolicy.readyKeyCount, 2);
+
+    // Lock keyExhaustedTts on all 3 TTS scopes with RPD 429 (keyHealthy succeeds so rotation completes cleanly)
+    const ttsScopes = [
+      'gemini-3.8-flash-tts',
+      'gemini-3.8-flash-lite-tts',
+      'gemini-2.5-flash-preview-tts',
+    ] as const;
+
+    for (let i = 0; i < ttsScopes.length; i++) {
+      const scope = ttsScopes[i];
+      const res = await executeWithSystemKeyPool(
+        async (apiKey) => {
+          if (apiKey === keyExhaustedTts) {
+            throw Object.assign(
+              new Error('429 RESOURCE_EXHAUSTED: GenerateRequestsPerDayPerProjectPerModel exceeded'),
+              { status: 429, isRateLimit: true }
+            );
+          }
+          return `ok:${scope}:${apiKey}`;
+        },
+        {
+          operation: `lock-${scope}`,
+          healthScope: scope,
+          env,
+          nowMs,
+          random: () => 0,
+        }
+      );
+      assert.equal(res, `ok:${scope}:${keyHealthy}`);
+
+      // While at least 1 TTS scope remains unlocked (after 1st and 2nd locks), key is still counted as ready
+      if (i < ttsScopes.length - 1) {
+        const midPolicy = await getTrialPoolPublicPolicy(env, fetch, nowMs + 1000);
+        assert.equal(midPolicy.readyKeyCount, 2);
+      }
+    }
+
+    // Once ALL 3 TTS scopes are RPD-locked, getTrialPoolPublicPolicy().readyKeyCount MUST drop from 2 to 1
+    const afterAllTtsLocked = await getTrialPoolPublicPolicy(env, fetch, nowMs + 1000);
+    assert.equal(afterAllTtsLocked.availableKeyCount, 2);
+    assert.equal(afterAllTtsLocked.readyKeyCount, 1);
+
+    // After the 2-hour RPD cooldown expires, keyExhaustedTts becomes ready again
+    const afterRecovery = await getTrialPoolPublicPolicy(
+      env,
+      fetch,
+      nowMs + PER_DAY_OR_LIMIT_ZERO_429_COOLDOWN_MS + 1000
+    );
+    assert.equal(afterRecovery.readyKeyCount, 2);
+  });
 });
+
 

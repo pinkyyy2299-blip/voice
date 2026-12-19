@@ -74,6 +74,8 @@ export const ZERO_CONFIG_DEFAULT_TTS_MODEL = 'gemini-3.8-flash-tts';
 
 export const TRIAL_ANALYSIS_MODEL_QUEUE = [
   'gemini-3.8-flash',
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
   'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
   'gemini-3.6-flash',
@@ -425,7 +427,7 @@ async function runTrialModelOuterKeyInner<T>(params: {
   const queue = params.modelQueue.filter(Boolean);
   const initialModel = queue[0] || '';
   const triedLower = new Set<string>();
-  const maxAttempts = Math.max(queue.length + 2, 6);
+  const maxAttempts = Math.max(queue.length + 2, 8);
   let attempts = 0;
   let sawNotFound = false;
   let sawOverload = false;

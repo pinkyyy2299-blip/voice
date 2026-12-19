@@ -1066,20 +1066,35 @@ export async function getResolvedSystemPoolEntriesForAdminProbe(
  * Returns non-sensitive public policy metadata for trial guards and UI badges.
  * NEVER returns plaintext keys or encrypted key ciphertexts.
  */
+const TRIAL_POOL_ANALYSIS_MODEL_SCOPES = [
+  'gemini-3.8-flash',
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+] as const;
+const TRIAL_POOL_TTS_MODEL_SCOPES = [
+  'gemini-3.8-flash-tts',
+  'gemini-3.8-flash-lite-tts',
+  'gemini-2.5-flash-preview-tts',
+] as const;
+
 export async function getTrialPoolPublicPolicy(
   env: Record<string, string | undefined> = process.env,
   fetchImpl: typeof fetch = fetch,
   nowMs: number = Date.now()
 ): Promise<TrialPoolPublicPolicy> {
   const snapshot = await loadResolvedPoolSnapshot(env, fetchImpl, nowMs);
-  const readyKeyCount = snapshot.keys.reduce(
-    (count, entry) =>
-      count +
-      (isKeyReady(entry.fingerprint, 'text', nowMs) || isKeyReady(entry.fingerprint, 'tts', nowMs)
-        ? 1
-        : 0),
-    0
-  );
+  const readyKeyCount = snapshot.keys.reduce((count, entry) => {
+    if (isKeyInvalidNow(entry.fingerprint, 'default', nowMs)) {
+      return count;
+    }
+    const hasAnalysisReady =
+      isKeyReady(entry.fingerprint, 'text', nowMs) &&
+      TRIAL_POOL_ANALYSIS_MODEL_SCOPES.some((scope) => isKeyReady(entry.fingerprint, scope, nowMs));
+    const hasTtsReady =
+      isKeyReady(entry.fingerprint, 'tts', nowMs) &&
+      TRIAL_POOL_TTS_MODEL_SCOPES.some((scope) => isKeyReady(entry.fingerprint, scope, nowMs));
+    return count + (hasAnalysisReady && hasTtsReady ? 1 : 0);
+  }, 0);
   return {
     enabled: snapshot.config.enabled,
     source: snapshot.config.source,
@@ -1229,6 +1244,9 @@ function markKeyForbiddenCooldown(
 
 const PER_DAY_OR_LIMIT_ZERO_429_REGEX =
   /limit\s*:\s*0|PerDay|GenerateRequestsPerDay|daily\s*quota|quota.*per\s*day|requests\s*per\s*day/i;
+const PER_MINUTE_429_REGEX = /PerMinute|RequestsPerMinute|TokensPerMinute|\brpm\b|\btpm\b/i;
+const STRICT_PER_DAY_OR_LIMIT_ZERO_REGEX =
+  /limit\s*:\s*0|PerDay|GenerateRequestsPerDay|requests[\s_-]*per[\s_-]*day|\brpd\b/i;
 const LIMIT_ZERO_REGEX = /limit\s*:\s*0/i;
 
 function classifyPoolRotatableError(err: unknown): {
@@ -1240,10 +1258,20 @@ function classifyPoolRotatableError(err: unknown): {
   if (!err || typeof err !== 'object') {
     const str = String(err ?? '');
     if (/\b429\b|RESOURCE_EXHAUSTED|quota|rate limit/i.test(str)) {
-      const isPerDayOrLimitZero = PER_DAY_OR_LIMIT_ZERO_429_REGEX.test(str);
+      const rawRetryAfterSec = parseRetryAfterSeconds(str);
+      let isPerDayOrLimitZero = PER_DAY_OR_LIMIT_ZERO_429_REGEX.test(str);
+      const isExplicitRpmOrShortRetry =
+        PER_MINUTE_429_REGEX.test(str) ||
+        (typeof rawRetryAfterSec === 'number' &&
+          Number.isFinite(rawRetryAfterSec) &&
+          rawRetryAfterSec >= 1 &&
+          rawRetryAfterSec <= 60);
+      if (isExplicitRpmOrShortRetry && !STRICT_PER_DAY_OR_LIMIT_ZERO_REGEX.test(str)) {
+        isPerDayOrLimitZero = false;
+      }
       return {
         kind: 'rate_limit',
-        retryAfterSec: isPerDayOrLimitZero ? undefined : parseRetryAfterSeconds(str),
+        retryAfterSec: isPerDayOrLimitZero ? undefined : rawRetryAfterSec,
         isPerDayOrLimitZero,
         isLimitZero: LIMIT_ZERO_REGEX.test(str),
       };
@@ -1259,12 +1287,21 @@ function classifyPoolRotatableError(err: unknown): {
     typeof rec.detail === 'string' ? rec.detail : ''
   } ${typeof rec.rawError === 'string' ? rec.rawError : ''}`;
 
-  const isPerDayOrLimitZero = PER_DAY_OR_LIMIT_ZERO_429_REGEX.test(msg);
-  const isLimitZero = LIMIT_ZERO_REGEX.test(msg);
   const rawRetryAfterSec =
     typeof rec.retryAfterSec === 'number' && Number.isFinite(rec.retryAfterSec)
       ? rec.retryAfterSec
       : parseRetryAfterSeconds(msg);
+  let isPerDayOrLimitZero = PER_DAY_OR_LIMIT_ZERO_429_REGEX.test(msg);
+  const isExplicitRpmOrShortRetry =
+    PER_MINUTE_429_REGEX.test(msg) ||
+    (typeof rawRetryAfterSec === 'number' &&
+      Number.isFinite(rawRetryAfterSec) &&
+      rawRetryAfterSec >= 1 &&
+      rawRetryAfterSec <= 60);
+  if (isExplicitRpmOrShortRetry && !STRICT_PER_DAY_OR_LIMIT_ZERO_REGEX.test(msg)) {
+    isPerDayOrLimitZero = false;
+  }
+  const isLimitZero = LIMIT_ZERO_REGEX.test(msg);
   const retryAfterSec = isPerDayOrLimitZero ? undefined : rawRetryAfterSec;
 
   if (rec.isRateLimit === true || rec.status === 429 || rec.code === 429) {

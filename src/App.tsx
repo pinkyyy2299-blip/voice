@@ -542,7 +542,7 @@ export default function App() {
   const [zeroConfigStatus, setZeroConfigStatus] = useState<ZeroConfigTrialStatus | null>(null);
   const zeroConfigStatusRef = useRef<ZeroConfigTrialStatus | null>(null);
   zeroConfigStatusRef.current = zeroConfigStatus;
-  const videoTtsModelRotationRef = useRef(0);
+  const videoTtsModelRotationRef = useRef<number>(Math.floor(Math.random() * 3));
 
   const openApiKeyModal = useCallback(
     (tab: ApiKeyModalTab = 'single', options?: { expandGuide?: boolean }) => {
@@ -6697,19 +6697,18 @@ export default function App() {
           //    - In 0-Key System Trial Pool mode, cap at maxBatchLines=3 & adjacent same-speaker lines only
           //      to minimize RMS split failures and avoid wasting double API calls (1 batch + N retries).
           const isSystemTrialPool = apiKeyStateRef.current.keys.length === 0;
-          // Pin ONE consistent TTS model for all batches/lines of this video so tone/timbre never shifts mid-video
-          const TRIAL_VIDEO_TTS_ROTATION: readonly TtsModelId[] = [
+          // Pin ONE consistent TTS model for all batches/lines of this video so tone/timbre never shifts mid-video,
+          // while spreading first-video load evenly (33%/33%/33%) across all 3 Flash TTS models for both Trial & BYOK
+          const AUTO_VIDEO_TTS_ROTATION: readonly TtsModelId[] = [
             'gemini-3.8-flash-tts',
             'gemini-2.5-flash-preview-tts',
             'gemini-3.8-flash-lite-tts',
           ];
           let pinnedVideoTtsModel: TtsModelId =
             activeTtsModel === 'auto'
-              ? isSystemTrialPool
-                ? TRIAL_VIDEO_TTS_ROTATION[
-                    videoTtsModelRotationRef.current++ % TRIAL_VIDEO_TTS_ROTATION.length
-                  ]
-                : 'gemini-3.8-flash-tts'
+              ? AUTO_VIDEO_TTS_ROTATION[
+                  videoTtsModelRotationRef.current++ % AUTO_VIDEO_TTS_ROTATION.length
+                ]
               : activeTtsModel;
           const syncPinnedVideoTtsModel = (resolvedModel?: string) => {
             if (

@@ -1489,6 +1489,9 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                       Bước 2 · Tạo Key miễn phí
                     </span>
                     Chọn <strong>Create API key</strong> → chọn dòng 2 → tạo dự án (<strong>Create a project</strong>) → chọn <strong>Create key</strong> (tạo thêm key cho đến khi đạt giới hạn của tài khoản).
+                    <span className="block mt-1 text-amber-700 dark:text-amber-300">
+                      Lưu ý: Mỗi API Key cần tạo trong 1 <strong>Project mới riêng biệt</strong> (Create a project) — nhiều Key tạo chung trong cùng 1 Project sẽ dùng chung 1 hạn mức ngày và dễ báo 429 cùng lúc.
+                    </span>
                   </li>
                   <li className="rounded-lg bg-white/80 dark:bg-[#0B1120]/80 border border-slate-200/80 dark:border-white/10 p-2.5">
                     <span className="font-bold text-cyan-700 dark:text-[#22D3EE] block mb-0.5">
