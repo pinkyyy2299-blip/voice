@@ -713,4 +713,29 @@ test('recordConsecutive429ForPair uses a 10-minute rolling window and resets cou
   );
 });
 
-
+test('classifyCooldownSeconds keeps short RPM cooldown when PerMinute or retryAfterSec <= 60 appears alongside generic daily quota text', () => {
+  // Generic "daily quota" wording with explicit PerMinute metric -> MUST stay short RPM cooldown, NOT 15-min daily
+  assert.equal(
+    classifyCooldownSeconds(
+      'You exceeded your current quota (check your daily quota): GenerateRequestsPerMinutePerProjectPerModel'
+    ),
+    RPM_COOLDOWN_SEC
+  );
+  // Generic "daily quota" wording with short retryAfterSec=20 -> MUST stay 20s, NOT DAILY_COOLDOWN_SEC
+  assert.equal(
+    classifyCooldownSeconds('Resource exhausted; review your daily quota limits', 20),
+    20
+  );
+  // Strict PerDay / RPD / limit: 0 MUST still trigger DAILY_COOLDOWN_SEC even if retryAfterSec <= 60
+  assert.equal(
+    classifyCooldownSeconds(
+      'Quota exceeded for metric GenerateRequestsPerDayPerProjectPerModel, limit: 20',
+      20
+    ),
+    DAILY_COOLDOWN_SEC
+  );
+  assert.equal(
+    classifyCooldownSeconds('Quota exceeded: free tier limit: 0 for this model', 18),
+    DAILY_COOLDOWN_SEC
+  );
+});

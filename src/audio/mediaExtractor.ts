@@ -265,7 +265,7 @@ export function selectAdaptiveWavSampleRate(
  */
 export async function extractMono16kWavFromFile(
   file: File,
-  options?: { maxWavBytes?: number }
+  options?: { maxWavBytes?: number; skipWavEncodeIfDurationExceedsSec?: number }
 ): Promise<ExtractedAudioResult> {
   const arrayBuffer = await file.arrayBuffer();
   const AudioCtx =
@@ -309,6 +309,22 @@ export async function extractMono16kWavFromFile(
   const metrics = computeAudioAmplitudeMetrics(monoData);
   if (metrics.isSilent) {
     throw new SilentMediaError('Video không có âm thanh để tách thoại.');
+  }
+
+  if (
+    typeof options?.skipWavEncodeIfDurationExceedsSec === 'number' &&
+    options.skipWavEncodeIfDurationExceedsSec > 0 &&
+    renderedMono.duration > options.skipWavEncodeIfDurationExceedsSec
+  ) {
+    return {
+      wavBlob: new Blob([], { type: 'audio/wav' }),
+      durationSec: renderedMono.duration,
+      sizeBytes: 0,
+      sampleRate: chosenSampleRate,
+      peak: metrics.peak,
+      rms: metrics.rms,
+      monoSamples: monoData,
+    };
   }
 
   const wavArrayBuffer = await encodeWav16BitPcmAsync([monoData], chosenSampleRate);
@@ -512,7 +528,7 @@ export function resolveAuthoritativeMediaDuration(
  */
 export async function prepareMediaPayloadForAnalysis(
   file: File,
-  options?: { compactForServerProxy?: boolean }
+  options?: { compactForServerProxy?: boolean; skipFullInlineEncodingForLongMedia?: boolean }
 ): Promise<PreparedMediaPayload> {
   const validation = validateMediaFile(file);
   if (!validation.ok) {
@@ -520,6 +536,7 @@ export async function prepareMediaPayloadForAnalysis(
   }
 
   const compactForServerProxy = Boolean(options?.compactForServerProxy);
+  const skipFullInlineEncodingForLongMedia = Boolean(options?.skipFullInlineEncodingForLongMedia);
   const effectiveInlineCeilingBytes = compactForServerProxy
     ? VERCEL_PROXY_SAFE_BINARY_BYTES
     : MAX_DIRECT_INLINE_BYTES;
@@ -669,6 +686,7 @@ export async function prepareMediaPayloadForAnalysis(
     const [extracted, containerDurationSec] = await Promise.all([
       extractMono16kWavFromFile(file, {
         maxWavBytes: effectiveWavCeilingBytes,
+        skipWavEncodeIfDurationExceedsSec: skipFullInlineEncodingForLongMedia ? 60 : undefined,
       }),
       containerDurationPromise,
     ]);
@@ -678,6 +696,26 @@ export async function prepareMediaPayloadForAnalysis(
       containerDurationSec,
       file.name
     );
+
+    if (
+      skipFullInlineEncodingForLongMedia &&
+      (authoritativeDurationSec > 60 || extracted.sizeBytes === 0) &&
+      extracted.monoSamples &&
+      extracted.sampleRate > 0
+    ) {
+      return {
+        transport: 'inline',
+        base64: '',
+        mimeType: 'audio/wav',
+        extractedAudio: true,
+        originalSizeBytes: file.size,
+        payloadSizeBytes: 0,
+        durationSec: authoritativeDurationSec,
+        sampleRate: extracted.sampleRate,
+        monoSamples: extracted.monoSamples,
+        extractionMethod: 'webaudio_wav',
+      };
+    }
 
     // Fits comfortably under the effective WAV / inline ceiling -> send directly via inlineData without touching FFmpeg!
     if (

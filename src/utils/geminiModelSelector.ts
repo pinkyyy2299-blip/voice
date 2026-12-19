@@ -947,7 +947,24 @@ export function classifyCooldownSeconds(
   retryAfterSec?: number
 ): number {
   const msg = errorMessage ?? '';
+  const isExplicitPerMinuteOrShortRetry =
+    /PerMinute|RequestsPerMinute|TokensPerMinute|\brpm\b|\btpm\b/i.test(msg) ||
+    (typeof retryAfterSec === 'number' &&
+      Number.isFinite(retryAfterSec) &&
+      retryAfterSec >= 1 &&
+      retryAfterSec <= 60);
+  const isStrictDailyOrZeroLimit =
+    /limit\s*:\s*0|PerDay|GenerateRequestsPerDay|requests[\s_-]*per[\s_-]*day|\brpd\b/i.test(msg);
+
+  if (isExplicitPerMinuteOrShortRetry && !isStrictDailyOrZeroLimit) {
+    if (typeof retryAfterSec === 'number' && Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+      return Math.max(15, Math.min(60, Math.round(retryAfterSec)));
+    }
+    return RPM_COOLDOWN_SEC;
+  }
+
   const isDailyQuota =
+    isStrictDailyOrZeroLimit ||
     /per[\s_-]*day|daily[\s_-]*quota|requests[\s_-]*per[\s_-]*day|\brpd\b|day[\s_-]*limit|hạn mức ngày|quota.*day/i.test(
       msg
     );

@@ -34,6 +34,8 @@ export interface MuxVideoOptions {
   forceCfrSync?: boolean; // Lock output video frames to CFR starting at PTS 0.000s (anti-desync for TikTok/iPhone VFR)
   exportAspectRatio?: ExportAspectRatio;
   videoFitMode?: VideoFitMode;
+  /** Internal recursion guard when WebCodecs 2-pass delegates audio muxing back to FFmpeg `-c:v copy`. */
+  _disableWebCodecsGpuShortcut?: boolean;
   signal?: AbortSignal;
   onProgress?: (percent: number, label: string) => void;
 }
@@ -384,7 +386,8 @@ function drawAspectFittedFrameOnCanvas(
   srcH: number,
   targetW: number,
   targetH: number,
-  fitMode: VideoFitMode
+  fitMode: VideoFitMode,
+  bgBlurScratchCanvas?: HTMLCanvasElement | null
 ): void {
   const safeSrcW = Math.max(2, srcW);
   const safeSrcH = Math.max(2, srcH);
@@ -405,21 +408,58 @@ function drawAspectFittedFrameOnCanvas(
     return;
   }
 
-  // blur_pad: blurred cover backdrop + subtle dark scrim + sharp centered foreground
-  const scaleCover = Math.max(targetW / safeSrcW, targetH / safeSrcH) * 1.06;
-  const bgW = safeSrcW * scaleCover;
-  const bgH = safeSrcH * scaleCover;
-  const bgX = (targetW - bgW) / 2;
-  const bgY = (targetH - bgH) / 2;
+  // blur_pad: 1/8 downsampled blur (30–50x faster than full-frame blur(24px)) + dark scrim + sharp centered foreground
+  let drewDownsampledBlur = false;
+  if (bgBlurScratchCanvas) {
+    const smallW = Math.max(64, Math.round(targetW / 8));
+    const smallH = Math.max(64, Math.round(targetH / 8));
+    if (bgBlurScratchCanvas.width !== smallW || bgBlurScratchCanvas.height !== smallH) {
+      bgBlurScratchCanvas.width = smallW;
+      bgBlurScratchCanvas.height = smallH;
+    }
+    const bctx =
+      bgBlurScratchCanvas.getContext('2d', { alpha: false }) ??
+      bgBlurScratchCanvas.getContext('2d');
+    if (bctx) {
+      const scaleCoverSmall = Math.max(smallW / safeSrcW, smallH / safeSrcH) * 1.06;
+      const smallBgW = safeSrcW * scaleCoverSmall;
+      const smallBgH = safeSrcH * scaleCoverSmall;
+      const smallBgX = (smallW - smallBgW) / 2;
+      const smallBgY = (smallH - smallBgH) / 2;
 
-  ctx.save();
-  try {
-    ctx.filter = 'blur(24px)';
-  } catch {
-    // Ignore if canvas filter is unsupported
+      bctx.save();
+      try {
+        bctx.filter = 'blur(3px)';
+      } catch {
+        // Ignore if canvas filter is unsupported
+      }
+      bctx.drawImage(video, smallBgX, smallBgY, smallBgW, smallBgH);
+      bctx.restore();
+
+      ctx.save();
+      ctx.imageSmoothingEnabled = true;
+      ctx.drawImage(bgBlurScratchCanvas, 0, 0, smallW, smallH, 0, 0, targetW, targetH);
+      ctx.restore();
+      drewDownsampledBlur = true;
+    }
   }
-  ctx.drawImage(video, bgX, bgY, bgW, bgH);
-  ctx.restore();
+
+  if (!drewDownsampledBlur) {
+    const scaleCover = Math.max(targetW / safeSrcW, targetH / safeSrcH) * 1.06;
+    const bgW = safeSrcW * scaleCover;
+    const bgH = safeSrcH * scaleCover;
+    const bgX = (targetW - bgW) / 2;
+    const bgY = (targetH - bgH) / 2;
+
+    ctx.save();
+    try {
+      ctx.filter = 'blur(24px)';
+    } catch {
+      // Ignore if canvas filter is unsupported
+    }
+    ctx.drawImage(video, bgX, bgY, bgW, bgH);
+    ctx.restore();
+  }
 
   ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
   ctx.fillRect(0, 0, targetW, targetH);
@@ -482,6 +522,54 @@ async function muxVideoViaFfmpegWasm(options: MuxVideoOptions): Promise<MuxVideo
     ? buildFfmpegAspectVideoFilter(targetDims.width, targetDims.height, videoFitMode)
     : undefined;
   const needsAspectReframe = Boolean(aspectVideoFilter);
+
+  const tryWebCodecsGpuExport = async (
+    preferredTargetFps?: number
+  ): Promise<MuxVideoResult | null> => {
+    if (origVolClamped > 0.001 || options._disableWebCodecsGpuShortcut) {
+      return null;
+    }
+    try {
+      const { exportVideoViaWebCodecsGpu, isWebCodecsHardsubSupported } = await import(
+        '../services/hardsubExporter'
+      );
+      if (!isWebCodecsHardsubSupported()) {
+        return null;
+      }
+      return await exportVideoViaWebCodecsGpu({
+        videoUrl,
+        videoFile,
+        videoFileName,
+        videoDurationSec,
+        audioBlob,
+        originalVolume: 0,
+        dubbedVolume,
+        cues: [],
+        exportAspectRatio,
+        videoFitMode,
+        targetFps: preferredTargetFps,
+        signal,
+        onProgress,
+      });
+    } catch (gpuErr) {
+      if (
+        signal?.aborted ||
+        (gpuErr instanceof DOMException && gpuErr.name === 'AbortError')
+      ) {
+        throw new DOMException('Đã hủy quá trình ghép video.', 'AbortError');
+      }
+      // Automatically fall back to FFmpeg libx264 ultrafast on any WebCodecs incompatibility
+      return null;
+    }
+  };
+
+  // GPU Fast Path: Aspect reframing or forced CFR lock without original-audio mix runs 5-8x faster via WebCodecs 1-Pass
+  if ((needsAspectReframe || forceCfrSync) && origVolClamped <= 0.001) {
+    const gpuResult = await tryWebCodecsGpuExport();
+    if (gpuResult) {
+      return gpuResult;
+    }
+  }
 
   const ffmpeg = await getSingleThreadedFfmpeg(signal, onProgress);
 
@@ -603,6 +691,13 @@ async function muxVideoViaFfmpegWasm(options: MuxVideoOptions): Promise<MuxVideo
       }
 
       if (needsCfrTranscode) {
+        // When FFmpeg detected VFR/PTS drift or non-copyable codec and original audio is muted, prefer WebCodecs GPU 1-Pass first
+        if (origVolClamped <= 0.001) {
+          const gpuResult = await tryWebCodecsGpuExport(detectedTargetFps);
+          if (gpuResult) {
+            return gpuResult;
+          }
+        }
         const reasonMsg = needsAspectReframe && targetDims
           ? `Đang căn khung ${exportAspectRatio} (${targetDims.width}×${targetDims.height}, ${videoFitMode === 'blur_pad' ? 'Nền mờ' : 'Cắt đầy'})...`
           : forceCfrSync
@@ -988,6 +1083,9 @@ export async function muxVideoViaBrowserRecorder(
       await audioCtx.resume();
     }
 
+    const bgBlurScratchCanvas =
+      videoFitMode === 'blur_pad' ? document.createElement('canvas') : null;
+
     // Draw initial frame before starting recording so frame 0 is never black
     video.currentTime = 0;
     await new Promise<void>((r) => {
@@ -998,7 +1096,16 @@ export async function muxVideoViaBrowserRecorder(
       video.addEventListener('seeked', onSeeked, { once: true });
       window.setTimeout(r, 120);
     });
-    drawAspectFittedFrameOnCanvas(ctx2d, video, srcW, srcH, width, height, videoFitMode);
+    drawAspectFittedFrameOnCanvas(
+      ctx2d,
+      video,
+      srcW,
+      srcH,
+      width,
+      height,
+      videoFitMode,
+      bgBlurScratchCanvas
+    );
 
     onProgress?.(10, `Đang ghép hình & giọng Khmer (${extension.toUpperCase()})...`);
 
@@ -1044,7 +1151,16 @@ export async function muxVideoViaBrowserRecorder(
     const drawLoop = () => {
       if (stopped) return;
       if (video.readyState >= 2) {
-        drawAspectFittedFrameOnCanvas(ctx2d, video, srcW, srcH, width, height, videoFitMode);
+        drawAspectFittedFrameOnCanvas(
+          ctx2d,
+          video,
+          srcW,
+          srcH,
+          width,
+          height,
+          videoFitMode,
+          bgBlurScratchCanvas
+        );
       }
       const elapsedSec = (performance.now() - playbackStartWallMs) / 1000;
       const pct = Math.min(96, Math.max(10, Math.round((elapsedSec / Math.max(0.2, targetDuration)) * 90 + 8)));

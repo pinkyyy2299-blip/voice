@@ -316,6 +316,15 @@ export function isFixedWidthCoverPreset(preset: SubtitlePresetId): boolean {
   );
 }
 
+/**
+ * Returns true when the subtitle style does NOT depend on live underlying video pixels
+ * (everything except `blur_bar`), allowing WebCodecs export to rasterize each cue once
+ * onto a reusable offscreen layer and blit via `drawImage` for subsequent frames.
+ */
+export function canCacheSubtitleCueLayer(style: Pick<SubtitleStyleConfig, 'preset'>): boolean {
+  return style.preset !== 'blur_bar';
+}
+
 export function sanitizeBoxHeightPercent(raw: number | undefined): number {
   if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
     return 0;

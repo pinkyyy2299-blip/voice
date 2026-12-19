@@ -247,35 +247,54 @@ export async function splitMonoSamplesIntoWavChunksAsync(
   const targetSampleRate =
     sampleRate > CHUNK_WAV_MAX_SAMPLE_RATE ? CHUNK_WAV_MAX_SAMPLE_RATE : sampleRate;
 
-  const chunks: AudioChunkSlice[] = [];
+  interface ChunkDescriptor {
+    chunkIndex: number;
+    startSec: number;
+    endSec: number;
+    startSample: number;
+    endSample: number;
+  }
+
+  const descriptors: ChunkDescriptor[] = [];
   for (let i = 0; i < totalChunks; i++) {
     const startSec = boundaries[i];
     const endSec = boundaries[i + 1];
     const startSample = Math.max(0, Math.floor(startSec * sampleRate));
     const endSample = Math.min(samples.length, Math.ceil(endSec * sampleRate));
     if (endSample <= startSample) continue;
-
-    const rawSlice = samples.subarray(startSample, endSample);
-    const isDownsampled = sampleRate > CHUNK_WAV_MAX_SAMPLE_RATE;
-    const slice = isDownsampled
-      ? downsampleMonoSamplesLinear(rawSlice, sampleRate, CHUNK_WAV_MAX_SAMPLE_RATE)
-      : rawSlice;
-    const wavAb = await encodeWav16BitPcmAsync([slice], targetSampleRate, {
-      transferInputs: isDownsampled,
-    });
-    const wavBlob = new Blob([wavAb], { type: 'audio/wav' });
-
-    chunks.push({
+    descriptors.push({
       chunkIndex: i,
-      totalChunks,
-      offsetSeconds: startSec,
-      durationSeconds: Math.max(0.1, endSec - startSec),
-      wavBlob,
-      sizeBytes: wavBlob.size,
-      mimeType: 'audio/wav',
-      sampleRate: targetSampleRate,
+      startSec,
+      endSec,
+      startSample,
+      endSample,
     });
   }
+
+  const isDownsampled = sampleRate > CHUNK_WAV_MAX_SAMPLE_RATE;
+  const chunks = await Promise.all(
+    descriptors.map(async (desc): Promise<AudioChunkSlice> => {
+      const rawSlice = samples.subarray(desc.startSample, desc.endSample);
+      const slice = isDownsampled
+        ? downsampleMonoSamplesLinear(rawSlice, sampleRate, CHUNK_WAV_MAX_SAMPLE_RATE)
+        : rawSlice;
+      const wavAb = await encodeWav16BitPcmAsync([slice], targetSampleRate, {
+        transferInputs: isDownsampled,
+      });
+      const wavBlob = new Blob([wavAb], { type: 'audio/wav' });
+
+      return {
+        chunkIndex: desc.chunkIndex,
+        totalChunks,
+        offsetSeconds: desc.startSec,
+        durationSeconds: Math.max(0.1, desc.endSec - desc.startSec),
+        wavBlob,
+        sizeBytes: wavBlob.size,
+        mimeType: 'audio/wav',
+        sampleRate: targetSampleRate,
+      };
+    })
+  );
 
   return chunks;
 }
@@ -914,15 +933,30 @@ export function mergeChunkedMediaResponses(
           ? 'duo'
           : 'single';
 
+  const formatSpeakerSummaryEntry = (ch: { name: string; gender: string }) =>
+    `${ch.gender === 'male' ? 'Nam' : ch.gender === 'female' ? 'Nữ' : 'Người nói'} (${ch.name})`;
+
+  const resolvedSpeakersSummary =
+    detectedMode === 'single' && finalChars[0]
+      ? `${finalChars[0].gender === 'male' ? 'Nam' : finalChars[0].gender === 'female' ? 'Nữ' : '1 giọng'} (${finalChars[0].name})`
+      : detectedMode === 'duo' &&
+          finalChars.length >= 2 &&
+          (firstNorm.characters.length < 2 || !firstNorm.speakersSummary.trim())
+        ? finalChars.slice(0, 4).map(formatSpeakerSummaryEntry).join(' & ')
+        : firstNorm.speakersSummary;
+
+  const resolvedRelationship =
+    detectedMode === 'single'
+      ? ''
+      : normalizedChunks.find((c) => (c.relationship || '').trim().length > 0)?.relationship?.trim() ??
+        firstNorm.relationship;
+
   return {
     detectedMode,
     speakerMode: detectedMode,
     speakerCount: detectedMode === 'duo' ? Math.max(2, finalChars.length) : 1,
-    speakersSummary:
-      detectedMode === 'single' && finalChars[0]
-        ? `${finalChars[0].gender === 'male' ? 'Nam' : finalChars[0].gender === 'female' ? 'Nữ' : '1 giọng'} (${finalChars[0].name})`
-        : firstNorm.speakersSummary,
-    relationship: detectedMode === 'single' ? '' : firstNorm.relationship,
+    speakersSummary: resolvedSpeakersSummary,
+    relationship: resolvedRelationship,
     reason: firstNorm.reason,
     title: firstNorm.title,
     detectedLanguage: firstNorm.detectedLanguage,

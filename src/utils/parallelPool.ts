@@ -153,7 +153,7 @@ export async function runAdaptiveParallelPool<T, R>(
   let wasThrottled = false;
   let fatalError: unknown = null;
   let settled = false;
-  let launchCount = 0;
+  let nextAllowedLaunchMs = 0;
 
   const results = new Array<R>(total);
 
@@ -248,15 +248,17 @@ export async function runAdaptiveParallelPool<T, R>(
 
       while (!settled && !fatalError && inFlight < activeLimit && nextIndex < total) {
         const currentIndex = nextIndex++;
-        const launchOrder = launchCount++;
         inFlight += 1;
         if (inFlight > maxConcurrentObserved) {
           maxConcurrentObserved = inFlight;
         }
 
+        const now = Date.now();
+        const scheduledAt = Math.max(now, nextAllowedLaunchMs);
+        nextAllowedLaunchMs = scheduledAt + launchStaggerMs;
         const staggerDelay =
-          launchStaggerMs > 0 && launchOrder > 0
-            ? Math.min(launchStaggerMs * Math.min(launchOrder, activeLimit), launchStaggerMs * 2)
+          launchStaggerMs > 0
+            ? Math.min(Math.max(0, scheduledAt - now), launchStaggerMs * 2)
             : 0;
 
         void (async () => {

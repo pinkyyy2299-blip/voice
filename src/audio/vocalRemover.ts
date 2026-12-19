@@ -66,15 +66,15 @@ export interface ExtractInstrumentalOptions {
   hasVocalRemovalApi?: boolean;
   signal?: AbortSignal;
   apiEndpoint?: string;
-  /** Interval between async Demucs poll requests when server returns HTTP 202. Default: 2500ms. */
+  /** Interval between async Demucs poll requests when server returns HTTP 202. Defaults to adaptive 1200ms (<15s) / 2000ms (>=15s). */
   pollIntervalMs?: number;
-  /** Maximum total wait time for async Demucs polling. Default: 120000ms. */
+  /** Maximum total wait time for async Demucs polling. Default: 75000ms. */
   maxAsyncPollMs?: number;
 }
 
 export const MAX_VERCEL_BINARY_UPLOAD_BYTES = 4 * 1024 * 1024; // Strict <= 4.0 MB ceiling for Vercel 4.5 MB limit
 export const DEMUCS_ASYNC_POLL_INTERVAL_MS = 2_500;
-export const DEMUCS_ASYNC_POLL_MAX_MS = 120_000;
+export const DEMUCS_ASYNC_POLL_MAX_MS = 75_000;
 export const SPEECH_ONLY_BG_RMS_THRESHOLD = 0.015;
 const STEREO_DIFF_RMS_THRESHOLD = 0.008;
 const CROSSOVER_FREQ_HZ = 160;
@@ -1153,12 +1153,12 @@ export async function extractInstrumentalTrack(
                 reason: 'Phản hồi Demucs thiếu mã xác thực theo dõi tiến trình (pollToken).',
               };
             } else {
-              const pollIntervalMs = Math.max(
-                10,
-                options.pollIntervalMs ?? DEMUCS_ASYNC_POLL_INTERVAL_MS
-              );
+              const explicitPollIntervalMs =
+                typeof options.pollIntervalMs === 'number' && Number.isFinite(options.pollIntervalMs)
+                  ? Math.max(10, options.pollIntervalMs)
+                  : null;
               const maxAsyncPollMs = Math.max(
-                pollIntervalMs,
+                explicitPollIntervalMs ?? 1_200,
                 options.maxAsyncPollMs ?? DEMUCS_ASYNC_POLL_MAX_MS
               );
               const pollStartedAt = Date.now();
@@ -1179,14 +1179,21 @@ export async function extractInstrumentalTrack(
               let activePollToken = outcome.pollToken;
 
               while (outcome.kind === 'pending') {
-                if (Date.now() - pollStartedAt >= maxAsyncPollMs) {
+                const elapsedMs = Date.now() - pollStartedAt;
+                if (elapsedMs >= maxAsyncPollMs) {
                   outcome = {
                     kind: 'error',
                     reason: `Tách giọng AI Demucs vượt quá thời gian chờ (${Math.round(maxAsyncPollMs / 1000)} giây).`,
                   };
                   break;
                 }
-                await waitWithAbort(pollIntervalMs, options.signal);
+                const currentPollIntervalMs =
+                  explicitPollIntervalMs !== null
+                    ? explicitPollIntervalMs
+                    : elapsedMs < 15_000
+                      ? 1_200
+                      : 2_000;
+                await waitWithAbort(currentPollIntervalMs, options.signal);
                 const pollUrl = `${endpoint}${pollSeparator}token=${encodeURIComponent(activePollToken)}`;
                 const pollRes = await fetch(pollUrl, {
                   method: 'GET',

@@ -4,6 +4,7 @@ import {
   buildFfmpegSubtitleOverlayArgs,
   canUseOnePassWebCodecsMux,
   collectHardsubExportFonts,
+  computeEffectiveHardsubDurationSec,
   computeHardsubAudioChunkTimestampUs,
   computeHardsubAudioTimingPlan,
   computeHardsubFramePlan,
@@ -11,13 +12,20 @@ import {
   computeSafeHardsubDimensions,
   computeTargetExportDimensions,
   doesExportNeedBlurScratchCanvas,
+  drawVideoFrameWithAspectFit,
+  exportVideoViaWebCodecsGpu,
+  FFMPEG_OVERLAY_MAX_CUES_PER_PASS,
+  FFMPEG_OVERLAY_MAX_TOTAL_CUES,
   fitPlanarStereoToExactLength,
   pickHardsubEncoderBitrate,
+  planFfmpegSubtitleOverlayBatches,
   resolveHardsubExportCueStyles,
 } from './hardsubExporter';
 import {
+  canCacheSubtitleCueLayer,
   DEFAULT_SUBTITLE_STYLE_CONFIG,
   type HardsubCue,
+  type SubtitlePresetId,
 } from '../utils/khmerSubtitleRenderer';
 
 describe('hardsubExporter pure helpers', () => {
@@ -317,6 +325,150 @@ describe('hardsubExporter pure helpers', () => {
     assert.ok(fc.includes('aresample=async=1:first_pts=0[aout]'));
     assert.equal(origArgs[origArgs.indexOf('-vsync') + 1], 'cfr');
     assert.equal(origArgs[origArgs.indexOf('-r') + 1], '25');
+  });
+
+  it('downsamples blur_pad background via 1/8 scratch canvas with blur(3px) instead of full-res blur(24px)', () => {
+    const mainFilters: string[] = [];
+    const mainDrawCalls: Array<{ img: unknown; w: number; h: number }> = [];
+    const mainFillRects: Array<{ fillStyle: string; w: number; h: number }> = [];
+    let mainSmoothing: boolean | undefined;
+
+    const scratchFilters: string[] = [];
+    const scratchDrawCalls: Array<{ img: unknown; dx: number; dy: number; dw: number; dh: number }> =
+      [];
+
+    const scratchCtx = {
+      filter: 'none',
+      clearRect: () => {},
+      save: () => {},
+      restore: () => {},
+      drawImage: (img: unknown, dx: number, dy: number, dw: number, dh: number) => {
+        scratchFilters.push(scratchCtx.filter);
+        scratchDrawCalls.push({ img, dx, dy, dw, dh });
+      },
+    };
+
+    const scratchCanvas = {
+      width: 0,
+      height: 0,
+      getContext: (type: string) => (type === '2d' ? scratchCtx : null),
+    } as unknown as HTMLCanvasElement;
+
+    const mainCtx = {
+      filter: 'none',
+      fillStyle: '',
+      imageSmoothingEnabled: false,
+      save: () => {},
+      restore: () => {},
+      fillRect: (_x: number, _y: number, w: number, h: number) => {
+        mainFillRects.push({ fillStyle: String(mainCtx.fillStyle), w, h });
+      },
+      drawImage: (...args: unknown[]) => {
+        const img = args[0];
+        const dw = Number(args.length >= 9 ? args[7] : args[3]);
+        const dh = Number(args.length >= 9 ? args[8] : args[4]);
+        mainFilters.push(mainCtx.filter);
+        if (img === scratchCanvas) {
+          mainSmoothing = mainCtx.imageSmoothingEnabled;
+        }
+        mainDrawCalls.push({ img, w: dw, h: dh });
+      },
+    } as unknown as CanvasRenderingContext2D;
+
+    const fakeVideo = {
+      videoWidth: 1920,
+      videoHeight: 1080,
+    } as unknown as HTMLVideoElement;
+
+    drawVideoFrameWithAspectFit(
+      mainCtx,
+      fakeVideo,
+      1920,
+      1080,
+      1080,
+      1920,
+      'blur_pad',
+      scratchCanvas
+    );
+
+    // 1080/8 = 135, 1920/8 = 240
+    assert.equal(scratchCanvas.width, 135);
+    assert.equal(scratchCanvas.height, 240);
+    assert.equal(scratchDrawCalls.length, 1);
+    assert.equal(scratchFilters[0], 'blur(3px)');
+
+    // Main canvas upscales scratch canvas smoothly (no blur(24px) on main ctx), draws scrim, then draws crisp foreground
+    assert.equal(mainSmoothing, true);
+    assert.ok(!mainFilters.some((f) => f.includes('24px')));
+    assert.equal(mainDrawCalls.length, 2);
+    assert.equal(mainDrawCalls[0].img, scratchCanvas);
+    assert.equal(mainDrawCalls[0].w, 1080);
+    assert.equal(mainDrawCalls[0].h, 1920);
+    assert.equal(mainDrawCalls[1].img, fakeVideo);
+    assert.ok(mainFillRects.some((r) => r.fillStyle === 'rgba(0, 0, 0, 0.35)'));
+  });
+
+  it('allows per-cue bitmap caching for all non-blur_bar subtitle presets and disables it for blur_bar', () => {
+    const cacheablePresets: SubtitlePresetId[] = [
+      'solid_black',
+      'full_band',
+      'solid_white',
+      'tiktok',
+      'ads_yellow',
+      'cover_box',
+      'bilingual',
+    ];
+    for (const preset of cacheablePresets) {
+      assert.equal(canCacheSubtitleCueLayer({ preset }), true);
+    }
+    assert.equal(canCacheSubtitleCueLayer({ preset: 'blur_bar' }), false);
+  });
+
+  it('extends 1-Pass effective duration up to +3s when dubbed audio outlasts source video without shrinking shorter audio', () => {
+    // Audio shorter than video -> keeps video duration
+    assert.equal(computeEffectiveHardsubDurationSec(10.0, 9.2), 10.0);
+    // Audio slightly longer (+1.4s) -> extends cleanly to match audio
+    assert.equal(computeEffectiveHardsubDurationSec(10.0, 11.4), 11.4);
+    // Audio much longer (+6.0s) -> caps strictly at videoDuration + 3.0s
+    assert.equal(computeEffectiveHardsubDurationSec(10.0, 16.0), 13.0);
+    // Invalid audio duration falls back to video duration
+    assert.equal(computeEffectiveHardsubDurationSec(10.0, undefined), 10.0);
+  });
+
+  it('splits FFmpeg PNG overlay cues into bounded 60-cue passes up to 120 cues and reports truncation cleanly', () => {
+    const makeCues = (count: number): HardsubCue[] =>
+      Array.from({ length: count }, (_, idx) => ({
+        lineId: `line-${idx}`,
+        index: idx,
+        startSec: idx * 1.5,
+        endSec: idx * 1.5 + 1.2,
+        khmerText: `សួស្តី ${idx}`,
+        vietnameseText: '',
+      }));
+
+    assert.equal(FFMPEG_OVERLAY_MAX_CUES_PER_PASS, 60);
+    assert.equal(FFMPEG_OVERLAY_MAX_TOTAL_CUES, 120);
+
+    const smallPlan = planFfmpegSubtitleOverlayBatches(makeCues(42));
+    assert.equal(smallPlan.batches.length, 1);
+    assert.equal(smallPlan.batches[0].length, 42);
+    assert.equal(smallPlan.includedCount, 42);
+    assert.equal(smallPlan.truncatedCount, 0);
+
+    const twoPassPlan = planFfmpegSubtitleOverlayBatches(makeCues(85));
+    assert.equal(twoPassPlan.batches.length, 2);
+    assert.equal(twoPassPlan.batches[0].length, 60);
+    assert.equal(twoPassPlan.batches[1].length, 25);
+    assert.equal(twoPassPlan.includedCount, 85);
+    assert.equal(twoPassPlan.truncatedCount, 0);
+
+    const cappedPlan = planFfmpegSubtitleOverlayBatches(makeCues(135));
+    assert.equal(cappedPlan.batches.length, 2);
+    assert.equal(cappedPlan.batches[0].length, 60);
+    assert.equal(cappedPlan.batches[1].length, 60);
+    assert.equal(cappedPlan.includedCount, 120);
+    assert.equal(cappedPlan.truncatedCount, 15);
+    assert.equal(typeof exportVideoViaWebCodecsGpu, 'function');
   });
 });
 

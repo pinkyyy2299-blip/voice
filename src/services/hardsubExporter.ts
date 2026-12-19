@@ -14,6 +14,8 @@ import {
   resolveAspectExportDimensions,
 } from '../audio/ffmpegCommandBuilder';
 import {
+  DEFAULT_SUBTITLE_STYLE_CONFIG,
+  canCacheSubtitleCueLayer,
   drawSubtitleOnCanvas,
   ensureKhmerFontsReady,
   findActiveHardsubCue,
@@ -35,9 +37,27 @@ export interface HardsubExportOptions {
   subtitleStyle: SubtitleStyleConfig;
   exportAspectRatio?: ExportAspectRatio;
   videoFitMode?: VideoFitMode;
+  targetFps?: number;
   signal?: AbortSignal;
   onProgress?: (percent: number, label: string) => void;
   onFallbackMode?: (reason: string) => void;
+}
+
+export interface WebCodecsGpuExportOptions {
+  videoUrl: string;
+  videoFile?: File | null;
+  videoFileName?: string;
+  videoDurationSec?: number;
+  audioBlob: Blob;
+  originalVolume?: number;
+  dubbedVolume?: number;
+  cues?: HardsubCue[];
+  subtitleStyle?: SubtitleStyleConfig;
+  exportAspectRatio?: ExportAspectRatio;
+  videoFitMode?: VideoFitMode;
+  targetFps?: number;
+  signal?: AbortSignal;
+  onProgress?: (percent: number, label: string) => void;
 }
 
 export interface SafeDimensions {
@@ -105,7 +125,8 @@ export function drawVideoFrameWithAspectFit(
   srcHeight: number,
   targetWidth: number,
   targetHeight: number,
-  fitMode: VideoFitMode = 'blur_pad'
+  fitMode: VideoFitMode = 'blur_pad',
+  bgBlurScratchCanvas?: HTMLCanvasElement | null
 ): void {
   const sw = Math.max(2, srcWidth);
   const sh = Math.max(2, srcHeight);
@@ -127,21 +148,58 @@ export function drawVideoFrameWithAspectFit(
     return;
   }
 
-  // blur_pad: full-bleed blurred background + subtle dark scrim + sharp centered video
-  const scaleCover = Math.max(targetWidth / sw, targetHeight / sh) * 1.06;
-  const bgW = sw * scaleCover;
-  const bgH = sh * scaleCover;
-  const bgX = (targetWidth - bgW) / 2;
-  const bgY = (targetHeight - bgH) / 2;
+  // blur_pad: 1/8 downsampled blur (30–50x faster than full-frame blur(24px)) + dark scrim + sharp centered video
+  let drewDownsampledBlur = false;
+  if (bgBlurScratchCanvas) {
+    const smallW = Math.max(64, Math.round(targetWidth / 8));
+    const smallH = Math.max(64, Math.round(targetHeight / 8));
+    if (bgBlurScratchCanvas.width !== smallW || bgBlurScratchCanvas.height !== smallH) {
+      bgBlurScratchCanvas.width = smallW;
+      bgBlurScratchCanvas.height = smallH;
+    }
+    const bctx =
+      bgBlurScratchCanvas.getContext('2d', { alpha: false }) ??
+      bgBlurScratchCanvas.getContext('2d');
+    if (bctx) {
+      const scaleCoverSmall = Math.max(smallW / sw, smallH / sh) * 1.06;
+      const smallBgW = sw * scaleCoverSmall;
+      const smallBgH = sh * scaleCoverSmall;
+      const smallBgX = (smallW - smallBgW) / 2;
+      const smallBgY = (smallH - smallBgH) / 2;
 
-  ctx.save();
-  try {
-    ctx.filter = 'blur(24px)';
-  } catch {
-    // Ignore if browser canvas lacks CSS filter support
+      bctx.save();
+      try {
+        bctx.filter = 'blur(3px)';
+      } catch {
+        // Ignore if browser canvas lacks CSS filter support
+      }
+      bctx.drawImage(video, smallBgX, smallBgY, smallBgW, smallBgH);
+      bctx.restore();
+
+      ctx.save();
+      ctx.imageSmoothingEnabled = true;
+      ctx.drawImage(bgBlurScratchCanvas, 0, 0, smallW, smallH, 0, 0, targetWidth, targetHeight);
+      ctx.restore();
+      drewDownsampledBlur = true;
+    }
   }
-  ctx.drawImage(video, bgX, bgY, bgW, bgH);
-  ctx.restore();
+
+  if (!drewDownsampledBlur) {
+    const scaleCover = Math.max(targetWidth / sw, targetHeight / sh) * 1.06;
+    const bgW = sw * scaleCover;
+    const bgH = sh * scaleCover;
+    const bgX = (targetWidth - bgW) / 2;
+    const bgY = (targetHeight - bgH) / 2;
+
+    ctx.save();
+    try {
+      ctx.filter = 'blur(24px)';
+    } catch {
+      // Ignore if browser canvas lacks CSS filter support
+    }
+    ctx.drawImage(video, bgX, bgY, bgW, bgH);
+    ctx.restore();
+  }
 
   ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
   ctx.fillRect(0, 0, targetWidth, targetHeight);
@@ -265,6 +323,59 @@ export function computeHardsubFramePlan(durationSec: number, fps: number): Hards
 export function computeHardsubFrameTimestampUs(frameIdx: number, fps: number): number {
   const safeFps = clampTargetFps(fps);
   return Math.round((Math.max(0, frameIdx) * 1_000_000) / safeFps);
+}
+
+/**
+ * Extends encoded video duration up to `maxTailExtensionSec` (default 3.0s) when 1-Pass dubbed audio
+ * is longer than the source video, preventing the final Khmer sentence from being cut off mid-word.
+ */
+export function computeEffectiveHardsubDurationSec(
+  videoDurationSec: number,
+  audioDurationSec?: number | null,
+  maxTailExtensionSec = 3.0
+): number {
+  const safeVideoDur =
+    Number.isFinite(videoDurationSec) && videoDurationSec > 0 ? videoDurationSec : 5;
+  if (
+    typeof audioDurationSec === 'number' &&
+    Number.isFinite(audioDurationSec) &&
+    audioDurationSec > safeVideoDur
+  ) {
+    return Math.min(safeVideoDur + Math.max(0, maxTailExtensionSec), audioDurationSec);
+  }
+  return safeVideoDur;
+}
+
+export const FFMPEG_OVERLAY_MAX_CUES_PER_PASS = 60;
+export const FFMPEG_OVERLAY_MAX_TOTAL_CUES = 120;
+
+export interface FfmpegOverlayBatchPlan<T> {
+  batches: T[][];
+  includedCount: number;
+  truncatedCount: number;
+}
+
+/**
+ * Splits FFmpeg PNG subtitle cues into bounded batches (60 overlays/pass, up to 2 passes / 120 cues)
+ * so long scripts beyond 60 cues are rendered across 2 passes instead of silently dropped.
+ */
+export function planFfmpegSubtitleOverlayBatches<T>(
+  cues: readonly T[],
+  maxPerPass = FFMPEG_OVERLAY_MAX_CUES_PER_PASS,
+  maxTotalCues = FFMPEG_OVERLAY_MAX_TOTAL_CUES
+): FfmpegOverlayBatchPlan<T> {
+  const safePerPass = Math.max(1, Math.floor(maxPerPass));
+  const safeMaxTotal = Math.max(safePerPass, Math.floor(maxTotalCues));
+  const capped = cues.slice(0, safeMaxTotal);
+  const batches: T[][] = [];
+  for (let i = 0; i < capped.length; i += safePerPass) {
+    batches.push(capped.slice(i, i + safePerPass));
+  }
+  return {
+    batches,
+    includedCount: capped.length,
+    truncatedCount: Math.max(0, cues.length - capped.length),
+  };
 }
 
 export interface HardsubAudioTimingPlan {
@@ -551,13 +662,11 @@ async function seekVideoToTime(
       resolve();
     };
 
-    const waitOnePaintThenFinish = () => {
+    const finishOnMicrotask = () => {
       if (settled) return;
-      if (typeof window.requestAnimationFrame === 'function') {
-        window.requestAnimationFrame(() => finish());
-      } else {
+      Promise.resolve().then(() => {
         finish();
-      }
+      });
     };
 
     const onFramePresented = () => {
@@ -570,15 +679,14 @@ async function seekVideoToTime(
 
     const onSeeked = () => {
       seekedFired = true;
-      if (!hasRvfc || frameReady) {
-        waitOnePaintThenFinish();
+      if (!hasRvfc || frameReady || video.readyState >= 2) {
+        finishOnMicrotask();
         return;
       }
-      // If browser decoded a new frame, rvfc fires within a few ms; if paused seek landed
-      // on the same decoded frame, fallback cleanly after 32ms + 1 paint without hanging.
+      // Waiting for rvfc after seeked: bound fallback wait to 10ms then finish() immediately (no rAF)
       postSeekTimer = window.setTimeout(() => {
-        waitOnePaintThenFinish();
-      }, 32);
+        finish();
+      }, 10);
     };
 
     const onAbort = () => {
@@ -815,6 +923,7 @@ async function muxHardsubVideoWithAudioAndOriginal(params: {
         originalVolume: 0,
         dubbedVolume,
         forceCfrSync: false,
+        _disableWebCodecsGpuShortcut: true,
         signal,
         onProgress: (pct, label) => {
           const mapped = 85 + Math.round((pct / 100) * 15);
@@ -968,15 +1077,24 @@ async function exportHardsubViaWebCodecs(
     subtitleStyle,
     exportAspectRatio = '9:16',
     videoFitMode = 'blur_pad',
+    targetFps,
     signal,
     onProgress,
   } = options;
 
+  const hasSubtitles = Array.isArray(cues) && cues.length > 0;
   checkAbort(signal);
-  onProgress?.(3, 'Đang nạp font Khmer & chuẩn bị bộ mã hóa GPU...');
-  await Promise.all(
-    collectHardsubExportFonts(cues, subtitleStyle).map((font) => ensureKhmerFontsReady(font))
+  onProgress?.(
+    3,
+    hasSubtitles
+      ? 'Đang nạp font Khmer & chuẩn bị bộ mã hóa GPU...'
+      : 'Đang chuẩn bị bộ mã hóa GPU WebCodecs...'
   );
+  if (hasSubtitles) {
+    await Promise.all(
+      collectHardsubExportFonts(cues, subtitleStyle).map((font) => ensureKhmerFontsReady(font))
+    );
+  }
 
   const video = await loadVideoElement(videoUrl, signal);
   const srcWidth = video.videoWidth || 1280;
@@ -993,7 +1111,12 @@ async function exportHardsubViaWebCodecs(
     srcHeight,
     exportAspectRatio
   );
-  const fps = durationSec > 180 ? 25 : 30;
+  const fps =
+    typeof targetFps === 'number' && Number.isFinite(targetFps) && targetFps > 0
+      ? clampTargetFps(targetFps)
+      : durationSec > 180
+        ? 25
+        : 30;
   const encoderConfig = await resolveSupportedH264EncoderConfig(width, height, fps);
 
   if (!encoderConfig) {
@@ -1011,7 +1134,7 @@ async function exportHardsubViaWebCodecs(
     video.pause();
     video.removeAttribute('src');
     video.load();
-    throw new Error('Không thể khởi tạo Canvas 2D để vẽ phụ đề.');
+    throw new Error('Không thể khởi tạo Canvas 2D để vẽ khung hình video.');
   }
 
   const aacConfig = await resolveSupportedAacAudioEncoderConfig();
@@ -1106,19 +1229,44 @@ async function exportHardsubViaWebCodecs(
 
   encoder.configure(encoderConfig);
 
-  const framePlan = computeHardsubFramePlan(durationSec, fps);
+  // In 1-Pass mode, extend encoded duration up to +3.0s if dubbed Khmer audio extends past source video
+  const audioDurSec =
+    decodedPlanarAudio && decodedPlanarAudio.sampleRate > 0
+      ? decodedPlanarAudio.length / decodedPlanarAudio.sampleRate
+      : null;
+  const effectiveDurationSec =
+    useOnePass && decodedPlanarAudio
+      ? computeEffectiveHardsubDurationSec(durationSec, audioDurSec, 3.0)
+      : durationSec;
+
+  const framePlan = computeHardsubFramePlan(effectiveDurationSec, fps);
   const { totalFrames, frameDurationUs, videoDurationSec: exactVideoDurationSec } = framePlan;
-  const blurScratchCanvas = doesExportNeedBlurScratchCanvas(cues, subtitleStyle)
-    ? document.createElement('canvas')
-    : null;
+  const blurScratchCanvas =
+    hasSubtitles && doesExportNeedBlurScratchCanvas(cues, subtitleStyle)
+      ? document.createElement('canvas')
+      : null;
+  const bgBlurScratchCanvas =
+    videoFitMode === 'blur_pad' ? document.createElement('canvas') : null;
+  let cachedCueLayer: {
+    lineId: string;
+    canvas: HTMLCanvasElement;
+    ctx: CanvasRenderingContext2D;
+    hasContent: boolean;
+  } | null = null;
 
   try {
     onProgress?.(
       6,
       audioEncoder
-        ? `Đang ghi phụ đề GPU 1-Pass (${width}×${height} @ ${fps}fps)...`
-        : `Đang ghi phụ đề Khmer GPU (${width}×${height} @ ${fps}fps)...`
+        ? hasSubtitles
+          ? `Đang ghi phụ đề GPU 1-Pass (${width}×${height} @ ${fps}fps)...`
+          : `Đang xuất video GPU 1-Pass (${width}×${height} @ ${fps}fps)...`
+        : hasSubtitles
+          ? `Đang ghi phụ đề Khmer GPU (${width}×${height} @ ${fps}fps)...`
+          : `Đang xuất video GPU (${width}×${height} @ ${fps}fps)...`
     );
+
+    const maxSeekSec = Math.max(0, durationSec - 0.002);
 
     for (let frameIdx = 0; frameIdx < totalFrames; frameIdx += 1) {
       checkAbort(signal);
@@ -1128,8 +1276,10 @@ async function exportHardsubViaWebCodecs(
 
       await waitForEncoderBackpressure(encoder, signal);
 
-      const tSec = Math.min(Math.max(0, durationSec - 0.002), frameIdx / fps);
-      await seekVideoToTime(video, tSec, signal);
+      const frameTimeSec = frameIdx / fps;
+      // Hold final video frame cleanly whenever effectiveDurationSec extends past source video
+      const seekSec = Math.min(maxSeekSec, frameTimeSec);
+      await seekVideoToTime(video, seekSec, signal);
 
       drawVideoFrameWithAspectFit(
         ctx,
@@ -1138,26 +1288,75 @@ async function exportHardsubViaWebCodecs(
         srcHeight,
         width,
         height,
-        videoFitMode
+        videoFitMode,
+        bgBlurScratchCanvas
       );
 
-      const activeCue = findActiveHardsubCue(cues, tSec);
+      const activeCue = hasSubtitles ? findActiveHardsubCue(cues, frameTimeSec) : null;
       if (activeCue) {
         const effectiveStyle = resolveSubtitleStyleForSegment(
           subtitleStyle,
           activeCue.styleOverride
         );
-        drawSubtitleOnCanvas(
-          ctx,
-          width,
-          height,
-          { ...activeCue, styleOverride: undefined },
-          effectiveStyle,
-          {
-            hasVideoBackground: true,
-            blurScratchCanvas,
+        if (canCacheSubtitleCueLayer(effectiveStyle)) {
+          if (!cachedCueLayer) {
+            const cueCanvas = document.createElement('canvas');
+            cueCanvas.width = width;
+            cueCanvas.height = height;
+            const cueCtx = cueCanvas.getContext('2d');
+            if (cueCtx) {
+              cachedCueLayer = {
+                lineId: '',
+                canvas: cueCanvas,
+                ctx: cueCtx,
+                hasContent: false,
+              };
+            }
           }
-        );
+          const cueCacheKey = activeCue.lineId || `cue_${activeCue.index}`;
+          if (cachedCueLayer) {
+            if (cachedCueLayer.lineId !== cueCacheKey) {
+              cachedCueLayer.ctx.clearRect(0, 0, width, height);
+              const drawn = drawSubtitleOnCanvas(
+                cachedCueLayer.ctx,
+                width,
+                height,
+                { ...activeCue, styleOverride: undefined },
+                effectiveStyle,
+                { hasVideoBackground: false }
+              );
+              cachedCueLayer.lineId = cueCacheKey;
+              cachedCueLayer.hasContent = Boolean(drawn);
+            }
+            if (cachedCueLayer.hasContent) {
+              ctx.drawImage(cachedCueLayer.canvas, 0, 0);
+            }
+          } else {
+            drawSubtitleOnCanvas(
+              ctx,
+              width,
+              height,
+              { ...activeCue, styleOverride: undefined },
+              effectiveStyle,
+              {
+                hasVideoBackground: true,
+                blurScratchCanvas,
+              }
+            );
+          }
+        } else {
+          drawSubtitleOnCanvas(
+            ctx,
+            width,
+            height,
+            { ...activeCue, styleOverride: undefined },
+            effectiveStyle,
+            {
+              hasVideoBackground: true,
+              blurScratchCanvas,
+            }
+          );
+        }
       }
 
       const timestampUs = computeHardsubFrameTimestampUs(frameIdx, fps);
@@ -1178,8 +1377,12 @@ async function exportHardsubViaWebCodecs(
         onProgress?.(
           Math.min(audioEncoder ? 82 : 84, pct),
           audioEncoder
-            ? `Đang ghi phụ đề GPU 1-Pass (${frameIdx + 1}/${totalFrames} khung hình)...`
-            : `Đang ghi phụ đề GPU (${frameIdx + 1}/${totalFrames} khung hình)...`
+            ? hasSubtitles
+              ? `Đang ghi phụ đề GPU 1-Pass (${frameIdx + 1}/${totalFrames} khung hình)...`
+              : `Đang xuất video GPU 1-Pass (${frameIdx + 1}/${totalFrames} khung hình)...`
+            : hasSubtitles
+              ? `Đang ghi phụ đề GPU (${frameIdx + 1}/${totalFrames} khung hình)...`
+              : `Đang xuất video GPU (${frameIdx + 1}/${totalFrames} khung hình)...`
         );
       }
     }
@@ -1245,14 +1448,19 @@ async function exportHardsubViaWebCodecs(
       muxer.finalize();
 
       const finalBlob = new Blob([target.buffer], { type: 'video/mp4' });
-      onProgress?.(100, 'Hoàn tất xuất video MP4 kèm phụ đề Khmer (GPU 1-Pass)!');
+      onProgress?.(
+        100,
+        hasSubtitles
+          ? 'Hoàn tất xuất video MP4 kèm phụ đề Khmer (GPU 1-Pass)!'
+          : 'Hoàn tất xuất video MP4 (GPU 1-Pass)!'
+      );
       return {
         blob: finalBlob,
         mimeType: 'video/mp4',
         extension: 'mp4',
         engine: 'ffmpeg',
         muxMode: 'webcodecs_1pass',
-        durationSec,
+        durationSec: effectiveDurationSec,
         width,
         height,
         sizeBytes: finalBlob.size,
@@ -1389,15 +1597,6 @@ async function exportHardsubViaFfmpegPngFallback(
   const outputPath = `hs_fb_out_${runId}.mp4`;
   const tempFiles: string[] = [videoPath, audioPath, outputPath];
 
-  const onFfmpegProgress = ({ progress }: { progress: number }) => {
-    const safeP = Number.isFinite(progress) ? Math.max(0, Math.min(1, progress)) : 0;
-    const mapped = 30 + Math.round(safeP * 67);
-    onProgress?.(
-      Math.min(97, mapped),
-      `Đang ghép phụ đề tương thích FFmpeg (${Math.round(safeP * 100)}%)...`
-    );
-  };
-
   try {
     const videoBytes = videoFile
       ? new Uint8Array(await videoFile.arrayBuffer())
@@ -1407,75 +1606,156 @@ async function exportHardsubViaFfmpegPngFallback(
     await ffmpeg.writeFile(videoPath, videoBytes);
     await ffmpeg.writeFile(audioPath, audioBytes);
 
-    // Cap maximum PNG overlay layers in a single FFmpeg filtergraph to avoid WASM RAM spikes
-    const activeCues = cues.slice(0, 60);
-    const overlayFiles: Array<{ path: string; startSec: number; endSec: number }> = [];
-
-    for (let i = 0; i < activeCues.length; i += 1) {
-      checkAbort(signal);
-      const cue = activeCues[i];
-      ctx.clearRect(0, 0, width, height);
-      const effectiveStyle = resolveSubtitleStyleForSegment(subtitleStyle, cue.styleOverride);
-      const drawn = drawSubtitleOnCanvas(
-        ctx,
-        width,
-        height,
-        { ...cue, styleOverride: undefined },
-        effectiveStyle
+    // Split into bounded batches (60 overlays/pass, up to 2 passes / 120 cues) so cues 61..120 are never silently dropped
+    const batchPlan = planFfmpegSubtitleOverlayBatches(cues);
+    if (batchPlan.truncatedCount > 0) {
+      onFallbackMode?.(
+        `Chế độ tương thích FFmpeg hỗ trợ tối đa ${FFMPEG_OVERLAY_MAX_TOTAL_CUES} câu phụ đề (${batchPlan.batches.length} lượt ghép) — đã giữ ${batchPlan.includedCount}/${cues.length} câu đầu và bỏ qua ${batchPlan.truncatedCount} câu vượt ngưỡng.`
       );
-      if (!drawn) continue;
-
-      const pngBytes = await canvasToPngUint8Array(canvas);
-      const pngPath = `hs_fb_sub_${runId}_${i}.png`;
-      await ffmpeg.writeFile(pngPath, pngBytes);
-      tempFiles.push(pngPath);
-      overlayFiles.push({
-        path: pngPath,
-        startSec: cue.startSec,
-        endSec: cue.endSec,
-      });
-
-      const prepPct = 10 + Math.round(((i + 1) / Math.max(1, activeCues.length)) * 18);
-      onProgress?.(prepPct, `Đang tạo lớp chữ Khmer (${i + 1}/${activeCues.length})...`);
     }
 
-    ffmpeg.on('progress', onFfmpegProgress);
-    const args = buildFfmpegSubtitleOverlayArgs({
-      videoInputPath: videoPath,
-      audioInputPath: audioPath,
-      overlayFiles,
-      outputPath,
-      width,
-      height,
-      originalVolume,
-      dubbedVolume,
-      hasOriginalAudio: clampOriginalVolumeRatio(originalVolume) > 0.001,
-      exportAspectRatio,
-      videoFitMode,
-    });
-
-    let exitCode = await ffmpeg.exec(args);
-    if (exitCode !== 0 && clampOriginalVolumeRatio(originalVolume) > 0.001) {
-      // Retry without original video audio stream in case source video is silent
-      const retryArgs = buildFfmpegSubtitleOverlayArgs({
-        videoInputPath: videoPath,
-        audioInputPath: audioPath,
-        overlayFiles,
-        outputPath,
-        width,
-        height,
-        originalVolume: 0,
-        dubbedVolume,
-        hasOriginalAudio: false,
-        exportAspectRatio,
-        videoFitMode,
-      });
-      exitCode = await ffmpeg.exec(retryArgs);
+    const totalPasses = Math.max(1, batchPlan.batches.length);
+    const pass1OutputPath = `hs_fb_pass1_${runId}.mp4`;
+    if (totalPasses > 1) {
+      tempFiles.push(pass1OutputPath);
     }
 
-    if (exitCode !== 0) {
-      resetCachedFfmpegInstance();
-      throw new Error(`FFmpeg PNG Overlay gặp lỗi (mã lỗi ${exitCode}).`);
+    let currentProgressBase = 30;
+    let currentProgressSpan = 67;
+    let currentPassLabel = 'Đang ghép phụ đề tương thích FFmpeg';
+
+    const onBatchFfmpegProgress = ({ progress }: { progress: number }) => {
+      const safeP = Number.isFinite(progress) ? Math.max(0, Math.min(1, progress)) : 0;
+      const mapped = currentProgressBase + Math.round(safeP * currentProgressSpan);
+      onProgress?.(
+        Math.min(97, mapped),
+        `${currentPassLabel} (${Math.round(safeP * 100)}%)...`
+      );
+    };
+
+    const renderAndWriteBatchOverlays = async (
+      batchCues: HardsubCue[],
+      passIdx: number,
+      prepStartPct: number,
+      prepSpanPct: number
+    ): Promise<{
+      overlayFiles: Array<{ path: string; startSec: number; endSec: number }>;
+      batchPngPaths: string[];
+    }> => {
+      const overlayFiles: Array<{ path: string; startSec: number; endSec: number }> = [];
+      const batchPngPaths: string[] = [];
+
+      for (let i = 0; i < batchCues.length; i += 1) {
+        checkAbort(signal);
+        const cue = batchCues[i];
+        ctx.clearRect(0, 0, width, height);
+        const effectiveStyle = resolveSubtitleStyleForSegment(subtitleStyle, cue.styleOverride);
+        const drawn = drawSubtitleOnCanvas(
+          ctx,
+          width,
+          height,
+          { ...cue, styleOverride: undefined },
+          effectiveStyle
+        );
+        if (!drawn) continue;
+
+        const pngBytes = await canvasToPngUint8Array(canvas);
+        const pngPath = `hs_fb_sub_${runId}_p${passIdx}_${i}.png`;
+        await ffmpeg.writeFile(pngPath, pngBytes);
+        tempFiles.push(pngPath);
+        batchPngPaths.push(pngPath);
+        overlayFiles.push({
+          path: pngPath,
+          startSec: cue.startSec,
+          endSec: cue.endSec,
+        });
+
+        const prepPct =
+          prepStartPct + Math.round(((i + 1) / Math.max(1, batchCues.length)) * prepSpanPct);
+        onProgress?.(
+          prepPct,
+          totalPasses > 1
+            ? `Đang tạo lớp chữ Khmer lượt ${passIdx + 1}/${totalPasses} (${i + 1}/${batchCues.length})...`
+            : `Đang tạo lớp chữ Khmer (${i + 1}/${batchCues.length})...`
+        );
+      }
+
+      return { overlayFiles, batchPngPaths };
+    };
+
+    ffmpeg.on('progress', onBatchFfmpegProgress);
+    try {
+      const passes = batchPlan.batches.length > 0 ? batchPlan.batches : [[]];
+      for (let passIdx = 0; passIdx < passes.length; passIdx += 1) {
+        const isFirstPass = passIdx === 0;
+        const isLastPass = passIdx === passes.length - 1;
+        const prepStartPct = totalPasses === 1 ? 10 : isFirstPass ? 8 : 54;
+        const prepSpanPct = totalPasses === 1 ? 18 : 10;
+        const { overlayFiles, batchPngPaths } = await renderAndWriteBatchOverlays(
+          passes[passIdx],
+          passIdx,
+          prepStartPct,
+          prepSpanPct
+        );
+
+        currentProgressBase = totalPasses === 1 ? 30 : isFirstPass ? 20 : 65;
+        currentProgressSpan = totalPasses === 1 ? 67 : isFirstPass ? 33 : 32;
+        currentPassLabel =
+          totalPasses > 1
+            ? `Đang ghép phụ đề tương thích FFmpeg (lượt ${passIdx + 1}/${totalPasses})`
+            : 'Đang ghép phụ đề tương thích FFmpeg';
+
+        const passVideoIn = isFirstPass ? videoPath : pass1OutputPath;
+        const passAudioIn = isFirstPass ? audioPath : pass1OutputPath;
+        const passOut = isLastPass ? outputPath : pass1OutputPath;
+        const passOrigVol = isFirstPass ? originalVolume : 0;
+        const passDubVol = isFirstPass ? dubbedVolume : 1;
+        const passHasOrigAudio = isFirstPass && clampOriginalVolumeRatio(originalVolume) > 0.001;
+        const passAspectRatio: ExportAspectRatio = isFirstPass ? exportAspectRatio : 'original';
+
+        const args = buildFfmpegSubtitleOverlayArgs({
+          videoInputPath: passVideoIn,
+          audioInputPath: passAudioIn,
+          overlayFiles,
+          outputPath: passOut,
+          width,
+          height,
+          originalVolume: passOrigVol,
+          dubbedVolume: passDubVol,
+          hasOriginalAudio: passHasOrigAudio,
+          exportAspectRatio: passAspectRatio,
+          videoFitMode,
+        });
+
+        let exitCode = await ffmpeg.exec(args);
+        if (exitCode !== 0 && passHasOrigAudio) {
+          // Retry without original video audio stream in case source video is silent
+          const retryArgs = buildFfmpegSubtitleOverlayArgs({
+            videoInputPath: passVideoIn,
+            audioInputPath: passAudioIn,
+            overlayFiles,
+            outputPath: passOut,
+            width,
+            height,
+            originalVolume: 0,
+            dubbedVolume: passDubVol,
+            hasOriginalAudio: false,
+            exportAspectRatio: passAspectRatio,
+            videoFitMode,
+          });
+          exitCode = await ffmpeg.exec(retryArgs);
+        }
+
+        // Release this pass's PNG overlays immediately before Pass 2 to bound WASM virtual FS RAM
+        await Promise.allSettled(batchPngPaths.map((p) => ffmpeg.deleteFile(p)));
+
+        if (exitCode !== 0) {
+          resetCachedFfmpegInstance();
+          throw new Error(`FFmpeg PNG Overlay gặp lỗi (mã lỗi ${exitCode}).`);
+        }
+      }
+    } finally {
+      ffmpeg.off('progress', onBatchFfmpegProgress);
     }
 
     const rawOut = await ffmpeg.readFile(outputPath);
@@ -1498,9 +1778,37 @@ async function exportHardsubViaFfmpegPngFallback(
       sizeBytes: finalBlob.size,
     };
   } finally {
-    ffmpeg.off('progress', onFfmpegProgress);
     await Promise.allSettled(tempFiles.map((f) => ffmpeg.deleteFile(f)));
   }
+}
+
+/**
+ * Runs the WebCodecs GPU 1-Pass pipeline (`VideoEncoder` H.264 + `AudioEncoder` AAC + `mp4-muxer`)
+ * for both subtitle-free exports (aspect-ratio reframing / CFR sync with `cues: []`) and hardsub exports.
+ */
+export async function exportVideoViaWebCodecsGpu(
+  options: WebCodecsGpuExportOptions
+): Promise<MuxVideoResult> {
+  checkAbort(options.signal);
+  if (!isWebCodecsHardsubSupported()) {
+    throw new Error('WEBCODECS_H264_UNSUPPORTED');
+  }
+  return exportHardsubViaWebCodecs({
+    videoUrl: options.videoUrl,
+    videoFile: options.videoFile,
+    videoFileName: options.videoFileName,
+    videoDurationSec: options.videoDurationSec,
+    audioBlob: options.audioBlob,
+    originalVolume: options.originalVolume ?? 0,
+    dubbedVolume: options.dubbedVolume ?? 1,
+    cues: options.cues ?? [],
+    subtitleStyle: options.subtitleStyle ?? DEFAULT_SUBTITLE_STYLE_CONFIG,
+    exportAspectRatio: options.exportAspectRatio ?? 'original',
+    videoFitMode: options.videoFitMode ?? 'blur_pad',
+    targetFps: options.targetFps,
+    signal: options.signal,
+    onProgress: options.onProgress,
+  });
 }
 
 /**

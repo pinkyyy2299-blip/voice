@@ -542,7 +542,13 @@ export default function App() {
   const [zeroConfigStatus, setZeroConfigStatus] = useState<ZeroConfigTrialStatus | null>(null);
   const zeroConfigStatusRef = useRef<ZeroConfigTrialStatus | null>(null);
   zeroConfigStatusRef.current = zeroConfigStatus;
+  const AUTO_VIDEO_TTS_ROTATION: readonly TtsModelId[] = [
+    'gemini-3.8-flash-tts',
+    'gemini-2.5-flash-preview-tts',
+    'gemini-3.8-flash-lite-tts',
+  ];
   const videoTtsModelRotationRef = useRef<number>(Math.floor(Math.random() * 3));
+  const pinnedTtsModelRef = useRef<TtsModelId | null>(null);
 
   const openApiKeyModal = useCallback(
     (tab: ApiKeyModalTab = 'single', options?: { expandGuide?: boolean }) => {
@@ -2999,6 +3005,7 @@ export default function App() {
     clearDecodedAudioCache();
     preparedMediaCacheRef.current = null;
     visualKeyframesCacheRef.current = null;
+    pinnedTtsModelRef.current = null;
     lastFailedActionRef.current = null;
     lastMediaActionRef.current = null;
 
@@ -3473,17 +3480,45 @@ export default function App() {
 
   // Helper: Reuse prepared payload (inline base64 / extracted WAV / Files API blob) for the same file
   const getOrPrepareMediaPayload = async (
-    targetFile: File
+    targetFile: File,
+    options?: { skipFullInlineEncodingForLongMedia?: boolean }
   ): Promise<PreparedMediaPayload> => {
     const compactForServerProxy = apiKeyStateRef.current.keys.length === 0;
+    const skipFullInlineEncodingForLongMedia = Boolean(
+      options?.skipFullInlineEncodingForLongMedia
+    );
     if (
       preparedMediaCacheRef.current?.file === targetFile &&
       preparedMediaCacheRef.current.compactForServerProxy === compactForServerProxy
     ) {
-      return preparedMediaCacheRef.current.payload;
+      const cached = preparedMediaCacheRef.current.payload;
+      if (
+        !skipFullInlineEncodingForLongMedia &&
+        cached.transport === 'inline' &&
+        !cached.base64 &&
+        cached.monoSamples &&
+        cached.sampleRate
+      ) {
+        const wavAb = await encodeWav16BitPcmAsync([cached.monoSamples], cached.sampleRate);
+        const wavBlob = new Blob([wavAb], { type: 'audio/wav' });
+        const encodedBase64 = await blobToBase64(wavBlob);
+        const hydrated: PreparedMediaPayload = {
+          ...cached,
+          base64: encodedBase64,
+          payloadSizeBytes: wavBlob.size,
+        };
+        preparedMediaCacheRef.current = {
+          file: targetFile,
+          payload: hydrated,
+          compactForServerProxy,
+        };
+        return hydrated;
+      }
+      return cached;
     }
     const prepared = await prepareMediaPayloadForAnalysis(targetFile, {
       compactForServerProxy,
+      skipFullInlineEncodingForLongMedia,
     });
     preparedMediaCacheRef.current = {
       file: targetFile,
@@ -3691,6 +3726,7 @@ export default function App() {
     clearInstrumentalTrackCache(mediaFile);
     preparedMediaCacheRef.current = null;
     visualKeyframesCacheRef.current = null;
+    pinnedTtsModelRef.current = null;
 
     if (mediaPreviewUrlRef.current) {
       URL.revokeObjectURL(mediaPreviewUrlRef.current);
@@ -3728,6 +3764,7 @@ export default function App() {
     clearInstrumentalTrackCache(mediaFile);
     preparedMediaCacheRef.current = null;
     visualKeyframesCacheRef.current = null;
+    pinnedTtsModelRef.current = null;
     if (mediaPreviewUrlRef.current) {
       URL.revokeObjectURL(mediaPreviewUrlRef.current);
     }
@@ -4034,19 +4071,11 @@ export default function App() {
 
       const isAdminUser = currentUserRef.current?.role === 'admin';
       const prepStartedAt = performance.now();
-      const [initialPrepared, visualKeyframes] = await Promise.all([
-        getOrPrepareMediaPayload(targetFile),
-        getOrExtractVisualKeyframes(targetFile),
-      ]);
-      let prepared = initialPrepared;
+      let prepared = await getOrPrepareMediaPayload(targetFile, {
+        skipFullInlineEncodingForLongMedia: true,
+      });
       if (signal.aborted) return { ok: false };
       activePayloadUsed = prepared;
-      addDiagnosticLog({
-        level: 'info',
-        category: 'media',
-        message: `Bước 1/3 tách audio xong (${prepared.extractedAudio ? 'WAV 16kHz Mono' : prepared.mimeType} · ${(prepared.originalSizeBytes / (1024 * 1024)).toFixed(2)} MB${visualKeyframes.length > 0 ? ` · ${visualKeyframes.length} khung hình` : ''})`,
-        durationMs: Math.max(0, performance.now() - prepStartedAt),
-      });
 
       // ALWAYS resolve accurate mediaDurationSec for ALL accounts (Free, Pro, Admin, BYOK)
       // before calling Gemini so the prompt always has an exact absolute duration anchor.
@@ -4058,6 +4087,22 @@ export default function App() {
       if (detectedSec && Number.isFinite(detectedSec) && detectedSec > 0) {
         setMediaDurationSec(detectedSec);
       }
+
+      const isLongVideoForFramePrep =
+        Boolean(detectedSec && detectedSec > LONG_MEDIA_CHUNK_THRESHOLD_SEC);
+      let visualKeyframes: VisualKeyframe[] = [];
+      if (!isLongVideoForFramePrep && isVideoMedia(targetFile.name, targetFile.type)) {
+        visualKeyframes = await getOrExtractVisualKeyframes(targetFile);
+        if (signal.aborted) return { ok: false };
+      }
+
+      addDiagnosticLog({
+        level: 'info',
+        category: 'media',
+        message: `Bước 1/3 tách audio xong (${prepared.extractedAudio ? 'WAV 16kHz Mono' : prepared.mimeType} · ${(prepared.originalSizeBytes / (1024 * 1024)).toFixed(2)} MB${visualKeyframes.length > 0 ? ` · ${visualKeyframes.length} khung hình` : isLongVideoForFramePrep ? ' · tách khung hình theo đoạn' : ''})`,
+        durationMs: Math.max(0, performance.now() - prepStartedAt),
+      });
+
       if (detectedSec && detectedSec > 0 && currentUserRef.current) {
         const durCheck = checkVideoDurationAllowance(
           detectedSec,
@@ -4082,12 +4127,13 @@ export default function App() {
 
       // Step 1 Persistent IndexedDB Cache Check (SHA-256 of extracted audio/media bytes + context + mode + quality)
       const activeTranslationQuality: TranslationQualityMode = translationQualityRef.current;
-      const effectiveVisualKeyframes =
+      const selectEffectiveVisualKeyframes = (frames: VisualKeyframe[]): VisualKeyframe[] =>
         activeTranslationQuality === 'fast' || forcedSpeakerMode === 'single'
-          ? visualKeyframes.length >= 2
-            ? visualKeyframes.slice(1, 2)
-            : visualKeyframes.slice(0, 1)
-          : visualKeyframes;
+          ? frames.length >= 2
+            ? frames.slice(1, 2)
+            : frames.slice(0, 1)
+          : frames;
+      let effectiveVisualKeyframes = selectEffectiveVisualKeyframes(visualKeyframes);
       let analysisCacheKey = '';
       let analysisCacheHit = false;
       let analysisApiCallsUsed = 0;
@@ -4095,7 +4141,15 @@ export default function App() {
       try {
         const bytesForHash: Uint8Array | Blob =
           prepared.transport === 'inline'
-            ? new Uint8Array(base64ToArrayBuffer(prepared.base64))
+            ? prepared.base64
+              ? new Uint8Array(base64ToArrayBuffer(prepared.base64))
+              : prepared.monoSamples
+                ? new Uint8Array(
+                    prepared.monoSamples.buffer,
+                    prepared.monoSamples.byteOffset,
+                    prepared.monoSamples.byteLength
+                  )
+                : new Uint8Array(0)
             : prepared.blob;
         const activeGlossaryEntries = glossaryRef.current
           .filter((g) => g.enabled)
@@ -4342,72 +4396,82 @@ export default function App() {
             sawRateLimitInRenderRef.current = false;
 
             try {
-              // Extract 1 mid-point JPEG frame per chunk in a single video load pass so every chunk sees who is actually speaking
-              const chunkFrames: Array<VisualKeyframe | null> = isVideoMedia(
-                targetFile.name,
-                targetFile.type
-              )
-                ? await extractVideoFramesAtTimesBase64(
-                    targetFile,
-                    chunks.map((c) => c.offsetSeconds + c.durationSeconds * 0.5)
-                  )
-                : chunks.map(() => null);
+              const isVideoFile = isVideoMedia(targetFile.name, targetFile.type);
+              const chunk0 = chunks[0];
+              const remainingChunks = chunks.slice(1);
+              const chunk0MidTime = chunk0.offsetSeconds + chunk0.durationSeconds * 0.5;
+              const remainingMidTimes = remainingChunks.map(
+                (c) => c.offsetSeconds + c.durationSeconds * 0.5
+              );
+
+              // Phase A Prep: Extract ONLY Chunk 0's mid-frame + base64 first so Chunk 0 launches immediately
+              const chunk0StartedAt = performance.now();
+              const [chunk0FrameArr, chunk0Base64] = await Promise.all([
+                isVideoFile
+                  ? extractVideoFramesAtTimesBase64(targetFile, [chunk0MidTime])
+                  : Promise.resolve<[VisualKeyframe | null]>([null]),
+                blobToBase64(chunk0.wavBlob),
+              ]);
               if (signal.aborted) return { ok: false };
 
-              // Phase A: Run Chunk 0 FIRST (with mid-chunk visual keyframe) to seed character roster & Khmer pronouns
-              const chunk0 = chunks[0];
-              const chunk0StartedAt = performance.now();
-              const chunk0Base64 = await blobToBase64(chunk0.wavBlob);
-              if (signal.aborted) return { ok: false };
-              const chunk0VisualFrames = chunkFrames[0]
-                ? [chunkFrames[0]]
+              // Launch Phase B mid-frame extraction (Chunks 2..N) in parallel with Chunk 0's Gemini request
+              // so Phase B video-seek latency is 100% hidden behind Chunk 0's network round-trip.
+              const phaseBFramesPromise: Promise<Array<VisualKeyframe | null>> =
+                isVideoFile && remainingMidTimes.length > 0
+                  ? extractVideoFramesAtTimesBase64(targetFile, remainingMidTimes).catch(() =>
+                      remainingMidTimes.map(() => null)
+                    )
+                  : Promise.resolve(remainingMidTimes.map(() => null));
+
+              const chunk0VisualFrames = chunk0FrameArr[0]
+                ? [chunk0FrameArr[0]]
                 : effectiveVisualKeyframes;
               let chunk0UsedVisualFrames = chunk0VisualFrames.length > 0;
-              let chunk0Res: MediaAnalysisApiResponse;
-              if (activeTranslationQuality === 'pro') {
-                try {
-                  chunk0Res = await runProTwoTierInlineAnalysis({
-                    mediaBase64: chunk0Base64,
-                    mimeType: chunk0.mimeType,
-                    mediaDurationSec: chunk0.durationSeconds,
-                    visualKeyframes:
-                      chunk0VisualFrames.length > 0 ? chunk0VisualFrames : undefined,
-                    loadBalance: 'round_robin',
-                    workerSignal: signal,
-                    timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
-                  });
-                } catch (chunk0ProErr) {
-                  if (
-                    !signal.aborted &&
-                    !isAbortError(chunk0ProErr) &&
-                    chunk0ProErr instanceof StudioApiError &&
-                    chunk0ProErr.isTransientOverload &&
-                    chunk0VisualFrames.length > 0
-                  ) {
-                    chunk0UsedVisualFrames = false;
-                    addDiagnosticLog({
-                      level: 'warn',
-                      category: 'media',
-                      message: `Đoạn 1/${chunks.length} (Pro) gặp quá tải 503 khi kèm ${chunk0VisualFrames.length} khung hình → tự động gỡ ảnh để cứu hộ thuần âm thanh`,
-                      detail: chunk0ProErr.rawError || chunk0ProErr.message,
-                    });
-                    chunk0Res = await runProTwoTierInlineAnalysis({
+              const chunk0RequestPromise = (async (): Promise<MediaAnalysisApiResponse> => {
+                if (activeTranslationQuality === 'pro') {
+                  try {
+                    return await runProTwoTierInlineAnalysis({
                       mediaBase64: chunk0Base64,
                       mimeType: chunk0.mimeType,
                       mediaDurationSec: chunk0.durationSeconds,
-                      visualKeyframes: undefined,
+                      visualKeyframes:
+                        chunk0VisualFrames.length > 0 ? chunk0VisualFrames : undefined,
                       loadBalance: 'round_robin',
                       workerSignal: signal,
                       timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
                     });
-                  } else {
+                  } catch (chunk0ProErr) {
+                    if (
+                      !signal.aborted &&
+                      !isAbortError(chunk0ProErr) &&
+                      chunk0ProErr instanceof StudioApiError &&
+                      chunk0ProErr.isTransientOverload &&
+                      chunk0VisualFrames.length > 0
+                    ) {
+                      chunk0UsedVisualFrames = false;
+                      addDiagnosticLog({
+                        level: 'warn',
+                        category: 'media',
+                        message: `Đoạn 1/${chunks.length} (Pro) gặp quá tải 503 khi kèm ${chunk0VisualFrames.length} khung hình → tự động gỡ ảnh để cứu hộ thuần âm thanh`,
+                        detail: chunk0ProErr.rawError || chunk0ProErr.message,
+                      });
+                      return await runProTwoTierInlineAnalysis({
+                        mediaBase64: chunk0Base64,
+                        mimeType: chunk0.mimeType,
+                        mediaDurationSec: chunk0.durationSeconds,
+                        visualKeyframes: undefined,
+                        loadBalance: 'round_robin',
+                        workerSignal: signal,
+                        timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
+                      });
+                    }
                     throw chunk0ProErr;
                   }
                 }
-              } else {
+
                 analysisApiCallsUsed += 1;
                 try {
-                  chunk0Res = await analyzeMediaInline({
+                  return await analyzeMediaInline({
                     mediaBase64: chunk0Base64,
                     mimeType: chunk0.mimeType,
                     context: selectedContext,
@@ -4453,7 +4517,7 @@ export default function App() {
                       totalSteps: 3,
                     });
                     analysisApiCallsUsed += 1;
-                    chunk0Res = await analyzeMediaInline({
+                    return await analyzeMediaInline({
                       mediaBase64: chunk0Base64,
                       mimeType: chunk0.mimeType,
                       context: selectedContext,
@@ -4469,11 +4533,15 @@ export default function App() {
                       signal,
                       timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
                     });
-                  } else {
-                    throw chunk0Err;
                   }
+                  throw chunk0Err;
                 }
-              }
+              })();
+
+              const [chunk0Res, remainingFrames] = await Promise.all([
+                chunk0RequestPromise,
+                phaseBFramesPromise,
+              ]);
               if (signal.aborted) return { ok: false };
 
               // Only lock Phase B when user explicitly locked speaker mode at Step 1; leave undefined in Auto mode
@@ -4511,97 +4579,158 @@ export default function App() {
                 totalSteps: 3,
               });
 
-              // Phase B: Run remaining Chunks 1..N in parallel with 1 mid-chunk keyframe each (+ 503 pure-audio rescue)
-              const remainingChunks = chunks.slice(1);
+              // Phase B: Run remaining Chunks 1..N in parallel with 1 mid-chunk keyframe each (+ 503 pure-audio rescue & local empty-chunk rescue)
+              const hasChunkSpokenContent = (
+                res: MediaAnalysisApiResponse | null | undefined
+              ): boolean => {
+                if (!res) return false;
+                const segs = Array.isArray(res.segments) ? res.segments : [];
+                const lines = Array.isArray(res.lines) ? res.lines : [];
+                return segs.length > 0 || lines.length > 0;
+              };
+
               const restOutcome = await runAdaptiveParallelPool(
                 remainingChunks,
-                async (slice, _idx, workerSignal) => {
+                async (slice, sliceIdx, workerSignal) => {
                   const sliceStartedAt = performance.now();
                   const sliceBase64 = await blobToBase64(slice.wavBlob);
-                  const sliceFrame = chunkFrames[slice.chunkIndex];
+                  const sliceFrame = remainingFrames[sliceIdx] ?? null;
                   const sliceVisualFrames = sliceFrame ? [sliceFrame] : undefined;
-                  let sliceRes: MediaAnalysisApiResponse;
-                  if (activeTranslationQuality === 'pro') {
+                  const buildEmptyChunkOutcome = (modelUsed?: string) => ({
+                    offsetSeconds: slice.offsetSeconds,
+                    durationSeconds: slice.durationSeconds,
+                    response: {
+                      detectedMode: 'single' as const,
+                      speakerCount: 1,
+                      characters: [],
+                      segments: [],
+                      lines: [],
+                      ...(modelUsed ? { modelUsed } : {}),
+                    },
+                  });
+
+                  const runLocalPlainTextSliceRescue = async (
+                    reasonDetail: string
+                  ): Promise<{
+                    offsetSeconds: number;
+                    durationSeconds: number;
+                    response: MediaAnalysisApiResponse;
+                  }> => {
+                    addDiagnosticLog({
+                      level: 'warn',
+                      category: 'media',
+                      message: `Đoạn ${slice.chunkIndex + 1}/${chunks.length} trả về rỗng/0 thoại → thử cứu hộ 1 lượt plain_text thuần âm thanh`,
+                      detail: reasonDetail,
+                    });
                     try {
-                      sliceRes = await runProTwoTierInlineAnalysis({
-                        mediaBase64: sliceBase64,
-                        mimeType: slice.mimeType,
-                        speakerContextHint: firstChunkContextHint || undefined,
-                        mediaDurationSec: slice.durationSeconds,
-                        forcedSpeakerModeOverride: effectivePhaseBForcedMode,
-                        visualKeyframes: sliceVisualFrames,
-                        loadBalance: 'round_robin',
-                        workerSignal,
-                        timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
-                      });
-                    } catch (sliceProErr) {
-                      if (
-                        !workerSignal.aborted &&
-                        !signal.aborted &&
-                        !isAbortError(sliceProErr) &&
-                        sliceProErr instanceof StudioApiError &&
-                        sliceProErr.isTransientOverload &&
-                        sliceVisualFrames &&
-                        sliceVisualFrames.length > 0
-                      ) {
-                        addDiagnosticLog({
-                          level: 'warn',
-                          category: 'media',
-                          message: `Đoạn ${slice.chunkIndex + 1}/${chunks.length} (Pro) gặp quá tải 503 khi kèm khung hình → tự động gỡ ảnh để cứu hộ thuần âm thanh`,
-                          detail: sliceProErr.rawError || sliceProErr.message,
-                        });
-                        sliceRes = await runProTwoTierInlineAnalysis({
-                          mediaBase64: sliceBase64,
-                          mimeType: slice.mimeType,
-                          speakerContextHint: firstChunkContextHint || undefined,
-                          mediaDurationSec: slice.durationSeconds,
-                          forcedSpeakerModeOverride: effectivePhaseBForcedMode,
-                          visualKeyframes: undefined,
-                          loadBalance: 'round_robin',
-                          workerSignal,
-                          timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
-                        });
-                      } else {
-                        throw sliceProErr;
-                      }
-                    }
-                  } else {
-                    analysisApiCallsUsed += 1;
-                    try {
-                      sliceRes = await analyzeMediaInline({
+                      analysisApiCallsUsed += 1;
+                      const rescuedRes = await analyzeMediaInline({
                         mediaBase64: sliceBase64,
                         mimeType: slice.mimeType,
                         context: selectedContext,
                         analysisModel: 'auto',
                         forcedSpeakerMode: effectivePhaseBForcedMode,
                         usedAudioExtraction: true,
-                        responseFormat: 'json_markdown',
+                        responseFormat: 'plain_text',
                         purpose: 'analyze_short_combined',
                         speakerContextHint: firstChunkContextHint || undefined,
-                        visualKeyframes: sliceVisualFrames,
+                        visualKeyframes: undefined,
                         mediaDurationSec: slice.durationSeconds,
                         glossary: glossaryRef.current,
                         loadBalance: 'round_robin',
                         signal: workerSignal,
                         timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
                       });
-                    } catch (sliceErr) {
-                      if (
-                        !workerSignal.aborted &&
-                        !signal.aborted &&
-                        !isAbortError(sliceErr) &&
-                        sliceErr instanceof StudioApiError &&
-                        sliceErr.isTransientOverload &&
-                        sliceVisualFrames &&
-                        sliceVisualFrames.length > 0
-                      ) {
+                      if (!hasChunkSpokenContent(rescuedRes)) {
                         addDiagnosticLog({
                           level: 'warn',
                           category: 'media',
-                          message: `Đoạn ${slice.chunkIndex + 1}/${chunks.length} gặp quá tải 503 khi kèm khung hình → tự động gỡ ảnh để cứu hộ thuần âm thanh`,
-                          detail: sliceErr.rawError || sliceErr.message,
+                          message: `Đoạn ${slice.chunkIndex + 1}/${chunks.length} không có lời thoại sau cứu hộ (nhạc nền/im lặng) → giữ đoạn rỗng để ghép trọn video`,
                         });
-                        analysisApiCallsUsed += 1;
+                        return buildEmptyChunkOutcome(rescuedRes.modelUsed);
+                      }
+                      addDiagnosticLog({
+                        level: 'success',
+                        category: 'media',
+                        message: `Đoạn ${slice.chunkIndex + 1}/${chunks.length} cứu hộ plain_text thành công bằng ${rescuedRes.modelUsed || 'auto'}`,
+                        durationMs: Math.max(0, performance.now() - sliceStartedAt),
+                      });
+                      return {
+                        offsetSeconds: slice.offsetSeconds,
+                        durationSeconds: slice.durationSeconds,
+                        response: rescuedRes,
+                      };
+                    } catch (plainRescueErr) {
+                      if (
+                        workerSignal.aborted ||
+                        signal.aborted ||
+                        isAbortError(plainRescueErr) ||
+                        !isRecoverableEmptyOrZeroError(plainRescueErr)
+                      ) {
+                        throw plainRescueErr;
+                      }
+                      addDiagnosticLog({
+                        level: 'warn',
+                        category: 'media',
+                        message: `Đoạn ${slice.chunkIndex + 1}/${chunks.length} không có lời thoại (nhạc nền/im lặng) → bỏ qua đoạn rỗng để không làm hỏng các đoạn khác`,
+                        detail:
+                          plainRescueErr instanceof Error
+                            ? plainRescueErr.message
+                            : String(plainRescueErr),
+                      });
+                      return buildEmptyChunkOutcome();
+                    }
+                  };
+
+                  let sliceRes: MediaAnalysisApiResponse;
+                  try {
+                    if (activeTranslationQuality === 'pro') {
+                      try {
+                        sliceRes = await runProTwoTierInlineAnalysis({
+                          mediaBase64: sliceBase64,
+                          mimeType: slice.mimeType,
+                          speakerContextHint: firstChunkContextHint || undefined,
+                          mediaDurationSec: slice.durationSeconds,
+                          forcedSpeakerModeOverride: effectivePhaseBForcedMode,
+                          visualKeyframes: sliceVisualFrames,
+                          loadBalance: 'round_robin',
+                          workerSignal,
+                          timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
+                        });
+                      } catch (sliceProErr) {
+                        if (
+                          !workerSignal.aborted &&
+                          !signal.aborted &&
+                          !isAbortError(sliceProErr) &&
+                          sliceProErr instanceof StudioApiError &&
+                          sliceProErr.isTransientOverload &&
+                          sliceVisualFrames &&
+                          sliceVisualFrames.length > 0
+                        ) {
+                          addDiagnosticLog({
+                            level: 'warn',
+                            category: 'media',
+                            message: `Đoạn ${slice.chunkIndex + 1}/${chunks.length} (Pro) gặp quá tải 503 khi kèm khung hình → tự động gỡ ảnh để cứu hộ thuần âm thanh`,
+                            detail: sliceProErr.rawError || sliceProErr.message,
+                          });
+                          sliceRes = await runProTwoTierInlineAnalysis({
+                            mediaBase64: sliceBase64,
+                            mimeType: slice.mimeType,
+                            speakerContextHint: firstChunkContextHint || undefined,
+                            mediaDurationSec: slice.durationSeconds,
+                            forcedSpeakerModeOverride: effectivePhaseBForcedMode,
+                            visualKeyframes: undefined,
+                            loadBalance: 'round_robin',
+                            workerSignal,
+                            timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
+                          });
+                        } else {
+                          throw sliceProErr;
+                        }
+                      }
+                    } else {
+                      analysisApiCallsUsed += 1;
+                      try {
                         sliceRes = await analyzeMediaInline({
                           mediaBase64: sliceBase64,
                           mimeType: slice.mimeType,
@@ -4612,18 +4741,70 @@ export default function App() {
                           responseFormat: 'json_markdown',
                           purpose: 'analyze_short_combined',
                           speakerContextHint: firstChunkContextHint || undefined,
-                          visualKeyframes: undefined,
+                          visualKeyframes: sliceVisualFrames,
                           mediaDurationSec: slice.durationSeconds,
                           glossary: glossaryRef.current,
                           loadBalance: 'round_robin',
                           signal: workerSignal,
                           timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
                         });
-                      } else {
-                        throw sliceErr;
+                      } catch (sliceErr) {
+                        if (
+                          !workerSignal.aborted &&
+                          !signal.aborted &&
+                          !isAbortError(sliceErr) &&
+                          sliceErr instanceof StudioApiError &&
+                          sliceErr.isTransientOverload &&
+                          sliceVisualFrames &&
+                          sliceVisualFrames.length > 0
+                        ) {
+                          addDiagnosticLog({
+                            level: 'warn',
+                            category: 'media',
+                            message: `Đoạn ${slice.chunkIndex + 1}/${chunks.length} gặp quá tải 503 khi kèm khung hình → tự động gỡ ảnh để cứu hộ thuần âm thanh`,
+                            detail: sliceErr.rawError || sliceErr.message,
+                          });
+                          analysisApiCallsUsed += 1;
+                          sliceRes = await analyzeMediaInline({
+                            mediaBase64: sliceBase64,
+                            mimeType: slice.mimeType,
+                            context: selectedContext,
+                            analysisModel: 'auto',
+                            forcedSpeakerMode: effectivePhaseBForcedMode,
+                            usedAudioExtraction: true,
+                            responseFormat: 'json_markdown',
+                            purpose: 'analyze_short_combined',
+                            speakerContextHint: firstChunkContextHint || undefined,
+                            visualKeyframes: undefined,
+                            mediaDurationSec: slice.durationSeconds,
+                            glossary: glossaryRef.current,
+                            loadBalance: 'round_robin',
+                            signal: workerSignal,
+                            timeoutMs: TIMEOUT_MEDIA_CHUNK_MS,
+                          });
+                        } else {
+                          throw sliceErr;
+                        }
                       }
                     }
+                  } catch (sliceOuterErr) {
+                    if (
+                      workerSignal.aborted ||
+                      signal.aborted ||
+                      isAbortError(sliceOuterErr) ||
+                      !isRecoverableEmptyOrZeroError(sliceOuterErr)
+                    ) {
+                      throw sliceOuterErr;
+                    }
+                    return await runLocalPlainTextSliceRescue(
+                      sliceOuterErr instanceof Error ? sliceOuterErr.message : String(sliceOuterErr)
+                    );
                   }
+
+                  if (!hasChunkSpokenContent(sliceRes)) {
+                    return await runLocalPlainTextSliceRescue('0 segments/lines returned');
+                  }
+
                   addDiagnosticLog({
                     level: 'success',
                     category: 'media',
@@ -4708,6 +4889,42 @@ export default function App() {
       // --- ATTEMPT 1: Combined 1-Call Analysis (<= 40s) or 2-Tier Pro Translation ---
       if (!built) {
         if (signal.aborted) return { ok: false };
+        // Lazily hydrate visual keyframes & full inline WAV base64 if we fell through from a >60s skipped-encode path
+        if (
+          effectiveVisualKeyframes.length === 0 &&
+          isVideoMedia(targetFile.name, targetFile.type)
+        ) {
+          visualKeyframes = await getOrExtractVisualKeyframes(targetFile);
+          if (signal.aborted) return { ok: false };
+          effectiveVisualKeyframes = selectEffectiveVisualKeyframes(visualKeyframes);
+        }
+        if (
+          prepared.transport === 'inline' &&
+          !prepared.base64 &&
+          prepared.monoSamples &&
+          prepared.sampleRate
+        ) {
+          const wavAb = await encodeWav16BitPcmAsync([prepared.monoSamples], prepared.sampleRate);
+          if (signal.aborted) return { ok: false };
+          const wavBlob = new Blob([wavAb], { type: 'audio/wav' });
+          const fullBase64 = await blobToBase64(wavBlob);
+          if (signal.aborted) return { ok: false };
+          prepared = {
+            ...prepared,
+            base64: fullBase64,
+            payloadSizeBytes: wavBlob.size,
+          };
+          activePayloadUsed = prepared;
+          if (prepared.extractedAudio) {
+            rescueWavPayload = prepared;
+          }
+          preparedMediaCacheRef.current = {
+            file: targetFile,
+            payload: prepared,
+            compactForServerProxy: apiKeyStateRef.current.keys.length === 0,
+          };
+        }
+
         setMediaStepIndex(2);
         const useSingleShotProTwoTier =
           activeTranslationQuality === 'pro' && prepared.transport === 'inline';
@@ -5154,6 +5371,9 @@ export default function App() {
         currentStep: 3,
         totalSteps: 3,
       });
+
+      // Reset session-pinned TTS model whenever a newly analyzed script commits
+      pinnedTtsModelRef.current = null;
 
       // Post-process AI timestamps against real mono PCM waveform (VAD onset snap within ±1.2s)
       const vadMonoSamples = prepared.monoSamples ?? rescueWavPayload?.monoSamples;
@@ -5900,14 +6120,29 @@ export default function App() {
         line.emotion,
         line.actingNote
       );
+      const effectivePreviewTtsModel: TtsModelId =
+        mixerSettings.ttsModel === 'auto'
+          ? (pinnedTtsModelRef.current ??
+            (pinnedTtsModelRef.current =
+              AUTO_VIDEO_TTS_ROTATION[
+                videoTtsModelRotationRef.current++ % AUTO_VIDEO_TTS_ROTATION.length
+              ]))
+          : mixerSettings.ttsModel;
       const res = await synthesizeSingleLineTts({
         text: cleanText,
         voiceName: resolved.voiceId,
         gender: resolved.character.gender,
         style,
-        ttsModel: mixerSettings.ttsModel,
+        ttsModel: effectivePreviewTtsModel,
         preferFlashTts: false,
       });
+      if (
+        mixerSettings.ttsModel === 'auto' &&
+        res.modelUsed &&
+        TTS_MODEL_OPTIONS.some((opt) => opt.id === res.modelUsed && opt.id !== 'auto')
+      ) {
+        pinnedTtsModelRef.current = res.modelUsed as TtsModelId;
+      }
       recordUsedTtsModel(res.modelUsed, res.autoFallbackUsed, res.fallbackReason);
 
       const rawDecoded = decodeBase64GeminiAudio(res.audioBase64, res.sampleRate);
@@ -5999,6 +6234,7 @@ export default function App() {
       setLineTimingMetrics({});
       preparedMediaCacheRef.current = null;
       visualKeyframesCacheRef.current = null;
+      pinnedTtsModelRef.current = null;
       setCacheRevision((n) => n + 1);
 
       const isAdminUser = Boolean(
@@ -6697,26 +6933,27 @@ export default function App() {
           //    - In 0-Key System Trial Pool mode, cap at maxBatchLines=3 & adjacent same-speaker lines only
           //      to minimize RMS split failures and avoid wasting double API calls (1 batch + N retries).
           const isSystemTrialPool = apiKeyStateRef.current.keys.length === 0;
-          // Pin ONE consistent TTS model for all batches/lines of this video so tone/timbre never shifts mid-video,
-          // while spreading first-video load evenly (33%/33%/33%) across all 3 Flash TTS models for both Trial & BYOK
-          const AUTO_VIDEO_TTS_ROTATION: readonly TtsModelId[] = [
-            'gemini-3.8-flash-tts',
-            'gemini-2.5-flash-preview-tts',
-            'gemini-3.8-flash-lite-tts',
-          ];
+          // Pin ONE consistent TTS model for all batches/lines of this script session (shared with single-line preview)
+          // so tone/timbre never shifts between preview & full render, while spreading first-video load across all 3 Flash TTS models
           let pinnedVideoTtsModel: TtsModelId =
             activeTtsModel === 'auto'
-              ? AUTO_VIDEO_TTS_ROTATION[
-                  videoTtsModelRotationRef.current++ % AUTO_VIDEO_TTS_ROTATION.length
-                ]
+              ? (pinnedTtsModelRef.current ??
+                (pinnedTtsModelRef.current =
+                  AUTO_VIDEO_TTS_ROTATION[
+                    videoTtsModelRotationRef.current++ % AUTO_VIDEO_TTS_ROTATION.length
+                  ]))
               : activeTtsModel;
           const syncPinnedVideoTtsModel = (resolvedModel?: string) => {
             if (
               resolvedModel &&
-              resolvedModel !== pinnedVideoTtsModel &&
               TTS_MODEL_OPTIONS.some((opt) => opt.id === resolvedModel && opt.id !== 'auto')
             ) {
-              pinnedVideoTtsModel = resolvedModel as TtsModelId;
+              if (resolvedModel !== pinnedVideoTtsModel) {
+                pinnedVideoTtsModel = resolvedModel as TtsModelId;
+              }
+              if (activeTtsModel === 'auto') {
+                pinnedTtsModelRef.current = resolvedModel as TtsModelId;
+              }
             }
           };
 
@@ -6885,6 +7122,37 @@ export default function App() {
             totalSteps: activeLineTotal,
           });
 
+          // Helper: Parallel per-line fallback when a speaker batch fails split/empty or circuit-breaker trips
+          const synthesizeBatchMembersFallback = async (
+            tasks: UncachedLineTtsTask[],
+            workerSignal: AbortSignal
+          ): Promise<SynthesizedLineOutcome[]> => {
+            if (concurrency > 1 && tasks.length > 1) {
+              const subPool = await runAdaptiveParallelPool(
+                tasks,
+                async (memberTask, _i, subSignal) =>
+                  synthesizeIndividualLine(memberTask, subSignal),
+                {
+                  initialConcurrency: Math.min(tasks.length, concurrency),
+                  launchStaggerMs,
+                  signal: workerSignal,
+                  isRateLimitError: (err) =>
+                    err instanceof StudioApiError
+                      ? err.isRateLimit || err.status === 429
+                      : false,
+                }
+              );
+              return subPool.results;
+            }
+            const sequentialOutcomes: SynthesizedLineOutcome[] = [];
+            for (const memberTask of tasks) {
+              if (workerSignal.aborted || renderSignal.aborted) break;
+              const itemOut = await synthesizeIndividualLine(memberTask, workerSignal);
+              sequentialOutcomes.push(itemOut);
+            }
+            return sequentialOutcomes;
+          };
+
           // 3. Execute speaker batches in parallel through runAdaptiveParallelPool
           const poolOutcome = await runAdaptiveParallelPool(
             batchPlans,
@@ -6898,13 +7166,7 @@ export default function App() {
               // Circuit-breaker: if 2 consecutive batches failed split/empty-audio, skip batching
               // for the rest of this render pass so we never waste double API calls (1 + N).
               if (batchingDisabledForRender) {
-                const directOutcomes: SynthesizedLineOutcome[] = [];
-                for (const memberTask of batch.tasks) {
-                  if (workerSignal.aborted || renderSignal.aborted) break;
-                  const itemOut = await synthesizeIndividualLine(memberTask, workerSignal);
-                  directOutcomes.push(itemOut);
-                }
-                return directOutcomes;
+                return synthesizeBatchMembersFallback(batch.tasks, workerSignal);
               }
 
               const leadTask = batch.tasks[0];
@@ -6990,7 +7252,7 @@ export default function App() {
                 }
               }
 
-              // 4. Safe Batch Fallback: synthesize each member line individually so no dialogue is lost
+              // 4. Safe Batch Fallback: synthesize each member line (in parallel when concurrency > 1) so no dialogue is lost
               if (shouldFallbackToPerLine) {
                 consecutiveBatchFailures += 1;
                 if (consecutiveBatchFailures >= 2 && !batchingDisabledForRender) {
@@ -7011,13 +7273,7 @@ export default function App() {
                   });
                 }
 
-                const fallbackOutcomes: SynthesizedLineOutcome[] = [];
-                for (const memberTask of batch.tasks) {
-                  if (workerSignal.aborted || renderSignal.aborted) break;
-                  const itemOut = await synthesizeIndividualLine(memberTask, workerSignal);
-                  fallbackOutcomes.push(itemOut);
-                }
-                return fallbackOutcomes;
+                return synthesizeBatchMembersFallback(batch.tasks, workerSignal);
               }
 
               return [];
@@ -7752,6 +8008,17 @@ export default function App() {
         const existing = await getCachedAnalysisFromDb(cacheKey);
         if (existing || prewarmSignal.aborted || batchCancelRef.current) return;
 
+        const prewarmRawKeyframes = isVideoMedia(nextFile.name, nextFile.type)
+          ? await getOrExtractVisualKeyframes(nextFile).catch(() => [])
+          : [];
+        if (prewarmSignal.aborted || batchCancelRef.current) return;
+        const prewarmEffectiveKeyframes =
+          activeQuality === 'fast' || prewarmForcedMode === 'single'
+            ? prewarmRawKeyframes.length >= 2
+              ? prewarmRawKeyframes.slice(1, 2)
+              : prewarmRawKeyframes.slice(0, 1)
+            : prewarmRawKeyframes;
+
         let res: MediaAnalysisApiResponse;
         if (activeQuality === 'pro') {
           const transcript = await transcribeMediaAudioInline({
@@ -7760,6 +8027,8 @@ export default function App() {
             analysisModel: 'auto',
             forcedSpeakerMode: prewarmForcedMode,
             mediaDurationSec: durationSec > 0 ? durationSec : undefined,
+            visualKeyframes:
+              prewarmEffectiveKeyframes.length > 0 ? prewarmEffectiveKeyframes : undefined,
             loadBalance: 'round_robin',
             signal: prewarmSignal,
           });
@@ -7784,6 +8053,8 @@ export default function App() {
             responseFormat: 'json_markdown',
             purpose: 'analyze_short_combined',
             mediaDurationSec: durationSec > 0 ? durationSec : undefined,
+            visualKeyframes:
+              prewarmEffectiveKeyframes.length > 0 ? prewarmEffectiveKeyframes : undefined,
             glossary: glossaryRef.current,
             loadBalance: 'round_robin',
             signal: prewarmSignal,

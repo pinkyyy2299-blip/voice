@@ -568,5 +568,81 @@ test('mergeChunkedMediaResponses normalizes same-gender Chunk 0 (Nam + Nam) when
   assert.ok(spk2Lines.every((s) => s.khmerText.includes('ចាស')));
 });
 
+test('mergeChunkedMediaResponses updates speakersSummary and relationship when Chunk 0 is single Male and Chunk 1 is single Female monologue', () => {
+  const merged = mergeChunkedMediaResponses([
+    {
+      offsetSeconds: 0,
+      durationSeconds: 20,
+      response: {
+        detectedMode: 'single',
+        speakerCount: 1,
+        speakersSummary: 'Nam (Anh Chủ)',
+        relationship: '',
+        characters: [
+          { id: 'spk_1', name: 'Anh Chủ', gender: 'male', ageGroup: 'young', voiceId: 'Fenrir' },
+        ],
+        segments: [
+          {
+            speakerId: 'spk_1',
+            characterName: 'Anh Chủ',
+            startTime: '00:01',
+            endTime: '00:08',
+            khmerText: 'សួស្តីបាទ',
+            vietnameseText: 'Xin chào anh em',
+          },
+          {
+            speakerId: 'spk_1',
+            characterName: 'Anh Chủ',
+            startTime: '00:09',
+            endTime: '00:18',
+            khmerText: 'ថ្ងៃនេះលក់ដាច់ណាស់បាទ',
+            vietnameseText: 'Hôm nay bán đắt lắm',
+          },
+        ],
+      },
+    },
+    {
+      offsetSeconds: 20,
+      durationSeconds: 20,
+      response: {
+        detectedMode: 'single',
+        speakerCount: 1,
+        speakersSummary: 'Nữ (Chị Khách)',
+        relationship: 'Khách hàng và chủ tiệm (Em - Anh)',
+        characters: [
+          { id: 'spk_1', name: 'Chị Khách', gender: 'female', ageGroup: 'young', voiceId: 'Kore' },
+        ],
+        segments: [
+          {
+            speakerId: 'spk_1',
+            characterName: 'Chị Khách',
+            startTime: '00:01',
+            endTime: '00:09',
+            khmerText: 'ចាស៎ អរគុណបង',
+            vietnameseText: 'Dạ cảm ơn anh',
+          },
+          {
+            speakerId: 'spk_1',
+            characterName: 'Chị Khách',
+            startTime: '00:10',
+            endTime: '00:18',
+            khmerText: 'យកមួយនេះចាស៎',
+            vietnameseText: 'Lấy cái này nha anh',
+          },
+        ],
+      },
+    },
+  ]);
 
-
+  assert.equal(merged.detectedMode, 'duo');
+  assert.equal(merged.speakerCount, 2);
+  assert.ok(
+    merged.speakersSummary?.includes('Nam') && merged.speakersSummary?.includes('Anh Chủ'),
+    `Expected male character in speakersSummary, got: ${merged.speakersSummary}`
+  );
+  assert.ok(
+    merged.speakersSummary?.includes('Nữ') && merged.speakersSummary?.includes('Chị Khách'),
+    `Expected female character in speakersSummary, got: ${merged.speakersSummary}`
+  );
+  assert.equal(merged.relationship, 'Khách hàng và chủ tiệm (Em - Anh)');
+});
