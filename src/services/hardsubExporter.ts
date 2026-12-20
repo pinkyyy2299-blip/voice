@@ -24,6 +24,7 @@ import {
   type KhmerSubtitleFontFamily,
   type SubtitleStyleConfig,
 } from '../utils/khmerSubtitleRenderer';
+import { parseMp4VideoTrack, type ParsedMp4VideoTrack } from './mp4VideoDemuxer';
 
 export interface HardsubExportOptions {
   videoUrl: string;
@@ -213,17 +214,35 @@ export function drawVideoFrameWithAspectFit(
 }
 
 /**
- * Selects a balanced H.264 bitrate (bps) based on resolution and frame rate.
+ * Selects a balanced H.264 bitrate (bps) based on resolution, frame rate, and optional source file bitrate
+ * so exported MP4s stay compact (~1.1–1.4x source size, ~3.0 Mbps at 1080p@30fps) while preserving crisp text.
  */
 export function pickHardsubEncoderBitrate(
   width: number,
   height: number,
-  fps: number
+  fps: number,
+  options?: { sourceSizeBytes?: number; durationSec?: number }
 ): number {
   const pixels = Math.max(1, width * height);
   const safeFps = Math.max(15, Math.min(60, fps));
-  const raw = Math.round(pixels * safeFps * 0.11);
-  return Math.max(1_800_000, Math.min(10_000_000, raw));
+  const raw = Math.round(pixels * safeFps * 0.048);
+  const baseBitrate = Math.max(1_200_000, Math.min(4_500_000, raw));
+
+  if (
+    options &&
+    typeof options.sourceSizeBytes === 'number' &&
+    Number.isFinite(options.sourceSizeBytes) &&
+    options.sourceSizeBytes > 0 &&
+    typeof options.durationSec === 'number' &&
+    Number.isFinite(options.durationSec) &&
+    options.durationSec > 0
+  ) {
+    const sourceBps = (options.sourceSizeBytes * 8) / options.durationSec;
+    const capped = Math.min(baseBitrate, Math.max(1_600_000, Math.round(sourceBps * 1.35)));
+    return Math.max(1_200_000, Math.min(4_500_000, capped));
+  }
+
+  return baseBitrate;
 }
 
 export function isWebCodecsHardsubSupported(): boolean {
@@ -536,15 +555,15 @@ export function buildFfmpegSubtitleOverlayArgs(params: {
     '-c:v',
     'libx264',
     '-preset',
-    'ultrafast',
+    'superfast',
     '-crf',
-    '23',
+    '25',
     '-pix_fmt',
     'yuv420p',
     '-c:a',
     'aac',
     '-b:a',
-    '192k',
+    '128k',
     '-ar',
     '44100',
     '-ac',
@@ -715,17 +734,18 @@ async function seekVideoToTime(
 async function resolveSupportedH264EncoderConfig(
   width: number,
   height: number,
-  fps: number
+  fps: number,
+  options?: { sourceSizeBytes?: number; durationSec?: number }
 ): Promise<VideoEncoderConfig | null> {
   if (!isWebCodecsHardsubSupported()) return null;
 
-  const bitrate = pickHardsubEncoderBitrate(width, height, fps);
+  const bitrate = pickHardsubEncoderBitrate(width, height, fps, options);
   const codecs = ['avc1.640028', 'avc1.4d0028', 'avc1.42001f'];
   const accelModes: HardwareAcceleration[] = ['prefer-hardware', 'no-preference'];
 
   for (const hardwareAcceleration of accelModes) {
     for (const codec of codecs) {
-      const candidate: VideoEncoderConfig = {
+      const baseCandidate: VideoEncoderConfig = {
         codec,
         width,
         height,
@@ -734,14 +754,45 @@ async function resolveSupportedH264EncoderConfig(
         hardwareAcceleration,
         avc: { format: 'avc' },
       };
-      try {
-        const support = await VideoEncoder.isConfigSupported(candidate);
-        if (support.supported && support.config) {
-          return support.config;
+      const variants: VideoEncoderConfig[] = [
+        { ...baseCandidate, bitrateMode: 'variable' },
+        baseCandidate,
+      ];
+      for (const candidate of variants) {
+        try {
+          const support = await VideoEncoder.isConfigSupported(candidate);
+          if (support.supported && support.config) {
+            return support.config;
+          }
+        } catch {
+          // Try next variant / codec / acceleration mode
         }
-      } catch {
-        // Try next codec / acceleration mode
       }
+    }
+  }
+  return null;
+}
+
+async function resolveSupportedVideoDecoderConfig(
+  track: ParsedMp4VideoTrack
+): Promise<VideoDecoderConfig | null> {
+  if (typeof VideoDecoder === 'undefined' || typeof EncodedVideoChunk === 'undefined') {
+    return null;
+  }
+  const accelModes: HardwareAcceleration[] = ['prefer-hardware', 'no-preference'];
+  for (const hardwareAcceleration of accelModes) {
+    const candidate: VideoDecoderConfig = {
+      codec: track.codec,
+      description: track.description,
+      hardwareAcceleration,
+    };
+    try {
+      const support = await VideoDecoder.isConfigSupported(candidate);
+      if (support.supported && support.config) {
+        return support.config;
+      }
+    } catch {
+      // Try next acceleration mode
     }
   }
   return null;
@@ -757,7 +808,7 @@ async function resolveSupportedAacAudioEncoderConfig(): Promise<AudioEncoderConf
       codec: 'mp4a.40.2',
       sampleRate,
       numberOfChannels: 2,
-      bitrate: 192_000,
+      bitrate: 128_000,
     };
     try {
       const support = await AudioEncoder.isConfigSupported(candidate);
@@ -1062,8 +1113,94 @@ async function muxHardsubVideoWithAudioAndOriginal(params: {
   }
 }
 
-async function exportHardsubViaWebCodecs(
-  options: HardsubExportOptions
+interface SequentialDecoderAttempt {
+  track: ParsedMp4VideoTrack;
+  decoderConfig: VideoDecoderConfig;
+  sourceBytes: Uint8Array;
+}
+
+interface CachedCueBitmapLayer {
+  lineId: string;
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+  hasContent: boolean;
+}
+
+function drawActiveSubtitleCueWithCache(params: {
+  ctx: CanvasRenderingContext2D;
+  width: number;
+  height: number;
+  activeCue: HardsubCue;
+  subtitleStyle: SubtitleStyleConfig;
+  blurScratchCanvas: HTMLCanvasElement | null;
+  cachedCueLayerRef: { current: CachedCueBitmapLayer | null };
+}): void {
+  const {
+    ctx,
+    width,
+    height,
+    activeCue,
+    subtitleStyle,
+    blurScratchCanvas,
+    cachedCueLayerRef,
+  } = params;
+  const effectiveStyle = resolveSubtitleStyleForSegment(subtitleStyle, activeCue.styleOverride);
+
+  if (canCacheSubtitleCueLayer(effectiveStyle)) {
+    if (!cachedCueLayerRef.current) {
+      const cueCanvas = document.createElement('canvas');
+      cueCanvas.width = width;
+      cueCanvas.height = height;
+      const cueCtx = cueCanvas.getContext('2d');
+      if (cueCtx) {
+        cachedCueLayerRef.current = {
+          lineId: '',
+          canvas: cueCanvas,
+          ctx: cueCtx,
+          hasContent: false,
+        };
+      }
+    }
+    const cueCacheKey = activeCue.lineId || `cue_${activeCue.index}`;
+    const cached = cachedCueLayerRef.current;
+    if (cached) {
+      if (cached.lineId !== cueCacheKey) {
+        cached.ctx.clearRect(0, 0, width, height);
+        const drawn = drawSubtitleOnCanvas(
+          cached.ctx,
+          width,
+          height,
+          { ...activeCue, styleOverride: undefined },
+          effectiveStyle,
+          { hasVideoBackground: false }
+        );
+        cached.lineId = cueCacheKey;
+        cached.hasContent = Boolean(drawn);
+      }
+      if (cached.hasContent) {
+        ctx.drawImage(cached.canvas, 0, 0);
+      }
+      return;
+    }
+  }
+
+  drawSubtitleOnCanvas(
+    ctx,
+    width,
+    height,
+    { ...activeCue, styleOverride: undefined },
+    effectiveStyle,
+    {
+      hasVideoBackground: true,
+      blurScratchCanvas,
+    }
+  );
+}
+
+async function runWebCodecsExportAttempt(
+  options: HardsubExportOptions,
+  sequentialDecoder: SequentialDecoderAttempt | null,
+  sourceSizeHintBytes?: number
 ): Promise<MuxVideoResult> {
   const {
     videoUrl,
@@ -1083,28 +1220,37 @@ async function exportHardsubViaWebCodecs(
   } = options;
 
   const hasSubtitles = Array.isArray(cues) && cues.length > 0;
-  checkAbort(signal);
-  onProgress?.(
-    3,
-    hasSubtitles
-      ? 'Đang nạp font Khmer & chuẩn bị bộ mã hóa GPU...'
-      : 'Đang chuẩn bị bộ mã hóa GPU WebCodecs...'
-  );
-  if (hasSubtitles) {
-    await Promise.all(
-      collectHardsubExportFonts(cues, subtitleStyle).map((font) => ensureKhmerFontsReady(font))
-    );
+  let video: HTMLVideoElement | null = null;
+  let srcWidth: number;
+  let srcHeight: number;
+  let durationSec: number;
+
+  if (sequentialDecoder) {
+    srcWidth = sequentialDecoder.track.width;
+    srcHeight = sequentialDecoder.track.height;
+    durationSec = sequentialDecoder.track.durationSec;
+  } else {
+    video = await loadVideoElement(videoUrl, signal);
+    srcWidth = video.videoWidth || 1280;
+    srcHeight = video.videoHeight || 720;
+    durationSec =
+      Number.isFinite(video.duration) && video.duration > 0
+        ? video.duration
+        : videoDurationSec && videoDurationSec > 0
+          ? videoDurationSec
+          : 5;
   }
 
-  const video = await loadVideoElement(videoUrl, signal);
-  const srcWidth = video.videoWidth || 1280;
-  const srcHeight = video.videoHeight || 720;
-  const durationSec =
-    Number.isFinite(video.duration) && video.duration > 0
-      ? video.duration
-      : videoDurationSec && videoDurationSec > 0
-        ? videoDurationSec
-        : 5;
+  const cleanupVideoElement = () => {
+    if (!video) return;
+    try {
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+    } catch {
+      // Ignore cleanup error
+    }
+  };
 
   const { width, height } = computeTargetExportDimensions(
     srcWidth,
@@ -1114,15 +1260,22 @@ async function exportHardsubViaWebCodecs(
   const fps =
     typeof targetFps === 'number' && Number.isFinite(targetFps) && targetFps > 0
       ? clampTargetFps(targetFps)
-      : durationSec > 180
-        ? 25
-        : 30;
-  const encoderConfig = await resolveSupportedH264EncoderConfig(width, height, fps);
+      : sequentialDecoder &&
+          Number.isFinite(sequentialDecoder.track.avgFps) &&
+          sequentialDecoder.track.avgFps > 0
+        ? Math.max(24, Math.min(30, Math.round(sequentialDecoder.track.avgFps)))
+        : durationSec > 180
+          ? 25
+          : 30;
+
+  const sourceSizeBytes = videoFile?.size ?? sourceSizeHintBytes;
+  const encoderConfig = await resolveSupportedH264EncoderConfig(width, height, fps, {
+    sourceSizeBytes,
+    durationSec,
+  });
 
   if (!encoderConfig) {
-    video.pause();
-    video.removeAttribute('src');
-    video.load();
+    cleanupVideoElement();
     throw new Error('WEBCODECS_H264_UNSUPPORTED');
   }
 
@@ -1131,9 +1284,7 @@ async function exportHardsubViaWebCodecs(
   canvas.height = height;
   const ctx = canvas.getContext('2d', { alpha: false });
   if (!ctx) {
-    video.pause();
-    video.removeAttribute('src');
-    video.load();
+    cleanupVideoElement();
     throw new Error('Không thể khởi tạo Canvas 2D để vẽ khung hình video.');
   }
 
@@ -1166,9 +1317,7 @@ async function exportHardsubViaWebCodecs(
       );
     } catch (audioDecodeErr) {
       if (audioDecodeErr instanceof DOMException && audioDecodeErr.name === 'AbortError') {
-        video.pause();
-        video.removeAttribute('src');
-        video.load();
+        cleanupVideoElement();
         throw audioDecodeErr;
       }
       // Gracefully fall back to 2-pass WebCodecs video + FFmpeg audio muxing
@@ -1247,12 +1396,24 @@ async function exportHardsubViaWebCodecs(
       : null;
   const bgBlurScratchCanvas =
     videoFitMode === 'blur_pad' ? document.createElement('canvas') : null;
-  let cachedCueLayer: {
-    lineId: string;
-    canvas: HTMLCanvasElement;
-    ctx: CanvasRenderingContext2D;
-    hasContent: boolean;
-  } | null = null;
+  const cachedCueLayerRef: { current: CachedCueBitmapLayer | null } = { current: null };
+
+  const reportFrameProgress = (frameIdx: number) => {
+    if (frameIdx % 4 === 0 || frameIdx === totalFrames - 1) {
+      const pct = 6 + Math.round(((frameIdx + 1) / totalFrames) * (audioEncoder ? 76 : 78));
+      const modeTag = sequentialDecoder ? 'GPU Siêu tốc' : 'GPU';
+      onProgress?.(
+        Math.min(audioEncoder ? 82 : 84, pct),
+        audioEncoder
+          ? hasSubtitles
+            ? `Đang ghi phụ đề ${modeTag} 1-Pass (${frameIdx + 1}/${totalFrames} khung hình)...`
+            : `Đang xuất video ${modeTag} 1-Pass (${frameIdx + 1}/${totalFrames} khung hình)...`
+          : hasSubtitles
+            ? `Đang ghi phụ đề ${modeTag} (${frameIdx + 1}/${totalFrames} khung hình)...`
+            : `Đang xuất video ${modeTag} (${frameIdx + 1}/${totalFrames} khung hình)...`
+      );
+    }
+  };
 
   try {
     onProgress?.(
@@ -1266,124 +1427,284 @@ async function exportHardsubViaWebCodecs(
           : `Đang xuất video GPU (${width}×${height} @ ${fps}fps)...`
     );
 
-    const maxSeekSec = Math.max(0, durationSec - 0.002);
+    if (sequentialDecoder) {
+      // Ultra-fast 1-pass sequential WebCodecs VideoDecoder loop (0 <video> seeks, native VFR->CFR sync)
+      const { track, decoderConfig, sourceBytes } = sequentialDecoder;
+      const decodedQueue: VideoFrame[] = [];
+      let decodeError: Error | null = null;
+      let decoderFinished = false;
+      let queueWakeResolvers: Array<() => void> = [];
 
-    for (let frameIdx = 0; frameIdx < totalFrames; frameIdx += 1) {
-      checkAbort(signal);
-      if (encodeError) {
-        throw encodeError;
-      }
+      const notifyQueueSignal = () => {
+        if (queueWakeResolvers.length === 0) return;
+        const pending = queueWakeResolvers;
+        queueWakeResolvers = [];
+        for (const fn of pending) {
+          fn();
+        }
+      };
 
-      await waitForEncoderBackpressure(encoder, signal);
+      const waitForQueueSignal = (timeoutMs = 20): Promise<void> =>
+        new Promise<void>((resolve) => {
+          let done = false;
+          const finishWait = () => {
+            if (done) return;
+            done = true;
+            window.clearTimeout(timer);
+            resolve();
+          };
+          const timer = window.setTimeout(finishWait, timeoutMs);
+          queueWakeResolvers.push(finishWait);
+        });
 
-      const frameTimeSec = frameIdx / fps;
-      // Hold final video frame cleanly whenever effectiveDurationSec extends past source video
-      const seekSec = Math.min(maxSeekSec, frameTimeSec);
-      await seekVideoToTime(video, seekSec, signal);
+      const decoder = new VideoDecoder({
+        output: (frame) => {
+          decodedQueue.push(frame);
+          notifyQueueSignal();
+        },
+        error: (err) => {
+          decodeError = err instanceof Error ? err : new Error(String(err));
+          decoderFinished = true;
+          notifyQueueSignal();
+        },
+      });
+      decoder.ondequeue = () => {
+        notifyQueueSignal();
+      };
+      decoder.configure(decoderConfig);
 
-      drawVideoFrameWithAspectFit(
-        ctx,
-        video,
-        srcWidth,
-        srcHeight,
-        width,
-        height,
-        videoFitMode,
-        bgBlurScratchCanvas
-      );
+      let currentFrame: VideoFrame | null = null;
+      let nextFrame: VideoFrame | null = null;
 
-      const activeCue = hasSubtitles ? findActiveHardsubCue(cues, frameTimeSec) : null;
-      if (activeCue) {
-        const effectiveStyle = resolveSubtitleStyleForSegment(
-          subtitleStyle,
-          activeCue.styleOverride
-        );
-        if (canCacheSubtitleCueLayer(effectiveStyle)) {
-          if (!cachedCueLayer) {
-            const cueCanvas = document.createElement('canvas');
-            cueCanvas.width = width;
-            cueCanvas.height = height;
-            const cueCtx = cueCanvas.getContext('2d');
-            if (cueCtx) {
-              cachedCueLayer = {
-                lineId: '',
-                canvas: cueCanvas,
-                ctx: cueCtx,
-                hasContent: false,
-              };
+      const abortedOrFailed = () =>
+        Boolean(signal?.aborted) || Boolean(decodeError) || Boolean(encodeError);
+
+      const feedSamples = async () => {
+        try {
+          const samples = track.samples;
+          const firstKeyIdx = samples.findIndex((s) => s.isKeyFrame);
+          if (firstKeyIdx < 0) {
+            throw new Error('MP4_NO_KEYFRAME');
+          }
+          for (let i = firstKeyIdx; i < samples.length; i += 1) {
+            if (abortedOrFailed()) return;
+            while (
+              !abortedOrFailed() &&
+              (decodedQueue.length >= 8 || decoder.decodeQueueSize >= 12)
+            ) {
+              await waitForQueueSignal(16);
+            }
+            if (abortedOrFailed()) return;
+            const s = samples[i];
+            const chunk = new EncodedVideoChunk({
+              type: s.isKeyFrame ? 'key' : 'delta',
+              timestamp: s.timestampUs,
+              duration: s.durationUs,
+              data: sourceBytes.subarray(s.offset, s.offset + s.size),
+            });
+            decoder.decode(chunk);
+          }
+          if (!abortedOrFailed()) {
+            await decoder.flush();
+          }
+        } catch (err) {
+          if (!decodeError) {
+            decodeError = err instanceof Error ? err : new Error(String(err));
+          }
+        } finally {
+          decoderFinished = true;
+          notifyQueueSignal();
+        }
+      };
+
+      const pullDecodedFrame = async (): Promise<VideoFrame | null> => {
+        while (decodedQueue.length === 0 && !decoderFinished && !abortedOrFailed()) {
+          await waitForQueueSignal(20);
+        }
+        checkAbort(signal);
+        if (decodeError) throw decodeError;
+        if (encodeError) throw encodeError;
+        if (decodedQueue.length > 0) {
+          const popped = decodedQueue.shift()!;
+          notifyQueueSignal();
+          return popped;
+        }
+        return null;
+      };
+
+      const feedPromise = feedSamples();
+
+      try {
+        currentFrame = await pullDecodedFrame();
+        if (!currentFrame) {
+          throw decodeError ?? new Error('WEBCODECS_DECODER_NO_FRAMES');
+        }
+
+        for (let frameIdx = 0; frameIdx < totalFrames; frameIdx += 1) {
+          checkAbort(signal);
+          if (decodeError) throw decodeError;
+          if (encodeError) throw encodeError;
+
+          await waitForEncoderBackpressure(encoder, signal);
+
+          const targetTimeUs = computeHardsubFrameTimestampUs(frameIdx, fps);
+          const frameTimeSec = frameIdx / fps;
+
+          // Advance decoded presentation frames up to `targetTimeUs`, holding the nearest/last
+          // frame smoothly across VFR gaps and tail audio extensions (`effectiveDurationSec > durationSec`)
+          while (true) {
+            if (!nextFrame) {
+              nextFrame = await pullDecodedFrame();
+            }
+            if (!nextFrame) break;
+
+            const currTs = currentFrame.timestamp ?? 0;
+            const nextTs = nextFrame.timestamp ?? 0;
+            const shouldAdvance =
+              nextTs <= targetTimeUs ||
+              (nextTs <= targetTimeUs + frameDurationUs * 0.5 &&
+                Math.abs(nextTs - targetTimeUs) < Math.abs(currTs - targetTimeUs));
+
+            if (shouldAdvance) {
+              try {
+                currentFrame.close();
+              } catch {
+                // ignore
+              }
+              currentFrame = nextFrame;
+              nextFrame = null;
+            } else {
+              break;
             }
           }
-          const cueCacheKey = activeCue.lineId || `cue_${activeCue.index}`;
-          if (cachedCueLayer) {
-            if (cachedCueLayer.lineId !== cueCacheKey) {
-              cachedCueLayer.ctx.clearRect(0, 0, width, height);
-              const drawn = drawSubtitleOnCanvas(
-                cachedCueLayer.ctx,
-                width,
-                height,
-                { ...activeCue, styleOverride: undefined },
-                effectiveStyle,
-                { hasVideoBackground: false }
-              );
-              cachedCueLayer.lineId = cueCacheKey;
-              cachedCueLayer.hasContent = Boolean(drawn);
-            }
-            if (cachedCueLayer.hasContent) {
-              ctx.drawImage(cachedCueLayer.canvas, 0, 0);
-            }
-          } else {
-            drawSubtitleOnCanvas(
+
+          drawVideoFrameWithAspectFit(
+            ctx,
+            currentFrame,
+            srcWidth,
+            srcHeight,
+            width,
+            height,
+            videoFitMode,
+            bgBlurScratchCanvas
+          );
+
+          const activeCue = hasSubtitles ? findActiveHardsubCue(cues, frameTimeSec) : null;
+          if (activeCue) {
+            drawActiveSubtitleCueWithCache({
               ctx,
               width,
               height,
-              { ...activeCue, styleOverride: undefined },
-              effectiveStyle,
-              {
-                hasVideoBackground: true,
-                blurScratchCanvas,
-              }
-            );
+              activeCue,
+              subtitleStyle,
+              blurScratchCanvas,
+              cachedCueLayerRef,
+            });
           }
-        } else {
-          drawSubtitleOnCanvas(
+
+          const encodedFrame = new VideoFrame(canvas, {
+            timestamp: targetTimeUs,
+            duration: frameDurationUs,
+          });
+          try {
+            encoder.encode(encodedFrame, { keyFrame: frameIdx % (fps * 2) === 0 });
+          } finally {
+            // Strict GPU/RAM memory hygiene: release every encoded VideoFrame immediately
+            encodedFrame.close();
+          }
+
+          reportFrameProgress(frameIdx);
+        }
+      } finally {
+        decoderFinished = true;
+        notifyQueueSignal();
+        await feedPromise.catch(() => {});
+        if (currentFrame) {
+          try {
+            currentFrame.close();
+          } catch {
+            // ignore
+          }
+          currentFrame = null;
+        }
+        if (nextFrame) {
+          try {
+            nextFrame.close();
+          } catch {
+            // ignore
+          }
+          nextFrame = null;
+        }
+        while (decodedQueue.length > 0) {
+          const leftover = decodedQueue.shift();
+          try {
+            leftover?.close();
+          } catch {
+            // ignore
+          }
+        }
+        try {
+          if (decoder.state !== 'closed') {
+            decoder.close();
+          }
+        } catch {
+          // ignore
+        }
+      }
+    } else if (video) {
+      const maxSeekSec = Math.max(0, durationSec - 0.002);
+
+      for (let frameIdx = 0; frameIdx < totalFrames; frameIdx += 1) {
+        checkAbort(signal);
+        if (encodeError) {
+          throw encodeError;
+        }
+
+        await waitForEncoderBackpressure(encoder, signal);
+
+        const frameTimeSec = frameIdx / fps;
+        // Hold final video frame cleanly whenever effectiveDurationSec extends past source video
+        const seekSec = Math.min(maxSeekSec, frameTimeSec);
+        await seekVideoToTime(video, seekSec, signal);
+
+        drawVideoFrameWithAspectFit(
+          ctx,
+          video,
+          srcWidth,
+          srcHeight,
+          width,
+          height,
+          videoFitMode,
+          bgBlurScratchCanvas
+        );
+
+        const activeCue = hasSubtitles ? findActiveHardsubCue(cues, frameTimeSec) : null;
+        if (activeCue) {
+          drawActiveSubtitleCueWithCache({
             ctx,
             width,
             height,
-            { ...activeCue, styleOverride: undefined },
-            effectiveStyle,
-            {
-              hasVideoBackground: true,
-              blurScratchCanvas,
-            }
-          );
+            activeCue,
+            subtitleStyle,
+            blurScratchCanvas,
+            cachedCueLayerRef,
+          });
         }
-      }
 
-      const timestampUs = computeHardsubFrameTimestampUs(frameIdx, fps);
-      const frame = new VideoFrame(canvas, {
-        timestamp: timestampUs,
-        duration: frameDurationUs,
-      });
+        const timestampUs = computeHardsubFrameTimestampUs(frameIdx, fps);
+        const frame = new VideoFrame(canvas, {
+          timestamp: timestampUs,
+          duration: frameDurationUs,
+        });
 
-      try {
-        encoder.encode(frame, { keyFrame: frameIdx % (fps * 2) === 0 });
-      } finally {
-        // Strict GPU/RAM memory hygiene: release every VideoFrame immediately
-        frame.close();
-      }
+        try {
+          encoder.encode(frame, { keyFrame: frameIdx % (fps * 2) === 0 });
+        } finally {
+          // Strict GPU/RAM memory hygiene: release every VideoFrame immediately
+          frame.close();
+        }
 
-      if (frameIdx % 4 === 0 || frameIdx === totalFrames - 1) {
-        const pct = 6 + Math.round(((frameIdx + 1) / totalFrames) * (audioEncoder ? 76 : 78));
-        onProgress?.(
-          Math.min(audioEncoder ? 82 : 84, pct),
-          audioEncoder
-            ? hasSubtitles
-              ? `Đang ghi phụ đề GPU 1-Pass (${frameIdx + 1}/${totalFrames} khung hình)...`
-              : `Đang xuất video GPU 1-Pass (${frameIdx + 1}/${totalFrames} khung hình)...`
-            : hasSubtitles
-              ? `Đang ghi phụ đề GPU (${frameIdx + 1}/${totalFrames} khung hình)...`
-              : `Đang xuất video GPU (${frameIdx + 1}/${totalFrames} khung hình)...`
-        );
+        reportFrameProgress(frameIdx);
       }
     }
 
@@ -1508,14 +1829,93 @@ async function exportHardsubViaWebCodecs(
     } catch {
       // Ignore close error
     }
+    cleanupVideoElement();
+  }
+}
+
+async function exportHardsubViaWebCodecs(
+  options: HardsubExportOptions
+): Promise<MuxVideoResult> {
+  const { videoUrl, videoFile, cues, subtitleStyle, signal, onProgress } = options;
+  const hasSubtitles = Array.isArray(cues) && cues.length > 0;
+
+  checkAbort(signal);
+  onProgress?.(
+    3,
+    hasSubtitles
+      ? 'Đang nạp font Khmer & chuẩn bị bộ mã hóa GPU...'
+      : 'Đang chuẩn bị bộ mã hóa GPU WebCodecs...'
+  );
+  if (hasSubtitles) {
+    await Promise.all(
+      collectHardsubExportFonts(cues, subtitleStyle).map((font) => ensureKhmerFontsReady(font))
+    );
+  }
+
+  // Try sequential WebCodecs VideoDecoder via pure-TS MP4 demuxer first (5–10x faster, zero <video> seeks)
+  let sourceMp4Bytes: Uint8Array | null = null;
+  let sequentialAttempt: SequentialDecoderAttempt | null = null;
+
+  if (typeof VideoDecoder !== 'undefined' && typeof EncodedVideoChunk !== 'undefined') {
     try {
-      video.pause();
-      video.removeAttribute('src');
-      video.load();
-    } catch {
-      // Ignore cleanup error
+      if (videoFile) {
+        sourceMp4Bytes = new Uint8Array(await videoFile.arrayBuffer());
+      } else {
+        const resp = await fetch(videoUrl, { signal });
+        if (resp.ok) {
+          sourceMp4Bytes = new Uint8Array(await resp.arrayBuffer());
+        }
+      }
+      checkAbort(signal);
+      if (sourceMp4Bytes && sourceMp4Bytes.byteLength >= 32) {
+        const parsedTrack = parseMp4VideoTrack(sourceMp4Bytes);
+        if (
+          parsedTrack &&
+          parsedTrack.width > 0 &&
+          parsedTrack.height > 0 &&
+          parsedTrack.durationSec > 0 &&
+          (parsedTrack.rotationDeg ?? 0) === 0
+        ) {
+          const decoderConfig = await resolveSupportedVideoDecoderConfig(parsedTrack);
+          if (decoderConfig) {
+            sequentialAttempt = {
+              track: parsedTrack,
+              decoderConfig,
+              sourceBytes: sourceMp4Bytes,
+            };
+          }
+        }
+      }
+    } catch (probeErr) {
+      if (
+        signal?.aborted ||
+        (probeErr instanceof DOMException && probeErr.name === 'AbortError')
+      ) {
+        throw new DOMException('Đã hủy quá trình xuất video phụ đề cứng.', 'AbortError');
+      }
+      sequentialAttempt = null;
     }
   }
+
+  if (sequentialAttempt) {
+    try {
+      return await runWebCodecsExportAttempt(
+        options,
+        sequentialAttempt,
+        sourceMp4Bytes?.byteLength
+      );
+    } catch (seqErr) {
+      if (
+        signal?.aborted ||
+        (seqErr instanceof DOMException && seqErr.name === 'AbortError')
+      ) {
+        throw new DOMException('Đã hủy quá trình xuất video phụ đề cứng.', 'AbortError');
+      }
+      // Automatically fall back to <video> seek loop if VideoDecoder encounters any stream incompatibility
+    }
+  }
+
+  return runWebCodecsExportAttempt(options, null, sourceMp4Bytes?.byteLength);
 }
 
 async function canvasToPngUint8Array(canvas: HTMLCanvasElement): Promise<Uint8Array> {

@@ -390,4 +390,49 @@ test('computeVideoSyncedTimeline recovers cumulative drift > 0.35s at the next s
   assert.equal(result.voiceEvents[2].wasPushed, false);
 });
 
+test('computeVideoSyncedTimeline keeps 1.50x anti-domino compression even after >1.5s drift past nextSeg.targetStartSec and recovers at silence gap', () => {
+  // 5 consecutive overflowing lines (each 1.2s original slot, 2.7s voice for lines 1–4, 2.2s for line 5)
+  // push actualStart >1.5s past targetStartSec (even past nextSeg.targetStartSec!),
+  // followed by a 2.8s silent gap before line 6 at 9.0s.
+  const result = computeVideoSyncedTimeline(
+    [
+      { id: 'c1', voiceDurationSec: 2.7, targetStartSec: 0.0, targetEndSec: 1.2 },
+      { id: 'c2', voiceDurationSec: 2.7, targetStartSec: 1.25, targetEndSec: 2.45 },
+      { id: 'c3', voiceDurationSec: 2.7, targetStartSec: 2.5, targetEndSec: 3.7 },
+      { id: 'c4', voiceDurationSec: 2.7, targetStartSec: 3.75, targetEndSec: 4.95 },
+      { id: 'c5', voiceDurationSec: 2.2, targetStartSec: 5.0, targetEndSec: 6.2 },
+      { id: 'c6_after_gap', voiceDurationSec: 1.4, targetStartSec: 9.0, targetEndSec: 11.0 },
+    ],
+    {
+      playbackSpeed: 1.0,
+      autoFitToSlot: true,
+      videoDurationSec: 14.0,
+      bgmBaseGain: 0,
+      autoDucking: false,
+      fadeInOut: false,
+      hasBgm: false,
+    }
+  );
+
+  // Confirm severe drift > 1.5s occurred on c4 (where actualStart > c5.targetStartSec = 5.0s)
+  const ev3 = result.voiceEvents[2];
+  const ev4 = result.voiceEvents[3];
+  const ev5 = result.voiceEvents[4];
+  const ev6 = result.voiceEvents[5];
+
+  assert.ok(ev4.startSec - 3.75 > 1.5, `Expected >1.5s drift on c4, got ${(ev4.startSec - 3.75).toFixed(3)}s`);
+  assert.ok(ev4.startSec > 5.0, `Expected c4 actualStart (${ev4.startSec}) to exceed c5.targetStartSec (5.0)`);
+
+  // CRITICAL: None of the severely drifted lines may EVER drop back to 1.0x!
+  assert.equal(ev3.playbackRate, 1.5, `Expected c3 to hold 1.5x, got ${ev3.playbackRate}`);
+  assert.equal(ev4.playbackRate, 1.5, `Expected c4 to hold 1.5x despite overtaking c5.targetStartSec, got ${ev4.playbackRate}`);
+  assert.ok(ev5.playbackRate >= 1.35 && ev5.playbackRate <= 1.5, `Expected c5 to stay compressed in [1.35x, 1.50x] while absorbing drift, got ${ev5.playbackRate}`);
+
+  // Once the silent gap arrives before 9.0s, line 6 snaps right back onto exact 9.0s!
+  assert.equal(ev6.startSec, 9.0);
+  assert.equal(ev6.wasPushed, false);
+  assert.equal(ev6.playbackRate, 1.0);
+});
+
+
 

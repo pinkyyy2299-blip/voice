@@ -196,14 +196,21 @@ export function computeVideoSyncedTimeline(
     const wasPushed = currentDriftSec > 0.001;
 
     // Compute available time slot `maxSlot` with Smart Gap Borrowing
-    const hasNextStart =
+    const hasNextTarget =
       nextSeg !== null &&
       nextSeg.targetStartSec !== null &&
-      Number.isFinite(nextSeg.targetStartSec) &&
-      nextSeg.targetStartSec > actualStart;
+      Number.isFinite(nextSeg.targetStartSec);
+    const hasNextStart = hasNextTarget && nextSeg!.targetStartSec! > actualStart;
     const gapToNextSlot = hasNextStart
       ? nextSeg!.targetStartSec! - actualStart - slotSafetyMargin
       : null;
+
+    const origSlotDur =
+      seg.targetEndSec !== null &&
+      Number.isFinite(seg.targetEndSec) &&
+      seg.targetEndSec > desiredStart
+        ? seg.targetEndSec - desiredStart
+        : null;
 
     const declaredSlot =
       seg.targetEndSec !== null &&
@@ -220,9 +227,11 @@ export function computeVideoSyncedTimeline(
         ? nextSeg!.targetStartSec! - seg.targetEndSec
         : 0;
 
-    // Drift recovery mode: when cumulative drift exceeds 0.35s, do NOT borrow extra dead air;
-    // instead use the next silent gap (> 0.3s) to absorb the accumulated delay and snap the
-    // following line right back to its exact `targetStartSec`.
+    // Early drift guard (>0.10s): disable Smart Gap Borrowing (+0.6s) immediately so delay is absorbed
+    // at the earliest upcoming rest instead of waiting until 0.35s cumulative drift.
+    const disableSmartGapBorrowing = currentDriftSec > 0.1;
+    // Drift recovery mode: when cumulative drift exceeds 0.35s, use the next silent gap (> 0.3s)
+    // to absorb accumulated delay and snap the following line right back to its exact `targetStartSec`.
     const isRecoveringDrift = currentDriftSec > DRIFT_RECOVERY_THRESHOLD_SEC;
     const canRecoverAtUpcomingGap =
       isRecoveringDrift &&
@@ -230,9 +239,10 @@ export function computeVideoSyncedTimeline(
       naturalSilenceAfterSec > DRIFT_RECOVERY_GAP_THRESHOLD_SEC;
 
     let maxSlot: number | null = null;
+    let usedOrigSlotFallback = false;
     if (gapToNextSlot !== null && declaredSlot !== null) {
-      if (isRecoveringDrift) {
-        // Prioritize finishing cleanly before nextSeg.targetStartSec to eliminate cumulative drift
+      if (disableSmartGapBorrowing || isRecoveringDrift) {
+        // Prioritize finishing cleanly before nextSeg.targetStartSec to eliminate drift immediately
         maxSlot = gapToNextSlot;
       } else {
         // Smart Gap Borrowing: when silence follows this line, allow borrowing up to +0.6s
@@ -246,34 +256,46 @@ export function computeVideoSyncedTimeline(
       maxSlot = gapToNextSlot;
     } else if (declaredSlot !== null) {
       maxSlot = declaredSlot;
+    } else if (origSlotDur !== null && origSlotDur > 0.15) {
+      // Drifted past `targetEndSec` with no upcoming slot: fall back to original slot duration
+      // instead of dropping compression back to 1.0x.
+      maxSlot = origSlotDur;
+      usedOrigSlotFallback = true;
     }
 
     let rate = baseSpeed;
     const baseDuration = seg.voiceDurationSec / baseSpeed;
     if (config.autoFitToSlot && maxSlot !== null && maxSlot > 0.15 && baseDuration > maxSlot) {
       const neededRate = seg.voiceDurationSec / maxSlot;
-      rate = Math.min(Math.max(baseSpeed, neededRate), maxRate);
+      const effectiveCap =
+        usedOrigSlotFallback && currentDriftSec > 0.15 ? antiDominoMaxRate : maxRate;
+      rate = Math.min(Math.max(baseSpeed, neededRate), effectiveCap);
     }
 
     // Anti-domino compression (up to 1.50x) & drift recovery:
-    // If the normal-fitted line would still push `nextSeg` past its original `targetStartSec`
-    // (or we are recovering >0.35s cumulative drift into an upcoming >0.3s gap), boost WSOLA
-    // rate up to `antiDominoMaxRate` (1.50x), optionally tightening gap down to `0.04s`,
-    // to lock the next line onto its exact lip-sync onset.
-    if (config.autoFitToSlot && hasNextStart && antiDominoMaxRate > rate) {
+    // 1) If `actualStart` has already drifted past (or within <= 0.15s of) `nextSeg.targetStartSec`,
+    //    MUST lock `rate >= antiDominoMaxRate` (1.50x) to catch up to picture — NEVER fall back to 1.0x.
+    // 2) Otherwise, if the normal-fitted line would push `nextSeg` past its original `targetStartSec`
+    //    (or we are recovering >0.35s cumulative drift into an upcoming >0.3s gap), boost WSOLA
+    //    rate up to `antiDominoMaxRate` (1.50x), optionally tightening gap down to `0.04s`.
+    if (config.autoFitToSlot && hasNextTarget && antiDominoMaxRate > rate) {
       const nextTargetStart = nextSeg!.targetStartSec!;
-      const projectedEnd = actualStart + seg.voiceDurationSec / rate;
-      const wouldPushNextWithNormalGap = projectedEnd + minGapSec > nextTargetStart + 0.001;
-      if (wouldPushNextWithNormalGap || canRecoverAtUpcomingGap) {
-        const availNormalGap = nextTargetStart - actualStart - minGapSec;
-        const availTightGap = nextTargetStart - actualStart - antiDominoMinGapSec;
-        if (availNormalGap > 0.15 && seg.voiceDurationSec / availNormalGap <= antiDominoMaxRate) {
-          rate = Math.max(rate, seg.voiceDurationSec / availNormalGap);
-        } else if (availTightGap > 0.15) {
-          const neededTightRate = seg.voiceDurationSec / availTightGap;
-          rate = Math.max(rate, Math.min(antiDominoMaxRate, neededTightRate));
-        } else {
-          rate = Math.max(rate, antiDominoMaxRate);
+      if (nextTargetStart <= actualStart + antiDominoMinGapSec + 0.15) {
+        rate = Math.max(rate, antiDominoMaxRate);
+      } else if (hasNextStart) {
+        const projectedEnd = actualStart + seg.voiceDurationSec / rate;
+        const wouldPushNextWithNormalGap = projectedEnd + minGapSec > nextTargetStart + 0.001;
+        if (wouldPushNextWithNormalGap || canRecoverAtUpcomingGap) {
+          const availNormalGap = nextTargetStart - actualStart - minGapSec;
+          const availTightGap = nextTargetStart - actualStart - antiDominoMinGapSec;
+          if (availNormalGap > 0.15 && seg.voiceDurationSec / availNormalGap <= antiDominoMaxRate) {
+            rate = Math.max(rate, seg.voiceDurationSec / availNormalGap);
+          } else if (availTightGap > 0.15) {
+            const neededTightRate = seg.voiceDurationSec / availTightGap;
+            rate = Math.max(rate, Math.min(antiDominoMaxRate, neededTightRate));
+          } else {
+            rate = Math.max(rate, antiDominoMaxRate);
+          }
         }
       }
     }

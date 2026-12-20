@@ -817,7 +817,7 @@ export function mergeChunkedMediaResponses(
       item.durationSeconds > 0;
 
     // Proportional clock-drift rescaling: if Gemini stretches its internal clock past
-    // `durationSeconds + 0.5s`, scale the whole chunk proportionally (0.65 <= scale < 0.99)
+    // `durationSeconds + 0.5s`, scale the whole chunk proportionally (0.35 <= scale < 0.99)
     // to preserve relative spacing instead of cramming trailing lines into 0.25s.
     let chunkTimeScale = 1.0;
     if (hasChunkDuration && norm.segments.length > 0) {
@@ -833,7 +833,7 @@ export function mergeChunkedMediaResponses(
       }
       if (maxLocalEndSec > item.durationSeconds! + 0.5) {
         const candidateScale = item.durationSeconds! / maxLocalEndSec;
-        if (candidateScale >= 0.65 && candidateScale < 0.99) {
+        if (candidateScale >= 0.35 && candidateScale < 0.99) {
           chunkTimeScale = candidateScale;
         }
       }

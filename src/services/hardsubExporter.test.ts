@@ -127,11 +127,24 @@ describe('hardsubExporter pure helpers', () => {
     });
   });
 
-  it('picks sensible bounded H.264 bitrates across resolutions', () => {
+  it('picks sensible bounded H.264 bitrates across resolutions and caps proportionally to source file size', () => {
     const b1080 = pickHardsubEncoderBitrate(1920, 1080, 30);
     const b360 = pickHardsubEncoderBitrate(640, 360, 30);
-    assert.ok(b1080 >= 4_000_000 && b1080 <= 10_000_000);
-    assert.equal(b360, 1_800_000);
+    assert.ok(
+      b1080 >= 2_500_000 && b1080 <= 4_500_000,
+      `Expected 1080p@30fps bitrate in [2.5M, 4.5M], got ${b1080}`
+    );
+    assert.equal(b360, 1_200_000);
+
+    // 20 MB source over 120s (~1.398 Mbps) -> capped cleanly (<= 2.2 Mbps, never bloating to 6–10 Mbps)
+    const bSourceCapped = pickHardsubEncoderBitrate(1080, 1920, 30, {
+      sourceSizeBytes: 20 * 1024 * 1024,
+      durationSec: 120,
+    });
+    assert.ok(
+      bSourceCapped >= 1_600_000 && bSourceCapped <= 2_200_000,
+      `Expected source-capped bitrate in [1.6M, 2.2M], got ${bSourceCapped}`
+    );
   });
 
   it('builds valid FFmpeg PNG overlay filter_complex arguments with audio normalization and 9:16 blur_pad / crop_fill', () => {

@@ -2011,13 +2011,13 @@ QUY TẮC TÁCH THOẠI & DỊCH KHMER:
 - Nghe kỹ toàn bộ lời nói + đọc phụ đề (kể cả khi BGM lớn/nói nhanh); không trả về seg rỗng hoặc {} nếu có tiếng nói/phụ đề.
 - Đồng bộ xưng hô & kính ngữ Khmer theo vai vế: người lớn gọi ក្មួយ/អូន; người nhỏ xưng ខ្ញុំ/ក្មួយ gọi លោកពូ/អ្នកមីង/លោកតា/លោកយាយ/បង; đuôi lịch sự chuẩn giới: បាទ (Nam), ចាស/ចាស៎ (Nữ).
 - Chống gán nhầm speakerId ("spk_1"|"spk_2") khi duo. Tự nhiên có từ đệm (ណា, ហ្នឹង, ទៅ, ម៉េចដែរ, ហ្មង, អញ្ចឹង) theo bối cảnh (${contextDesc}).
-- DỊCH CÔ ĐỌNG KHỚP THỜI LƯỢNG (BẮT BUỘC): Tối đa 12–15 ký tự Khmer/giây (~2.2–2.8 từ ngắn/giây) theo đúng slot (e - s). Ưu tiên câu gọn, sắc, đủ ý tự nhiên, lược bỏ từ lặp thừa để Gemini TTS đọc ở tốc độ 1.0x–1.15x vừa khít khẩu hình gốc; tuyệt đối không viết dài dòng gây dồn đẩy câu sau.${glossarySection}`;
+- DỊCH CÔ ĐỌNG KHỚP THỜI LƯỢNG (BẮT BUỘC): Tối đa 10–13 ký tự Khmer/giây (~1.8–2.4 từ ngắn/giây) theo đúng slot (e - s). Ưu tiên câu gọn, sắc, đủ ý tự nhiên, lược bỏ từ lặp thừa để Gemini TTS đọc ở tốc độ 1.0x–1.15x vừa khít khẩu hình gốc; tuyệt đối không viết dài dòng gây dồn đẩy câu sau.${glossarySection}`;
 
   const promptText = `Nghe kỹ lời nói + đối chiếu khung hình/phụ đề (nếu có) theo bối cảnh "${contextDesc}".${
     durationAnchorNote ? ` ${durationAnchorNote.trim()}` : ''
   } MẶC ĐỊNH là "single" (chỉ 1 nhân vật spk_1) trừ khi thực sự có 2 giọng người khác nhau luân phiên đối đáp. Trả về DUY NHẤT 1 JSON Object \`{...}\` siêu gọn ở cấp ngoài cùng, TUYỆT ĐỐI KHÔNG bọc trong mảng \`[ {...} ]\` (không giải thích thừa):
 - "ch": nhân vật (id, n, g, a, ar, r, v, t [âm sắc + nhịp + thái độ], rs [1 câu căn cứ nhận diện] — khóa cứng giới tính & tuổi).
-- "seg": đủ tất cả câu thoại theo thời gian với khóa: s (MM:SS.s), e (MM:SS.s), p ("spk_1" hoặc "spk_2" nếu thực sự duo), k (Khmer khẩu ngữ chuẩn xưng hô បង/អូន/ពូ/មីង/បាទ/ចាស៎ cô đọng tối đa 12–15 ký tự Khmer/giây [~2.2–2.8 từ ngắn/giây] để đọc 1.0x–1.15x vừa khít slot e - s, tuyệt đối không viết dài dòng), v (nghĩa Việt ngắn), m (1 từ trong [Tự nhiên, Vui vẻ, Thân thiện, Ngạc nhiên, Trầm lắng, Cười nhẹ, Hào hứng, Ấm áp, Hài hước]).
+- "seg": đủ tất cả câu thoại theo thời gian với khóa: s (MM:SS.s), e (MM:SS.s), p ("spk_1" hoặc "spk_2" nếu thực sự duo), k (Khmer khẩu ngữ chuẩn xưng hô បង/អូន/ពូ/មីង/បាទ/ចាស៎ cô đọng tối đa 10–13 ký tự Khmer/giây [~1.8–2.4 từ ngắn/giây] để đọc 1.0x–1.15x vừa khít slot e - s, tuyệt đối không viết dài dòng), v (nghĩa Việt ngắn), m (1 từ trong [Tự nhiên, Vui vẻ, Thân thiện, Ngạc nhiên, Trầm lắng, Cười nhẹ, Hào hứng, Ấm áp, Hài hước]).
 Mẫu 1 (MẶC ĐỊNH khi chỉ có 1 giọng đọc/review/thuyết minh):
 \`\`\`json
 {"detectedMode":"single","speakerCount":1,"speakersSummary":"Nam 25-35 (Review)","relationship":"","title":"Review sản phẩm","detectedLanguage":"Tiếng Việt","contextSummary":"1 giọng nam review sản phẩm tự nhiên, dùng បាទ","ch":[{"id":"spk_1","n":"Người thuyết minh","g":"male","a":"young","ar":"25-35 tuổi","r":"Người review","v":"Fenrir","t":"Rõ ràng, năng động, nhịp vừa","rs":"Chỉ có duy nhất 1 giọng nam thuyết minh xuyên suốt video"}],"seg":[{"s":"00:00.2","e":"00:03.4","p":"spk_1","k":"បាទ សួស្តីបងប្អូន! ថ្ងៃនេះខ្ញុំសូមបង្ហាញផលិតផលថ្មី។","v":"Chào anh chị em! Hôm nay mình giới thiệu sản phẩm mới.","m":"Thân thiện"},{"s":"00:03.6","e":"00:06.8","p":"spk_1","k":"ប្រើស្រួលណាស់ ហើយតម្លៃក៏ធូរថ្លៃដែរណា។","v":"Dùng rất tiện mà giá cũng mềm lắm nha.","m":"Hào hứng"}]}
@@ -4846,7 +4846,7 @@ export async function serverTranslateTranscriptToKhmer(
 
     const prompt = `Bạn là chuyên gia biên tập lời thoại lồng tiếng Khmer bản xứ Campuchia.
 Chuyển thể toàn bộ danh sách câu thoại dưới đây sang tiếng Khmer khẩu ngữ tự nhiên 100% (KHÔNG văn sách vở, dùng đúng xưng hô vai vế và từ đệm khẩu ngữ ចាស៎/បាទ/ណា/ហ្មង/អូយ).
-DỊCH CÔ ĐỌNG KHỚP THỜI LƯỢNG (BẮT BUỘC): Mỗi câu tối đa 12–15 ký tự Khmer/giây (~2.2–2.8 từ ngắn/giây) theo đúng độ dài slot (e - s), ưu tiên câu gọn đủ ý để Gemini TTS đọc ở tốc độ 1.0x–1.15x vừa khít khẩu hình gốc, tuyệt đối không viết dài dòng.
+DỊCH CÔ ĐỌNG KHỚP THỜI LƯỢNG (BẮT BUỘC): Mỗi câu tối đa 10–13 ký tự Khmer/giây (~1.8–2.4 từ ngắn/giây) theo đúng độ dài slot (e - s), ưu tiên câu gọn đủ ý để Gemini TTS đọc ở tốc độ 1.0x–1.15x vừa khít khẩu hình gốc, tuyệt đối không viết dài dòng.
 Bối cảnh: ${contextDesc}
 Vai vế: ${safeRelationship || 'Tự nhiên theo ngữ cảnh'}${hintBlock}${glossarySection}
 
