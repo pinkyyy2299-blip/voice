@@ -757,23 +757,23 @@ function formatCompactCharacterRoleTag(char: CharacterProfile): string {
 }
 
 /**
- * Formats the concise 1-line Relationship summary shown above the 2 character cards in Step 2 (dual mode).
- * Example: "Nam 55–65 tuổi (Chú lớn tuổi) ↔ Nữ 22–28 tuổi (Cô bán hàng lễ phép)"
+ * Formats the concise 1-line Relationship summary shown above character cards in Step 2 (dialogue mode, 2–4 characters).
+ * Example: "Nam 55–65 tuổi (Chú) ↔ Nữ 22–28 tuổi (Cô bán hàng) ↔ Nam 25–32 tuổi (Bạn trai)"
  */
 export function buildRelationshipSummaryLine(
   characters: CharacterProfile[],
   explicitRelationship?: string
 ): string {
   if (characters.length < 2) return '';
-  const left = formatCompactCharacterRoleTag(characters[0]);
-  const right = formatCompactCharacterRoleTag(characters[1]);
+  const visible = characters.slice(0, 4);
+  const tags = visible.map(formatCompactCharacterRoleTag).join(' ↔ ');
   const relNote =
     (explicitRelationship || '').trim() ||
-    (characters[0].relationship || '').trim() ||
-    (characters[1].relationship || '').trim();
+    visible.map((c) => (c.relationship || '').trim()).find(Boolean) ||
+    '';
 
   if (relNote) {
-    return `${left} ↔ ${right} · ${relNote}`;
+    return `${tags} · ${relNote}`;
   }
-  return `${left} ↔ ${right}`;
+  return tags;
 }

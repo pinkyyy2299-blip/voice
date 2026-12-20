@@ -29,6 +29,8 @@ import {
   resolveCharacterVoiceProfile,
 } from './voiceProfileEngine';
 
+export const MAX_DIALOGUE_CHARACTERS = 4;
+
 const VALID_VOICE_IDS = new Set<string>(GEMINI_VOICES.map((v) => v.id));
 const VALID_EMOTIONS = new Set<string>(LINE_EMOTIONS);
 
@@ -73,7 +75,7 @@ export function createDefaultCharacter(index: number, nameOverride?: string): Ch
   const defaultVoice = normalizeVoiceId(undefined, index);
   const voiceMeta = GEMINI_VOICES.find((v) => v.id === defaultVoice);
   const inferredGender: CharacterGender = voiceMeta?.suggestedGender ?? (index % 2 === 0 ? 'Nam' : 'Nữ');
-  const name = nameOverride || (index === 0 ? 'Người dẫn chuyện' : 'Nhân vật 2');
+  const name = nameOverride || (index === 0 ? 'Người dẫn chuyện' : `Nhân vật ${index + 1}`);
   const resolved = resolveCharacterVoiceProfile(
     {
       name,
@@ -110,7 +112,7 @@ export function createDefaultCharacter(index: number, nameOverride?: string): Ch
 /**
  * Ensures the character roster always matches the active VoiceMode:
  * - 'single': exact 1 main character
- * - 'dual': exact 2 characters (Nhân vật 1 & Nhân vật 2) with distinct default voices
+ * - 'dual': 2 to MAX_DIALOGUE_CHARACTERS (4) characters with distinct default voices
  */
 export function getVisibleCharactersForMode(
   characters: CharacterProfile[],
@@ -120,10 +122,14 @@ export function getVisibleCharactersForMode(
   if (voiceMode === 'single') {
     return [first];
   }
-  let second =
-    characters[1] ??
-    createDefaultCharacter(1, first.name === 'Nhân vật 2' ? 'Nhân vật đối đáp' : 'Nhân vật 2');
-  if (!characters[1] && second.voiceId === first.voiceId) {
+  if (characters.length >= 2) {
+    return characters.slice(0, MAX_DIALOGUE_CHARACTERS);
+  }
+  let second = createDefaultCharacter(
+    1,
+    first.name === 'Nhân vật 2' ? 'Nhân vật đối đáp' : 'Nhân vật 2'
+  );
+  if (second.voiceId === first.voiceId) {
     const altVoice = GEMINI_VOICES.find((v) => v.id !== first.voiceId)?.id ?? 'Kore';
     second = { ...second, voiceId: altVoice };
   }
@@ -131,7 +137,8 @@ export function getVisibleCharactersForMode(
 }
 
 /**
- * Synchronizes dialogue lines whenever the user switches between 1-speaker and 2-speaker mode.
+ * Synchronizes dialogue lines whenever the user switches between single (Độc thoại)
+ * and dual (Đối thoại 2–4 nhân vật) mode, preserving all 2–4 character assignments.
  */
 export function syncLinesForVoiceMode(
   lines: DialogueLine[],
@@ -151,9 +158,10 @@ export function syncLinesForVoiceMode(
   }
 
   const secondary = visibleCharacters[1] ?? primary;
-  const validIds = new Set([primary.id, secondary.id]);
+  const charById = new Map(visibleCharacters.map((c) => [c.id, c]));
   const allCurrentlySame =
-    lines.length > 1 && lines.every((l) => l.characterId === primary.id || !validIds.has(l.characterId));
+    lines.length > 1 &&
+    lines.every((l) => l.characterId === primary.id || !charById.has(l.characterId));
 
   return lines.map((line, idx) => {
     if (allCurrentlySame) {
@@ -165,7 +173,7 @@ export function syncLinesForVoiceMode(
         voiceOverride: '',
       };
     }
-    const assigned = line.characterId === secondary.id ? secondary : primary;
+    const assigned = charById.get(line.characterId) ?? primary;
     return {
       ...line,
       characterId: assigned.id,
@@ -317,14 +325,13 @@ export function buildCastAndLinesFromTranslation(
       voiceOverride: '',
     }));
 
-    // Preserve any existing 2nd character in the backing array so toggling back to dual keeps it
-    const backedChars = existingCharacters[1]
-      ? [mainChar, existingCharacters[1]]
-      : [mainChar];
+    // Preserve any existing extra characters in the backing array so toggling back to dual keeps them
+    const backedChars =
+      existingCharacters.length > 1 ? [mainChar, ...existingCharacters.slice(1)] : [mainChar];
     return { characters: backedChars, lines, relationshipSummary: sharedRelationship };
   }
 
-  // Dual mode: extract up to 2 unique speakers from translation; pad to 2 if only 1 appeared
+  // Dialogue mode: extract up to MAX_DIALOGUE_CHARACTERS (4) unique speakers; pad to 2 if only 1 appeared
   const charMap = new Map<string, CharacterProfile>();
   const characters: CharacterProfile[] = [];
   const lines: DialogueLine[] = [];
@@ -335,7 +342,7 @@ export function buildCastAndLinesFromTranslation(
 
     let profile = charMap.get(key);
     if (!profile) {
-      if (characters.length < 2) {
+      if (characters.length < MAX_DIALOGUE_CHARACTERS) {
         const slotIndex = characters.length;
         const preserved =
           existingByName.get(key) ?? existingCharacters[slotIndex];
@@ -354,6 +361,16 @@ export function buildCastAndLinesFromTranslation(
           });
         } else if (safePreserved) {
           profile = { ...safePreserved, name: cleanName };
+          if (usedVoices.has(profile.voiceId)) {
+            const resolved = resolveCharacterVoiceProfile(profile, usedVoices, {
+              forceReselectVoice: true,
+            });
+            profile = {
+              ...profile,
+              voiceId: resolved.voiceId,
+              ttsActingPrompt: resolved.ttsActingPrompt,
+            };
+          }
           usedVoices.add(profile.voiceId);
         } else {
           profile = createDefaultCharacter(slotIndex, cleanName);
@@ -372,8 +389,8 @@ export function buildCastAndLinesFromTranslation(
         charMap.set(key, profile);
         characters.push(profile);
       } else {
-        // Clamp any unexpected 3rd speaker into Character 2 so dual mode stays strictly 2-speaker
-        profile = characters[1];
+        // Clamp any unexpected 5th+ speaker cleanly into the last active character
+        profile = characters[characters.length - 1];
       }
     }
 
@@ -449,8 +466,13 @@ export function resolveLineEffectiveVoice(
     };
   }
 
-  const secondary = visibleCharacters[1] ?? primary;
-  const matched = line.characterId === secondary.id ? secondary : primary;
+  const lowerLineName = (line.characterName || '').trim().toLowerCase();
+  const matched =
+    visibleCharacters.find((c) => c.id === line.characterId) ??
+    (lowerLineName
+      ? visibleCharacters.find((c) => c.name.trim().toLowerCase() === lowerLineName)
+      : undefined) ??
+    primary;
   return {
     voiceId: matched.voiceId,
     character: matched,
@@ -492,10 +514,14 @@ export function selectTtsDispatchStrategy(params: {
     return hasOverride ? 'segmented' : 'single_combined';
   }
 
-  // Dual mode combined: require both speakers to appear in validLines
+  // Dialogue mode combined: Gemini Multi-Speaker API supports up to 2 speakers;
+  // 3–4 active speakers MUST route to 'segmented' so every character keeps its own distinct voice.
   const activeSpeakerIds = new Set(
     validLines.map((l) => resolveLineEffectiveVoice(l, 'dual', visibleCharacters).character.id)
   );
+  if (activeSpeakerIds.size > 2) {
+    return 'segmented';
+  }
   if (visibleCharacters.length >= 2 && activeSpeakerIds.size === 2) {
     return 'dual_multispeaker';
   }
@@ -907,7 +933,13 @@ export function buildCharactersFromSpeakerDetection(
   existingCharacters: CharacterProfile[] = []
 ): QuickSpeakerScanBuildResult {
   const normalized = normalizeSpeakerDetectionResult(response, 'quick_scan');
-  const targetCount = normalized.voiceMode === 'single' ? 1 : 2;
+  const targetCount =
+    normalized.voiceMode === 'single'
+      ? 1
+      : Math.min(
+          MAX_DIALOGUE_CHARACTERS,
+          Math.max(2, normalized.speakers.length, normalized.speakerCount)
+        );
   const usedVoices = new Set<GeminiVoiceId>();
   const builtVisible: CharacterProfile[] = [];
   const sharedRelationship =
@@ -923,7 +955,7 @@ export function buildCharactersFromSpeakerDetection(
         ? normalized.voiceMode === 'single'
           ? 'Người nói chính'
           : 'Nhân vật 1'
-        : 'Nhân vật 2';
+        : `Nhân vật ${i + 1}`;
     const cleanName = (detected?.name || '').trim() || existing?.name || defaultName;
     const rawGender = detected?.gender || existing?.gender || (i % 2 === 0 ? 'Nam' : 'Nữ');
     const rawAgeGroup = detected?.ageGroup || existing?.ageGroup || 'young';
@@ -975,10 +1007,10 @@ export function buildCharactersFromSpeakerDetection(
     });
   }
 
-  // Keep existing 2nd profile in backing array when switching to single so manual toggle back stays smooth
+  // Keep existing extra profiles in backing array when switching to single so manual toggle back stays smooth
   const characters =
-    normalized.voiceMode === 'single' && existingCharacters[1]
-      ? [builtVisible[0], existingCharacters[1]]
+    normalized.voiceMode === 'single' && existingCharacters.length > 1
+      ? [builtVisible[0], ...existingCharacters.slice(1)]
       : builtVisible;
 
   return {
@@ -1055,7 +1087,10 @@ export function buildCastAndLinesFromMediaAnalysis(
 
   const voiceMode: VoiceMode =
     resolvedDetectedMode === 'single' ? 'single' : normalized.voiceMode;
-  const targetCount = voiceMode === 'single' ? 1 : 2;
+  const targetCount =
+    voiceMode === 'single'
+      ? 1
+      : Math.min(MAX_DIALOGUE_CHARACTERS, Math.max(2, rawChars.length));
   const characters: CharacterProfile[] = [];
   const usedVoices = new Set<GeminiVoiceId>();
   const bySourceId = new Map<string, CharacterProfile>();
@@ -1073,8 +1108,11 @@ export function buildCastAndLinesFromMediaAnalysis(
         ? (rawSegments[0]?.characterName || '').trim() || 'Người nói chính'
         : rawSegments
             .map((s) => (s.characterName || '').trim())
-            .find((n) => n && n.toLowerCase() !== characters[0]?.name.toLowerCase()) ||
-          'Nhân vật 2';
+            .find(
+              (n) =>
+                n &&
+                !characters.some((c) => c.name.toLowerCase() === n.toLowerCase())
+            ) || `Nhân vật ${i + 1}`;
 
     const cleanName = (raw?.name || '').trim() || fallbackName;
     const resolved = resolveCharacterVoiceProfile(
@@ -1221,7 +1259,7 @@ export function buildCastAndLinesFromMediaAnalysis(
     contextSummary:
       (response.contextSummary || canonical.contextSummary || '').trim() ||
       `Đã tự động nghe${response.detectedLanguage ? ` (${response.detectedLanguage})` : ''}, phân biệt ${
-        voiceMode === 'single' ? '1 người nói' : '2 nhân vật đối đáp'
+        voiceMode === 'single' ? 'Độc thoại' : `Đối thoại ${characters.length} nhân vật`
       } và chuyển thể khẩu ngữ tiếng Khmer.`,
     relationshipSummary: sharedRelationship,
     detectedLanguage:

@@ -3285,18 +3285,18 @@ export default function App() {
       stage: 'idle',
       message:
         nextMode === 'single'
-          ? 'Đã chuyển sang chế độ 1 Người nói (Đơn thoại / Kể chuyện / Review).'
-          : 'Đã chuyển sang chế độ 2 Người nói (Hội thoại / Đối đáp).',
+          ? 'Đã chuyển sang chế độ Độc thoại (Đơn thoại / Kể chuyện / Review).'
+          : 'Đã chuyển sang chế độ Đối thoại (Hội thoại / Đối đáp 2–4 nhân vật).',
     });
   };
 
-  // Unlock manual 1/2-speaker lock so AI can auto-detect speakers on the next video
+  // Unlock manual voice mode lock so AI can auto-detect speakers on the next video
   const handleUnlockManualVoiceMode = () => {
     setManualVoiceModeLock(false);
     pushToast(
       'info',
       'Đã mở khóa tự động nhận diện người nói',
-      'Video tiếp theo sẽ để AI tự quét 1 hay 2 người nói.'
+      'Video tiếp theo sẽ để AI tự quét Độc thoại hay Đối thoại (2–4 nhân vật).'
     );
   };
 
@@ -3385,8 +3385,8 @@ export default function App() {
       stage: 'translating',
       message:
         voiceMode === 'single'
-          ? 'Đang chuyển thể sang bài độc thoại tiếng Khmer khẩu ngữ (1 người nói)...'
-          : 'Đang dịch & chuyển thể sang hội thoại 2 vai tiếng Khmer bản xứ...',
+          ? 'Đang chuyển thể sang bài độc thoại tiếng Khmer khẩu ngữ...'
+          : 'Đang dịch & chuyển thể sang đối thoại tiếng Khmer bản xứ...',
     });
 
     try {
@@ -3428,12 +3428,13 @@ export default function App() {
         prev.videoTimeSync ? { ...prev, videoTimeSync: false } : prev
       );
       setCastingRationale('');
+      const translatedVisibleCount = getVisibleCharactersForMode(nextChars, voiceMode).length;
       setProgress({
         stage: 'idle',
         message:
           voiceMode === 'single'
             ? `Đã chuyển thể xong ${nextLines.length} đoạn độc thoại cho Nhân vật chính${result.modelUsed ? ` (${result.modelUsed})` : ''}.`
-            : `Đã chuyển thể xong ${nextLines.length} lượt thoại đối đáp cho 2 nhân vật${result.modelUsed ? ` (${result.modelUsed})` : ''}.`,
+            : `Đã chuyển thể xong ${nextLines.length} lượt thoại đối đáp cho ${translatedVisibleCount} nhân vật${result.modelUsed ? ` (${result.modelUsed})` : ''}.`,
       });
       pushToast(
         'success',
@@ -3447,7 +3448,7 @@ export default function App() {
           userId: activeUser.id,
           userEmail: activeUser.email,
           action: 'translate_script',
-          detail: `${nextLines.length} câu (${voiceMode === 'single' ? '1 người' : '2 người'})${result.modelUsed ? ` · ${result.modelUsed}` : ''}`,
+          detail: `${nextLines.length} câu (${voiceMode === 'single' ? 'Độc thoại' : `Đối thoại ${translatedVisibleCount} nhân vật`})${result.modelUsed ? ` · ${result.modelUsed}` : ''}`,
           authMode: activeUser.authMode,
         });
       }
@@ -3661,16 +3662,18 @@ export default function App() {
       setRelationshipSummary(built.relationshipSummary || '');
       setLines((prev) => syncLinesForVoiceMode(prev, built.voiceMode, nextVisible));
       setAiSpeakerBadge(built.detectionBadge);
+      const quickModeLabel =
+        built.voiceMode === 'single'
+          ? 'Độc thoại'
+          : `Đối thoại (${nextVisible.length} nhân vật)`;
       setProgress({
         stage: 'idle',
-        message: `AI tự nhận diện ${
-          built.voiceMode === 'single' ? '1 Người nói' : '2 Người nói'
-        } (${built.detectionBadge.speakersSummary}) — sẵn sàng bấm dịch thoại tiếng Khmer.`,
+        message: `AI tự nhận diện ${quickModeLabel} (${built.detectionBadge.speakersSummary}) — sẵn sàng bấm dịch thoại tiếng Khmer.`,
       });
 
       pushToast(
         'success',
-        `AI tự nhận diện: ${built.voiceMode === 'single' ? '1 Người nói' : '2 Người nói'}`,
+        `AI tự nhận diện: ${quickModeLabel}`,
         `${built.detectionBadge.speakersSummary} · ${built.detectionBadge.reason}`
       );
     } catch (err) {
@@ -4272,9 +4275,9 @@ export default function App() {
           parts.push(`Bối cảnh: ${sliceRes.contextSummary.trim()}`);
         }
         parts.push(
-          "Giữ nhất quán ID & giới tính cho nhân vật cũ từ Đoạn 1; NHƯNG nếu đoạn tiếp theo có nhân vật mới khác giới tính đang nói trực tiếp trên hình hoặc lời thoại xưng hô rõ giới tính (ví dụ nhân vật nữ xưng Em/អូន/ចាស/ចាស៎ hoặc nhân vật nam xưng Anh/បង/បាទ), BẮT BUỘC khai báo thêm nhân vật khác giới tính đó (gender:'female' + giọng nữ hoặc gender:'male' + giọng nam) thay vì ép gán vào giọng cũ."
+          "Giữ nhất quán ID (spk_1..spk_4), giới tính & tông giọng cho nhân vật cũ từ Đoạn 1; NHƯNG nếu đoạn tiếp theo xuất hiện nhân vật mới khác giới tính hoặc khác rõ độ tuổi/vai vế đang nói trực tiếp (tối đa 4 nhân vật spk_1..spk_4), BẮT BUỘC khai báo thêm nhân vật mới (gender + ageGroup + socialRole + voiceId không trùng) thay vì ép gán vào giọng cũ."
         );
-        return parts.join(' | ').replace(/\s+/g, ' ').trim().slice(0, 780);
+        return parts.join(' | ').replace(/\s+/g, ' ').trim().slice(0, 920);
       };
 
       const runProTwoTierInlineAnalysis = async (params: {
@@ -5480,11 +5483,20 @@ export default function App() {
         ...prev,
         videoTimeSync: true,
       }));
+      const detectedVisibleCount = getVisibleCharactersForMode(
+        built.characters,
+        built.voiceMode
+      ).length;
+      const detectedModeDisplay =
+        built.voiceMode === 'single'
+          ? 'Độc thoại'
+          : `Đối thoại (${detectedVisibleCount} nhân vật)`;
+
       setCastingRationale(
         isAdminUser
           ? `${
               forcedSpeakerMode ? 'Chế độ chọn tay' : 'AI tự nhận diện'
-            } ${built.voiceMode === 'single' ? '1 người nói' : '2 người nói'} (${
+            } ${detectedModeDisplay} (${
               built.detectionBadge.speakersSummary
             } · ${built.detectedLanguage}) và đã tự bật chế độ Khớp mốc thời gian Video${
               analysisCacheHit
@@ -5495,7 +5507,7 @@ export default function App() {
             }.`
           : `${
               forcedSpeakerMode ? 'Chế độ chọn tay' : 'AI tự nhận diện'
-            } ${built.voiceMode === 'single' ? '1 người nói' : '2 người nói'} (${
+            } ${detectedModeDisplay} (${
               built.detectionBadge.speakersSummary
             } · ${built.detectedLanguage}) và đã tự bật chế độ Khớp mốc thời gian Video.`
       );
@@ -5523,13 +5535,13 @@ export default function App() {
         isAdminUser
           ? `${
               forcedSpeakerMode
-                ? `Chế độ ${built.voiceMode === 'single' ? '1 Người nói' : '2 Người nói'}`
-                : `AI nhận diện: ${built.voiceMode === 'single' ? '1 Người nói' : '2 Người nói'} (${built.detectionBadge.speakersSummary})`
+                ? `Chế độ ${detectedModeDisplay}`
+                : `AI nhận diện: ${detectedModeDisplay} (${built.detectionBadge.speakersSummary})`
             }${result.rescueStepUsed ? ` · ${result.rescueStepUsed}` : result.usedPlainTextFallback ? ' · Đã phục hồi văn bản thuần' : ''} · Đã bật Khớp mốc thời gian Video`
           : `${
               forcedSpeakerMode
-                ? `Chế độ ${built.voiceMode === 'single' ? '1 Người nói' : '2 Người nói'}`
-                : `Nhận diện: ${built.voiceMode === 'single' ? '1 Người nói' : '2 Người nói'} (${built.detectionBadge.speakersSummary})`
+                ? `Chế độ ${detectedModeDisplay}`
+                : `Nhận diện: ${detectedModeDisplay} (${built.detectionBadge.speakersSummary})`
             } · Đã bật Khớp mốc thời gian Video`
       );
 
@@ -5669,7 +5681,7 @@ export default function App() {
       message:
         voiceMode === 'single'
           ? 'AI đang chọn giọng phù hợp nhất cho Nhân vật chính...'
-          : 'AI đang phân tích vai vế để phối 2 giọng đối đáp phù hợp...',
+          : `AI đang phân tích vai vế để phối giọng đối đáp cho ${visibleCharacters.length} nhân vật...`,
     });
 
     try {
@@ -5737,7 +5749,7 @@ export default function App() {
 
       setCharacters((prev) => {
         if (voiceMode === 'single') {
-          return prev[1] ? [updatedVisible[0], prev[1]] : [updatedVisible[0]];
+          return [updatedVisible[0], ...prev.slice(1)];
         }
         return updatedVisible;
       });
@@ -5750,7 +5762,7 @@ export default function App() {
         message:
           voiceMode === 'single'
             ? `Đã chọn giọng ${updatedVisible[0]?.voiceId} cho Nhân vật chính.`
-            : 'Đã hoàn tất phân vai 2 giọng đối đáp cho Nhân vật 1 & Nhân vật 2.',
+            : `Đã hoàn tất phân vai ${updatedVisible.length} giọng đối đáp (${updatedVisible.map((c) => c.name).join(' · ')}).`,
       });
       pushToast(
         'success',
@@ -8592,7 +8604,9 @@ export default function App() {
     setProgress({
       stage: 'idle',
       message: `Đã nạp lại kịch bản "${record.title}" (${snapshot.lines.length} đoạn · ${
-        snapshot.voiceMode === 'single' ? '1 người nói' : '2 người nói'
+        snapshot.voiceMode === 'single'
+          ? 'Độc thoại'
+          : `Đối thoại ${Math.max(2, snapshot.characters.length)} nhân vật`
       }) về Bước 2 & Bước 3.`,
     });
     pushToast(
@@ -8681,7 +8695,9 @@ export default function App() {
         setProgress({
           stage: 'idle',
           message: `Đã mở lại dự án "${project.scriptTitle}" (${project.lines.length} câu thoại · ${
-            project.voiceMode === 'single' ? '1 người nói' : '2 người nói'
+            project.voiceMode === 'single'
+              ? 'Độc thoại'
+              : `Đối thoại ${Math.max(2, project.characters.length)} nhân vật`
           }).`,
         });
         setActiveStep(3);

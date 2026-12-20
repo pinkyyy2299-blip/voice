@@ -392,6 +392,44 @@ test('normalizeMediaAnalysisPayload supports extended text aliases (km, kh, khme
   assert.equal(payload.segments[5].vietnameseText, 'Cảm ơn anh chị!');
 });
 
+test('normalizeMediaAnalysisPayload synthesizes up to 4 characters from segments and parsePlainTextDialogueFallback supports 3–4 speakers', () => {
+  const synthesized = normalizeMediaAnalysisPayload({
+    detectedMode: '4',
+    seg: [
+      { s: '00:00.0', e: '00:02.0', characterName: 'Chị A', k: 'សួស្តី!' },
+      { s: '00:02.1', e: '00:04.0', characterName: 'Anh B', k: 'បាទ សួស្តី!' },
+      { s: '00:04.1', e: '00:06.0', characterName: 'Cô C', k: 'ចាស៎ អ្នកទាំងអស់គ្នា!' },
+      { s: '00:06.1', e: '00:08.0', characterName: 'Chú D', k: 'បាទ អញ្ជើញចូល!' },
+      { s: '00:08.1', e: '00:10.0', characterName: 'Người thứ 5', k: 'អរគុណ!' },
+    ],
+  });
+  assert.equal(synthesized.detectedMode, 'duo');
+  assert.equal(synthesized.characters.length, 4);
+  assert.equal(new Set(synthesized.characters.map((c) => c.voiceId)).size, 4);
+
+  const rescued = parsePlainTextDialogueFallback(`
+MODE: duo
+RELATIONSHIP: Nhóm 4 bạn đồng nghiệp nói chuyện
+CHAR: Lan | female | young | 22–26 tuổi | Nhân viên mới | Tươi sáng | Giọng nữ trẻ
+CHAR: Minh | male | young | 25–30 tuổi | Trưởng nhóm | Rõ ràng | Giọng nam dứt khoát
+CHAR: Cô Hương | female | middle | 38–45 tuổi | Quản lý | Đĩnh đạc | Giọng nữ trung niên
+CHAR: Chú Hùng | male | elder | 55–62 tuổi | Bác bảo vệ | Trầm ấm | Giọng nam lớn tuổi
+[00:00.2 - 00:02.5] | Lan | ចាស៎ សួស្តីបង! | Dạ chào anh!
+[00:02.7 - 00:05.0] | Minh | បាទ សួស្តីអូន! | Ừ chào em!
+[00:05.2 - 00:07.8] | Cô Hương | ថ្ងៃនេះយើងប្រជុំម៉ោង ៩ ណា។ | Hôm nay mình họp lúc 9 giờ nha.
+[00:08.0 - 00:10.5] | Chú Hùng | បាទ ពូបើកបន្ទប់រួចហើយក្មួយ។ | Ừ chú mở phòng sẵn rồi cháu.
+  `);
+
+  assert.ok(rescued);
+  assert.equal(rescued.detectedMode, 'duo');
+  assert.equal(rescued.speakerCount, 4);
+  assert.equal(rescued.characters.length, 4);
+  assert.equal(new Set(rescued.characters.map((c) => c.voiceId)).size, 4);
+  assert.match(rescued.speakersSummary, /Lan & Minh & Cô Hương & Chú Hùng/);
+  assert.equal(rescued.segments[2].speakerId, 'spk_3');
+  assert.equal(rescued.segments[3].speakerId, 'spk_4');
+});
+
 
 
 

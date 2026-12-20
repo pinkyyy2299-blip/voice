@@ -51,7 +51,7 @@ test('normalizeSpeakerDetectionResult preserves 3+ speakerCount while mapping de
   assert.equal(res.badge.source, 'quick_scan');
   assert.equal(
     formatAiDetectionBadgeLabel(res.badge),
-    'AI tự nhận diện: 2 Người nói (Nam trung niên & Nữ lớn tuổi)'
+    'AI tự nhận diện: Đối thoại · 3 nhân vật (Nam trung niên & Nữ lớn tuổi)'
   );
 });
 
@@ -137,7 +137,7 @@ test('buildCastAndLinesFromMediaAnalysis strictly honors detectedMode="single" a
   assert.equal(built.detectionBadge.speakerCount, 1);
   assert.equal(
     formatAiDetectionBadgeLabel(built.detectionBadge),
-    'AI tự nhận diện: 1 Người nói (1 giọng nam review)'
+    'AI tự nhận diện: Độc thoại (1 giọng nam review)'
   );
 });
 
@@ -160,4 +160,82 @@ test('sanitizeServerSpeakerDetectionJson guarantees clean detectedMode, speakerC
   assert.ok((cleaned.speakersSummary as string).length > 0);
   assert.equal(typeof cleaned.reason, 'string');
   assert.ok((cleaned.reason as string).length > 0);
+});
+
+test('formatAiDetectionBadgeLabel renders Độc thoại and Đối thoại (2–4 nhân vật) cleanly', () => {
+  assert.equal(
+    formatAiDetectionBadgeLabel({
+      voiceMode: 'single',
+      detectedMode: 'single',
+      speakerCount: 1,
+      speakersSummary: '',
+      reason: '',
+      source: 'quick_scan',
+    }),
+    'AI tự nhận diện: Độc thoại'
+  );
+  assert.equal(
+    formatAiDetectionBadgeLabel({
+      voiceMode: 'dual',
+      detectedMode: 'duo',
+      speakerCount: 4,
+      speakersSummary: '',
+      reason: '',
+      source: 'full_analysis',
+    }),
+    'AI tự nhận diện: Đối thoại (4 nhân vật)'
+  );
+  assert.equal(
+    formatAiDetectionBadgeLabel({
+      voiceMode: 'dual',
+      detectedMode: 'duo',
+      speakerCount: 4,
+      speakersSummary: 'Đối thoại: Bố & Mẹ & Con trai & Con gái',
+      reason: '',
+      source: 'full_analysis',
+    }),
+    'AI tự nhận diện: Đối thoại · 4 nhân vật (Bố & Mẹ & Con trai & Con gái)'
+  );
+});
+
+test('buildCharactersFromSpeakerDetection and buildCastAndLinesFromMediaAnalysis preserve 3–4 speakers with unique voices and clamp 5+ to 4', () => {
+  const quickFour = buildCharactersFromSpeakerDetection({
+    detectedMode: 'duo',
+    speakerCount: 4,
+    speakersSummary: 'Bố & Mẹ & Con trai & Con gái',
+    relationship: 'Gia đình 4 người trò chuyện bữa tối',
+    reason: 'Nghe rõ 4 tông giọng gia đình đối đáp.',
+    speakers: [
+      { name: 'Bố', gender: 'male', ageGroup: 'elder', voiceName: 'Charon' },
+      { name: 'Mẹ', gender: 'female', ageGroup: 'elder', voiceName: 'Aoede' },
+      { name: 'Con trai', gender: 'male', ageGroup: 'young', voiceName: 'Puck' },
+      { name: 'Con gái', gender: 'female', ageGroup: 'child', voiceName: 'Leda' },
+    ],
+  });
+  assert.equal(quickFour.voiceMode, 'dual');
+  assert.equal(quickFour.characters.length, 4);
+  assert.equal(new Set(quickFour.characters.map((c) => c.voiceId)).size, 4);
+
+  const builtFive = buildCastAndLinesFromMediaAnalysis({
+    detectedMode: 'duo',
+    speakerCount: 5,
+    characters: [
+      { id: 'spk_1', name: 'NV1', gender: 'male', ageGroup: 'young', voiceId: 'Puck' },
+      { id: 'spk_2', name: 'NV2', gender: 'female', ageGroup: 'young', voiceId: 'Zephyr' },
+      { id: 'spk_3', name: 'NV3', gender: 'male', ageGroup: 'elder', voiceId: 'Charon' },
+      { id: 'spk_4', name: 'NV4', gender: 'female', ageGroup: 'middle', voiceId: 'Kore' },
+      { id: 'spk_5', name: 'NV5', gender: 'male', ageGroup: 'middle', voiceId: 'Fenrir' },
+    ],
+    segments: [
+      { speakerId: 'spk_1', characterName: 'NV1', startTime: '00:00.0', endTime: '00:02.0', khmerText: 'សួស្តីបាទ!' },
+      { speakerId: 'spk_2', characterName: 'NV2', startTime: '00:02.1', endTime: '00:04.0', khmerText: 'ចាស៎ សួស្តី!' },
+      { speakerId: 'spk_3', characterName: 'NV3', startTime: '00:04.1', endTime: '00:06.0', khmerText: 'ក្មួយអើយ!' },
+      { speakerId: 'spk_4', characterName: 'NV4', startTime: '00:06.1', endTime: '00:08.0', khmerText: 'ចាស៎ បង!' },
+      { speakerId: 'spk_5', characterName: 'NV5', startTime: '00:08.1', endTime: '00:10.0', khmerText: 'បាទ!' },
+    ],
+  });
+  assert.equal(builtFive.voiceMode, 'dual');
+  assert.equal(builtFive.characters.length, 4);
+  assert.equal(new Set(builtFive.characters.map((c) => c.voiceId)).size, 4);
+  assert.equal(builtFive.lines.length, 5);
 });

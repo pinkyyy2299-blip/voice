@@ -316,7 +316,7 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = R
                 aria-expanded={isCollapseMenuOpen}
                 aria-haspopup="menu"
                 onClick={() => setIsCollapseMenuOpen((v) => !v)}
-                title="Gom toàn bộ kịch bản về 1 người nói duy nhất (0đ API)"
+                title="Gom toàn bộ kịch bản về chế độ Độc thoại (0đ API)"
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap ${
                   isCollapseMenuOpen
                     ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-800 dark:text-cyan-200'
@@ -336,7 +336,7 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = R
                   <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-400">
                     Chọn nhân vật giữ lại
                   </div>
-                  {characters.slice(0, 2).map((char, idx) => (
+                  {characters.slice(0, 4).map((char, idx) => (
                     <button
                       key={char.id}
                       type="button"
@@ -693,7 +693,23 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = R
                 0,
                 characters.findIndex((c) => c.id === resolved.character.id)
               );
-              const isSecondarySpeaker = !isSingle && charIdx === 1;
+              const speakerColorSlot = isSingle ? 0 : charIdx % 4;
+              const badgeColorClass =
+                speakerColorSlot === 1
+                  ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30'
+                  : speakerColorSlot === 2
+                    ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30'
+                    : speakerColorSlot === 3
+                      ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300 border border-violet-500/30'
+                      : 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border border-cyan-500/30';
+              const selectColorClass =
+                speakerColorSlot === 1
+                  ? 'bg-rose-500/12 border-rose-500/35 text-rose-700 dark:text-rose-200'
+                  : speakerColorSlot === 2
+                    ? 'bg-amber-500/12 border-amber-500/35 text-amber-800 dark:text-amber-200'
+                    : speakerColorSlot === 3
+                      ? 'bg-violet-500/12 border-violet-500/35 text-violet-700 dark:text-violet-200'
+                      : 'bg-cyan-500/12 border-cyan-500/35 text-cyan-800 dark:text-cyan-200';
 
               const startSec = parseTimestampToSeconds(line.startTime);
               const endSec = parseTimestampToSeconds(line.endTime);
@@ -738,9 +754,7 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = R
                         className={`inline-flex items-center justify-center min-w-[24px] h-5 px-1.5 rounded-md text-[10px] font-mono font-bold ${
                           isHighlighted
                             ? 'bg-cyan-500 text-slate-950'
-                            : isSecondarySpeaker
-                              ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30'
-                              : 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border border-cyan-500/30'
+                            : badgeColorClass
                         }`}
                       >
                         #{index + 1}
@@ -810,11 +824,7 @@ export const DialogueTimelineSection: React.FC<DialogueTimelineSectionProps> = R
                               characterName: targetChar?.name || line.characterName,
                             });
                           }}
-                          className={`rounded-lg px-2 py-0.5 text-xs font-bold border focus:outline-none focus:border-cyan-400 ${
-                            isSecondarySpeaker
-                              ? 'bg-rose-500/12 border-rose-500/35 text-rose-700 dark:text-rose-200'
-                              : 'bg-cyan-500/12 border-cyan-500/35 text-cyan-800 dark:text-cyan-200'
-                          }`}
+                          className={`rounded-lg px-2 py-0.5 text-xs font-bold border focus:outline-none focus:border-cyan-400 ${selectColorClass}`}
                         >
                           {characters.map((ch, idx) => (
                             <option key={ch.id} value={ch.id}>

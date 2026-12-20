@@ -280,3 +280,35 @@ test('normalize helpers handle both English codes and Vietnamese labels + relati
   assert.match(summary, /Nữ 20–26 tuổi/);
   assert.match(summary, /↔/);
 });
+
+test('buildRelationshipSummaryLine supports 3–4 characters and 4 same-gender characters get 4 distinct voices', () => {
+  const usedFemale = new Set<string>();
+  const femaleProfiles = ['Bé gái', 'Cô bán hàng', 'Cô giáo', 'Bà ngoại'].map((name, i) => {
+    const ageGroup = (['child', 'young', 'middle', 'elder'] as const)[i];
+    const resolved = resolveCharacterVoiceProfile(
+      { name, gender: 'female', ageGroup },
+      usedFemale
+    );
+    usedFemale.add(resolved.voiceId);
+    return {
+      ...INITIAL_CHARACTERS[1],
+      id: `f_${i + 1}`,
+      name,
+      gender: resolved.gender,
+      ageGroup: resolved.ageGroup,
+      ageRange: resolved.ageRange,
+      socialRole: name,
+      voiceId: resolved.voiceId,
+    };
+  });
+
+  assert.equal(usedFemale.size, 4);
+  for (const v of usedFemale) {
+    assert.ok(FEMALE_VOICES.includes(v as (typeof FEMALE_VOICES)[number]));
+  }
+
+  const summary4 = buildRelationshipSummaryLine(femaleProfiles, 'Gia đình 4 thế hệ');
+  assert.equal(summary4.split('↔').length, 4);
+  assert.match(summary4, /Gia đình 4 thế hệ/);
+});
+

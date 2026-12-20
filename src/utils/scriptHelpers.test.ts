@@ -409,4 +409,54 @@ test('estimateTtsApiCalls reflects Smart Batch TTS speaker batch count when merg
   assert.equal(unbatched.requestCount, 14);
 });
 
+test('3–4 character dialogue workflows preserve all 4 roles, distinct voices, line sync, and force segmented TTS strategy', () => {
+  const fourCharTranslation = buildCastAndLinesFromTranslation(
+    [
+      { characterName: 'Bố', khmerText: 'កូនៗញ៉ាំបាយនៅ?', vietnameseMeaning: 'Các con ăn cơm chưa?' },
+      { characterName: 'Mẹ', khmerText: 'ចាស៎ បាយឆ្អិនហើយ។', vietnameseMeaning: 'Dạ cơm chín rồi.' },
+      { characterName: 'Anh Hai', khmerText: 'បាទ កូនមកដល់ហើយប៉ា!', vietnameseMeaning: 'Dạ con tới rồi bố!' },
+      { characterName: 'Em Út', khmerText: 'ចាស៎ ម៉ាក់ អូនឃ្លានណាស់!', vietnameseMeaning: 'Dạ mẹ con đói quá!' },
+      { characterName: 'Hàng xóm thứ 5', khmerText: 'សួស្តីអ្នកជិតខាង!', vietnameseMeaning: 'Chào hàng xóm!' },
+    ],
+    [],
+    'dual',
+    [
+      { name: 'Bố', gender: 'male', ageGroup: 'elder', voiceId: 'Charon' },
+      { name: 'Mẹ', gender: 'female', ageGroup: 'elder', voiceId: 'Aoede' },
+      { name: 'Anh Hai', gender: 'male', ageGroup: 'young', voiceId: 'Puck' },
+      { name: 'Em Út', gender: 'female', ageGroup: 'child', voiceId: 'Leda' },
+    ],
+    'Gia đình 4 người ăn cơm tối'
+  );
+
+  // Max 4 characters enforced; 5th clamped cleanly
+  assert.equal(fourCharTranslation.characters.length, 4);
+  assert.equal(new Set(fourCharTranslation.characters.map((c) => c.voiceId)).size, 4);
+
+  const visible = getVisibleCharactersForMode(fourCharTranslation.characters, 'dual');
+  assert.equal(visible.length, 4);
+
+  // Sync preserves all 4 character assignments without collapsing char 3 & 4 into char 1
+  const synced = syncLinesForVoiceMode(fourCharTranslation.lines, 'dual', visible);
+  assert.equal(synced[0].characterId, visible[0].id);
+  assert.equal(synced[1].characterId, visible[1].id);
+  assert.equal(synced[2].characterId, visible[2].id);
+  assert.equal(synced[3].characterId, visible[3].id);
+
+  // resolveLineEffectiveVoice returns exact voice for char 3 & char 4
+  assert.equal(resolveLineEffectiveVoice(synced[2], 'dual', visible).voiceId, visible[2].voiceId);
+  assert.equal(resolveLineEffectiveVoice(synced[3], 'dual', visible).voiceId, visible[3].voiceId);
+
+  // 3–4 active speakers MUST use 'segmented' strategy (Gemini Multi-Speaker API only supports 2)
+  assert.equal(
+    selectTtsDispatchStrategy({
+      voiceMode: 'dual',
+      synthesisMode: 'seamless',
+      validLines: synced,
+      visibleCharacters: visible,
+    }),
+    'segmented'
+  );
+});
+
 

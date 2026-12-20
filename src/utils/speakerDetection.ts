@@ -37,7 +37,9 @@ export function normalizeDetectedSpeakerMode(
       cleaned === 'dual' ||
       cleaned === 'double' ||
       cleaned === 'multi' ||
-      cleaned === '2'
+      cleaned === '2' ||
+      cleaned === '3' ||
+      cleaned === '4'
     ) {
       return 'duo';
     }
@@ -71,7 +73,7 @@ function buildFallbackSummary(
   speakers: SpeakerDetectionProfile[]
 ): string {
   const genderLabels = speakers
-    .slice(0, detectedMode === 'single' ? 1 : 2)
+    .slice(0, detectedMode === 'single' ? 1 : 4)
     .map((sp) => {
       const rawGender = (sp.gender || '').trim().toLowerCase();
       const gender =
@@ -102,10 +104,12 @@ function buildFallbackSummary(
   }
 
   if (genderLabels.length >= 2) {
-    const prefix = speakerCount > 2 ? `${speakerCount} người gom 2 vai: ` : '';
-    return `${prefix}${genderLabels[0]} & ${genderLabels[1]}`;
+    const prefix = speakerCount > 4 ? `${speakerCount} người gom tối đa 4 vai: ` : '';
+    return `${prefix}${genderLabels.join(' & ')}`;
   }
-  return speakerCount > 2 ? `${speakerCount} người nói (gom 2 vai chính)` : '2 giọng đối đáp';
+  return speakerCount > 4
+    ? `${speakerCount} người nói (gom về tối đa 4 vai chính)`
+    : `Đối thoại ${Math.min(4, Math.max(2, speakerCount || 2))} nhân vật`;
 }
 
 function buildFallbackReason(
@@ -115,10 +119,11 @@ function buildFallbackReason(
   if (detectedMode === 'single') {
     return 'Chỉ phát hiện 1 giọng nói chính xuyên suốt nội dung (đã bỏ qua nhạc nền và tiếng động hậu cảnh).';
   }
-  if (speakerCount > 2) {
-    return `Phát hiện ${speakerCount} người nói khác nhau; tự động gom về chế độ 2 vai chính xuyên suốt hội thoại.`;
+  if (speakerCount > 4) {
+    return `Phát hiện ${speakerCount} người nói khác nhau; tự động gom về tối đa 4 vai chính xuyên suốt hội thoại.`;
   }
-  return 'Phát hiện 2 tông giọng / nhân vật đối đáp luân phiên rõ rệt trong nội dung.';
+  const effectiveCount = Math.min(4, Math.max(2, speakerCount || 2));
+  return `Phát hiện ${effectiveCount} tông giọng / nhân vật đối đáp luân phiên rõ rệt trong nội dung.`;
 }
 
 /**
@@ -189,22 +194,32 @@ export function normalizeSpeakerDetectionResult(
 
 /**
  * Formats a concise Vietnamese badge label for Step 1 mode cards, e.g.:
- * "AI tự nhận diện: 2 Người nói (Nam trung niên & Nữ lớn tuổi)"
+ * "AI tự nhận diện: Đối thoại · 3 nhân vật (Nam 30t & Nữ 25t & Chú 58t)"
  */
 export function formatAiDetectionBadgeLabel(badge: AiSpeakerDetectionBadge): string {
-  const modeLabel = badge.voiceMode === 'single' ? '1 Người nói' : '2 Người nói';
   const rawSummary = badge.speakersSummary.trim();
-  if (!rawSummary) {
-    return `AI tự nhận diện: ${modeLabel}`;
-  }
-  // Avoid redundant leading "2 người: " or "1 người: " when modeLabel already states it
   const cleanedSummary = rawSummary
-    .replace(/^(?:1\s*người(?:\s*nói)?|2\s*người(?:\s*nói)?)\s*[:·-]\s*/i, '')
+    .replace(
+      /^(?:[1-4]\s*người(?:\s*nói)?|độc\s*thoại|đối\s*thoại(?:\s*[·:-]?\s*[2-4]\s*nhân\s*vật)?)\s*[:·-]?\s*/i,
+      ''
+    )
     .trim();
   const displaySummary = cleanedSummary || rawSummary;
   const truncated =
     displaySummary.length > 42 ? `${displaySummary.slice(0, 41).trimEnd()}…` : displaySummary;
-  return `AI tự nhận diện: ${modeLabel} (${truncated})`;
+
+  if (badge.voiceMode === 'single') {
+    if (!rawSummary) {
+      return 'AI tự nhận diện: Độc thoại';
+    }
+    return `AI tự nhận diện: Độc thoại (${truncated})`;
+  }
+
+  const count = Math.min(4, Math.max(2, badge.speakerCount || 2));
+  if (!rawSummary) {
+    return `AI tự nhận diện: Đối thoại (${count} nhân vật)`;
+  }
+  return `AI tự nhận diện: Đối thoại · ${count} nhân vật (${truncated})`;
 }
 
 /**

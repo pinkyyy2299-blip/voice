@@ -142,14 +142,14 @@ const MODE_CARDS: Array<{
 }> = [
   {
     id: 'single',
-    title: '1 Người nói',
+    title: 'Độc thoại',
     subtitle: 'Đơn thoại · Kể chuyện · Review',
     Icon: User,
   },
   {
     id: 'dual',
-    title: '2 Người nói',
-    subtitle: 'Hội thoại · Đối đáp 2 vai',
+    title: 'Đối thoại',
+    subtitle: 'Hội thoại · Đối đáp 2–4 nhân vật',
     Icon: Users,
   },
 ];
@@ -996,7 +996,7 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                       : 'Kéo thả Video / Âm thanh vào đây hoặc bấm để chọn'}
                   </p>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-2 max-w-md leading-relaxed">
-                    AI tự nhận diện ngôn ngữ gốc (Việt, Trung, Anh, Thái...), phân biệt 1–2 nhân vật và căn sẵn mốc thời gian tiếng Khmer.
+                    AI tự nhận diện ngôn ngữ gốc (Việt, Trung, Anh, Thái...), phân biệt 1–4 nhân vật và căn sẵn mốc thời gian tiếng Khmer.
                   </p>
                   <p className="text-[11px] font-mono text-slate-400 dark:text-slate-500 mt-4">
                     .MP4 · .MOV · .WEBM · .MP3 · .WAV
@@ -1347,7 +1347,7 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
             >
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs">
                 <span className="text-slate-500 dark:text-slate-400 font-medium">
-                  {voiceMode === 'single' ? 'Mẫu độc thoại:' : 'Mẫu hội thoại 2 vai:'}
+                  {voiceMode === 'single' ? 'Mẫu độc thoại:' : 'Mẫu đối thoại 2–4 vai:'}
                 </span>
                 {modeSamples.map((preset) => (
                   <button
@@ -1371,8 +1371,8 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                     className="text-xs font-semibold text-slate-700 dark:text-slate-200"
                   >
                     {voiceMode === 'single'
-                      ? 'Nội dung tiếng Việt (1 người nói)'
-                      : 'Hội thoại tiếng Việt (2 người nói)'}
+                      ? 'Nội dung tiếng Việt (Độc thoại)'
+                      : 'Hội thoại tiếng Việt (Đối thoại 2–4 nhân vật)'}
                   </label>
                   <span className="text-[11px] font-mono tabular-nums text-slate-400">
                     {vietnameseInput.trim().length} ký tự
@@ -1386,7 +1386,7 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                   placeholder={
                     voiceMode === 'single'
                       ? 'Nhập nội dung kể chuyện, review hoặc lời dẫn tiếng Việt để chuyển thể sang tiếng Khmer bản xứ...'
-                      : 'Nhập các câu đối đáp 2 người bằng tiếng Việt để AI tự phân vai và chuyển thể sang tiếng Khmer...'
+                      : 'Nhập các câu đối đáp 2–4 nhân vật bằng tiếng Việt để AI tự phân vai và chuyển thể sang tiếng Khmer...'
                   }
                   className="w-full rounded-xl bg-slate-50 dark:bg-[#0B1120] border border-slate-200 dark:border-white/10 px-4 py-3 text-sm text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-cyan-500 dark:focus:border-[#22D3EE] transition-colors resize-y"
                 />
@@ -1438,7 +1438,7 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
           <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-1.5">
               <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                Số người nói
+                Chế độ thoại
               </span>
               {isManualVoiceModeLocked ? (
                 <div
@@ -1447,7 +1447,7 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                 >
                   <Lock className="w-3 h-3 shrink-0" aria-hidden="true" />
                   <span>
-                    Đang khóa tay: {voiceMode === 'single' ? '1 Người nói' : '2 Người nói'}
+                    Đang khóa tay: {voiceMode === 'single' ? 'Độc thoại' : 'Đối thoại'}
                   </span>
                   {onUnlockManualVoiceMode ? (
                     <button
@@ -1723,7 +1723,7 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                     onClick={onGoToStep2}
                     className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300 hover:text-cyan-600 dark:hover:text-[#22D3EE] font-semibold transition-colors"
                   >
-                    <span>Chọn giọng ({voiceMode === 'dual' ? '2 vai' : '1 vai'})</span>
+                    <span>Chọn giọng ({voiceMode === 'dual' ? 'Đối thoại' : 'Độc thoại'})</span>
                     <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
                   </button>
                 ) : null}

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  applySingleSpeakerDominanceGuard,
   applyVocalBandpassFilter,
   CHUNK_WAV_MAX_SAMPLE_RATE,
   DEFAULT_MAX_CHUNK_SEC,
@@ -646,3 +647,74 @@ test('mergeChunkedMediaResponses updates speakersSummary and relationship when C
   );
   assert.equal(merged.relationship, 'Khách hàng và chủ tiệm (Em - Anh)');
 });
+
+test('applySingleSpeakerDominanceGuard preserves genuine 3-speaker conversations when minor speakers have >= 2 lines', () => {
+  const chars = [
+    { id: 'spk_1', name: 'MC', gender: 'male' },
+    { id: 'spk_2', name: 'Khách A', gender: 'female' },
+    { id: 'spk_3', name: 'Khách B', gender: 'male' },
+  ];
+  const segments = [
+    ...Array.from({ length: 6 }, (_, i) => ({
+      speakerId: 'spk_1',
+      characterName: 'MC',
+      startTime: `00:${String(i * 2).padStart(2, '0')}.0`,
+      endTime: `00:${String(i * 2 + 1).padStart(2, '0')}.5`,
+      khmerText: `បាទ Câu dẫn ${i + 1}`,
+    })),
+    { speakerId: 'spk_2', characterName: 'Khách A', startTime: '00:13.0', endTime: '00:15.0', khmerText: 'ចាស៎ អរគុណ!' },
+    { speakerId: 'spk_3', characterName: 'Khách B', startTime: '00:15.2', endTime: '00:17.5', khmerText: 'បាទ ពិតមែន!' },
+  ];
+
+  const guarded = applySingleSpeakerDominanceGuard({ characters: chars, segments });
+  assert.equal(guarded.collapsedToSingle, false);
+  assert.equal(guarded.characters.length, 3);
+});
+
+test('mergeChunkedMediaResponses adopts and preserves up to 4 distinct speakers across chunks', () => {
+  const merged = mergeChunkedMediaResponses([
+    {
+      offsetSeconds: 0,
+      durationSeconds: 20,
+      response: {
+        detectedMode: 'duo',
+        speakersSummary: 'Anh Nam & Chị Hoa',
+        characters: [
+          { id: 'spk_1', name: 'Anh Nam', gender: 'male', ageGroup: 'young', voiceId: 'Puck' },
+          { id: 'spk_2', name: 'Chị Hoa', gender: 'female', ageGroup: 'young', voiceId: 'Zephyr' },
+        ],
+        segments: [
+          { speakerId: 'spk_1', characterName: 'Anh Nam', startTime: '00:01.0', endTime: '00:05.0', khmerText: 'សួស្តីអូន!' },
+          { speakerId: 'spk_2', characterName: 'Chị Hoa', startTime: '00:06.0', endTime: '00:10.0', khmerText: 'ចាស៎ សួស្តីបង!' },
+        ],
+      },
+    },
+    {
+      offsetSeconds: 20,
+      durationSeconds: 20,
+      response: {
+        detectedMode: 'duo',
+        characters: [
+          { id: 'spk_1', name: 'Chú Bảy', gender: 'male', ageGroup: 'elder', voiceId: 'Charon' },
+          { id: 'spk_2', name: 'Cô Lan', gender: 'female', ageGroup: 'middle', voiceId: 'Kore' },
+        ],
+        segments: [
+          { speakerId: 'spk_1', characterName: 'Chú Bảy', startTime: '00:01.0', endTime: '00:06.0', khmerText: 'សួស្តីក្មួយៗ!' },
+          { speakerId: 'spk_2', characterName: 'Cô Lan', startTime: '00:07.0', endTime: '00:12.0', khmerText: 'ចាស៎ ពូអញ្ជើញអង្គុយ!' },
+        ],
+      },
+    },
+  ]);
+
+  assert.equal(merged.detectedMode, 'duo');
+  assert.equal(merged.speakerCount, 4);
+  assert.equal(merged.characters?.length, 4);
+  assert.deepEqual(
+    merged.characters?.map((c) => c.name),
+    ['Anh Nam', 'Chị Hoa', 'Chú Bảy', 'Cô Lan']
+  );
+  assert.equal(merged.segments?.[2].speakerId, 'spk_3');
+  assert.equal(merged.segments?.[3].speakerId, 'spk_4');
+  assert.match(merged.speakersSummary || '', /Anh Nam.*Chị Hoa.*Chú Bảy.*Cô Lan/);
+});
+

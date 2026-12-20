@@ -849,8 +849,8 @@ export const CharacterCastSection: React.FC<CharacterCastSectionProps> = React.m
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {voiceMode === 'dual'
-                ? 'Chế độ hội thoại 2 nhân vật độc lập'
-                : 'Chế độ 1 giọng đọc chính xuyên suốt'}
+                ? `Chế độ đối thoại ${characters.length} nhân vật độc lập`
+                : 'Chế độ độc thoại 1 giọng chính xuyên suốt'}
             </p>
           </div>
 

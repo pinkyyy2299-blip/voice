@@ -625,21 +625,22 @@ export function normalizeMediaAnalysisPayload(
     });
   });
 
-  // Synthesize missing characters cleanly from discovered segments
+  // Synthesize missing characters cleanly from discovered segments (up to 4 speakers)
   if (characters.length === 0 && segments.length > 0) {
     const uniqueNames: string[] = [];
     for (const seg of segments) {
       if (!uniqueNames.some((n) => n.toLowerCase() === seg.characterName.toLowerCase())) {
         uniqueNames.push(seg.characterName);
       }
-      if (uniqueNames.length >= 2) break;
+      if (uniqueNames.length >= 4) break;
     }
+    const defaultVoices = ['Zephyr', 'Fenrir', 'Kore', 'Charon'];
     uniqueNames.forEach((name, idx) => {
-      const voiceId = idx === 0 ? 'Kore' : 'Orus';
+      const voiceId = defaultVoices[idx % defaultVoices.length];
       characters.push({
         id: `spk_${idx + 1}`,
         name,
-        gender: idx === 0 ? 'Nữ' : 'Nam',
+        gender: idx % 2 === 0 ? 'Nữ' : 'Nam',
         ageGroup: 'Thanh niên',
         voiceId,
         voiceName: voiceId,
@@ -659,7 +660,14 @@ export function normalizeMediaAnalysisPayload(
   let detectedMode: 'single' | 'duo';
   if (rawModeStr === 'single' || rawModeStr === 'solo' || rawModeStr === '1') {
     detectedMode = 'single';
-  } else if (rawModeStr === 'duo' || rawModeStr === 'dual' || rawModeStr === '2' || rawModeStr === 'multi') {
+  } else if (
+    rawModeStr === 'duo' ||
+    rawModeStr === 'dual' ||
+    rawModeStr === 'multi' ||
+    rawModeStr === '2' ||
+    rawModeStr === '3' ||
+    rawModeStr === '4'
+  ) {
     detectedMode = 'duo';
   } else if (explicitCount !== undefined) {
     detectedMode = explicitCount >= 2 ? 'duo' : 'single';
@@ -676,12 +684,14 @@ export function normalizeMediaAnalysisPayload(
     speakerCount,
     speakersSummary:
       readFirstNonEmptyString(rec, ['speakersSummary']) ||
-      (detectedMode === 'single' ? '1 người nói chính' : '2 người nói đối đáp'),
+      (detectedMode === 'single'
+        ? 'Độc thoại (1 nhân vật)'
+        : `Đối thoại (${Math.min(4, Math.max(2, speakerCount))} nhân vật)`),
     reason:
       readFirstNonEmptyString(rec, ['reason']) ||
       (detectedMode === 'single'
         ? 'Nhận diện 1 giọng nói xuyên suốt nội dung.'
-        : 'Nhận diện 2 giọng nói đối đáp trong nội dung.'),
+        : `Nhận diện ${Math.min(4, Math.max(2, speakerCount))} giọng nói đối đáp trong nội dung.`),
     title: readFirstNonEmptyString(rec, ['title']) || 'Kịch bản tách từ Video/Âm thanh',
     detectedLanguage: readFirstNonEmptyString(rec, ['detectedLanguage']) || 'Tự động nhận diện',
     contextSummary: readFirstNonEmptyString(rec, ['contextSummary']) || '',
@@ -726,7 +736,7 @@ export function parsePlainTextDialogueFallback(
   const speakerNames: string[] = [];
 
   // Optional header lines: `MODE: single|duo`, `RELATIONSHIP: ...`, `CHAR: Name | gender | ageGroup | ageRange | socialRole | toneStyle | analysisReason`
-  const modeHeaderRegex = /^(?:MODE|SPEAKER_MODE|CHẾ\s*ĐỘ)\s*[:=]\s*(single|solo|duo|dual|1|2)\b/i;
+  const modeHeaderRegex = /^(?:MODE|SPEAKER_MODE|CHẾ\s*ĐỘ)\s*[:=]\s*(single|solo|duo|dual|multi|1|2|3|4)\b/i;
   const relationshipHeaderRegex = /^(?:RELATIONSHIP|VAI\s*VẾ|MỐI\s*QUAN\s*HỆ)\s*[:=]\s*(.+)$/i;
   const charHeaderRegex = /^(?:CHAR|CHARACTER|SPEAKER|NHÂN\s*VẬT)\s*[:=]\s*(.+)$/i;
 
@@ -758,11 +768,11 @@ export function parsePlainTextDialogueFallback(
     if (existingIdx !== -1) {
       return { id: `spk_${existingIdx + 1}`, name: speakerNames[existingIdx] };
     }
-    if (speakerNames.length < 2) {
+    if (speakerNames.length < 4) {
       speakerNames.push(clean);
       return { id: `spk_${speakerNames.length}`, name: clean };
     }
-    return { id: 'spk_2', name: speakerNames[1] };
+    return { id: 'spk_4', name: speakerNames[3] };
   };
 
   for (const line of lines) {
@@ -770,7 +780,14 @@ export function parsePlainTextDialogueFallback(
     if (modeMatch) {
       const token = modeMatch[1].toLowerCase();
       explicitModeHeader =
-        token === 'duo' || token === 'dual' || token === '2' ? 'duo' : 'single';
+        token === 'duo' ||
+        token === 'dual' ||
+        token === 'multi' ||
+        token === '2' ||
+        token === '3' ||
+        token === '4'
+          ? 'duo'
+          : 'single';
       continue;
     }
 
@@ -941,15 +958,22 @@ export function parsePlainTextDialogueFallback(
 
   const detectedMode: 'single' | 'duo' =
     explicitModeHeader ?? (speakerNames.length >= 2 ? 'duo' : 'single');
+  const usedRescueVoices = new Set<string>();
+  const maleRescuePool = ['Fenrir', 'Charon', 'Puck', 'Orus'];
+  const femaleRescuePool = ['Zephyr', 'Kore', 'Leda', 'Aoede'];
   const characters: NormalizedMediaCharacter[] = (
     speakerNames.length > 0 ? speakerNames : ['Nhân vật 1']
   ).map((name, idx) => {
     const meta =
       parsedCharHeaders.find((c) => c.name.toLowerCase() === name.toLowerCase()) ??
       parsedCharHeaders[idx];
-    const gender = meta?.gender || (idx === 0 ? 'female' : 'male');
+    const gender = meta?.gender || (idx % 2 === 0 ? 'female' : 'male');
     const ageGroup = meta?.ageGroup || 'young';
-    const voiceId = gender.toLowerCase().startsWith('m') || gender === 'Nam' ? 'Fenrir' : 'Zephyr';
+    const isMale =
+      gender.toLowerCase().startsWith('m') || gender.trim().toLowerCase() === 'nam';
+    const pool = isMale ? maleRescuePool : femaleRescuePool;
+    const voiceId = pool.find((v) => !usedRescueVoices.has(v)) ?? pool[idx % pool.length];
+    usedRescueVoices.add(voiceId);
     return {
       id: `spk_${idx + 1}`,
       name,
@@ -967,14 +991,16 @@ export function parsePlainTextDialogueFallback(
   });
 
   if (detectedMode === 'duo' && characters.length < 2) {
+    const fallbackVoice =
+      maleRescuePool.find((v) => !usedRescueVoices.has(v)) ?? 'Fenrir';
     characters.push({
       id: 'spk_2',
       name: 'Nhân vật 2',
       gender: 'male',
       ageGroup: 'young',
       relationship: explicitRelationshipHeader,
-      voiceId: 'Fenrir',
-      voiceName: 'Fenrir',
+      voiceId: fallbackVoice,
+      voiceName: fallbackVoice,
     });
   }
 
@@ -984,8 +1010,11 @@ export function parsePlainTextDialogueFallback(
     speakerCount: detectedMode === 'duo' ? Math.max(2, characters.length) : 1,
     speakersSummary:
       detectedMode === 'single'
-        ? `1 người nói (${characters[0].name})`
-        : `2 người nói (${characters[0].name} & ${characters[1]?.name || 'Nhân vật 2'})`,
+        ? `Độc thoại (${characters[0].name})`
+        : `Đối thoại ${characters.length} nhân vật (${characters
+            .slice(0, 4)
+            .map((c) => c.name)
+            .join(' & ')})`,
     reason: 'Phục hồi tự động từ phản hồi văn bản thuần của Gemini (Plain-Text Rescue).',
     title: 'Kịch bản tách từ Video/Âm thanh',
     detectedLanguage: 'Tự động nhận diện',

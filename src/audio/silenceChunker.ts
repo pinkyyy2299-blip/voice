@@ -523,11 +523,16 @@ export function applySingleSpeakerDominanceGuard<
   // Genuine back-and-forth alternation (A -> B -> A) requires at least 3 distinct speaker turns
   const hasBackAndForthAlternation = turnSequence.length >= 3;
 
+  // Protect genuine 3–4 character scenes from being collapsed as minor hallucinations
+  const hasMultiPartyCast =
+    distinctSpeakerCount >= 3 && totalSegments >= 4 && minorCount >= 2;
+
   const shouldCollapse =
-    minorCount === 0 ||
-    (totalSegments >= 8 && minorShare < 0.15 && minorCount <= 2) ||
-    (totalSegments >= 6 && minorCount <= 2 && !hasBackAndForthAlternation) ||
-    (totalSegments >= 4 && minorShare < 0.15 && !hasBackAndForthAlternation);
+    !hasMultiPartyCast &&
+    (minorCount === 0 ||
+      (totalSegments >= 8 && minorShare < 0.15 && minorCount <= 2) ||
+      (totalSegments >= 6 && minorCount <= 2 && !hasBackAndForthAlternation) ||
+      (totalSegments >= 4 && minorShare < 0.15 && !hasBackAndForthAlternation));
 
   if (!shouldCollapse) {
     return {
@@ -631,7 +636,7 @@ export function mergeChunkedMediaResponses(
       }
     }
 
-    if (firstActiveMale && firstActiveFemale && canonicalChars.length >= 2) {
+    if (firstActiveMale && firstActiveFemale && canonicalChars.length === 2) {
       const g0 = normalizeSpeakerGender(canonicalChars[0].gender);
       const g1 = normalizeSpeakerGender(canonicalChars[1].gender);
       if (g0 && g0 === g1) {
@@ -652,52 +657,83 @@ export function mergeChunkedMediaResponses(
     const item = ordered[chunkIdx];
     const norm = normalizedChunks[chunkIdx];
 
-    // Adopt second speaker if chunk 2+ introduces a second voice not present in chunk 1
-    // (including single-character monologue chunks of the opposite gender).
-    // NEVER adopt a second speaker when locked to single-speaker mode.
-    if (forcedSpeakerMode !== 'single' && canonicalChars.length < 2) {
+    // Adopt up to 4 distinct speakers if chunk 2+ introduces new voices not present in chunk 1
+    // (different gender, clearly distinct ageGroup, or additional same-gender speakers in a multi-speaker chunk).
+    // NEVER adopt extra speakers when locked to single-speaker mode, and never re-adopt discarded Chunk 0 speakers.
+    if (
+      (chunkIdx > 0 || canonicalChars.length === 0) &&
+      forcedSpeakerMode !== 'single' &&
+      canonicalChars.length < 4
+    ) {
       for (const ch of norm.characters) {
-        if (canonicalChars.length >= 2) break;
+        if (canonicalChars.length >= 4) break;
         const chGender = normalizeSpeakerGender(ch.gender);
         const chAge = normalizeSpeakerAgeGroup(ch.ageGroup);
+        const chNameLower = (ch.name || '').trim().toLowerCase();
 
         if (canonicalChars.length === 0) {
           canonicalChars.push({ ...ch, id: ch.id || 'spk_1' });
           continue;
         }
 
-        const primaryGender = normalizeSpeakerGender(canonicalChars[0].gender);
-        if (chGender && primaryGender && chGender !== primaryGender) {
-          canonicalChars.push({ ...ch, id: 'spk_2' });
+        const exactNamePresent = Boolean(
+          chNameLower &&
+            canonicalChars.some(
+              (existing) => (existing.name || '').trim().toLowerCase() === chNameLower
+            )
+        );
+        if (exactNamePresent) {
           continue;
         }
 
-        // For same-gender speakers, only adopt when the chunk itself has multiple distinct speakers
-        if (norm.characters.length <= canonicalChars.length) {
-          continue;
+        const sameGenderCanonical = chGender
+          ? canonicalChars.filter((c) => normalizeSpeakerGender(c.gender) === chGender)
+          : [];
+        const sameGenderInChunk = chGender
+          ? norm.characters.filter((c) => normalizeSpeakerGender(c.gender) === chGender)
+          : [];
+
+        let shouldAdopt = false;
+        if (chGender && sameGenderCanonical.length === 0) {
+          // Brand new gender not yet in canonical roster
+          shouldAdopt = true;
+        } else if (
+          chGender &&
+          chAge &&
+          sameGenderCanonical.length > 0 &&
+          sameGenderCanonical.every((ex) => {
+            const exAge = normalizeSpeakerAgeGroup(ex.ageGroup);
+            return Boolean(exAge && exAge !== chAge);
+          })
+        ) {
+          // Same gender, but clearly distinct age group from every existing same-gender character
+          shouldAdopt = true;
+        } else if (
+          chGender &&
+          sameGenderInChunk.length > sameGenderCanonical.length
+        ) {
+          // Chunk explicitly has more distinct speakers of this gender than canonical roster so far
+          shouldAdopt = true;
+        } else if (!chGender && norm.characters.length > canonicalChars.length) {
+          const idAlreadyPresent = canonicalChars.some(
+            (existing) => existing.id.toLowerCase() === ch.id.toLowerCase()
+          );
+          shouldAdopt = !idAlreadyPresent;
         }
 
-        const alreadyPresent = canonicalChars.some((existing) => {
-          const exGender = normalizeSpeakerGender(existing.gender);
-          const exAge = normalizeSpeakerAgeGroup(existing.ageGroup);
-          if (chGender && exGender && chGender !== exGender) return false;
-          if (existing.name.toLowerCase() === ch.name.toLowerCase()) return true;
-          if (chGender && exGender && chGender === exGender && (!chAge || !exAge || chAge === exAge)) {
-            return existing.id.toLowerCase() === ch.id.toLowerCase();
-          }
-          return existing.id.toLowerCase() === ch.id.toLowerCase();
-        });
-        if (!alreadyPresent) {
-          const adoptedId = canonicalChars.some((c) => c.id.toLowerCase() === ch.id.toLowerCase())
+        if (shouldAdopt) {
+          const adoptedId = canonicalChars.some(
+            (c) => c.id.toLowerCase() === ch.id.toLowerCase()
+          )
             ? `spk_${canonicalChars.length + 1}`
-            : ch.id;
+            : ch.id || `spk_${canonicalChars.length + 1}`;
           canonicalChars.push({ ...ch, id: adoptedId });
         }
       }
     }
 
     // Build per-chunk semantic speaker mapping (localSpeakerId / localName -> canonicalChar)
-    // so parallel chunks that invert spk_1/spk_2 NEVER swap Male/Female voices!
+    // so parallel chunks that invert spk_1..spk_4 NEVER swap Male/Female or age voices!
     const localIdToCanonical = new Map<string, (typeof canonicalChars)[number]>();
     const localNameToCanonical = new Map<string, (typeof canonicalChars)[number]>();
     const shouldRunSemanticMapper =
@@ -710,9 +746,7 @@ export function mergeChunkedMediaResponses(
       const canonicalGenders = canonicalChars.map((c) => normalizeSpeakerGender(c.gender));
       const hasDistinctCanonicalGenders =
         canonicalChars.length >= 2 &&
-        Boolean(canonicalGenders[0]) &&
-        Boolean(canonicalGenders[1]) &&
-        canonicalGenders[0] !== canonicalGenders[1];
+        new Set(canonicalGenders.filter(Boolean)).size >= 2;
 
       const pickMatch = (
         localChar: (typeof norm.characters)[number],
@@ -724,6 +758,17 @@ export function mergeChunkedMediaResponses(
         const localAge = normalizeSpeakerAgeGroup(localChar.ageGroup);
         const localVoice = (localChar.voiceId || '').trim().toLowerCase();
         const localName = (localChar.name || '').trim().toLowerCase();
+
+        // (a0) Exact name + compatible gender match (strongest anchor for 3–4 speaker scripts)
+        if (localName) {
+          const exactName = searchPool.find((c) => {
+            const cName = (c.name || '').trim().toLowerCase();
+            if (cName !== localName) return false;
+            const cGender = normalizeSpeakerGender(c.gender);
+            return !localGender || !cGender || cGender === localGender;
+          });
+          if (exactName) return exactName;
+        }
 
         // (a) Exact normalized gender + ageGroup
         if (localGender && localAge) {
@@ -941,7 +986,7 @@ export function mergeChunkedMediaResponses(
       ? `${finalChars[0].gender === 'male' ? 'Nam' : finalChars[0].gender === 'female' ? 'Nữ' : '1 giọng'} (${finalChars[0].name})`
       : detectedMode === 'duo' &&
           finalChars.length >= 2 &&
-          (firstNorm.characters.length < 2 || !firstNorm.speakersSummary.trim())
+          (firstNorm.characters.length < finalChars.length || !firstNorm.speakersSummary.trim())
         ? finalChars.slice(0, 4).map(formatSpeakerSummaryEntry).join(' & ')
         : firstNorm.speakersSummary;
 

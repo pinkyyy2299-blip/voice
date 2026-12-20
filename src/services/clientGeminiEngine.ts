@@ -1283,25 +1283,26 @@ function buildKeyframeInlineParts(keyframes?: VisualKeyframe[]): Array<Record<st
 }
 
 const SPEAKER_DETECTION_STRICT_RULES = `NHẬN DIỆN NGƯỜI NÓI (Audio + Khung hình đính kèm nếu là video):
-- MẶC ĐỊNH LÀ "single" (chỉ 1 nhân vật "spk_1") TRỪ KHI nghe rõ 2 giọng người thật hoàn toàn khác nhau luân phiên đối đáp thực sự xuyên suốt đoạn hội thoại.
-- "single": chỉ 1 giọng đọc/thuyết minh/review/quảng cáo chính (bỏ qua BGM, ca sĩ hát nền, nhạc demo, tiếng cười ghép, SFX, trích dẫn ngắn hoặc tiếng ồn hậu cảnh).
-- "duo": CHỈ dùng khi thực sự có 2 tông giọng người nói riêng biệt luân phiên đối đáp (KỂ CẢ 2 NGƯỜI CÙNG GIỚI TÍNH nhưng khác cao độ/nhịp điệu/vai trò). Nếu >=3 người, ghi đúng speakerCount nhưng gom detectedMode="duo" theo 2 vai chính.
+- MẶC ĐỊNH LÀ "single" (Độc thoại — chỉ 1 nhân vật "spk_1") TRỪ KHI nghe rõ từ 2 đến 4 giọng người thật hoàn toàn khác nhau luân phiên đối đáp thực sự xuyên suốt đoạn hội thoại.
+- "single" (Độc thoại): chỉ 1 giọng đọc/thuyết minh/review/quảng cáo chính (bỏ qua BGM, ca sĩ hát nền, nhạc demo, tiếng cười ghép, SFX, trích dẫn ngắn hoặc tiếng ồn hậu cảnh).
+- "duo" (Đối thoại 2–4 nhân vật): CHỈ dùng khi thực sự có từ 2 đến 4 tông giọng người nói riêng biệt luân phiên đối đáp (KỂ CẢ CÙNG GIỚI TÍNH nhưng khác cao độ/độ tuổi/nhịp điệu/vai trò). Khai báo đủ đúng số nhân vật thật từ 2 đến 4 ("spk_1", "spk_2", "spk_3", "spk_4") và điền đúng "speakerCount" (2, 3 hoặc 4). Nếu >=5 người, ghi đúng speakerCount nhưng gom detectedMode="duo" về tối đa 4 vai chính ("spk_1".."spk_4").
 - CHỐNG ẢO GIÁC HÌNH ẢNH & NHẠC NỀN (QUAN TRỌNG): Nếu video review sản phẩm / thuyết minh / voice-over / quảng cáo chỉ có 1 giọng đọc duy nhất xuyên suốt — KỂ CẢ KHI hình ảnh cắt sang nhiều người nam/nữ khác nhau trên màn hình, người mẫu nữ xuất hiện minh họa, hoặc có xen kẽ đoạn phát nhạc/ca sĩ hát/trích dẫn ngắn — TUYỆT ĐỐI KHÔNG tự tạo nhân vật thứ 2 (spk_2) và KHÔNG dịch lời bài hát. BẮT BUỘC giữ detectedMode: "single", speakerCount: 1, duy nhất 1 nhân vật spk_1 khớp đúng giới tính giọng nói thật và gán 100% câu thoại cho spk_1.`;
 
-const MULTI_SIGNAL_CHARACTER_ANALYSIS_RULES = `HỒ SƠ NHÂN VẬT CHUẨN XÁC (Âm sắc giọng + Khung hình + Xưng hô gốc):
+const MULTI_SIGNAL_CHARACTER_ANALYSIS_RULES = `HỒ SƠ NHÂN VẬT CHUẨN XÁC (Âm sắc giọng + Khung hình + Xưng hô gốc — hỗ trợ tối đa 4 nhân vật):
 - PHÂN BIỆT VOICE-OVER VS NÓI TRỰC TIẾP: Nếu người trên hình khác giọng đọc thuyết minh (voice-over), LUÔN ưu tiên GIỚI TÍNH và ĐỘ TUỔI theo ÂM SẮC GIỌNG NÓI THỰC TẾ; dùng khung hình để xác nhận bối cảnh, nghề nghiệp, vai vế (socialRole) khi nhân vật nói trực tiếp.
-- NGOẠI LỆ TIỂU PHẨM / PHIM NGẮN LỒNG TIẾNG 1 GIỌNG: Nếu video là tiểu phẩm/phim ngắn/tình huống nhiều nhân vật Nam & Nữ đối đáp trực tiếp trên màn hình (nhân vật nữ nói chuyện, mấp máy môi, xưng hô anh–em / bạn trai–bạn gái / vợ–chồng / បង–អូន / បាទ–ចាស៎) nhưng âm thanh nguồn do 1 giọng AI/thuyết minh đọc hộ cả nam lẫn nữ, PHẢI chọn \`detectedMode: "duo"\` với 1 vai Nam (\`spk_1\`) và 1 vai Nữ (\`spk_2\`), gán đúng giới tính theo nhân vật đang nói trên hình và xưng hô lời thoại (tuyệt đối không gán giọng Nam cho câu của nhân vật nữ nói 'em/អូន/ចាស/ចាស៎'). Nếu chỉ là video review/quảng cáo 1 người dẫn chuyện không có đối đáp vai diễn thì vẫn giữ \`detectedMode: "single"\`.
+- NGOẠI LỆ TIỂU PHẨM / PHIM NGẮN LỒNG TIẾNG 1 GIỌNG: Nếu video là tiểu phẩm/phim ngắn/tình huống 2–4 nhân vật Nam/Nữ đối đáp trực tiếp trên màn hình (nhân vật mấp máy môi, xưng hô anh–em / bạn trai–bạn gái / vợ–chồng / bố mẹ–con / បង–អូន / បាទ–ចាស៎) nhưng âm thanh nguồn do 1 giọng AI/thuyết minh đọc hộ, PHẢI chọn \`detectedMode: "duo"\` với đủ 2–4 vai diễn tương ứng (\`spk_1\`..\`spk_4\`), gán đúng giới tính, độ tuổi và vai vế theo nhân vật đang nói trên hình và xưng hô lời thoại (tuyệt đối không gán giọng Nam cho câu của nhân vật nữ nói 'em/អូន/ចាស/ចាស៎'). Nếu chỉ là video review/quảng cáo 1 người dẫn chuyện không có đối đáp vai diễn thì vẫn giữ \`detectedMode: "single"\`.
 - CHỐNG NHẦM GIỚI TÍNH GIỌNG RANH GIỚI (nữ trầm / nam thanh / trẻ em): Đối chiếu chéo âm sắc giọng với từ xưng hô trong lời nói (Việt: anh/chú/ông/em/chị/cô/bà; Thái: ครับ/ค่ะ/พี่/น้อง; Trung: 哥/姐/叔/阿姨; Khmer: បាទ/ចាស៎). KHÓA CỨNG GIỚI TÍNH: gender CHỈ "male" | "female", cấm chọn giọng trái giới.
-- 2 NGƯỜI CÙNG GIỚI: Nếu 2 người cùng giới đối đáp, BẮT BUỘC detectedMode="duo" và chọn 2 voiceId TƯƠNG PHẢN RÕ RỆT (Nam: Puck & Charon hoặc Orus & Puck; Nữ: Zephyr & Kore hoặc Leda & Aoede).
+- ĐA NHÂN VẬT (2–4 VAI, KỂ CẢ CÙNG GIỚI): Khi có 2–4 nhân vật đối thoại, BẮT BUỘC detectedMode="duo" và chọn 1 voiceId RIÊNG BIỆT KHÔNG TRÙNG NHAU cho mỗi nhân vật trong đúng nhóm giới tính để tạo độ tương phản rõ rệt về độ tuổi & cá tính (Nam: Puck, Fenrir, Charon, Orus; Nữ: Leda, Zephyr, Kore, Aoede).
+- KHẨU NGỮ KHMER & TÔNG GIỌNG RIÊNG TỪNG NHÂN VẬT: Phân hóa rõ cách xưng hô, từ đệm (ណា, ហ្នឹង, ទៅ, ម៉េចដែរ, ហ្មង, អញ្ចឹង) và đuôi lịch sự (បាទ cho Nam / ចាស-ចាស៎ cho Nữ) theo đúng độ tuổi & vai vế của từng người trong 1–4 nhân vật (người lớn gọi ក្មួយ/អូន/កូន, người nhỏ xưng ខ្ញុំ/ក្មួយ gọi លោកពូ/អ្នកមីង/លោកតា/លោកយាយ/បង, bạn ngang hàng dùng ឯង/គ្នា tự nhiên).
 - ageGroup: CHỈ "child" (5–14) | "young" (15–30) | "middle" (31–55) | "elder" (56+).
-- Điền đủ và gọn: ageRange (VD "22–28 tuổi"), socialRole, relationship (khi duo), toneStyle (mô tả cụ thể âm sắc + nhịp nói + thái độ, VD "Trầm khàn ấm, nhịp chậm, hiền hậu"), analysisReason/rs (1 câu nêu căn cứ âm thanh/hình ảnh/xưng hô).
+- Điền đủ và gọn cho từng nhân vật: ageRange (VD "22–28 tuổi"), socialRole, relationship (khi đối thoại), toneStyle (mô tả cụ thể âm sắc + nhịp nói + thái độ riêng, VD "Trầm khàn ấm, nhịp chậm, hiền hậu"), analysisReason/rs (1 câu nêu căn cứ âm thanh/hình ảnh/xưng hô).
 - Giọng Gemini CHUẨN:
   • Nam ("male"): Puck (trẻ 5–28, sáng năng động/review), Fenrir (25–45, rõ dứt khoát/tư vấn), Charon (40–65, trầm ấm/kể chuyện/chú hiền), Orus (50+, sâu uy tín/bác sĩ/chuyên gia/ông).
   • Nữ ("female"): Leda (trẻ 5–25, ngọt mềm/em gái), Zephyr (18–32, tươi sáng/bán hàng/review), Kore (28–48, rõ đĩnh đạc/cô giáo/chuyên gia), Aoede (45+, ấm dịu/mẹ/bà/kể chuyện).`;
 
 function buildSpeakerDetectionPromptAndConfig(hasVisualKeyframes = false) {
   const systemInstruction = `Bạn là chuyên gia phân tích âm thanh & hình ảnh đa phương tiện (Speaker Diarization & Audio-Visual Analysis).
-Nhiệm vụ của bạn là quét nhanh file video/âm thanh để xác định chính xác đây là nội dung 1 người nói ("single") hay 2 người nói đối đáp ("duo"), đồng thời xác định chính xác Giới tính, Khoảng độ tuổi, Vai vế / Mối quan hệ và Tông giọng của từng người nói.
+Nhiệm vụ của bạn là quét nhanh file video/âm thanh để xác định chính xác đây là nội dung Độc thoại 1 người nói ("single") hay Đối thoại 2–4 nhân vật ("duo"), đồng thời xác định chính xác Giới tính, Khoảng độ tuổi, Vai vế / Mối quan hệ và Tông giọng riêng của từng nhân vật.
 
 ${SPEAKER_DETECTION_STRICT_RULES}
 
@@ -1311,7 +1312,7 @@ ${MULTI_SIGNAL_CHARACTER_ANALYSIS_RULES}`;
     ? '\nĐã đính kèm tối đa 3 khung hình đại diện của video để đối chiếu bối cảnh, độ tuổi và vai vế — nhưng với video thuyết minh (Voice-Over), LUÔN lấy giới tính và độ tuổi theo ÂM SẮC GIỌNG NÓI thực tế.'
     : '';
 
-  const promptText = `Hãy quét nhanh cả âm thanh, hình ảnh (nếu có) và ngữ cảnh xưng hô trong file đính kèm để xác định chính xác 1 người nói ("single") hay 2 người nói đối đáp ("duo"), kèm hồ sơ Giới tính ("male"/"female"), Độ tuổi ("child"/"young"/"middle"/"elder" + ageRange), Vai vế (socialRole), Mối quan hệ (relationship), Tông giọng (toneStyle: âm sắc + nhịp + thái độ) và lý do nhận diện (analysisReason). Bỏ qua nhạc nền, tiếng cười ghép và tiếng động hậu cảnh.${keyframeNote}
+  const promptText = `Hãy quét nhanh cả âm thanh, hình ảnh (nếu có) và ngữ cảnh xưng hô trong file đính kèm để xác định chính xác Độc thoại ("single", 1 người) hay Đối thoại ("duo", từ 2 đến tối đa 4 nhân vật), kèm hồ sơ riêng cho từng nhân vật: Giới tính ("male"/"female"), Độ tuổi ("child"/"young"/"middle"/"elder" + ageRange), Vai vế (socialRole), Mối quan hệ (relationship), Tông giọng (toneStyle: âm sắc + nhịp + thái độ) và lý do nhận diện (analysisReason). Bỏ qua nhạc nền, tiếng ca sĩ hát, người mẫu chỉ xuất hiện trên hình không nói và tiếng động hậu cảnh. MẶC ĐỊNH chọn "single" nếu chỉ có 1 giọng đọc chính xuyên suốt.${keyframeNote}
 
 CHỈ TRẢ VỀ ĐÚNG 1 KHỐI JSON TRONG \`\`\`json ... \`\`\` THEO MẪU SAU (không giải thích thêm ngoài khối JSON):
 \`\`\`json
@@ -1345,7 +1346,7 @@ CHỈ TRẢ VỀ ĐÚNG 1 KHỐI JSON TRONG \`\`\`json ... \`\`\` THEO MẪU SAU
   ]
 }
 \`\`\`
-Lưu ý: gender chỉ dùng "male" hoặc "female"; ageGroup chỉ dùng "child" | "young" | "middle" | "elder"; voiceName BẮT BUỘC khớp đúng giới tính trong [Puck, Fenrir, Charon, Orus] (Nam) hoặc [Leda, Zephyr, Kore, Aoede] (Nữ). Nếu "duo" phải có đủ 2 phần tử speakers với 2 voiceName tương phản khác nhau. Trả về DUY NHẤT 1 JSON Object \`{...}\` ở cấp ngoài cùng, TUYỆT ĐỐI KHÔNG bọc trong mảng \`[ {...} ]\`.`;
+Lưu ý: gender chỉ dùng "male" hoặc "female"; ageGroup chỉ dùng "child" | "young" | "middle" | "elder"; voiceName BẮT BUỘC khớp đúng giới tính trong [Puck, Fenrir, Charon, Orus] (Nam) hoặc [Leda, Zephyr, Kore, Aoede] (Nữ). Nếu "single" chỉ trả về đúng 1 phần tử speakers; nếu "duo" phải có từ 2 đến tối đa 4 phần tử speakers với voiceName KHÁC NHAU KHÔNG TRÙNG LẶP. Trả về DUY NHẤT 1 JSON Object \`{...}\` ở cấp ngoài cùng, TUYỆT ĐỐI KHÔNG bọc trong mảng \`[ {...} ]\`.`;
 
   return {
     promptText,
@@ -1376,9 +1377,9 @@ function buildMediaAnalysisPromptAndConfig(
 
   const forcedModeNote =
     forcedSpeakerMode === 'single'
-      ? `\nCHẾ ĐỘ CHỌN TAY: Bắt buộc detectedMode="single", 1 nhân vật "spk_1", mọi câu gán p="spk_1".`
+      ? `\nCHẾ ĐỘ CHỌN TAY (ĐỘC THOẠI): Bắt buộc detectedMode="single", 1 nhân vật "spk_1", mọi câu gán p="spk_1".`
       : forcedSpeakerMode === 'duo'
-        ? `\nCHẾ ĐỘ CHỌN TAY: Bắt buộc detectedMode="duo", đúng 2 nhân vật "spk_1" & "spk_2" với 2 voiceId tương phản khác nhau.`
+        ? `\nCHẾ ĐỘ CHỌN TAY (ĐỐI THOẠI): Bắt buộc detectedMode="duo", tách chính xác 2–4 nhân vật ("spk_1".."spk_4") tùy số giọng thật với voiceId khác nhau không trùng lặp.`
         : '';
 
   const keyframeNote = hasVisualKeyframes
@@ -1401,15 +1402,15 @@ ${MULTI_SIGNAL_CHARACTER_ANALYSIS_RULES}
 
 QUY TẮC TÁCH THOẠI & DỊCH KHMER:
 - Nghe kỹ toàn bộ lời nói + đọc phụ đề (kể cả khi BGM lớn/nói nhanh); không trả về seg rỗng hoặc {} nếu có tiếng nói/phụ đề.
-- Đồng bộ xưng hô & kính ngữ Khmer theo vai vế: người lớn gọi ក្មួយ/អូន; người nhỏ xưng ខ្ញុំ/ក្មួយ gọi លោកពូ/អ្នកមីង/លោកតា/លោកយាយ/បង; đuôi lịch sự chuẩn giới: បាទ (Nam), ចាស/ចាស៎ (Nữ).
-- Chống gán nhầm speakerId ("spk_1"|"spk_2") khi duo. Tự nhiên có từ đệm (ណា, ហ្នឹង, ទៅ, ម៉េចដែរ, ហ្មង, អញ្ចឹង) theo bối cảnh (${contextDesc}).
+- Đồng bộ xưng hô, kính ngữ & khẩu ngữ Khmer RIÊNG cho từng nhân vật (1–4 vai): người lớn gọi ក្មួយ/អូន/កូន; người nhỏ xưng ខ្ញុំ/ក្មួយ gọi លោកពូ/អ្នកមីង/លោកតា/លោកយាយ/បង; bạn bè ngang hàng dùng ឯង/គ្នា tự nhiên; đuôi lịch sự chuẩn giới: បាទ (Nam), ចាស/ចាស៎ (Nữ).
+- Chống gán nhầm speakerId ("spk_1"|"spk_2"|"spk_3"|"spk_4") khi đối thoại. Mỗi nhân vật giữ nhất quán giọng điệu & từ đệm khẩu ngữ (ណា, ហ្នឹង, ទៅ, ម៉េចដែរ, ហ្មង, អញ្ចឹង) theo bối cảnh (${contextDesc}).
 - DỊCH CÔ ĐỌNG KHỚP THỜI LƯỢNG (BẮT BUỘC): Tối đa 10–13 ký tự Khmer/giây (~1.8–2.4 từ ngắn/giây) theo đúng slot (e - s). Ưu tiên câu gọn, sắc, đủ ý tự nhiên, lược bỏ từ lặp thừa để Gemini TTS đọc ở tốc độ 1.0x–1.15x vừa khít khẩu hình gốc; tuyệt đối không viết dài dòng gây dồn đẩy câu sau.${glossarySection}`;
 
   const promptText = `Nghe kỹ lời nói + đối chiếu khung hình/phụ đề (nếu có) theo bối cảnh "${contextDesc}".${
     durationAnchorNote ? ` ${durationAnchorNote.trim()}` : ''
-  } MẶC ĐỊNH là "single" (chỉ 1 nhân vật spk_1) trừ khi thực sự có 2 giọng người khác nhau luân phiên đối đáp. Trả về DUY NHẤT 1 JSON Object \`{...}\` siêu gọn ở cấp ngoài cùng, TUYỆT ĐỐI KHÔNG bọc trong mảng \`[ {...} ]\` (không giải thích thừa):
-- "ch": nhân vật (id, n, g, a, ar, r, v, t [âm sắc + nhịp + thái độ], rs [1 câu căn cứ nhận diện] — khóa cứng giới tính & tuổi).
-- "seg": đủ tất cả câu thoại theo thời gian với khóa: s (MM:SS.s), e (MM:SS.s), p ("spk_1" hoặc "spk_2" nếu thực sự duo), k (Khmer khẩu ngữ chuẩn xưng hô បង/អូន/ពូ/មីង/បាទ/ចាស៎ cô đọng tối đa 10–13 ký tự Khmer/giây [~1.8–2.4 từ ngắn/giây] để đọc 1.0x–1.15x vừa khít slot e - s, tuyệt đối không viết dài dòng), v (nghĩa Việt ngắn), m (1 từ trong [Tự nhiên, Vui vẻ, Thân thiện, Ngạc nhiên, Trầm lắng, Cười nhẹ, Hào hứng, Ấm áp, Hài hước]).
+  } MẶC ĐỊNH là "single" (Độc thoại — chỉ 1 nhân vật spk_1) trừ khi thực sự có 2–4 giọng người khác nhau luân phiên đối đáp (khi đó dùng detectedMode:"duo", speakerCount:2..4, khai báo đủ 2–4 nhân vật spk_1..spk_4 với voiceId không trùng). Trả về DUY NHẤT 1 JSON Object \`{...}\` siêu gọn ở cấp ngoài cùng, TUYỆT ĐỐI KHÔNG bọc trong mảng \`[ {...} ]\` (không giải thích thừa):
+- "ch": 1–4 nhân vật (id: "spk_1".."spk_4", n, g, a, ar, r, v [không trùng nhau], t [âm sắc + nhịp + thái độ riêng], rs [1 câu căn cứ nhận diện] — khóa cứng giới tính & tuổi).
+- "seg": đủ tất cả câu thoại theo thời gian với khóa: s (MM:SS.s), e (MM:SS.s), p ("spk_1".."spk_4" khớp đúng nhân vật đang nói), k (Khmer khẩu ngữ riêng từng nhân vật, chuẩn xưng hô បង/អូន/ពូ/មីង/បាទ/ចាស៎ cô đọng tối đa 10–13 ký tự Khmer/giây [~1.8–2.4 từ ngắn/giây] để đọc 1.0x–1.15x vừa khít slot e - s, tuyệt đối không viết dài dòng), v (nghĩa Việt ngắn), m (1 từ trong [Tự nhiên, Vui vẻ, Thân thiện, Ngạc nhiên, Trầm lắng, Cười nhẹ, Hào hứng, Ấm áp, Hài hước]).
 \`\`\`json
 {"detectedMode":"duo","speakerCount":2,"speakersSummary":"Nam 55-65 (Chú) & Nữ 22-28 (Bán hàng)","relationship":"Chú khách (bề trên) & Cô bán hàng (lễ phép)","title":"Hỏi mua hàng","detectedLanguage":"Tiếng Việt","contextSummary":"Chú gọi ក្មួយ, cô gọi លោកពូ dùng ចាស៎","ch":[{"id":"spk_1","n":"Chú khách","g":"male","a":"elder","ar":"55-65 tuổi","r":"Chú khách","v":"Charon","t":"Trầm khàn ấm, nhịp chậm, hiền hậu","rs":"Giọng nam trầm khàn chậm rãi, xưng chú gọi cháu"},{"id":"spk_2","n":"Cô bán hàng","g":"female","a":"young","ar":"22-28 tuổi","r":"Bán hàng","v":"Zephyr","t":"Tươi sáng, nhịp nhanh vừa, niềm nở lễ phép","rs":"Giọng nữ trẻ sáng, lễ phép chào khách trong cửa hàng"}],"seg":[{"s":"00:00.2","e":"00:03.6","p":"spk_1","k":"សួស្តីក្មួយ! របស់នេះលក់ម៉េចដែរ?","v":"Chào cháu! Món này bán sao?","m":"Thân thiện"},{"s":"00:03.8","e":"00:07.2","p":"spk_2","k":"ចាស៎ លោកពូ! តម្លៃធូរណាស់ ខ្ញុំជូនមើលណា។","v":"Dạ chú! Giá mềm lắm, cháu đưa xem nha.","m":"Vui vẻ"}]}
 \`\`\``;
@@ -1442,21 +1443,21 @@ async function runPlainTextMediaRescueFallback(
     CONTEXT_DESCRIPTIONS[context || 'daily_family'] || CONTEXT_DESCRIPTIONS.daily_family;
   const modeHint =
     forcedSpeakerMode === 'single'
-      ? 'Dòng đầu tiên ghi đúng: MODE: single và tất cả câu thoại gán cho "Nhân vật 1".'
+      ? 'Dòng đầu tiên ghi đúng: MODE: single, chỉ khai báo ĐÚNG 1 dòng CHAR và gán 100% câu thoại cho nhân vật đó.'
       : forcedSpeakerMode === 'duo'
-        ? 'Dòng đầu tiên ghi đúng: MODE: duo và phân biệt rõ "Nhân vật 1" / "Nhân vật 2".'
-        : 'Dòng đầu tiên ghi đúng: MODE: single (nếu 1 người nói) hoặc MODE: duo (nếu 2 người đối đáp).';
+        ? 'Dòng đầu tiên ghi đúng: MODE: duo và khai báo đủ 2–4 dòng CHAR (tối đa 4 nhân vật) phân biệt rõ từng nhân vật đang nói.'
+        : 'MẶC ĐỊNH ghi MODE: single (1 dòng CHAR duy nhất) trừ khi thực sự nghe rõ 2–4 giọng người khác nhau luân phiên đối đáp mới ghi MODE: duo (khai báo tối đa 4 dòng CHAR).';
   const glossaryBlock = buildGlossaryPromptBlock(glossary);
   const glossarySection = glossaryBlock ? `\n\n${glossaryBlock}` : '';
 
-  const rescuePrompt = `Hãy nghe thật kỹ toàn bộ lời nói trong file VÀ đọc cả chữ phụ đề trên màn hình (nếu có), phân tích đồng thời âm sắc giọng nói + ngữ cảnh xưng hô (ครับ/ค่ะ, anh/chú/cô/cháu...) để xác định đúng Giới tính ("male"/"female"), Khoảng độ tuổi ("child"/"young"/"middle"/"elder" + khoảng tuổi), Vai vế / Mối quan hệ và Tông giọng của từng người nói, sau đó dịch tất cả câu thoại sang tiếng Khmer khẩu ngữ bản xứ Campuchia ĐỒNG BỘ ĐÚNG XƯNG HÔ & ĐUÔI LỊCH SỰ (បាទ cho Nam, ចាស/ចាស៎ cho Nữ, លោកពូ/អ្នកមីង/ក្មួយ/អូន/បង...) theo bối cảnh "${contextDesc}".
+  const rescuePrompt = `Hãy nghe thật kỹ toàn bộ lời nói trong file VÀ đọc cả chữ phụ đề trên màn hình (nếu có), phân tích đồng thời âm sắc giọng nói + ngữ cảnh xưng hô (ครับ/ค่ะ, anh/chú/cô/cháu...) để xác định đúng Giới tính ("male"/"female"), Khoảng độ tuổi ("child"/"young"/"middle"/"elder" + khoảng tuổi), Vai vế / Mối quan hệ và Tông giọng RIÊNG của từng nhân vật (tối đa 4 nhân vật), sau đó dịch tất cả câu thoại sang tiếng Khmer khẩu ngữ bản xứ Campuchia ĐỒNG BỘ ĐÚNG XƯNG HÔ & ĐUÔI LỊCH SỰ (បាទ cho Nam, ចាស/ចាស៎ cho Nữ, លោកពូ/អ្នកមីង/ក្មួយ/អូន/បង...) theo bối cảnh "${contextDesc}".
 ${modeHint}
-Với 2 người nói, đối chiếu kỹ từng câu theo đúng giọng đang nói để không bị gán nhầm nhân vật.${glossarySection}
+Với đối thoại 2–4 nhân vật, đối chiếu kỹ từng câu theo đúng giọng đang nói để không bị gán nhầm nhân vật.${glossarySection}
 
 TUYỆT ĐỐI KHÔNG TRẢ VỀ JSON, KHÔNG DÙNG MARKDOWN CODE BLOCK.
 CHỈ TRẢ VỀ VĂN BẢN THUẦN THEO ĐÚNG ĐỊNH DẠNG SAU:
-MODE: duo
-RELATIONSHIP: <Mô tả ngắn mối quan hệ vai vế giữa 2 nhân vật, bỏ qua nếu 1 người>
+MODE: <single hoặc duo>
+RELATIONSHIP: <Mô tả ngắn mối quan hệ vai vế giữa các nhân vật, bỏ qua nếu độc thoại>
 CHAR: <Tên nhân vật> | <male hoặc female> | <child/young/middle/elder> | <Khoảng tuổi VD: 55–65 tuổi> | <Vai vế VD: Chú khách hàng> | <Tông giọng VD: Trầm chậm, hiền hậu> | <1 câu lý do nhận diện>
 [00:00.0 - 00:05.0] | <Tên nhân vật khớp với CHAR> | <Câu dịch tiếng Khmer khẩu ngữ chuẩn vai vế> | <Nghĩa tiếng Việt>
 
@@ -2109,30 +2110,30 @@ export async function clientTranslateVietnameseToKhmer(
 
     const modeRule =
       mode === 'single'
-        ? `4. CHẾ ĐỘ 1 NGƯỜI NÓI (ĐỘC THOẠI / KỂ CHUYỆN / REVIEW):
-   - Chuyển thể thành bài nói ĐỘC THOẠI tự nhiên của DUY NHẤT 1 NGƯỜI NÓI (tuyệt đối KHÔNG tạo hội thoại đối đáp 2 người).
+        ? `4. CHẾ ĐỘ ĐỘC THOẠI (1 NGƯỜI NÓI / KỂ CHUYỆN / REVIEW):
+   - Chuyển thể thành bài nói ĐỘC THOẠI tự nhiên của DUY NHẤT 1 NGƯỜI NÓI (tuyệt đối KHÔNG tạo hội thoại đối đáp nhiều người).
    - Chia nội dung thành 3–6 đoạn ngắn gọn theo mạch cảm xúc/ý chính để người dùng dễ chỉnh sắc thái lồng tiếng giữa các đoạn.
    - Mọi đoạn trong mảng "lines" BẮT BUỘC dùng CÙNG MỘT tên nhân vật duy nhất (ví dụ: "Người dẫn chuyện", "Reviewer", hoặc tên nhân vật chính).`
-        : `4. CHẾ ĐỘ 2 NGƯỜI NÓI (HỘI THOẠI / ĐỐI ĐÁP):
-   - Chuyển thể thành kịch bản đối đáp tự nhiên giữa ĐÚNG 2 NHÂN VẬT (tuyệt đối không thêm nhân vật thứ 3).
-   - Triển khai thành 4–8 lượt thoại qua lại tự nhiên theo đúng vai vế xưng hô Campuchia.
-   - Chỉ sử dụng đúng 2 tên nhân vật nhất quán xuyên suốt mảng "lines" (ví dụ: "Bong Dara" & "Oun Sreyneang", "Cô chủ quán" & "Khách nữ").`;
+        : `4. CHẾ ĐỘ ĐỐI THOẠI (HỘI THOẠI 2–4 NHÂN VẬT):
+   - Chuyển thể thành kịch bản đối đáp tự nhiên giữa 2 đến tối đa 4 NHÂN VẬT đúng theo số nhân vật xuất hiện trong văn bản gốc (nếu văn bản gốc không chia sẵn vai thì mặc định tạo 2 vai đối đáp).
+   - Triển khai thành 4–12 lượt thoại qua lại tự nhiên theo đúng vai vế, độ tuổi, tông giọng và khẩu ngữ Khmer riêng của từng nhân vật.
+   - Mỗi nhân vật BẮT BUỘC có 1 voiceId RIÊNG BIỆT KHÔNG TRÙNG NHAU trong đúng giới tính và tên nhất quán xuyên suốt mảng "lines" (ví dụ: "Bong Dara", "Oun Sreyneang", "Chú bán hàng", "Mẹ").`;
 
     const systemInstruction = `Bạn là biên kịch bản xứ người Campuchia (Phnom Penh) kiêm chuyên gia chuyển thể thoại tiếng Việt sang tiếng Khmer khẩu ngữ tự nhiên (Natural Spoken Khmer) và phân tích hồ sơ nhân vật đa tín hiệu.
 
 NGUYÊN TẮC BẮT BUỘC:
 1. TUYỆT ĐỐI KHÔNG dịch máy móc theo văn viết trang trọng, hành chính hay sách giáo khoa.
-2. Viết đúng văn nói đời thường tự nhiên của người Campuchia hiện đại: dùng các từ đệm khẩu ngữ mềm mại cuối câu như ណា, ហ្នឹង, ទៅ, ម៉េចដែរ, តើ, ហ្មង, ចាស៎, បាទ, អត់, អញ្ចឹង... tùy ngữ cảnh.
-3. PHÂN TÍCH ĐỒNG THỜI 3 YẾU TỐ (Giới tính + Khoảng độ tuổi + Vai vế / Mối quan hệ) từ ngữ cảnh & cách xưng hô trong văn bản gốc (anh/chị/chú/cô/ông/bà/cháu/em, khách hàng/nhân viên, review...):
-   - Trả về danh sách "characters" chuẩn hóa: gender ("male" hoặc "female"), ageGroup ("child" 5–14 | "young" 15–30 | "middle" 31–55 | "elder" 56+), ageRange (VD: "22–28 tuổi", "55–65 tuổi"), socialRole (vai vế cụ thể), relationship (mối quan hệ vai vế), toneStyle (tông giọng đặc trưng), analysisReason (1 câu giải thích ngắn), voiceId KHÓA CỨNG GIỚI TÍNH theo ma trận:
+2. Viết đúng văn nói đời thường tự nhiên của người Campuchia hiện đại: dùng các từ đệm khẩu ngữ mềm mại cuối câu như ណា, ហ្នឹង, ទៅ, ម៉េចដែរ, តើ, ហ្មង, ចាស៎, បាទ, អត់, អញ្ចឹង... tùy ngữ cảnh và cá tính từng nhân vật.
+3. PHÂN TÍCH ĐỒNG THỜI 3 YẾU TỐ (Giới tính + Khoảng độ tuổi + Vai vế / Mối quan hệ) cho từng nhân vật (1–4 vai) từ ngữ cảnh & cách xưng hô trong văn bản gốc (anh/chị/chú/cô/ông/bà/cháu/em, khách hàng/nhân viên, review...):
+   - Trả về danh sách "characters" chuẩn hóa (1–4 nhân vật): gender ("male" hoặc "female"), ageGroup ("child" 5–14 | "young" 15–30 | "middle" 31–55 | "elder" 56+), ageRange (VD: "22–28 tuổi", "55–65 tuổi"), socialRole (vai vế cụ thể), relationship (mối quan hệ vai vế), toneStyle (tông giọng đặc trưng riêng), analysisReason (1 câu giải thích ngắn), voiceId KHÓA CỨNG GIỚI TÍNH và KHÔNG TRÙNG LẶP theo ma trận:
      • Nam ("male"): Puck (5–28t trẻ năng động), Fenrir (25–45t rõ dứt khoát), Charon (40–65t trầm ấm điềm đạm), Orus (50+t sâu uy tín bề trên).
      • Nữ ("female"): Leda (5–25t mềm ngọt dễ thương), Zephyr (18–32t tươi sáng bán hàng/review), Kore (28–48t rõ nét đĩnh đạc), Aoede (45+t ấm áp dịu dàng mẹ/cô/bà).
-   - ĐỒNG BỘ VAI VẾ VÀO BẢN DỊCH KHMER: dùng chính ageRange, socialRole và relationship để chọn chuẩn xác đại từ xưng hô & kính ngữ tiếng Khmer (người lớn gọi ក្មួយ/អូន, người nhỏ/nhân viên xưng ខ្ញុំ/ក្មួយ gọi លោកពូ/អ្នកមីង/លោកតា/លោកយាយ, dùng đúng đuôi lịch sự បាទ cho Nam và ចាស/ចាស៎ cho Nữ).
+   - ĐỒNG BỘ VAI VẾ VÀO BẢN DỊCH KHMER RIÊNG TỪNG NHÂN VẬT: dùng chính ageRange, socialRole và relationship để chọn chuẩn xác đại từ xưng hô & kính ngữ tiếng Khmer (người lớn gọi ក្មួយ/អូន/កូន, người nhỏ/nhân viên xưng ខ្ញុំ/ក្មួយ gọi លោកពូ/អ្នកមីង/លោកតា/លោកយាយ, dùng đúng đuôi lịch sự បាទ cho Nam và ចាស/ចាស៎ cho Nữ).
 ${modeRule}
 5. Cảm xúc (emotion) phải chọn đúng một trong các giá trị: "Tự nhiên", "Vui vẻ", "Thân thiện", "Ngạc nhiên", "Trầm lắng", "Cười nhẹ", "Hào hứng", "Ấm áp", "Hài hước".${glossarySection}`;
 
     const translatePrompt = `Chế độ giọng đọc: ${
-      mode === 'single' ? '1 người nói (Độc thoại / Kể chuyện / Review)' : '2 người nói (Hội thoại đối đáp)'
+      mode === 'single' ? 'Độc thoại (1 nhân vật / Kể chuyện / Review)' : 'Đối thoại (2–4 nhân vật đối đáp)'
     }
 Bối cảnh: ${contextDesc}
 
@@ -2293,13 +2294,18 @@ export async function clientAutoCastCharacters(
       })
       .join('\n');
 
+    const rosterNames = (params.characterNames || [])
+      .map((n) => (typeof n === 'string' ? n.trim() : ''))
+      .filter(Boolean)
+      .slice(0, 4);
+    const targetDualCount = Math.min(4, Math.max(2, rosterNames.length || 2));
     const targetRosterNote =
       mode === 'single'
-        ? `Chế độ 1 người nói: chỉ trả về ĐÚNG 1 nhân vật chính (${params.characterNames?.[0] || params.lines[0].characterName}). Chọn 1 giọng phù hợp nhất với sắc thái toàn bài.`
-        : `Chế độ 2 người nói: trả về ĐÚNG 2 nhân vật (${(params.characterNames || []).slice(0, 2).join(' và ')}). Bắt buộc chọn 2 Voice ID KHÁC NHAU tạo độ tương phản tự nhiên theo vai vế và giới tính.`;
+        ? `Chế độ Độc thoại (1 nhân vật): chỉ trả về ĐÚNG 1 nhân vật chính (${rosterNames[0] || params.lines[0].characterName}). Chọn 1 giọng phù hợp nhất với sắc thái toàn bài.`
+        : `Chế độ Đối thoại (${targetDualCount} nhân vật): trả về ĐÚNG ${targetDualCount} nhân vật (${rosterNames.join(', ') || 'theo đúng các nhân vật trong kịch bản'}). Bắt buộc chọn ${targetDualCount} Voice ID KHÁC NHAU KHÔNG TRÙNG LẶP tạo độ tương phản tự nhiên theo vai vế, độ tuổi, tông giọng và giới tính.`;
 
     const systemInstruction = `Bạn là đạo diễn lồng tiếng chuyên nghiệp cho kịch bản tiếng Khmer.
-Hãy phân tích toàn bộ kịch bản (xưng hô tiếng Khmer & nghĩa tiếng Việt, từ lịch sự បាទ/ចាស៎, vai vế, khoảng độ tuổi) và gán giọng gốc Gemini (Voice ID) phù hợp nhất.
+Hãy phân tích toàn bộ kịch bản (xưng hô tiếng Khmer & nghĩa tiếng Việt, từ lịch sự បាទ/ចាស៎, vai vế, khoảng độ tuổi) và gán giọng gốc Gemini (Voice ID) phù hợp nhất cho từng nhân vật (1–4 vai).
 
 ${targetRosterNote}
 
@@ -2315,7 +2321,7 @@ ${scriptDump}
 CHỈ TRẢ VỀ 1 OBJECT JSON HỢP LỆ gồm đúng các trường:
 {
   "castingRationale": "Giải thích ngắn 1 câu bằng tiếng Việt về cách phối giọng",
-  "relationship": "Mô tả mối quan hệ vai vế giữa 2 nhân vật (nếu 2 người nói)",
+  "relationship": "Mô tả mối quan hệ vai vế giữa các nhân vật (nếu đối thoại 2–4 nhân vật)",
   "characters": [
     {
       "name": "Đúng tên nhân vật trong kịch bản",
@@ -3433,10 +3439,10 @@ export async function clientTranscribeMediaAudioInline(
 
     const modeRule =
       params.forcedSpeakerMode === 'single'
-        ? 'BẮT BUỘC 1 người nói (`detectedMode: "single"`, `speakerCount: 1`, duy nhất 1 nhân vật `spk_1`, mọi câu gán `p: "spk_1"`).'
+        ? 'BẮT BUỘC Độc thoại 1 người nói (`detectedMode: "single"`, `speakerCount: 1`, duy nhất 1 nhân vật `spk_1`, mọi câu gán `p: "spk_1"`).'
         : params.forcedSpeakerMode === 'duo'
-          ? 'BẮT BUỘC 2 người nói (`detectedMode: "duo"`, tách `spk_1` và `spk_2`).'
-          : 'MẶC ĐỊNH LÀ "single" (chỉ 1 nhân vật "spk_1") TRỪ KHI nghe rõ 2 giọng người thật hoàn toàn khác nhau luân phiên đối đáp thực sự (khi đó mới dùng `"duo"`, gom tối đa 2 vai chính).';
+          ? 'BẮT BUỘC Đối thoại 2–4 nhân vật (`detectedMode: "duo"`, tách chính xác 2–4 nhân vật `spk_1`..`spk_4` với voiceId khác nhau không trùng lặp).'
+          : 'MẶC ĐỊNH LÀ "single" (Độc thoại — chỉ 1 nhân vật "spk_1") TRỪ KHI nghe rõ 2–4 giọng người thật hoàn toàn khác nhau luân phiên đối đáp thực sự (khi đó dùng `"duo"`, speakerCount: 2..4, tách tối đa 4 vai chính `spk_1`..`spk_4` với voiceId khác nhau).';
     const hintBlock = params.speakerContextHint
       ? `\nGiữ nhất quán ID & tên nhân vật từ đoạn trước: ${params.speakerContextHint}`
       : '';

@@ -37,8 +37,8 @@ export const StudioStepperBar: React.FC<StudioStepperBarProps> = ({
   isClearingCache = false,
   variant = 'header',
 }) => {
-  const speakerBadgeFull = voiceMode === 'dual' ? '2 Nhân vật' : '1 Nhân vật';
-  const speakerBadgeCompact = voiceMode === 'dual' ? '2 vai' : '1 vai';
+  const speakerBadgeFull = voiceMode === 'dual' ? 'Đối thoại' : 'Độc thoại';
+  const speakerBadgeCompact = voiceMode === 'dual' ? 'Đối thoại' : 'Độc thoại';
 
   const steps: Array<{
     num: StudioStepNumber;
