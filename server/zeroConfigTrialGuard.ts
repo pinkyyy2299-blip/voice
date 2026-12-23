@@ -2,10 +2,10 @@
  * Server-side 0-Config Trial Guard (Shared System / Admin API Key Pool for 3-Day Trial).
  *
  * Default daily quotas (reset automatically at 00:00 Asia/Ho_Chi_Minh Vietnam time):
- * - 10 videos / day (`ZERO_CONFIG_MAX_VIDEOS = 10`)
- * - 250 follow-up calls / day (`ZERO_CONFIG_MAX_FOLLOWUP_CALLS = 250`) for TTS / Auto-cast / Speaker Detect
+ * - 5 videos / day (`ZERO_CONFIG_MAX_VIDEOS = 5`)
+ * - 150 follow-up calls / day (`ZERO_CONFIG_MAX_FOLLOWUP_CALLS = 150`) for TTS / Auto-cast / Speaker Detect
  * - No hard duration lock by default (`ZERO_CONFIG_MAX_DURATION_SEC = 0`), customizable by Admin
- * - 3 AI Demucs vocal-removal runs / day (`ZERO_CONFIG_MAX_DEMUCS_PER_DAY = 3`)
+ * - 0 AI Demucs vocal-removal runs / day (`ZERO_CONFIG_MAX_DEMUCS_PER_DAY = 0`, customizable by Admin)
  *
  * Security invariants:
  * - Activates whenever the server has >= 1 active key in the enabled System/Admin/Env pool
@@ -44,6 +44,8 @@ export const ZERO_CONFIG_MAX_MISSING_DURATION_PAYLOAD_BYTES = Math.round(4.5 * 1
 
 export interface ZeroConfigTrialStatus {
   enabled: boolean;
+  requiresByok?: boolean;
+  guideVideoUrl?: string | null;
   limit: number;
   maxDurationSec: number;
   used: number;
@@ -71,6 +73,7 @@ export type ZeroConfigAccessResult =
       allowed: false;
       status: 403 | 501 | 502;
       code:
+        | 'PAID_USER_BYOK_REQUIRED'
         | 'ZERO_CONFIG_DISABLED'
         | 'ZERO_CONFIG_TRIAL_EXHAUSTED'
         | 'ZERO_CONFIG_DURATION_EXCEEDED'
@@ -272,9 +275,32 @@ export async function getZeroConfigTrialStatus(
   const todayVn = getVietnamDateString(nowMs);
   const vnDayStartIso = getVietnamDayStartIso(nowMs);
 
+  // Paid accounts (Pro / Agency, non-admin) MUST bring their own Gemini API Key (BYOK)
+  if (auth.role !== 'admin' && (auth.plan === 'pro' || auth.plan === 'agency')) {
+    return {
+      enabled: false,
+      requiresByok: true,
+      limit: 0,
+      maxDurationSec: 0,
+      used: 0,
+      remaining: 0,
+      exhausted: false,
+      exempt: false,
+      dailyUsed: 0,
+      dailyLimit: 0,
+      demucsUsedToday: 0,
+      demucsDailyLimit: 0,
+      poolSource: 'none',
+      poolKeyCount: 0,
+      guideVideoUrl: policy.guideVideoUrl,
+    };
+  }
+
   if (!enabled) {
     return {
       enabled: false,
+      requiresByok: false,
+      guideVideoUrl: policy.guideVideoUrl,
       limit,
       maxDurationSec,
       used: 0,
@@ -293,6 +319,8 @@ export async function getZeroConfigTrialStatus(
   if (exempt) {
     return {
       enabled: true,
+      requiresByok: false,
+      guideVideoUrl: policy.guideVideoUrl,
       limit,
       maxDurationSec,
       used: 0,
@@ -314,6 +342,8 @@ export async function getZeroConfigTrialStatus(
     const remaining = Math.max(0, limit - used);
     return {
       enabled: true,
+      requiresByok: false,
+      guideVideoUrl: policy.guideVideoUrl,
       limit,
       maxDurationSec,
       used,
@@ -341,6 +371,8 @@ export async function getZeroConfigTrialStatus(
     const remaining = Math.max(0, limit - used);
     return {
       enabled: true,
+      requiresByok: false,
+      guideVideoUrl: policy.guideVideoUrl,
       limit,
       maxDurationSec,
       used,
@@ -437,6 +469,8 @@ export async function getZeroConfigTrialStatus(
       const remaining = Math.max(0, limit - rawUsed);
       return {
         enabled: true,
+        requiresByok: false,
+        guideVideoUrl: policy.guideVideoUrl,
         limit,
         maxDurationSec,
         used: rawUsed,
@@ -461,6 +495,8 @@ export async function getZeroConfigTrialStatus(
   const remaining = Math.max(0, limit - used);
   return {
     enabled: true,
+    requiresByok: false,
+    guideVideoUrl: policy.guideVideoUrl,
     limit,
     maxDurationSec,
     used,
@@ -504,6 +540,20 @@ export async function enforceZeroConfigTrialAccess(
       remaining: ZERO_CONFIG_MAX_VIDEOS,
       limit: ZERO_CONFIG_MAX_VIDEOS,
       maxDurationSec: ZERO_CONFIG_MAX_DURATION_SEC,
+    };
+  }
+
+  // 1b. Paid accounts (Pro / Agency, non-admin) MUST provide a personal Gemini API key (BYOK)
+  if (auth.plan === 'pro' || auth.plan === 'agency') {
+    return {
+      allowed: false,
+      status: 403,
+      code: 'PAID_USER_BYOK_REQUIRED',
+      error:
+        'Tài khoản trả phí (Pro/Agency) bắt buộc sử dụng Gemini API Key cá nhân. Vui lòng mở Kho API Key và dán Key miễn phí của bạn trong 60 giây.',
+      trialUsed: 0,
+      trialLimit: 0,
+      maxDurationSec: 0,
     };
   }
 

@@ -158,12 +158,21 @@ export function sanitizeAccountApiKeyState(raw: unknown): ApiKeyState {
   const activeExists =
     obj.activeKeyId === SYSTEM_KEY_ID || validKeys.some((k) => k.id === obj.activeKeyId);
 
+  let groqApiKey: string | undefined;
+  if (typeof obj.groqApiKey === 'string') {
+    const cleanGroq = obj.groqApiKey.trim();
+    if (cleanGroq.length > 0 && cleanGroq.length <= 256 && !/[\s\r\n]/.test(cleanGroq)) {
+      groqApiKey = cleanGroq;
+    }
+  }
+
   return {
     keys: validKeys,
     activeKeyId:
       activeExists && typeof obj.activeKeyId === 'string' ? obj.activeKeyId : SYSTEM_KEY_ID,
     autoRotateOn429: typeof obj.autoRotateOn429 === 'boolean' ? obj.autoRotateOn429 : true,
     systemKeyMeta,
+    ...(groqApiKey ? { groqApiKey } : {}),
   };
 }
 

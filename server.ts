@@ -50,6 +50,7 @@ import { processVietqrWebhookRequest } from './server/vietqrWebhookEngine.ts';
 import { handleVaultHttpRequest } from './server/vaultEngine.ts';
 import { handleAdminUserDetailsRequest } from './server/adminUserDetailsEngine.ts';
 import { handleAdminTrialPoolRequest } from './server/adminTrialPoolEngine.ts';
+import { redactServerErrorText } from './server/errorRedaction.ts';
 import { hasAvailableSystemPoolKey } from './server/systemKeyPool.ts';
 import {
   enforceZeroConfigTrialAccess,
@@ -1002,6 +1003,9 @@ app.post('/api/translate-transcript', requireActiveAiUser, async (req: Request, 
       speakerContextHint,
       strictModel,
       glossary,
+      inferCharactersFromTranscript,
+      visualKeyframes,
+      forcedSpeakerMode,
     } = (req.body ?? {}) as {
       transcript?: TranscribedMediaStageResult;
       context?: string;
@@ -1009,7 +1013,15 @@ app.post('/api/translate-transcript', requireActiveAiUser, async (req: Request, 
       speakerContextHint?: string;
       strictModel?: boolean;
       glossary?: GlossaryEntry[];
+      inferCharactersFromTranscript?: boolean;
+      visualKeyframes?: VisualKeyframe[];
+      forcedSpeakerMode?: SpeakerDetectionMode;
     };
+
+    const safeForcedMode: SpeakerDetectionMode | undefined =
+      forcedSpeakerMode === 'single' || forcedSpeakerMode === 'duo'
+        ? forcedSpeakerMode
+        : undefined;
 
     const result = await serverTranslateTranscriptToKhmer(customApiKey, {
       transcript: transcript as TranscribedMediaStageResult,
@@ -1019,6 +1031,9 @@ app.post('/api/translate-transcript', requireActiveAiUser, async (req: Request, 
       strictModel: Boolean(strictModel || isStrictModelHeader(req)),
       clientManagedOverload: isClientManagedOverloadRequest(req),
       glossary: Array.isArray(glossary) ? sanitizeGlossaryEntries(glossary) : undefined,
+      inferCharactersFromTranscript: Boolean(inferCharactersFromTranscript),
+      visualKeyframes: Array.isArray(visualKeyframes) ? visualKeyframes.slice(0, 3) : undefined,
+      forcedSpeakerMode: safeForcedMode,
     });
     res.json(result);
   } catch (err) {
@@ -1322,29 +1337,6 @@ app.post('/api/tts/multispeaker', requireActiveAiUser, async (req: Request, res:
     });
   }
 });
-
-function redactServerErrorText(input: string): string {
-  const secretKeys = [
-    'GEMINI_API_KEY',
-    'SUPABASE_SERVICE_ROLE_KEY',
-    'VAULT_MASTER_SECRET',
-    'REPLICATE_API_TOKEN',
-    'VIETQR_WEBHOOK_SECRET',
-    'DEMUCS_POLL_SECRET',
-    'TELEGRAM_BOT_TOKEN',
-  ];
-  let out = input;
-  for (const key of secretKeys) {
-    const val = process.env[key]?.trim();
-    if (val && val.length >= 6) {
-      out = out.split(val).join('[REDACTED]');
-    }
-  }
-  out = out
-    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED]')
-    .replace(/AQ\.[0-9A-Za-z._-]{8,}/g, '[REDACTED]');
-  return out;
-}
 
 // Structured JSON error handler for /api/* (logs details server-side; hides 5xx details from clients)
 app.use('/api', (err: unknown, req: Request, res: Response, next: NextFunction) => {

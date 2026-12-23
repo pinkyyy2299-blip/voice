@@ -114,6 +114,8 @@ export function loadApiKeyState(): ApiKeyState {
       parsed.activeKeyId === SYSTEM_KEY_ID ||
       validKeys.some((k) => k.id === parsed.activeKeyId);
 
+    const groqApiKey = sanitizeGroqApiKey(parsed.groqApiKey);
+
     return {
       keys: validKeys,
       activeKeyId:
@@ -123,10 +125,36 @@ export function loadApiKeyState(): ApiKeyState {
       autoRotateOn429:
         typeof parsed.autoRotateOn429 === 'boolean' ? parsed.autoRotateOn429 : true,
       systemKeyMeta,
+      ...(groqApiKey ? { groqApiKey } : {}),
     };
   } catch {
     return DEFAULT_API_KEY_STATE;
   }
+}
+
+/**
+ * Sanitizes an optional personal Groq API key for storage (trim, <= 256 chars, no whitespace/newlines).
+ */
+export function sanitizeGroqApiKey(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 256 || /[\s\r\n]/.test(trimmed)) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+/**
+ * Validates basic format of a personal Groq API key (trimmed length >= 20, no whitespace, starts with gsk_).
+ */
+export function isValidGroqApiKeyFormat(raw: string): boolean {
+  const trimmed = raw.trim();
+  return (
+    trimmed.length >= 20 &&
+    trimmed.length <= 256 &&
+    !/[\s\r\n]/.test(trimmed) &&
+    trimmed.startsWith('gsk_')
+  );
 }
 
 export function saveApiKeyState(state: ApiKeyState): void {
@@ -605,12 +633,14 @@ export interface ApiKeyBackupPayload {
     label: string;
     key: string;
   }>;
+  groqApiKey?: string;
 }
 
 /**
  * Serializes ONLY user BYOK keys (never server environment secrets) into a portable JSON backup.
  */
 export function buildApiKeysBackupJson(state: ApiKeyState): string {
+  const cleanGroqKey = sanitizeGroqApiKey(state.groqApiKey);
   const payload: ApiKeyBackupPayload = {
     schemaVersion: 1,
     app: 'khmer-ai-voice-studio-pro',
@@ -620,6 +650,7 @@ export function buildApiKeysBackupJson(state: ApiKeyState): string {
       label: k.label,
       key: k.key,
     })),
+    ...(cleanGroqKey ? { groqApiKey: cleanGroqKey } : {}),
   };
   return JSON.stringify(payload, null, 2);
 }
@@ -630,6 +661,7 @@ export interface BackupRestoreResult {
   duplicateCount: number;
   invalidCount: number;
   autoRotateOn429?: boolean;
+  groqApiKey?: string;
 }
 
 export interface BackupRestoreError {
@@ -666,6 +698,7 @@ export function parseApiKeysBackupJson(
   // Support either { keys: [...] } object or bare array [...]
   let rawEntries: unknown[];
   let autoRotateOn429: boolean | undefined;
+  let groqApiKey: string | undefined;
 
   if (Array.isArray(parsed)) {
     rawEntries = parsed;
@@ -675,6 +708,7 @@ export function parseApiKeysBackupJson(
     if (typeof obj.autoRotateOn429 === 'boolean') {
       autoRotateOn429 = obj.autoRotateOn429;
     }
+    groqApiKey = sanitizeGroqApiKey(obj.groqApiKey);
   } else {
     return {
       ok: false,
@@ -729,6 +763,7 @@ export function parseApiKeysBackupJson(
     duplicateCount,
     invalidCount,
     autoRotateOn429,
+    ...(groqApiKey ? { groqApiKey } : {}),
   };
 }
 

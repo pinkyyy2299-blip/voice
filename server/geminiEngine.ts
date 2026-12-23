@@ -4784,6 +4784,9 @@ export async function serverTranslateTranscriptToKhmer(
     strictModel?: boolean;
     clientManagedOverload?: boolean;
     glossary?: GlossaryEntry[];
+    inferCharactersFromTranscript?: boolean;
+    visualKeyframes?: VisualKeyframe[];
+    forcedSpeakerMode?: SpeakerDetectionMode;
   }
 ): Promise<MediaAnalysisApiResponse> {
   const usedCustomKey = Boolean(customApiKey?.trim());
@@ -4794,6 +4797,7 @@ export async function serverTranslateTranscriptToKhmer(
       ? normalizeModelId(params.analysisModel) || ANALYSIS_FLASH_MODEL
       : ANALYSIS_FLASH_MODEL;
   const model = effectiveModel;
+  const inferCharacters = Boolean(params.inferCharactersFromTranscript);
 
   try {
     if (
@@ -4842,6 +4846,7 @@ export async function serverTranslateTranscriptToKhmer(
       : '';
     const glossaryBlock = buildGlossaryPromptBlock(params.glossary);
     const glossarySection = glossaryBlock ? `\n\n${glossaryBlock}` : '';
+    const keyframeParts = inferCharacters ? buildKeyframeInlineParts(params.visualKeyframes) : [];
 
     const safeTitle =
       typeof params.transcript.title === 'string' && params.transcript.title.trim()
@@ -4849,8 +4854,49 @@ export async function serverTranslateTranscriptToKhmer(
         : 'Kịch bản lồng tiếng';
     const safeRelationship =
       typeof params.transcript.relationship === 'string' ? params.transcript.relationship.trim() : '';
+    const safeDetectedLang =
+      typeof params.transcript.detectedLanguage === 'string' && params.transcript.detectedLanguage.trim()
+        ? params.transcript.detectedLanguage.trim()
+        : 'unknown';
+    const forcedModeNote =
+      params.forcedSpeakerMode === 'single'
+        ? '\nCHẾ ĐỘ NGƯỜI DÙNG CHỌN CỨNG: "single" (Độc thoại — speakerCount: 1, duy nhất 1 nhân vật "spk_1", gán 100% câu thoại cho "spk_1").'
+        : params.forcedSpeakerMode === 'duo'
+          ? '\nCHẾ ĐỘ NGƯỜI DÙNG CHỌN CỨNG: "duo" (Đối thoại 2–4 nhân vật — khai báo đúng 2 đến 4 vai "spk_1".."spk_4" dựa trên ngữ cảnh xưng hô & khung hình, KHÔNG gộp về 1 nhân vật).'
+          : '';
 
-    const prompt = `Bạn là chuyên gia biên tập lời thoại lồng tiếng Khmer bản xứ Campuchia.
+    const prompt = inferCharacters
+      ? `Bạn là đạo diễn lồng tiếng & chuyên gia chuyển thể khẩu ngữ Khmer bản xứ Campuchia.
+Đầu vào là bản bóc băng chính xác mốc thời gian (từ Groq Whisper)${keyframeParts.length > 0 ? ` kèm ${keyframeParts.length} khung hình đại diện của video` : ''}.
+Nhiệm vụ ĐỒNG THỜI của bạn:
+1. Phân tích ngữ cảnh lời thoại, từ xưng hô (anh/em, chú/cháu, bố mẹ/con, vợ/chồng, bạn bè, bác sĩ/khách, ครับ/ค่ะ, បង/អូន, បាទ/ចាស៎...)${keyframeParts.length > 0 ? ' kết hợp đối chiếu các khung hình đính kèm' : ''} để xác định chính xác Độc thoại ("single", 1 nhân vật) hay Đối thoại ("duo", 2–4 nhân vật) và xây dựng hồ sơ đầy đủ cho từng nhân vật (tối đa 4 vai "spk_1".."spk_4", mỗi vai 1 voiceId riêng không trùng).
+2. Gán đúng mã người nói "p" ("spk_1".."spk_4") cho từng câu thoại theo đúng luân phiên đối đáp.
+3. Chuyển thể toàn bộ lời thoại sang tiếng Khmer khẩu ngữ bản xứ Campuchia 100% (KHÔNG văn sách vở, dùng đúng xưng hô vai vế & từ đệm khẩu ngữ ចាស៎/បាទ/ណា/ហ្មង/អូយ).
+DỊCH CÔ ĐỌNG KHỚP THỜI LƯỢNG (BẮT BUỘC): Mỗi câu tối đa 10–13 ký tự Khmer/giây (~1.8–2.4 từ ngắn/giây) theo đúng độ dài slot (e - s), ưu tiên câu gọn đủ ý để Gemini TTS đọc ở tốc độ 1.0x–1.15x vừa khít khẩu hình gốc, tuyệt đối không viết dài dòng.
+Bối cảnh: ${contextDesc}${forcedModeNote}${hintBlock}${glossarySection}
+
+${SPEAKER_DETECTION_STRICT_RULES}
+
+${MULTI_SIGNAL_CHARACTER_ANALYSIS_RULES}
+
+QUY TẮC BẮT BUỘC VỀ MỐC THỜI GIAN:
+- GIỮ NGUYÊN CHÍNH XÁC số lượng câu, thứ tự, và mốc "s", "e" từ danh sách Whisper đầu vào (TUYỆT ĐỐI KHÔNG tự đổi s/e hay gộp bỏ câu).
+- Trả về DUY NHẤT 1 JSON Object \`{...}\` gọn ở cấp ngoài cùng, TUYỆT ĐỐI KHÔNG bọc trong mảng \`[ {...} ]\`:
+{
+  "detectedMode": "single",
+  "speakerCount": 1,
+  "speakersSummary": "Nam 25–35 tuổi (Người review)",
+  "detectedLanguage": ${JSON.stringify(safeDetectedLang)},
+  "title": ${JSON.stringify(safeTitle)},
+  "contextSummary": "Tóm tắt ngắn tiếng Việt",
+  "rel": "Mối quan hệ xưng hô nếu đối thoại",
+  "ch": [{"id":"spk_1","n":"Tên vai","g":"male","a":"young","ar":"25–32 tuổi","r":"Vai trò xã hội","ts":"Âm sắc + nhịp + thái độ","rs":"Căn cứ hình ảnh & xưng hô","v":"Fenrir"}],
+  "seg": [{"s":"00:00.5","e":"00:03.2","p":"spk_1","k":"Câu tiếng Khmer khẩu ngữ","v":"Nghĩa tiếng Việt rõ ý","m":"Cảm xúc","n":"Ghi chú diễn xuất ngắn"}]
+}
+
+Danh sách câu thoại Whisper cần phân vai & chuyển thể:
+${JSON.stringify(params.transcript.segments.map((seg) => ({ s: seg.s, e: seg.e, text: seg.v })))}`
+      : `Bạn là chuyên gia biên tập lời thoại lồng tiếng Khmer bản xứ Campuchia.
 Chuyển thể toàn bộ danh sách câu thoại dưới đây sang tiếng Khmer khẩu ngữ tự nhiên 100% (KHÔNG văn sách vở, dùng đúng xưng hô vai vế và từ đệm khẩu ngữ ចាស៎/បាទ/ណា/ហ្មង/អូយ).
 DỊCH CÔ ĐỌNG KHỚP THỜI LƯỢNG (BẮT BUỘC): Mỗi câu tối đa 10–13 ký tự Khmer/giây (~1.8–2.4 từ ngắn/giây) theo đúng độ dài slot (e - s), ưu tiên câu gọn đủ ý để Gemini TTS đọc ở tốc độ 1.0x–1.15x vừa khít khẩu hình gốc, tuyệt đối không viết dài dòng.
 Bối cảnh: ${contextDesc}
@@ -4867,6 +4913,9 @@ GIỮ NGUYÊN CHÍNH XÁC số lượng câu, thứ tự, s, e, p. Trả về DU
 Nhân vật: ${JSON.stringify(compactChars)}
 Lời thoại gốc cần chuyển thể:
 ${JSON.stringify(params.transcript.segments)}`;
+
+    const translateTimeoutMs = inferCharacters ? 45_000 : GEMINI_INLINE_ANALYSIS_TIMEOUT_MS;
+    const translateContents = [{ role: 'user', parts: [...keyframeParts, { text: prompt }] }];
 
     const safeThinking = buildSafeThinkingConfig(model, 'translate_khmer');
     const safeTranslateConfig = sanitizeConfigForModel(model, {
@@ -4893,10 +4942,10 @@ ${JSON.stringify(params.transcript.segments)}`;
                 client,
                 {
                   model: candidateModel,
-                  contents: [{ role: 'user', parts: [{ text: prompt }] }],
+                  contents: translateContents,
                   config: candidateConfig,
                 },
-                { timeoutMs: GEMINI_INLINE_ANALYSIS_TIMEOUT_MS }
+                { timeoutMs: translateTimeoutMs }
               );
               return { response: resp, modelUsed: candidateModel };
             },
@@ -4917,10 +4966,10 @@ ${JSON.stringify(params.transcript.segments)}`;
                   client,
                   {
                     model,
-                    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+                    contents: translateContents,
                     config: safeTranslateConfig,
                   },
-                  { timeoutMs: GEMINI_INLINE_ANALYSIS_TIMEOUT_MS }
+                  { timeoutMs: translateTimeoutMs }
                 ),
               params.clientManagedOverload || effectiveStrictModel ? 1 : 2,
               2000
@@ -4936,14 +4985,19 @@ ${JSON.stringify(params.transcript.segments)}`;
     const parsed = tryParseJsonLenient(rawText);
     const mergedRaw =
       parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-        ? {
-            detectedMode: params.transcript.detectedMode,
-            speakerCount: params.transcript.speakerCount,
-            speakersSummary: params.transcript.speakersSummary,
-            detectedLanguage: params.transcript.detectedLanguage,
-            ch: params.transcript.characters,
-            ...(parsed as Record<string, unknown>),
-          }
+        ? inferCharacters
+          ? {
+              detectedLanguage: params.transcript.detectedLanguage,
+              ...(parsed as Record<string, unknown>),
+            }
+          : {
+              detectedMode: params.transcript.detectedMode,
+              speakerCount: params.transcript.speakerCount,
+              speakersSummary: params.transcript.speakersSummary,
+              detectedLanguage: params.transcript.detectedLanguage,
+              ch: params.transcript.characters,
+              ...(parsed as Record<string, unknown>),
+            }
         : parsed;
 
     const normalized = normalizeMediaAnalysisPayload(mergedRaw);
@@ -4969,6 +5023,21 @@ ${JSON.stringify(params.transcript.segments)}`;
         candidatesCount: extracted.candidatesCount,
         rawModelTextSnippet: rawText.slice(0, 300),
       });
+    }
+
+    if (inferCharacters) {
+      const resolvedMode: SpeakerDetectionMode = params.forcedSpeakerMode ?? normalized.detectedMode;
+      return {
+        ...normalized,
+        detectedMode: resolvedMode,
+        speakerMode: resolvedMode,
+        speakerCount:
+          resolvedMode === 'single'
+            ? 1
+            : Math.max(normalized.speakerCount || normalized.characters.length || 2, 2),
+        detectedLanguage: normalized.detectedLanguage || params.transcript.detectedLanguage,
+        modelUsed: translateModelUsed,
+      };
     }
 
     return {

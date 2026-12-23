@@ -704,15 +704,32 @@ export default async function handler(
         return;
       }
       try {
-        const { transcript, context, analysisModel, speakerContextHint, strictModel, glossary } =
-          body as {
-            transcript?: TranscribedMediaStageResult;
-            context?: string;
-            analysisModel?: string;
-            speakerContextHint?: string;
-            strictModel?: boolean;
-            glossary?: GlossaryEntry[];
-          };
+        const {
+          transcript,
+          context,
+          analysisModel,
+          speakerContextHint,
+          strictModel,
+          glossary,
+          inferCharactersFromTranscript,
+          visualKeyframes,
+          forcedSpeakerMode,
+        } = body as {
+          transcript?: TranscribedMediaStageResult;
+          context?: string;
+          analysisModel?: string;
+          speakerContextHint?: string;
+          strictModel?: boolean;
+          glossary?: GlossaryEntry[];
+          inferCharactersFromTranscript?: boolean;
+          visualKeyframes?: VisualKeyframe[];
+          forcedSpeakerMode?: 'single' | 'duo';
+        };
+
+        const safeForcedMode =
+          forcedSpeakerMode === 'single' || forcedSpeakerMode === 'duo'
+            ? forcedSpeakerMode
+            : undefined;
 
         const result = await serverTranslateTranscriptToKhmer(customApiKey, {
           transcript: transcript as TranscribedMediaStageResult,
@@ -722,6 +739,9 @@ export default async function handler(
           strictModel: Boolean(strictModel || strictModelHeader),
           clientManagedOverload,
           glossary: Array.isArray(glossary) ? sanitizeGlossaryEntries(glossary) : undefined,
+          inferCharactersFromTranscript: Boolean(inferCharactersFromTranscript),
+          visualKeyframes: Array.isArray(visualKeyframes) ? visualKeyframes.slice(0, 3) : undefined,
+          forcedSpeakerMode: safeForcedMode,
         });
         sendJson(res, 200, result);
       } catch (err) {

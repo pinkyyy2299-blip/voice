@@ -4,6 +4,7 @@ import {
   getUserApiKeysStorageKey,
   getUserSettingsStorageKey,
   loadAccountVault,
+  sanitizeAccountApiKeyState,
   syncAccountVault,
 } from './accountSyncService';
 import { DEFAULT_API_KEY_STATE, API_KEY_STORAGE_KEY } from '../utils/apiKeyManager';
@@ -161,5 +162,51 @@ test('accountSyncService preserves and isolates settings.glossary per account', 
 
   const loaded2 = await loadAccountVault('user_glossary_2', adapter);
   assert.equal(loaded2.settings.glossary, undefined);
+});
+
+test('accountSyncService sanitizes and encrypts personal groqApiKey inside ApiKeyState Vault (never in plaintext settings)', async () => {
+  const local = createMemoryStorage();
+  const adapter = { local, forceMode: 'local' as const };
+  const secretGroqKey = 'gsk_PersonalVaultEncryptedGroqKey9876543210';
+
+  // Sanitization trims valid key and strips whitespace/newlines/oversized values
+  assert.equal(
+    sanitizeAccountApiKeyState({ groqApiKey: `  ${secretGroqKey}  ` }).groqApiKey,
+    secretGroqKey
+  );
+  assert.equal(
+    sanitizeAccountApiKeyState({ groqApiKey: 'gsk_has whitespace inside' }).groqApiKey,
+    undefined
+  );
+  assert.equal(
+    sanitizeAccountApiKeyState({ groqApiKey: 'gsk_line1\nline2' }).groqApiKey,
+    undefined
+  );
+  assert.equal(
+    sanitizeAccountApiKeyState({ groqApiKey: `gsk_${'a'.repeat(260)}` }).groqApiKey,
+    undefined
+  );
+
+  // Sync & reload encrypted Vault with groqApiKey
+  const syncRes = await syncAccountVault(
+    'user_groq_1',
+    {
+      ...DEFAULT_API_KEY_STATE,
+      groqApiKey: secretGroqKey,
+    },
+    { autoAnalyzeOnDrop: true },
+    adapter
+  );
+  assert.equal(syncRes.ok, true);
+
+  const rawEncryptedVault = local.getItem(getUserApiKeysStorageKey('user_groq_1')) || '';
+  const rawSettings = local.getItem(getUserSettingsStorageKey('user_groq_1')) || '';
+  assert.equal(rawEncryptedVault.includes(secretGroqKey), false, 'groqApiKey must be encrypted in Vault');
+  assert.equal(rawEncryptedVault.includes('gsk_'), false, 'groqApiKey prefix must not leak in Vault');
+  assert.equal(rawSettings.includes(secretGroqKey), false, 'groqApiKey must never be saved in plaintext settings');
+  assert.equal(rawSettings.includes('groqApiKey'), false);
+
+  const loaded = await loadAccountVault('user_groq_1', adapter);
+  assert.equal(loaded.apiKeyState.groqApiKey, secretGroqKey);
 });
 

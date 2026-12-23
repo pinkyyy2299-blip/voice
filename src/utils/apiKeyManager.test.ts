@@ -15,6 +15,7 @@ import {
   getEarliestCooldownRecoveryMs,
   getKeyVisualState,
   isPoolKeyInErrorState,
+  isValidGroqApiKeyFormat,
   loadApiKeyState,
   maskApiKey,
   MAX_CONCURRENT_KEY_TESTS,
@@ -500,6 +501,51 @@ test('TEST_KEY_429_COOLDOWN_SEC is 60s while preserving DEFAULT_COOLDOWN_SEC=900
     }
   );
   assert.deepEqual(abortedOrder, ['a1']);
+});
+
+test('isValidGroqApiKeyFormat validates gsk_ keys and JSON backup/restore preserves groqApiKey while remaining backward-compatible with old backups', () => {
+  const validGroq = 'gsk_ValidPersonalGroqKey1234567890abcd';
+  assert.equal(isValidGroqApiKeyFormat(validGroq), true);
+  assert.equal(isValidGroqApiKeyFormat(`  ${validGroq}  `), true);
+  assert.equal(isValidGroqApiKeyFormat('gsk_short'), false);
+  assert.equal(isValidGroqApiKeyFormat('AIzaSyNotAGroqKey1234567890'), false);
+  assert.equal(isValidGroqApiKeyFormat('gsk_with space 12345678901234'), false);
+
+  const backupJson = buildApiKeysBackupJson({
+    ...DEFAULT_API_KEY_STATE,
+    keys: [
+      {
+        id: 'k1',
+        label: 'Primary',
+        key: 'AIzaSyBackupGeminiKey111111111111',
+        addedAt: '2026-01-01T00:00:00Z',
+        status: 'ready',
+      },
+    ],
+    groqApiKey: validGroq,
+  });
+
+  const restored = parseApiKeysBackupJson(backupJson, []);
+  assert.equal(restored.ok, true);
+  if (restored.ok) {
+    assert.equal(restored.added.length, 1);
+    assert.equal(restored.groqApiKey, validGroq);
+  }
+
+  // Legacy backup JSON without groqApiKey restores cleanly
+  const legacyBackup = JSON.stringify({
+    schemaVersion: 1,
+    app: 'khmer-ai-voice-studio-pro',
+    exportedAt: '2026-01-01T00:00:00Z',
+    autoRotateOn429: true,
+    keys: [{ label: 'Legacy', key: 'AIzaSyLegacyGeminiKey222222222222' }],
+  });
+  const legacyRestored = parseApiKeysBackupJson(legacyBackup, []);
+  assert.equal(legacyRestored.ok, true);
+  if (legacyRestored.ok) {
+    assert.equal(legacyRestored.added.length, 1);
+    assert.equal(legacyRestored.groqApiKey, undefined);
+  }
 });
 
 

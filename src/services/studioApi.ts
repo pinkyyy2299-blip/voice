@@ -185,6 +185,8 @@ export interface TestKeyApiResponse {
 
 export interface ZeroConfigTrialStatus {
   enabled: boolean;
+  requiresByok?: boolean;
+  guideVideoUrl?: string | null;
   limit: number;
   maxDurationSec: number;
   used: number;
@@ -341,8 +343,19 @@ export function isZeroConfigTerminalError(err: unknown): boolean {
     err.code === 'ZERO_CONFIG_TRIAL_EXHAUSTED' ||
     err.code === 'ZERO_CONFIG_DURATION_EXCEEDED' ||
     err.code === 'ZERO_CONFIG_DISABLED' ||
-    err.code === 'ZERO_CONFIG_KEY_REQUIRED'
+    err.code === 'ZERO_CONFIG_KEY_REQUIRED' ||
+    err.code === 'PAID_USER_BYOK_REQUIRED'
   );
+}
+
+function createPaidByokRequiredError(): StudioApiError {
+  return new StudioApiError({
+    message:
+      'Tài khoản trả phí (Pro/Agency) bắt buộc sử dụng Gemini API Key cá nhân (miễn phí). Vui lòng thêm tối thiểu 1 API Key trong Kho API Key để bắt đầu.',
+    status: 403,
+    code: 'PAID_USER_BYOK_REQUIRED',
+    detail: 'Mở Kho API Key để thêm Gemini API Key cá nhân miễn phí trong 60 giây.',
+  });
 }
 
 function isNonRetryablePolicyError(err: StudioApiError): boolean {
@@ -410,6 +423,8 @@ export interface ModelFailoverConfig {
 
 export interface ApiKeyExecutionContext {
   getKeyState: () => ApiKeyState;
+  /** Returns true for paid non-admin accounts (pro/agency) that are strictly BYOK-only and must never use System/Admin key pool */
+  isPaidByokOnly?: () => boolean;
   getAnalysisModelQueue?: (preferredModel?: string) => string[];
   getDiscoveredModels?: () => string[];
   onActiveExecution?: (event: ActiveExecutionEvent) => void;
@@ -1006,7 +1021,7 @@ export async function fetchZeroConfigStatus(): Promise<ZeroConfigTrialStatus | n
       | (ZeroConfigTrialStatus & { ok?: boolean })
       | null;
     if (!data || typeof data.enabled !== 'boolean') return null;
-    const limit = typeof data.limit === 'number' ? data.limit : 10;
+    const limit = typeof data.limit === 'number' ? data.limit : 5;
     const used = typeof data.used === 'number' ? data.used : 0;
     const remaining =
       typeof data.remaining === 'number' ? data.remaining : Math.max(0, limit - used);
@@ -1019,8 +1034,15 @@ export async function fetchZeroConfigStatus(): Promise<ZeroConfigTrialStatus | n
         : rawPoolSource === 'env'
           ? 'env_fallback'
           : 'none';
+    const rawGuideUrl = typeof data.guideVideoUrl === 'string' ? data.guideVideoUrl.trim() : '';
+    const guideVideoUrl =
+      rawGuideUrl && /^https?:\/\//i.test(rawGuideUrl) && rawGuideUrl.length <= 500
+        ? rawGuideUrl
+        : null;
     return {
       enabled: data.enabled,
+      requiresByok: Boolean(data.requiresByok),
+      guideVideoUrl,
       limit,
       maxDurationSec: typeof data.maxDurationSec === 'number' ? data.maxDurationSec : 0,
       used,
@@ -1032,7 +1054,7 @@ export async function fetchZeroConfigStatus(): Promise<ZeroConfigTrialStatus | n
       demucsUsedToday:
         typeof data.demucsUsedToday === 'number' ? Math.max(0, data.demucsUsedToday) : 0,
       demucsDailyLimit:
-        typeof data.demucsDailyLimit === 'number' ? Math.max(0, data.demucsDailyLimit) : 3,
+        typeof data.demucsDailyLimit === 'number' ? Math.max(0, data.demucsDailyLimit) : 0,
       poolSource,
       poolKeyCount: typeof data.poolKeyCount === 'number' ? Math.max(0, data.poolKeyCount) : 0,
     };
@@ -1127,7 +1149,8 @@ async function parseServerApiError(
   const isZeroConfigError =
     errorCode === 'ZERO_CONFIG_TRIAL_EXHAUSTED' ||
     errorCode === 'ZERO_CONFIG_DURATION_EXCEEDED' ||
-    errorCode === 'ZERO_CONFIG_DISABLED';
+    errorCode === 'ZERO_CONFIG_DISABLED' ||
+    errorCode === 'PAID_USER_BYOK_REQUIRED';
   const isServerSessionAuthError =
     isZeroConfigError ||
     errorCode === 'UNAUTHORIZED' ||
@@ -1288,14 +1311,33 @@ export async function executeWithKeyFailover<T>(
   const ctx = ctxOverride !== undefined ? ctxOverride : keyExecutionContext;
   const getNow = ctx?.now ?? (() => Date.now());
   const sleepFn = ctx?.sleep ?? defaultSleep;
+  const isPaidByokOnly = Boolean(ctx?.isPaidByokOnly?.());
 
-  let workingState: ApiKeyState | null = ctx ? ctx.getKeyState() : null;
+  const sanitizeForPaidByok = (state: ApiKeyState): ApiKeyState => {
+    if (!isPaidByokOnly) return state;
+    const validPersonal = state.keys.filter((k) => Boolean(k.key?.trim()));
+    const activeValid = validPersonal.some((k) => k.id === state.activeKeyId);
+    return {
+      ...state,
+      keys: validPersonal,
+      activeKeyId: activeValid ? state.activeKeyId : (validPersonal[0]?.id ?? SYSTEM_KEY_ID),
+      systemKeyMeta: { status: 'invalid' },
+    };
+  };
+
+  let workingState: ApiKeyState | null = ctx ? sanitizeForPaidByok(ctx.getKeyState()) : null;
   let currentCandidate: KeyCandidate;
+
+  if (isPaidByokOnly && (!workingState || workingState.keys.length === 0)) {
+    throw createPaidByokRequiredError();
+  }
 
   if (workingState) {
     if (execOptions?.loadBalance === 'round_robin') {
       const nowInit = getNow();
-      const readyPool = getReadyPoolCandidates(workingState, nowInit);
+      const readyPool = getReadyPoolCandidates(workingState, nowInit).filter(
+        (c) => !(isPaidByokOnly && c.id === SYSTEM_KEY_ID)
+      );
       if (workingState.autoRotateOn429 && readyPool.length > 1) {
         const rrIdx = roundRobinKeyCursor++;
         const safeStart = ((rrIdx % readyPool.length) + readyPool.length) % readyPool.length;
@@ -1308,7 +1350,7 @@ export async function executeWithKeyFailover<T>(
     } else {
       const initialPick = pickInitialKeyCandidate(workingState, getNow());
       currentCandidate = initialPick.candidate;
-      if (initialPick.rotatedFrom) {
+      if (initialPick.rotatedFrom && !(isPaidByokOnly && currentCandidate.id === SYSTEM_KEY_ID)) {
         workingState = { ...workingState, activeKeyId: currentCandidate.id };
         ctx?.onRotateKey?.({
           fromKeyId: initialPick.rotatedFrom.id,
@@ -1318,6 +1360,18 @@ export async function executeWithKeyFailover<T>(
           reason: 'skip_unavailable',
         });
       }
+    }
+    if (isPaidByokOnly && currentCandidate.id === SYSTEM_KEY_ID) {
+      const firstPersonal = workingState.keys[0];
+      if (!firstPersonal) {
+        throw createPaidByokRequiredError();
+      }
+      currentCandidate = {
+        id: firstPersonal.id,
+        label: firstPersonal.label,
+        apiKey: firstPersonal.key,
+        status: firstPersonal.status,
+      };
     }
   } else {
     currentCandidate = {
@@ -1335,6 +1389,9 @@ export async function executeWithKeyFailover<T>(
   const triedModels: string[] = [];
 
   const triedIds = new Set<string>();
+  if (isPaidByokOnly) {
+    triedIds.add(SYSTEM_KEY_ID);
+  }
   const keyCap = workingState ? workingState.keys.length + 2 : 1;
   const modelCap = Math.max(1, modelQueue.length * 2 + 3);
   const maxAttempts = keyCap * modelCap + 4 + SYSTEM_TRIAL_MAX_SHORT_429_RETRIES;
@@ -1549,9 +1606,11 @@ export async function executeWithKeyFailover<T>(
       }
 
       if (workingState && apiErr.isRateLimit) {
-        const latestPoolState = ctx ? ctx.getKeyState() : workingState;
+        const latestPoolState = ctx ? sanitizeForPaidByok(ctx.getKeyState()) : workingState;
         const isSystemOnlyPool =
-          currentCandidate.id === SYSTEM_KEY_ID && latestPoolState.keys.length === 0;
+          !isPaidByokOnly &&
+          currentCandidate.id === SYSTEM_KEY_ID &&
+          latestPoolState.keys.length === 0;
 
         if (isSystemOnlyPool && isPureSystemPoolPerDayExhausted(apiErr)) {
           throw new StudioApiError({
@@ -1698,7 +1757,7 @@ export async function executeWithKeyFailover<T>(
       }
 
       if (workingState && apiErr.isInvalidKey) {
-        const latestPoolState = ctx ? ctx.getKeyState() : workingState;
+        const latestPoolState = ctx ? sanitizeForPaidByok(ctx.getKeyState()) : workingState;
         workingState = updatePoolKeyStatus(latestPoolState, currentCandidate.id, 'invalid', {
           lastError: apiErr.message,
         });
@@ -1756,14 +1815,17 @@ export async function executeWithKeyFailover<T>(
 function buildOrderedPoolCandidates(
   state: ApiKeyState,
   options?: KeyFailoverExecutionOptions,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  isPaidByokOnly: boolean = false
 ): KeyCandidate[] {
-  const personalCandidates: KeyCandidate[] = state.keys.map((k) => ({
-    id: k.id,
-    label: k.label,
-    apiKey: k.key,
-    status: k.status,
-  }));
+  const personalCandidates: KeyCandidate[] = state.keys
+    .filter((k) => Boolean(k.key?.trim()))
+    .map((k) => ({
+      id: k.id,
+      label: k.label,
+      apiKey: k.key,
+      status: k.status,
+    }));
 
   const systemCandidate: KeyCandidate = {
     id: SYSTEM_KEY_ID,
@@ -1773,7 +1835,10 @@ function buildOrderedPoolCandidates(
   };
 
   let allCandidates: KeyCandidate[];
-  if (personalCandidates.length === 0) {
+  if (isPaidByokOnly) {
+    // Paid non-admin accounts MUST NEVER fall back to or rotate into System/Admin key pool
+    allCandidates = [...personalCandidates];
+  } else if (personalCandidates.length === 0) {
     allCandidates = [systemCandidate];
   } else if (serverHasSystemApiKey) {
     allCandidates = [...personalCandidates, systemCandidate];
@@ -1846,11 +1911,18 @@ export async function executeWithProPriorityAcrossKeys<T>(
   const sleepFn = ctx?.sleep ?? defaultSleep;
 
   let workingState: ApiKeyState | null = ctx ? ctx.getKeyState() : null;
+  const isPaidByokOnly = Boolean(ctx?.isPaidByokOnly?.());
 
   const nowStart = getNow();
   const orderedCandidates: KeyCandidate[] = workingState
-    ? buildOrderedPoolCandidates(workingState, options, nowStart)
-    : [{ id: SYSTEM_KEY_ID, label: 'Key mặc định hệ thống', apiKey: null, status: 'ready' }];
+    ? buildOrderedPoolCandidates(workingState, options, nowStart, isPaidByokOnly)
+    : isPaidByokOnly
+      ? []
+      : [{ id: SYSTEM_KEY_ID, label: 'Key mặc định hệ thống', apiKey: null, status: 'ready' }];
+
+  if (isPaidByokOnly && !orderedCandidates.some((c) => Boolean(c.apiKey?.trim()))) {
+    throw createPaidByokRequiredError();
+  }
 
   if (
     serverHealthChecked &&
@@ -3876,6 +3948,9 @@ export function translateTranscriptToKhmer(params: {
   analysisModel?: string;
   speakerContextHint?: string;
   glossary?: GlossaryEntry[];
+  inferCharactersFromTranscript?: boolean;
+  visualKeyframes?: VisualKeyframe[];
+  forcedSpeakerMode?: 'single' | 'duo';
   loadBalance?: 'round_robin';
   signal?: AbortSignal;
 }): Promise<MediaAnalysisApiResponse> {
@@ -3891,6 +3966,9 @@ export function translateTranscriptToKhmer(params: {
             analysisModel: selectedModel,
             speakerContextHint: params.speakerContextHint,
             glossary: params.glossary,
+            inferCharactersFromTranscript: params.inferCharactersFromTranscript,
+            visualKeyframes: params.visualKeyframes,
+            forcedSpeakerMode: params.forcedSpeakerMode,
             strictModel: true,
             clientManagedOverload: true,
             signal: sig,
@@ -3904,6 +3982,9 @@ export function translateTranscriptToKhmer(params: {
               analysisModel: selectedModel,
               speakerContextHint: params.speakerContextHint,
               glossary: params.glossary,
+              inferCharactersFromTranscript: params.inferCharactersFromTranscript,
+              visualKeyframes: params.visualKeyframes,
+              forcedSpeakerMode: params.forcedSpeakerMode,
               strictModel: true,
             },
             apiKey,

@@ -18,6 +18,7 @@ import {
   ListPlus,
   Loader2,
   Pencil,
+  PlayCircle,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -28,6 +29,7 @@ import {
   Upload,
   X,
   XCircle,
+  Zap,
 } from 'lucide-react';
 import type {
   AccountSyncState,
@@ -44,6 +46,7 @@ import {
   filterCustomApiKeys,
   formatCountdownMs,
   getKeyVisualState,
+  isValidGroqApiKeyFormat,
   MAX_CONCURRENT_KEY_TESTS,
   parseApiKeysBackupJson,
   parseBulkApiKeys,
@@ -73,6 +76,9 @@ interface ApiKeyManagerModalProps {
   onClose: () => void;
   apiKeyState: ApiKeyState;
   hasSystemEnvKey: boolean;
+  isPaidByokRequired?: boolean;
+  guideVideoUrl?: string | null;
+  onUpdateGroqApiKey?: (groqKey: string) => void;
   isAdmin?: boolean;
   onAddKey: (label: string, key: string) => void;
   onBulkAddKeys: (
@@ -150,6 +156,9 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   onClose,
   apiKeyState,
   hasSystemEnvKey,
+  isPaidByokRequired = false,
+  guideVideoUrl = null,
+  onUpdateGroqApiKey,
   isAdmin = false,
   onAddKey,
   onBulkAddKeys,
@@ -171,9 +180,19 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   const [showKeyInput, setShowKeyInput] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
+  // Personal Groq API Key state (stored encrypted in Vault inside ApiKeyState.groqApiKey)
+  const [groqInput, setGroqInput] = useState<string>(() => apiKeyState.groqApiKey ?? '');
+  const [showGroqInput, setShowGroqInput] = useState(false);
+  const [groqError, setGroqError] = useState<string | null>(null);
+
   // Bulk import state
   const [bulkInput, setBulkInput] = useState('');
   const [bulkFeedback, setBulkFeedback] = useState<string | null>(null);
+
+  const safeGuideVideoUrl = useMemo(() => {
+    const trimmed = typeof guideVideoUrl === 'string' ? guideVideoUrl.trim() : '';
+    return trimmed && /^https?:\/\//i.test(trimmed) && trimmed.length <= 500 ? trimmed : null;
+  }, [guideVideoUrl]);
 
   // Filter Pills & Instant Search
   const [statusFilter, setStatusFilter] = useState<ApiKeyStatusFilter>('all');
@@ -219,6 +238,8 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
       setNowMs(Date.now());
       setFormError(null);
       setBulkFeedback(null);
+      setGroqError(null);
+      setGroqInput(apiKeyState.groqApiKey ?? '');
       setStatusFilter('all');
       setSearchQuery('');
       setConfirmDeleteErrors(false);
@@ -233,7 +254,13 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
       setIsBatchTesting(false);
       setConfirmDeleteErrors(false);
     }
-  }, [open, initialTab, expandGuideOnOpen, apiKeyState.keys.length]);
+  }, [open, initialTab, expandGuideOnOpen, apiKeyState.keys.length, apiKeyState.groqApiKey]);
+
+  useEffect(() => {
+    if (open) {
+      setGroqInput(apiKeyState.groqApiKey ?? '');
+    }
+  }, [open, apiKeyState.groqApiKey]);
 
   useEffect(() => {
     return () => {
@@ -480,7 +507,20 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
         return;
       }
 
+      const restoredGroq = Boolean(parsed.groqApiKey && onUpdateGroqApiKey);
+      if (parsed.groqApiKey && onUpdateGroqApiKey) {
+        onUpdateGroqApiKey(parsed.groqApiKey);
+      }
+
       if (parsed.added.length === 0) {
+        if (restoredGroq) {
+          onNotify(
+            'success',
+            'Đã khôi phục Groq API Key từ JSON',
+            'Khóa Groq Whisper đã được mã hóa và lưu vào Kho tài khoản.'
+          );
+          return;
+        }
         onNotify(
           'info',
           'Không có Key mới cần khôi phục',
@@ -497,12 +537,45 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
       });
       const note =
         parsed.duplicateCount > 0
-          ? `Đã lọc bỏ ${parsed.duplicateCount} key trùng lặp.`
-          : 'Đã lưu toàn bộ vào trình duyệt.';
+          ? `Đã lọc bỏ ${parsed.duplicateCount} key trùng lặp.${restoredGroq ? ' Đã khôi phục cả Groq Key.' : ''}`
+          : restoredGroq
+            ? 'Đã lưu Gemini Key & Groq Key mã hóa vào tài khoản.'
+            : 'Đã lưu toàn bộ vào trình duyệt.';
       onNotify('success', `Đã khôi phục ${parsed.added.length} API Key từ JSON`, note);
     } catch {
       onNotify('error', 'Đọc file sao lưu thất bại', 'Vui lòng chọn file .json hợp lệ.');
     }
+  };
+
+  const handleSaveGroqKey = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onUpdateGroqApiKey) return;
+    const trimmed = groqInput.trim();
+    if (!trimmed) {
+      setGroqError('Vui lòng dán Groq API Key (bắt đầu bằng gsk_...) hoặc bấm nút Xóa.');
+      return;
+    }
+    if (!isValidGroqApiKeyFormat(trimmed)) {
+      setGroqError(
+        'Groq API Key không hợp lệ (cần bắt đầu bằng gsk_, dài tối thiểu 20 ký tự và không chứa khoảng trắng).'
+      );
+      return;
+    }
+    setGroqError(null);
+    onUpdateGroqApiKey(trimmed);
+    onNotify(
+      'success',
+      'Đã lưu Groq API Key',
+      'Khóa Groq được mã hóa AES-256-GCM trong Vault và đồng bộ theo tài khoản của bạn.'
+    );
+  };
+
+  const handleClearGroqKey = () => {
+    if (!onUpdateGroqApiKey) return;
+    setGroqInput('');
+    setGroqError(null);
+    onUpdateGroqApiKey('');
+    onNotify('info', 'Đã xóa Groq API Key khỏi Kho tài khoản');
   };
 
   const handleRestoreFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1432,7 +1505,26 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
 
         {/* ================= SCROLLABLE MIDDLE BODY ================= */}
         <div className="flex-1 min-h-0 overflow-y-auto studio-scroll p-4 sm:p-5 space-y-3.5">
-          {/* 60-Second Gemini API Key Assistant Card */}
+          {/* Paid Pro/Agency Mandatory BYOK Notice */}
+          {isPaidByokRequired && apiKeyState.keys.length === 0 ? (
+            <div
+              data-testid="paid-byok-required-banner"
+              className="rounded-xl border border-amber-400/50 bg-amber-50/90 dark:bg-amber-500/10 px-3.5 py-2.5 flex items-start gap-2.5 text-xs text-amber-950 dark:text-amber-100"
+            >
+              <AlertTriangle
+                className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5"
+                aria-hidden="true"
+              />
+              <div className="min-w-0 flex-1 leading-relaxed">
+                <strong className="font-bold">
+                  Gói Pro/Agency chạy bằng API Key cá nhân (miễn phí, tốc độ cao không giới hạn).
+                </strong>{' '}
+                Hãy thêm tối thiểu 1 Gemini API Key theo hướng dẫn 60 giây bên dưới để bắt đầu xử lý video.
+              </div>
+            </div>
+          ) : null}
+
+          {/* 60-Second Gemini & Groq API Key Assistant Card */}
           <div
             data-testid="api-key-60s-guide"
             className={`rounded-xl border overflow-hidden transition-colors ${
@@ -1441,7 +1533,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 : 'bg-slate-50 dark:bg-slate-800/40 border-slate-200 dark:border-white/10'
             }`}
           >
-            <div className="px-3.5 py-2 flex items-center justify-between gap-2">
+            <div className="px-3.5 py-2 flex flex-wrap items-center justify-between gap-2">
               <button
                 type="button"
                 data-testid="toggle-api-key-guide-button"
@@ -1454,7 +1546,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                   aria-hidden="true"
                 />
                 <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
-                  Trợ lý lấy Gemini API Key miễn phí trong 60 giây (3 bước)
+                  Trợ lý lấy API Key miễn phí trong 60 giây (Gemini + Groq)
                 </span>
                 {isGuideExpanded ? (
                   <ChevronUp className="w-3.5 h-3.5 text-slate-500 shrink-0" aria-hidden="true" />
@@ -1463,41 +1555,70 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 )}
               </button>
 
-              <a
-                href="https://aistudio.google.com/apikey"
-                target="_blank"
-                rel="noopener noreferrer"
-                data-testid="open-aistudio-apikey-link"
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-gradient-to-r from-[#06B6D4] to-[#22D3EE] hover:from-cyan-500 hover:to-cyan-300 text-slate-950 text-[11px] font-bold transition-colors whitespace-nowrap shrink-0"
-              >
-                <span>Mở Google AI Studio</span>
-                <ExternalLink className="w-3 h-3" aria-hidden="true" />
-              </a>
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                {safeGuideVideoUrl ? (
+                  <a
+                    href={safeGuideVideoUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-testid="guide-video-drive-link"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-[11px] font-bold transition-colors whitespace-nowrap"
+                  >
+                    <PlayCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Xem Video hướng dẫn (Google Drive)</span>
+                  </a>
+                ) : null}
+
+                <a
+                  href="https://aistudio.google.com/apikey"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="open-aistudio-apikey-link"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-gradient-to-r from-[#06B6D4] to-[#22D3EE] hover:from-cyan-500 hover:to-cyan-300 text-slate-950 text-[11px] font-bold transition-colors whitespace-nowrap"
+                >
+                  <span>Mở Google AI Studio</span>
+                  <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                </a>
+              </div>
             </div>
 
             {isGuideExpanded ? (
               <div className="px-3.5 pb-3 pt-1 border-t border-cyan-200/70 dark:border-white/10 space-y-2">
+                {!safeGuideVideoUrl ? (
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Admin chưa gắn link video — làm theo 3 bước bên dưới.
+                  </p>
+                ) : null}
                 <ol className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] text-slate-700 dark:text-slate-200">
                   <li className="rounded-lg bg-white/80 dark:bg-[#0B1120]/80 border border-slate-200/80 dark:border-white/10 p-2.5">
                     <span className="font-bold text-cyan-700 dark:text-[#22D3EE] block mb-0.5">
-                      Bước 1 · Mở AI Studio
+                      Bước 1 · Mở Google AI Studio
                     </span>
                     Bấm nút <strong>Mở Google AI Studio</strong> ở trên và đăng nhập bằng Gmail cá nhân.
                   </li>
                   <li className="rounded-lg bg-white/80 dark:bg-[#0B1120]/80 border border-slate-200/80 dark:border-white/10 p-2.5">
                     <span className="font-bold text-cyan-700 dark:text-[#22D3EE] block mb-0.5">
-                      Bước 2 · Tạo Key miễn phí
+                      Bước 2 · Tạo Gemini Key miễn phí
                     </span>
-                    Chọn <strong>Create API key</strong> → chọn dòng 2 → tạo dự án (<strong>Create a project</strong>) → chọn <strong>Create key</strong> (tạo thêm key cho đến khi đạt giới hạn của tài khoản).
+                    Chọn <strong>Create API key</strong> → tạo dự án riêng (<strong>Create a project</strong>) → chọn <strong>Create key</strong>.
                     <span className="block mt-1 text-amber-700 dark:text-amber-300">
-                      Lưu ý: Mỗi API Key cần tạo trong 1 <strong>Project mới riêng biệt</strong> (Create a project) — nhiều Key tạo chung trong cùng 1 Project sẽ dùng chung 1 hạn mức ngày và dễ báo 429 cùng lúc.
+                      Lưu ý: Mỗi API Key cần tạo trong 1 <strong>Project riêng biệt</strong> — nhiều Key chung 1 Project sẽ dùng chung hạn mức ngày.
                     </span>
                   </li>
                   <li className="rounded-lg bg-white/80 dark:bg-[#0B1120]/80 border border-slate-200/80 dark:border-white/10 p-2.5">
                     <span className="font-bold text-cyan-700 dark:text-[#22D3EE] block mb-0.5">
-                      Bước 3 · Dán &amp; Xoay vòng
+                      Bước 3 · Dán Gemini Key &amp; Groq (Tùy chọn)
                     </span>
-                    Copy tất cả key bạn có dán vào mục <strong>&quot;Nhập danh sách hàng loạt&quot;</strong> → chọn <strong>Lưu danh sách Key</strong>. <strong>Lời khuyên:</strong> dùng thêm nhiều tài khoản Gmail để tạo thêm key sẽ giúp bạn tạo được nhiều video, nhanh và mượt hơn.
+                    Dán các Gemini Key vào khung bên dưới để xoay vòng tự động. Có thể lấy thêm{' '}
+                    <a
+                      href="https://console.groq.com/keys"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="underline font-semibold text-cyan-700 dark:text-[#22D3EE]"
+                    >
+                      Groq API Key miễn phí
+                    </a>{' '}
+                    để tăng tốc tách thoại Whisper nhanh gấp 5 lần.
                   </li>
                 </ol>
               </div>
@@ -1665,6 +1786,113 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 </div>
               )}
             </div>
+          ) : null}
+
+          {/* Optional Personal Groq API Key Block (AES-256-GCM Encrypted in Vault) */}
+          {onUpdateGroqApiKey ? (
+            <form
+              onSubmit={handleSaveGroqKey}
+              data-testid="groq-api-key-section"
+              className="rounded-xl bg-slate-50 dark:bg-[#0D1629]/75 border border-slate-200 dark:border-white/10 p-3.5 space-y-2.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Zap
+                    className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0"
+                    aria-hidden="true"
+                  />
+                  <label
+                    htmlFor="personal-groq-api-key"
+                    className="text-xs font-bold text-slate-900 dark:text-slate-100"
+                  >
+                    Groq API Key tăng tốc tách thoại (Tùy chọn · Miễn phí)
+                  </label>
+                  {apiKeyState.groqApiKey ? (
+                    <span
+                      data-testid="groq-key-active-badge"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold whitespace-nowrap"
+                    >
+                      <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
+                      Đã kích hoạt Groq Whisper
+                    </span>
+                  ) : null}
+                </div>
+
+                <a
+                  href="https://console.groq.com/keys"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="open-groq-console-link"
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-cyan-700 dark:text-[#22D3EE] hover:underline whitespace-nowrap shrink-0"
+                >
+                  <span>Lấy Groq Key miễn phí</span>
+                  <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                </a>
+              </div>
+
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                <div className="relative flex-1 min-w-0">
+                  <input
+                    id="personal-groq-api-key"
+                    data-testid="personal-groq-api-key-input"
+                    type={showGroqInput ? 'text' : 'password'}
+                    value={groqInput}
+                    onChange={(e) => {
+                      setGroqInput(e.target.value);
+                      if (groqError) setGroqError(null);
+                    }}
+                    placeholder="gsk_..."
+                    autoComplete="off"
+                    className="w-full rounded-lg bg-white dark:bg-[#0B1120] border border-slate-300 dark:border-white/10 pl-3 pr-9 py-1.5 text-xs font-mono text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-cyan-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowGroqInput((v) => !v)}
+                    aria-label={showGroqInput ? 'Ẩn Groq API Key' : 'Hiện Groq API Key'}
+                    title={showGroqInput ? 'Ẩn Groq API Key' : 'Hiện Groq API Key'}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                  >
+                    {showGroqInput ? (
+                      <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+                    ) : (
+                      <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="submit"
+                    data-testid="save-groq-key-button"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-colors whitespace-nowrap"
+                  >
+                    <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                    Lưu Groq Key
+                  </button>
+                  {apiKeyState.groqApiKey ? (
+                    <button
+                      type="button"
+                      data-testid="delete-groq-key-button"
+                      onClick={handleClearGroqKey}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 text-xs font-semibold transition-colors whitespace-nowrap"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      Xóa
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+
+              {groqError ? (
+                <p role="alert" className="text-xs text-rose-600 dark:text-rose-400">
+                  {groqError}
+                </p>
+              ) : (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Được mã hóa AES-256-GCM cùng Kho Key tài khoản. Giúp tách thoại video dài nhanh hơn mà không tốn lượt Gemini.
+                </p>
+              )}
+            </form>
           ) : null}
 
           {/* Compact Capacity + Auto-Rotate Row */}

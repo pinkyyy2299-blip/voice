@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import {
   DEFAULT_429_COOLDOWN_MS,
   DEFAULT_TRIAL_KEY_POOL_CONFIG,
+  DEFAULT_TRIAL_MAX_DEMUCS_PER_DAY,
+  DEFAULT_TRIAL_MAX_FOLLOWUP_CALLS_PER_DAY,
+  DEFAULT_TRIAL_MAX_VIDEOS_PER_DAY,
   LARGE_POOL_MAX_ATTEMPTS,
   MAX_POOL_KEYS_PER_REQUEST,
   PER_DAY_OR_LIMIT_ZERO_429_COOLDOWN_MS,
@@ -20,12 +23,14 @@ import {
   hasAvailableSystemPoolKey,
   hashKeySha256,
   invalidateSystemKeyPoolCache,
+  normalizeTrialKeyPoolConfig,
   parseRawSystemKeyLines,
   resetSystemKeyPoolStateForTesting,
   resolveEffectivePoolMaxAttempts,
   type PoolExecutionDiagnostics,
 } from './systemKeyPool.ts';
 import { handleAdminTrialPoolRequest } from './adminTrialPoolEngine.ts';
+import { redactServerErrorText } from './errorRedaction.ts';
 import { encryptServerVaultPayload } from './vaultEngine.ts';
 import { encryptVaultPayload } from '../src/utils/authCrypto.ts';
 
@@ -1674,6 +1679,56 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
       nowMs + PER_DAY_OR_LIMIT_ZERO_429_COOLDOWN_MS + 1000
     );
     assert.equal(afterRecovery.readyKeyCount, 2);
+  });
+
+  it('uses updated commercial defaults (5 videos/day, 150 followups/day, 0 Demucs/day), validates guideVideoUrl strictly, and redacts gsk_ secrets in server error text', async () => {
+    assert.equal(DEFAULT_TRIAL_MAX_VIDEOS_PER_DAY, 5);
+    assert.equal(DEFAULT_TRIAL_MAX_FOLLOWUP_CALLS_PER_DAY, 150);
+    assert.equal(DEFAULT_TRIAL_MAX_DEMUCS_PER_DAY, 0);
+    assert.equal(DEFAULT_TRIAL_KEY_POOL_CONFIG.guideVideoUrl, null);
+
+    // Valid http/https guideVideoUrl accepted
+    const validDrive = 'https://drive.google.com/file/d/1AbCdEfGhIjK/view?usp=sharing';
+    assert.equal(
+      normalizeTrialKeyPoolConfig({ guideVideoUrl: `  ${validDrive}  ` }).guideVideoUrl,
+      validDrive
+    );
+
+    // Unsafe protocols, whitespace, and oversized (>500 chars) URLs rejected to null
+    assert.equal(normalizeTrialKeyPoolConfig({ guideVideoUrl: 'javascript:alert(1)' }).guideVideoUrl, null);
+    assert.equal(normalizeTrialKeyPoolConfig({ guideVideoUrl: 'data:text/html,<h1>x</h1>' }).guideVideoUrl, null);
+    assert.equal(normalizeTrialKeyPoolConfig({ guideVideoUrl: 'https://drive.google.com/bad url' }).guideVideoUrl, null);
+    assert.equal(
+      normalizeTrialKeyPoolConfig({ guideVideoUrl: `https://drive.google.com/${'a'.repeat(500)}` }).guideVideoUrl,
+      null
+    );
+
+    // Local Admin POST/GET persists & clears guideVideoUrl cleanly
+    const postValid = await handleAdminTrialPoolRequest({
+      method: 'POST',
+      headers: { 'x-local-admin-demo': '1' },
+      body: { guideVideoUrl: validDrive },
+      env: {},
+    });
+    assert.equal(postValid.status, 200);
+    assert.equal((postValid.body.config as Record<string, unknown>).guideVideoUrl, validDrive);
+
+    const postClear = await handleAdminTrialPoolRequest({
+      method: 'POST',
+      headers: { 'x-local-admin-demo': '1' },
+      body: { guideVideoUrl: null },
+      env: {},
+    });
+    assert.equal(postClear.status, 200);
+    assert.equal((postClear.body.config as Record<string, unknown>).guideVideoUrl, null);
+
+    // Server log redaction scrubs Groq gsk_ API keys cleanly
+    const redacted = redactServerErrorText(
+      'Groq Whisper failed with Authorization: Bearer gsk_SuperSecretGroqKey9876543210 and AIzaSyDemoGemini123456'
+    );
+    assert.equal(redacted.includes('gsk_SuperSecret'), false);
+    assert.equal(redacted.includes('AIzaSyDemoGemini'), false);
+    assert.equal(redacted.includes('[REDACTED]'), true);
   });
 });
 

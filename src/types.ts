@@ -95,6 +95,8 @@ export interface ApiKeyState {
   activeKeyId: string; // 'system' | StoredApiKey.id
   autoRotateOn429: boolean;
   systemKeyMeta: SystemKeyMeta;
+  /** Optional personal Groq API key (gsk_...) for fast Whisper transcription, encrypted inside Vault */
+  groqApiKey?: string;
 }
 
 export interface CharacterProfile {

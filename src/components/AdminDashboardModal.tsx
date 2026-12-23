@@ -139,10 +139,11 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   const [trialPoolEnabled, setTrialPoolEnabled] = useState(true);
   const [trialPoolSource, setTrialPoolSource] = useState<AdminTrialPoolSource>('admin_vault');
   const [trialPoolAdminId, setTrialPoolAdminId] = useState<string>('');
-  const [trialPoolMaxVideos, setTrialPoolMaxVideos] = useState<number>(10);
-  const [trialPoolMaxFollowups, setTrialPoolMaxFollowups] = useState<number>(250);
-  const [trialPoolMaxDemucs, setTrialPoolMaxDemucs] = useState<number>(3);
+  const [trialPoolMaxVideos, setTrialPoolMaxVideos] = useState<number>(5);
+  const [trialPoolMaxFollowups, setTrialPoolMaxFollowups] = useState<number>(150);
+  const [trialPoolMaxDemucs, setTrialPoolMaxDemucs] = useState<number>(0);
   const [trialPoolMaxDuration, setTrialPoolMaxDuration] = useState<number>(0);
+  const [trialPoolGuideVideoUrl, setTrialPoolGuideVideoUrl] = useState<string>('');
   const [trialPoolRawKeysInput, setTrialPoolRawKeysInput] = useState('');
   const [trialPoolAdmins, setTrialPoolAdmins] = useState<AdminTrialPoolCandidate[]>([]);
   const [trialPoolMaskedKeys, setTrialPoolMaskedKeys] = useState<AdminTrialPoolMaskedKey[]>([]);
@@ -215,6 +216,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
         setTrialPoolMaxFollowups(tp.config.maxFollowupCallsPerDay);
         setTrialPoolMaxDemucs(tp.config.maxDemucsPerDay);
         setTrialPoolMaxDuration(tp.config.maxVideoDurationSec);
+        setTrialPoolGuideVideoUrl(tp.config.guideVideoUrl ?? '');
         setTrialPoolAdmins(tp.admins);
         setTrialPoolMaskedKeys(tp.systemPoolMaskedKeys);
         setTrialPoolActiveResolved(tp.activeSourceResolved);
@@ -330,16 +332,17 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
         enabled: trialPoolEnabled,
         source: trialPoolSource,
         adminUserId: trialPoolAdminId.trim() ? trialPoolAdminId.trim() : null,
-        maxVideosPerDay: Math.max(1, Math.min(500, Math.floor(Number(trialPoolMaxVideos) || 10))),
+        maxVideosPerDay: Math.max(1, Math.min(500, Math.floor(Number(trialPoolMaxVideos) || 5))),
         maxFollowupCallsPerDay: Math.max(
           1,
-          Math.min(5000, Math.floor(Number(trialPoolMaxFollowups) || 250))
+          Math.min(5000, Math.floor(Number(trialPoolMaxFollowups) || 150))
         ),
         maxDemucsPerDay: Math.max(0, Math.min(50, Math.floor(Number(trialPoolMaxDemucs) || 0))),
         maxVideoDurationSec: Math.max(
           0,
           Math.min(3600, Math.floor(Number(trialPoolMaxDuration) || 0))
         ),
+        guideVideoUrl: trialPoolGuideVideoUrl.trim() || null,
         ...(options?.clearSystemKeys
           ? { clearSystemKeys: true }
           : trialPoolRawKeysInput.trim()
@@ -358,6 +361,7 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
       setTrialPoolMaxFollowups(tp.config.maxFollowupCallsPerDay);
       setTrialPoolMaxDemucs(tp.config.maxDemucsPerDay);
       setTrialPoolMaxDuration(tp.config.maxVideoDurationSec);
+      setTrialPoolGuideVideoUrl(tp.config.guideVideoUrl ?? '');
       setTrialPoolAdmins(tp.admins);
       setTrialPoolMaskedKeys(tp.systemPoolMaskedKeys);
       setTrialPoolActiveResolved(tp.activeSourceResolved);
@@ -1170,6 +1174,29 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                       className="w-full rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-white/10 px-3 py-2 text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:border-cyan-500"
                     />
                   </div>
+                </div>
+
+                {/* Guide Video URL for BYOK 60s Onboarding */}
+                <div>
+                  <label
+                    htmlFor="trial-pool-guide-video-url"
+                    className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Link Video hướng dẫn lấy API Key (Google Drive / YouTube)
+                  </label>
+                  <input
+                    id="trial-pool-guide-video-url"
+                    data-testid="trial-pool-guide-video-url"
+                    type="url"
+                    maxLength={500}
+                    value={trialPoolGuideVideoUrl}
+                    onChange={(e) => setTrialPoolGuideVideoUrl(e.target.value)}
+                    placeholder="https://drive.google.com/file/d/..."
+                    className="w-full rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-white/10 px-3 py-2 text-xs text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:outline-none focus:border-cyan-500"
+                  />
+                  <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    Hiển thị nút &quot;Xem Video hướng dẫn&quot; trong Kho API Key và màn hình Bước 1 cho khách hàng Pro/Agency (để trống nếu chưa gắn).
+                  </p>
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">

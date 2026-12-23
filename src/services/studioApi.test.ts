@@ -21,6 +21,7 @@ import {
   FAST_OVERLOAD_RETRY_DELAY_MS,
   isAbortError,
   isBrowserProxyFallbackActive,
+  isZeroConfigTerminalError,
   MAX_NETWORK_FAILURES_PER_MODEL,
   MAX_OVERLOAD_KEYS_PER_MODEL,
   registerApiKeyExecutionContext,
@@ -3903,6 +3904,137 @@ test('0-BYOK trial mode bails out immediately on pure per-day 429 (no 4x retry l
   } finally {
     clearAllKeyModelQuotas();
     resetSystemKeyCooldownGateForTesting();
+  }
+});
+
+test('isPaidByokOnly strictly blocks SYSTEM_KEY_ID fallback in both executeWithProPriorityAcrossKeys and executeWithKeyFailover', async () => {
+  clearAllKeyModelQuotas();
+  clearDiscoveredModelsCache();
+  resetKeyLoadTracker();
+  setServerHasSystemApiKey(true);
+
+  const emptyState: ApiKeyState = {
+    activeKeyId: SYSTEM_KEY_ID,
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [],
+  };
+
+  try {
+    // 1. 0 personal keys -> immediate 403 PAID_USER_BYOK_REQUIRED with 0 calls to apiTask
+    let proCalls = 0;
+    await assert.rejects(
+      () =>
+        executeWithProPriorityAcrossKeys(
+          async () => {
+            proCalls += 1;
+            return 'never';
+          },
+          { kind: 'analysis', preferredModel: 'auto' },
+          {
+            getKeyState: () => emptyState,
+            isPaidByokOnly: () => true,
+            now: () => T0,
+          }
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof StudioApiError);
+        assert.equal(err.status, 403);
+        assert.equal(err.code, 'PAID_USER_BYOK_REQUIRED');
+        assert.equal(isZeroConfigTerminalError(err), true);
+        return true;
+      }
+    );
+    assert.equal(proCalls, 0);
+
+    let failoverCalls = 0;
+    await assert.rejects(
+      () =>
+        executeWithKeyFailover(
+          async () => {
+            failoverCalls += 1;
+            return 'never';
+          },
+          {
+            getKeyState: () => emptyState,
+            isPaidByokOnly: () => true,
+            now: () => T0,
+          }
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof StudioApiError);
+        assert.equal(err.status, 403);
+        assert.equal(err.code, 'PAID_USER_BYOK_REQUIRED');
+        return true;
+      }
+    );
+    assert.equal(failoverCalls, 0);
+
+    // 2. With 1 personal key that hits 429 (even when serverHasSystemApiKey=true), NEVER rotates into SYSTEM_KEY_ID!
+    const paidWithOneKey: ApiKeyState = {
+      activeKeyId: SYSTEM_KEY_ID, // Even if stale activeKeyId pointed at 'system'
+      autoRotateOn429: true,
+      systemKeyMeta: { status: 'ready' },
+      keys: [
+        {
+          id: 'paid_k1',
+          label: 'Paid Key #1',
+          key: 'AIzaSyPaidPersonalOnlyKey11111111',
+          addedAt: '2026-01-01T00:00:00Z',
+          status: 'ready',
+        },
+      ],
+    };
+
+    const usedCandidateIdsPro: string[] = [];
+    await assert.rejects(() =>
+      executeWithProPriorityAcrossKeys(
+        async (candidate, model) => {
+          usedCandidateIdsPro.push(candidate.id);
+          throw new StudioApiError({
+            message: 'RESOURCE_EXHAUSTED',
+            status: 429,
+            isRateLimit: true,
+            modelAttempted: model,
+          });
+        },
+        { kind: 'analysis', preferredModel: 'gemini-2.5-flash' },
+        {
+          getKeyState: () => paidWithOneKey,
+          isPaidByokOnly: () => true,
+          now: () => T0,
+          sleep: async () => {},
+        }
+      )
+    );
+    assert.ok(usedCandidateIdsPro.length > 0);
+    assert.equal(usedCandidateIdsPro.includes(SYSTEM_KEY_ID), false);
+    assert.ok(usedCandidateIdsPro.every((id) => id === 'paid_k1'));
+
+    const usedCandidateIdsFailover: string[] = [];
+    await assert.rejects(() =>
+      executeWithKeyFailover(
+        async (candidate) => {
+          usedCandidateIdsFailover.push(candidate.id);
+          throw new StudioApiError({
+            message: 'RESOURCE_EXHAUSTED',
+            status: 429,
+            isRateLimit: true,
+          });
+        },
+        {
+          getKeyState: () => paidWithOneKey,
+          isPaidByokOnly: () => true,
+          now: () => T0,
+          sleep: async () => {},
+        }
+      )
+    );
+    assert.deepEqual(usedCandidateIdsFailover, ['paid_k1']);
+  } finally {
+    setServerHasSystemApiKey(false);
+    clearAllKeyModelQuotas();
+    resetKeyLoadTracker();
   }
 });
 

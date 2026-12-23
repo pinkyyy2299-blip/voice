@@ -399,6 +399,7 @@ function buildPublicConfigResponse(params: {
       maxFollowupCallsPerDay: config.maxFollowupCallsPerDay,
       maxVideoDurationSec: config.maxVideoDurationSec,
       maxDemucsPerDay: config.maxDemucsPerDay,
+      guideVideoUrl: config.guideVideoUrl,
     },
     admins: params.admins,
     activeSourceResolved: params.activeSourceResolved,
@@ -854,6 +855,10 @@ export async function handleAdminTrialPoolRequest(params: {
       bodyObj.maxDemucsPerDay !== undefined
         ? bodyObj.maxDemucsPerDay
         : currentConfig.maxDemucsPerDay,
+    guideVideoUrl:
+      'guideVideoUrl' in bodyObj
+        ? bodyObj.guideVideoUrl
+        : currentConfig.guideVideoUrl,
   });
 
   if (hasSupabaseBackend) {

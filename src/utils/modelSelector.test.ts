@@ -129,9 +129,10 @@ test('error classifiers detect 404/no-longer-available and extract Google sugges
   assert.equal(normalizeModelId('../bad/path'), '');
 
   const sanitized = sanitizeRawApiError(
-    'Request failed with key AIzaSyABCDEF1234567890xyz in url ?key=secret123'
+    'Request failed with key AIzaSyABCDEF1234567890xyz and gsk_GroqSecretToken1234567890 in url ?key=secret123'
   );
   assert.equal(sanitized.includes('AIzaSyABCDEF'), false);
+  assert.equal(sanitized.includes('gsk_GroqSecretToken'), false);
   assert.equal(sanitized.includes('secret123'), false);
   assert.equal(sanitized.includes('REDACTED'), true);
 });

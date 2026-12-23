@@ -57,10 +57,10 @@ export const SHORT_RPM_BACKOFF_MIN_MS = 1500;
 export const SHORT_RPM_BACKOFF_MAX_MS = 3000;
 export const MAX_SYSTEM_POOL_KEYS = 200;
 
-export const DEFAULT_TRIAL_MAX_VIDEOS_PER_DAY = 10;
-export const DEFAULT_TRIAL_MAX_FOLLOWUP_CALLS_PER_DAY = 250;
+export const DEFAULT_TRIAL_MAX_VIDEOS_PER_DAY = 5;
+export const DEFAULT_TRIAL_MAX_FOLLOWUP_CALLS_PER_DAY = 150;
 export const DEFAULT_TRIAL_MAX_VIDEO_DURATION_SEC = 0; // 0 = no duration cap
-export const DEFAULT_TRIAL_MAX_DEMUCS_PER_DAY = 3;
+export const DEFAULT_TRIAL_MAX_DEMUCS_PER_DAY = 0;
 
 export type TrialPoolSource = 'admin_vault' | 'system_pool';
 export type SystemKeyPoolBucket = 'text' | 'tts';
@@ -83,6 +83,7 @@ export interface TrialKeyPoolConfig {
   maxFollowupCallsPerDay: number;
   maxVideoDurationSec: number;
   maxDemucsPerDay: number;
+  guideVideoUrl: string | null;
 }
 
 export type ResolvedTrialPoolSource = 'system_pool' | 'admin_vault' | 'env_fallback' | 'none';
@@ -95,6 +96,7 @@ export interface TrialPoolPublicPolicy {
   maxFollowupCallsPerDay: number;
   maxVideoDurationSec: number;
   maxDemucsPerDay: number;
+  guideVideoUrl: string | null;
   availableKeyCount: number;
   readyKeyCount: number;
   activeSourceResolved: ResolvedTrialPoolSource;
@@ -140,6 +142,7 @@ export const DEFAULT_TRIAL_KEY_POOL_CONFIG: TrialKeyPoolConfig = {
   maxFollowupCallsPerDay: DEFAULT_TRIAL_MAX_FOLLOWUP_CALLS_PER_DAY,
   maxVideoDurationSec: DEFAULT_TRIAL_MAX_VIDEO_DURATION_SEC,
   maxDemucsPerDay: DEFAULT_TRIAL_MAX_DEMUCS_PER_DAY,
+  guideVideoUrl: null,
 };
 
 interface CachedPoolSnapshot {
@@ -249,6 +252,20 @@ function clampInt(raw: unknown, fallback: number, min: number, max: number): num
   return Math.max(min, Math.min(max, Math.floor(num)));
 }
 
+function normalizeGuideVideoUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 500 || /[\s\r\n]/.test(trimmed)) return null;
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    return trimmed;
+  } catch {
+    return null;
+  }
+}
+
 export function normalizeTrialKeyPoolConfig(raw: unknown): TrialKeyPoolConfig {
   const obj =
     raw && typeof raw === 'object' && !Array.isArray(raw)
@@ -287,6 +304,7 @@ export function normalizeTrialKeyPoolConfig(raw: unknown): TrialKeyPoolConfig {
       3600
     ),
     maxDemucsPerDay: clampInt(obj.maxDemucsPerDay, DEFAULT_TRIAL_MAX_DEMUCS_PER_DAY, 0, 50),
+    guideVideoUrl: normalizeGuideVideoUrl(obj.guideVideoUrl),
   };
 }
 
@@ -1103,6 +1121,7 @@ export async function getTrialPoolPublicPolicy(
     maxFollowupCallsPerDay: snapshot.config.maxFollowupCallsPerDay,
     maxVideoDurationSec: snapshot.config.maxVideoDurationSec,
     maxDemucsPerDay: snapshot.config.maxDemucsPerDay,
+    guideVideoUrl: snapshot.config.guideVideoUrl,
     availableKeyCount: snapshot.keys.length,
     readyKeyCount,
     activeSourceResolved: snapshot.activeSourceResolved,

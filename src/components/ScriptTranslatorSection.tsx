@@ -16,6 +16,7 @@ import {
   Lock,
   Pause,
   Play,
+  PlayCircle,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -312,8 +313,23 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
     onSelectMediaFile(droppedFiles[0]);
   };
 
-  const showZeroConfigBanner = Boolean(
+  const showPaidByokBanner = Boolean(
     !hasPersonalApiKey &&
+      !isAdmin &&
+      zeroConfigStatus &&
+      zeroConfigStatus.requiresByok
+  );
+
+  const safeGuideVideoUrl =
+    typeof zeroConfigStatus?.guideVideoUrl === 'string' &&
+    /^https?:\/\//i.test(zeroConfigStatus.guideVideoUrl.trim()) &&
+    zeroConfigStatus.guideVideoUrl.trim().length <= 500
+      ? zeroConfigStatus.guideVideoUrl.trim()
+      : null;
+
+  const showZeroConfigBanner = Boolean(
+    !showPaidByokBanner &&
+      !hasPersonalApiKey &&
       !isAdmin &&
       zeroConfigStatus &&
       zeroConfigStatus.enabled &&
@@ -881,8 +897,49 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
         </div>
       </div>
 
-      {/* 3-Day Free Trial Shared API Pool Strip (only when applicable) */}
-      {showZeroConfigBanner && zeroConfigStatus ? (
+      {/* Paid Pro/Agency Mandatory BYOK Banner or 3-Day Free Trial Shared API Pool Strip */}
+      {showPaidByokBanner ? (
+        <div
+          data-testid="paid-byok-step1-banner"
+          className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-amber-400/50 bg-amber-50/90 dark:bg-amber-500/10 px-4 py-2.5 text-xs text-amber-950 dark:text-amber-100"
+        >
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <KeyRound
+              className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400"
+              aria-hidden="true"
+            />
+            <p className="font-medium leading-snug">
+              <strong>Tài khoản Pro/Agency chạy bằng Gemini API Key cá nhân (miễn phí).</strong>{' '}
+              Thêm tối thiểu 1 Key cá nhân để xử lý video không giới hạn với tốc độ cao nhất.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {safeGuideVideoUrl ? (
+              <a
+                href={safeGuideVideoUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="paid-byok-guide-video-link"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white dark:bg-[#0B1120] border border-amber-500/45 text-amber-900 dark:text-amber-200 hover:bg-amber-100/80 dark:hover:bg-amber-500/20 text-[11px] font-bold transition-colors whitespace-nowrap"
+              >
+                <PlayCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Xem Video hướng dẫn</span>
+              </a>
+            ) : null}
+            {onOpenApiKeyGuide || onOpenApiKeyModal ? (
+              <button
+                type="button"
+                data-testid="paid-byok-add-key-button"
+                onClick={() => (onOpenApiKeyGuide ?? onOpenApiKeyModal)?.()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-gradient-to-r from-[#06B6D4] to-[#22D3EE] hover:from-cyan-500 hover:to-cyan-300 text-slate-950 text-[11px] font-extrabold transition-all whitespace-nowrap shadow-xs"
+              >
+                <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Thêm Gemini API Key (60s)</span>
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : showZeroConfigBanner && zeroConfigStatus ? (
         <div
           data-testid="zero-config-trial-banner"
           className={`flex flex-wrap items-center justify-between gap-2.5 rounded-xl border px-4 py-2.5 text-xs ${
@@ -906,11 +963,15 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                   <strong>Dùng thử 3 ngày (Kho API hệ thống)</strong> · Video hôm nay:{' '}
                   <span className="font-mono tabular-nums font-bold">
                     {zeroConfigStatus.dailyUsed}/{zeroConfigStatus.dailyLimit}
-                  </span>{' '}
-                  · Tách giọng AI Demucs:{' '}
-                  <span className="font-mono tabular-nums font-bold">
-                    {zeroConfigStatus.demucsUsedToday}/{zeroConfigStatus.demucsDailyLimit}
                   </span>
+                  {zeroConfigStatus.demucsDailyLimit > 0 ? (
+                    <>
+                      {' '}· Tách giọng AI Demucs:{' '}
+                      <span className="font-mono tabular-nums font-bold">
+                        {zeroConfigStatus.demucsUsedToday}/{zeroConfigStatus.demucsDailyLimit}
+                      </span>
+                    </>
+                  ) : null}
                   {zeroConfigStatus.maxDurationSec > 0 ? (
                     <> · Tối đa {zeroConfigStatus.maxDurationSec}s/video</>
                   ) : null}

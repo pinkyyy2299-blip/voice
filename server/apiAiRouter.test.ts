@@ -244,7 +244,7 @@ test('api/ai enforces x-session-token (401 SESSION_REPLACED) in Supabase Mode on
     assert.equal(wrongTokRes.getStatus(), 401);
     assert.equal(wrongTokRes.getBody().code, 'SESSION_REPLACED');
 
-    // 3. Matching x-session-token -> passes session guard (reaches 0-Config disabled 501, NOT 401)
+    // 3. Matching x-session-token -> passes session guard (reaches strict paid BYOK guard 403 PAID_USER_BYOK_REQUIRED, NOT 401)
     const validTokRes = createMockRes();
     await aiHandler(
       {
@@ -259,8 +259,8 @@ test('api/ai enforces x-session-token (401 SESSION_REPLACED) in Supabase Mode on
       validTokRes.res
     );
     assert.notEqual(validTokRes.getStatus(), 401);
-    assert.equal(validTokRes.getStatus(), 501);
-    assert.equal(validTokRes.getBody().code, 'ZERO_CONFIG_DISABLED');
+    assert.equal(validTokRes.getStatus(), 403);
+    assert.equal(validTokRes.getBody().code, 'PAID_USER_BYOK_REQUIRED');
   } finally {
     globalThis.fetch = prevFetch;
     if (prevSupaUrl === undefined) delete process.env.VITE_SUPABASE_URL;

@@ -220,8 +220,15 @@ import {
   transcribeMediaAudioInline,
   translateTranscriptToKhmer,
   translateVietnameseToKhmer,
+  type TranscribedMediaStageResult,
   type ZeroConfigTrialStatus,
 } from './services/studioApi';
+import {
+  buildGroqTranscriptForGeminiStep1B,
+  GROQ_MAX_AUDIO_BYTES,
+  scrubGroqErrorText,
+  transcribeAudioWithGroqWhisper,
+} from './services/groqSttClient';
 import {
   buildInitialModelQueue,
   isRecoverableMediaFormatError,
@@ -1315,6 +1322,7 @@ export default function App() {
           userId: targetUserId,
           autoRotateOn429: vault.apiKeyState.autoRotateOn429,
           keys: vault.apiKeyState.keys.map((k) => [k.id, k.label, k.key]),
+          groqApiKey: vault.apiKeyState.groqApiKey || '',
           autoAnalyzeOnDrop: resolvedAutoAnalyze,
           autoSaveVideoEnabled: resolvedAutoSave,
           theme,
@@ -1371,6 +1379,7 @@ export default function App() {
       userId,
       autoRotateOn429: apiKeyState.autoRotateOn429,
       keys: apiKeyState.keys.map((k) => [k.id, k.label, k.key]),
+      groqApiKey: apiKeyState.groqApiKey || '',
       autoAnalyzeOnDrop,
       autoSaveVideoEnabled,
       theme,
@@ -1507,19 +1516,32 @@ export default function App() {
     };
   }, []);
 
-  // Keep backend 0-Config trial status synced when user logs in or changes personal key pool
+  // Keep backend 0-Config trial status synced when user logs in, upgrades plan, or changes personal key pool
   useEffect(() => {
     if (!currentUser?.id) {
       setZeroConfigStatus(null);
       return;
     }
     void refreshZeroConfigStatus();
-  }, [currentUser?.id, hasSystemEnvKey, apiKeyState.keys.length, refreshZeroConfigStatus]);
+  }, [
+    currentUser?.id,
+    currentUser?.plan,
+    currentUser?.role,
+    hasSystemEnvKey,
+    apiKeyState.keys.length,
+    refreshZeroConfigStatus,
+  ]);
 
   // Register live API Key Pool & Pro-First Auto-Failover context with studioApi
   useEffect(() => {
     registerApiKeyExecutionContext({
       getKeyState: () => apiKeyStateRef.current,
+      isPaidByokOnly: () => {
+        const user = currentUserRef.current;
+        return Boolean(
+          user && user.role !== 'admin' && (user.plan === 'pro' || user.plan === 'agency')
+        );
+      },
       getAnalysisModelQueue: (preferredModel) =>
         buildInitialModelQueue(
           preferredModel,
@@ -2472,14 +2494,38 @@ export default function App() {
     scriptTitle,
   ]);
 
+  const isPaidByokOnly = Boolean(
+    currentUser &&
+      currentUser.role !== 'admin' &&
+      (currentUser.plan === 'pro' || currentUser.plan === 'agency')
+  );
+  const effectiveHasSystemEnvKey = isPaidByokOnly ? false : hasSystemEnvKey;
+
+  // Paid non-admin accounts must never stay pointed at SYSTEM_KEY_ID when they already have personal keys
+  useEffect(() => {
+    if (
+      isPaidByokOnly &&
+      apiKeyState.activeKeyId === SYSTEM_KEY_ID &&
+      apiKeyState.keys.length > 0
+    ) {
+      updateApiKeyStateSync((prev) => {
+        if (prev.activeKeyId !== SYSTEM_KEY_ID || prev.keys.length === 0) return prev;
+        return {
+          ...prev,
+          activeKeyId: prev.keys[0].id,
+        };
+      });
+    }
+  }, [isPaidByokOnly, apiKeyState.activeKeyId, apiKeyState.keys.length, updateApiKeyStateSync]);
+
   const activeKeyCandidate = useMemo(
     () => getActiveKeyCandidate(apiKeyState),
     [apiKeyState]
   );
 
   const apiKeyVaultCounts = useMemo(
-    () => summarizeApiKeyVaultCounts(apiKeyState, hasSystemEnvKey, poolClockMs),
-    [apiKeyState, hasSystemEnvKey, poolClockMs]
+    () => summarizeApiKeyVaultCounts(apiKeyState, effectiveHasSystemEnvKey, poolClockMs),
+    [apiKeyState, effectiveHasSystemEnvKey, poolClockMs]
   );
 
   const activeKeyEffectiveStatus = useMemo(
@@ -2537,7 +2583,26 @@ export default function App() {
       if (err instanceof StudioApiError) {
         if (isZeroConfigTerminalError(err)) {
           void refreshZeroConfigStatus();
-          const limitNum = err.trialLimit ?? 10;
+          if (err.code === 'PAID_USER_BYOK_REQUIRED') {
+            setProgress({
+              stage: 'error',
+              message: err.message,
+              detail:
+                'Tài khoản Pro/Agency cần thêm tối thiểu 1 Gemini API Key cá nhân (miễn phí, tạo trong 60 giây) để chạy tốc độ cao không giới hạn.',
+            });
+            pushToast(
+              'warning',
+              'Cần thêm Gemini API Key cá nhân',
+              err.message,
+              {
+                label: 'Thêm API Key (60s)',
+                onClick: () => openApiKeyModal('bulk', { expandGuide: true }),
+              }
+            );
+            openApiKeyModal('bulk', { expandGuide: true });
+            return;
+          }
+          const limitNum = err.trialLimit ?? 5;
           const durSec = err.maxDurationSec ?? 0;
           setProgress({
             stage: 'error',
@@ -2861,7 +2926,7 @@ export default function App() {
     updateApiKeyStateSync((prev) => {
       const nextKeys = prev.keys.filter((k) => k.id !== keyId);
       const nextActive =
-        prev.activeKeyId === keyId ? SYSTEM_KEY_ID : prev.activeKeyId;
+        prev.activeKeyId === keyId ? (nextKeys[0]?.id ?? SYSTEM_KEY_ID) : prev.activeKeyId;
       return {
         ...prev,
         keys: nextKeys,
@@ -2870,6 +2935,22 @@ export default function App() {
     });
     pushToast('info', 'Đã xóa API Key khỏi kho tài khoản');
   };
+
+  const handleUpdateGroqApiKey = useCallback(
+    (groqKey: string) => {
+      const cleaned = groqKey.trim();
+      updateApiKeyStateSync((prev) => {
+        const next = { ...prev };
+        if (cleaned) {
+          next.groqApiKey = cleaned;
+        } else {
+          delete next.groqApiKey;
+        }
+        return next;
+      });
+    },
+    [updateApiKeyStateSync]
+  );
 
   const handleDeleteApiKeys = (keyIds: string[]) => {
     if (keyIds.length === 0) return;
@@ -3162,9 +3243,26 @@ export default function App() {
         }
       }
 
+      const isPaidNonAdmin =
+        latestProfile.role !== 'admin' &&
+        (latestProfile.plan === 'pro' || latestProfile.plan === 'agency');
+      if (isPaidNonAdmin && apiKeyStateRef.current.keys.length === 0) {
+        pushToast(
+          'warning',
+          'Cần thêm Gemini API Key cá nhân',
+          'Tài khoản Pro/Agency chạy hoàn toàn bằng Gemini API Key cá nhân (miễn phí, lấy trong 60 giây) để đạt tốc độ cao không giới hạn.',
+          {
+            label: 'Thêm API Key (60s)',
+            onClick: () => openApiKeyModal('bulk', { expandGuide: true }),
+          }
+        );
+        openApiKeyModal('bulk', { expandGuide: true });
+        return false;
+      }
+
       return true;
     },
-    [handleForceSignOut, pushToast]
+    [handleForceSignOut, openApiKeyModal, pushToast]
   );
   ensureActionAllowedRef.current = ensureActionAllowed;
 
@@ -4319,6 +4417,232 @@ export default function App() {
           signal: activeSig,
         });
       };
+
+      // Progress Step 2/3 (Fastest 0-cost BYOK Hybrid Path):
+      // Prioritize Groq Whisper BYOK (Step 1A) -> Gemini Step 1B (1-4 character inference + keyframes + Khmer translation)
+      // whenever user has saved a personal Groq API key; fall back silently to Gemini flow on any issue.
+      if (!built) {
+        const personalGroqKey = apiKeyStateRef.current.groqApiKey?.trim() || '';
+        const hasAudioSourceForGroq =
+          Boolean(prepared.monoSamples && prepared.sampleRate) ||
+          (prepared.transport === 'inline' && Boolean(prepared.base64)) ||
+          (prepared.transport === 'files_api' && Boolean(prepared.blob));
+
+        if (personalGroqKey.length >= 20 && hasAudioSourceForGroq) {
+          if (signal.aborted) return { ok: false };
+          const groqTotalStartedAt = performance.now();
+          try {
+            setMediaStepIndex(2);
+            setMediaStepLabel('2/3: Đang bóc băng siêu tốc bằng Groq Whisper...');
+            setProgress({
+              stage: 'translating',
+              message: '2/3: Đang bóc băng siêu tốc bằng Groq Whisper...',
+              currentStep: 2,
+              totalSteps: 3,
+            });
+
+            const downsampleMonoLinear = (
+              input: Float32Array,
+              fromRate: number,
+              toRate: number
+            ): Float32Array => {
+              if (toRate >= fromRate || input.length === 0) return input;
+              const ratio = fromRate / toRate;
+              const outLen = Math.max(1, Math.floor(input.length / ratio));
+              const out = new Float32Array(outLen);
+              for (let i = 0; i < outLen; i++) {
+                const srcPos = i * ratio;
+                const idx = Math.floor(srcPos);
+                const frac = srcPos - idx;
+                const a = input[idx] ?? 0;
+                const b = input[Math.min(idx + 1, input.length - 1)] ?? a;
+                out[i] = a + (b - a) * frac;
+              }
+              return out;
+            };
+
+            const buildGroqAudioBlob = async (): Promise<{ blob: Blob; fileName: string } | null> => {
+              if (prepared.monoSamples && prepared.sampleRate) {
+                let targetRate = prepared.sampleRate;
+                let samplesToEncode = prepared.monoSamples;
+                const estBytesAtCurrent = samplesToEncode.length * 2 + 44;
+                if (estBytesAtCurrent > GROQ_MAX_AUDIO_BYTES) {
+                  for (const candidateRate of [12000, 8000]) {
+                    if (candidateRate < targetRate) {
+                      const downsampled = downsampleMonoLinear(
+                        prepared.monoSamples,
+                        prepared.sampleRate,
+                        candidateRate
+                      );
+                      if (downsampled.length * 2 + 44 <= GROQ_MAX_AUDIO_BYTES) {
+                        samplesToEncode = downsampled;
+                        targetRate = candidateRate;
+                        break;
+                      }
+                    }
+                  }
+                }
+                if (samplesToEncode.length * 2 + 44 > GROQ_MAX_AUDIO_BYTES) {
+                  return null;
+                }
+                const wavAb = await encodeWav16BitPcmAsync([samplesToEncode], targetRate);
+                return {
+                  blob: new Blob([wavAb], { type: 'audio/wav' }),
+                  fileName: 'audio_mono.wav',
+                };
+              }
+              if (prepared.transport === 'inline' && prepared.base64) {
+                const ab = base64ToArrayBuffer(prepared.base64);
+                if (ab.byteLength === 0 || ab.byteLength > GROQ_MAX_AUDIO_BYTES) return null;
+                return {
+                  blob: new Blob([ab], { type: prepared.mimeType || 'audio/wav' }),
+                  fileName: 'audio_inline.wav',
+                };
+              }
+              if (
+                prepared.transport === 'files_api' &&
+                prepared.blob &&
+                prepared.blob.size > 0 &&
+                prepared.blob.size <= GROQ_MAX_AUDIO_BYTES
+              ) {
+                return {
+                  blob: prepared.blob,
+                  fileName: targetFile.name || 'media_audio.mp4',
+                };
+              }
+              return null;
+            };
+
+            const needGroqKeyframes =
+              isVideoMedia(targetFile.name, targetFile.type) && visualKeyframes.length === 0;
+            const [groqAudioAsset, fetchedGroqKeyframes] = await Promise.all([
+              buildGroqAudioBlob(),
+              needGroqKeyframes
+                ? getOrExtractVisualKeyframes(targetFile).catch(() => [] as VisualKeyframe[])
+                : Promise.resolve(visualKeyframes),
+            ]);
+            if (signal.aborted) return { ok: false };
+
+            if (fetchedGroqKeyframes.length > 0 && visualKeyframes.length === 0) {
+              visualKeyframes = fetchedGroqKeyframes;
+              effectiveVisualKeyframes = selectEffectiveVisualKeyframes(visualKeyframes);
+            }
+
+            if (groqAudioAsset) {
+              const groqSttStartedAt = performance.now();
+              const groqRes = await transcribeAudioWithGroqWhisper({
+                apiKey: personalGroqKey,
+                audioBlob: groqAudioAsset.blob,
+                fileName: groqAudioAsset.fileName,
+                signal,
+              });
+              if (signal.aborted) return { ok: false };
+              const groqSttMs = Math.max(0, performance.now() - groqSttStartedAt);
+
+              const groqLines = buildGroqTranscriptForGeminiStep1B(groqRes);
+              if (groqLines.length >= 1) {
+                setMediaStepLabel(
+                  `2/3: Đã khóa mốc giờ (${groqLines.length} câu) — AI đang phân vai & dịch khẩu ngữ Khmer...`
+                );
+                setProgress({
+                  stage: 'translating',
+                  message: `2/3: Đã khóa mốc giờ (${groqLines.length} câu) — AI đang phân vai & dịch khẩu ngữ Khmer...`,
+                  currentStep: 2,
+                  totalSteps: 3,
+                });
+
+                const groqTranscriptPayload: TranscribedMediaStageResult = {
+                  detectedMode: forcedSpeakerMode ?? 'single',
+                  speakerCount: 1,
+                  speakersSummary: '',
+                  detectedLanguage: groqRes.language || 'unknown',
+                  title: targetFile.name.replace(/\.[^.]+$/, '') || 'Kịch bản lồng tiếng',
+                  contextSummary: '',
+                  relationship: '',
+                  characters: [],
+                  segments: groqLines.map((row) => ({
+                    s: row.s,
+                    e: row.e,
+                    p: 'spk_1',
+                    v: row.text,
+                  })),
+                  modelUsed: groqRes.modelUsed,
+                };
+
+                analysisApiCallsUsed += 1;
+                const step1BStartedAt = performance.now();
+                const groqTranslated = await translateTranscriptToKhmer({
+                  transcript: groqTranscriptPayload,
+                  context: selectedContext,
+                  analysisModel: activeTranslationQuality === 'pro' ? 'gemini-2.5-pro' : 'auto',
+                  inferCharactersFromTranscript: true,
+                  forcedSpeakerMode,
+                  visualKeyframes:
+                    fetchedGroqKeyframes.length > 0 ? fetchedGroqKeyframes.slice(0, 3) : undefined,
+                  glossary: glossaryRef.current,
+                  signal,
+                });
+                if (signal.aborted) return { ok: false };
+                const step1BMs = Math.max(0, performance.now() - step1BStartedAt);
+
+                const builtFromGroq = buildCastAndLinesFromMediaAnalysis(groqTranslated, {
+                  forcedSpeakerMode,
+                });
+                if (builtFromGroq.lines.length > 0) {
+                  result = groqTranslated;
+                  built = builtFromGroq;
+                  addDiagnosticLog({
+                    level: 'success',
+                    category: 'media',
+                    message: `Hybrid Groq Whisper → Gemini Step 1B thành công (${builtFromGroq.lines.length} câu · ${builtFromGroq.characters.length} vai · Groq ${(groqSttMs / 1000).toFixed(1)}s + Dịch ${(step1BMs / 1000).toFixed(1)}s)`,
+                    durationMs: Math.max(0, performance.now() - groqTotalStartedAt),
+                  });
+                } else {
+                  addDiagnosticLog({
+                    level: 'warn',
+                    category: 'media',
+                    message:
+                      'Groq Whisper → Gemini Step 1B trả về 0 câu hợp lệ — tự động chuyển về luồng Gemini chuẩn.',
+                  });
+                }
+              } else {
+                addDiagnosticLog({
+                  level: 'warn',
+                  category: 'media',
+                  message:
+                    'Groq Whisper không nhận diện được câu thoại nào — tự động chuyển về luồng Gemini chuẩn.',
+                });
+              }
+            } else {
+              addDiagnosticLog({
+                level: 'warn',
+                category: 'media',
+                message:
+                  'Âm thanh vượt giới hạn 24 MB của Groq Whisper — tự động chuyển mượt sang luồng Gemini chuẩn.',
+              });
+            }
+          } catch (groqErr) {
+            if (signal.aborted || isAbortError(groqErr)) {
+              return { ok: false };
+            }
+            if (isZeroConfigTerminalError(groqErr)) {
+              throw groqErr;
+            }
+            const safeErrMsg = scrubGroqErrorText(
+              groqErr instanceof Error ? groqErr.message : String(groqErr ?? 'Lỗi không xác định'),
+              personalGroqKey
+            );
+            addDiagnosticLog({
+              level: 'warn',
+              category: 'media',
+              message:
+                'Groq Whisper tạm gián đoạn — tự động chuyển mượt về luồng phân tích Gemini chuẩn.',
+              detail: safeErrMsg,
+              durationMs: Math.max(0, performance.now() - groqTotalStartedAt),
+            });
+          }
+        }
+      }
 
       // Progress Step 2/3: Long-video Chunk-0 Character Lock + Parallel Remaining Chunks (>40s)
       // OR forced 12kHz WAV inline chunking in 0-BYOK Trial mode (Vercel serverless has no /api/analyze-media/upload)
@@ -9713,7 +10037,10 @@ export default function App() {
               setApiKeyModalExpandGuide(false);
             }}
             apiKeyState={apiKeyState}
-            hasSystemEnvKey={hasSystemEnvKey}
+            hasSystemEnvKey={effectiveHasSystemEnvKey}
+            isPaidByokRequired={isPaidByokOnly}
+            guideVideoUrl={zeroConfigStatus?.guideVideoUrl ?? null}
+            onUpdateGroqApiKey={handleUpdateGroqApiKey}
             onAddKey={handleAddApiKey}
             onBulkAddKeys={handleBulkAddKeys}
             onSelectActiveKey={handleSelectActiveKey}

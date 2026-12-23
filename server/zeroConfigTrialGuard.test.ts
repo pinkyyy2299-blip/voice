@@ -57,11 +57,11 @@ describe('zeroConfigTrialGuard', () => {
     resetSystemKeyPoolStateForTesting();
   });
 
-  it('uses updated 3-day trial daily defaults (10 videos/day, 250 followups/day, 3 Demucs/day, 0s default duration cap)', () => {
-    assert.equal(ZERO_CONFIG_MAX_VIDEOS, 10);
-    assert.equal(ZERO_CONFIG_MAX_FOLLOWUP_CALLS, 250);
+  it('uses updated commercial 3-day trial daily defaults (5 videos/day, 150 followups/day, 0 Demucs/day, 0s default duration cap)', () => {
+    assert.equal(ZERO_CONFIG_MAX_VIDEOS, 5);
+    assert.equal(ZERO_CONFIG_MAX_FOLLOWUP_CALLS, 150);
     assert.equal(ZERO_CONFIG_MAX_DURATION_SEC, 0);
-    assert.equal(ZERO_CONFIG_MAX_DEMUCS_PER_DAY, 3);
+    assert.equal(ZERO_CONFIG_MAX_DEMUCS_PER_DAY, 0);
   });
 
   it('disables 0-Config trial when server pool & GEMINI_API_KEY are empty', async () => {
@@ -153,7 +153,7 @@ describe('zeroConfigTrialGuard', () => {
     assert.equal(status.maxDurationSec, 60);
   });
 
-  it('enforces exact 10-video daily limit with same-job idempotency, grace window, and automatic Vietnam midnight reset', async () => {
+  it('enforces exact 5-video daily limit with same-job idempotency, grace window, and automatic Vietnam midnight reset', async () => {
     const env = { GEMINI_API_KEY: 'server-key' };
     // 2026-04-15T15:00:00Z = 2026-04-15 22:00:00 VN
     const day1Ms = Date.parse('2026-04-15T15:00:00.000Z');
@@ -183,7 +183,7 @@ describe('zeroConfigTrialGuard', () => {
     assert.equal(r1Retry.allowed, true);
     if (r1Retry.allowed) assert.equal(r1Retry.used, 1);
 
-    // Videos 2..10
+    // Videos 2..5
     for (let i = 2; i <= ZERO_CONFIG_MAX_VIDEOS; i++) {
       const r = await enforceZeroConfigTrialAccess({
         auth: LOCAL_USER,
@@ -201,33 +201,33 @@ describe('zeroConfigTrialGuard', () => {
       }
     }
 
-    // Follow-up TTS for Video 10 within grace window MUST still succeed
-    const tts10 = await enforceZeroConfigTrialAccess({
+    // Follow-up TTS for Video 5 within grace window MUST still succeed
+    const tts5 = await enforceZeroConfigTrialAccess({
       auth: LOCAL_USER,
       customApiKey: null,
       consumeSlot: false,
-      jobId: 'vid-10',
+      jobId: 'vid-5',
       env,
       nowMs: day1Ms + 90_000,
     });
-    assert.equal(tts10.allowed, true);
+    assert.equal(tts5.allowed, true);
 
-    // Video 11 on same VN day MUST be blocked with 403 ZERO_CONFIG_TRIAL_EXHAUSTED
-    const r11 = await enforceZeroConfigTrialAccess({
+    // Video 6 on same VN day MUST be blocked with 403 ZERO_CONFIG_TRIAL_EXHAUSTED
+    const r6 = await enforceZeroConfigTrialAccess({
       auth: LOCAL_USER,
       customApiKey: null,
       consumeSlot: true,
-      jobId: 'vid-11',
+      jobId: 'vid-6',
       videoDurationSec: 20,
       env,
       nowMs: day1Ms + 100_000,
     });
-    assert.equal(r11.allowed, false);
-    if (r11.allowed === false) {
-      assert.equal(r11.status, 403);
-      assert.equal(r11.code, 'ZERO_CONFIG_TRIAL_EXHAUSTED');
-      assert.equal(r11.trialUsed, 10);
-      assert.equal(r11.trialLimit, 10);
+    assert.equal(r6.allowed, false);
+    if (r6.allowed === false) {
+      assert.equal(r6.status, 403);
+      assert.equal(r6.code, 'ZERO_CONFIG_TRIAL_EXHAUSTED');
+      assert.equal(r6.trialUsed, 5);
+      assert.equal(r6.trialLimit, 5);
     }
 
     // Follow-up TTS after grace window expires on same day MUST also be blocked
@@ -235,7 +235,7 @@ describe('zeroConfigTrialGuard', () => {
       auth: LOCAL_USER,
       customApiKey: null,
       consumeSlot: false,
-      jobId: 'vid-10',
+      jobId: 'vid-5',
       env,
       nowMs: day1Ms + 45 * 60 * 1000,
     });
@@ -245,8 +245,8 @@ describe('zeroConfigTrialGuard', () => {
     const day2Ms = Date.parse('2026-04-15T17:05:00.000Z');
     const day2Status = await getZeroConfigTrialStatus(LOCAL_USER, env, fetch, day2Ms);
     assert.equal(day2Status.dailyUsed, 0);
-    assert.equal(day2Status.dailyLimit, 10);
-    assert.equal(day2Status.remaining, 10);
+    assert.equal(day2Status.dailyLimit, 5);
+    assert.equal(day2Status.remaining, 5);
 
     const day2First = await enforceZeroConfigTrialAccess({
       auth: LOCAL_USER,
@@ -260,7 +260,7 @@ describe('zeroConfigTrialGuard', () => {
     assert.equal(day2First.allowed, true);
     if (day2First.allowed) {
       assert.equal(day2First.used, 1);
-      assert.equal(day2First.remaining, 9);
+      assert.equal(day2First.remaining, 4);
     }
   });
 
@@ -402,10 +402,10 @@ describe('zeroConfigTrialGuard', () => {
     assert.equal(status.poolKeyCount, 1);
   });
 
-  it('allows up to 250 follow-up TTS/preview calls per day with used=0, then blocks the 251st with ZERO_CONFIG_TRIAL_EXHAUSTED', async () => {
+  it('allows up to 150 follow-up TTS/preview calls per day with used=0, then blocks the 151st with ZERO_CONFIG_TRIAL_EXHAUSTED', async () => {
     const env = { GEMINI_API_KEY: 'server-key' };
     const t0 = Date.parse('2026-04-15T05:00:00.000Z');
-    assert.equal(ZERO_CONFIG_MAX_FOLLOWUP_CALLS, 250);
+    assert.equal(ZERO_CONFIG_MAX_FOLLOWUP_CALLS, 150);
 
     for (let i = 1; i <= ZERO_CONFIG_MAX_FOLLOWUP_CALLS; i++) {
       const res = await enforceZeroConfigTrialAccess({
@@ -421,17 +421,17 @@ describe('zeroConfigTrialGuard', () => {
       }
     }
 
-    const blocked251 = await enforceZeroConfigTrialAccess({
+    const blocked151 = await enforceZeroConfigTrialAccess({
       auth: LOCAL_USER,
       customApiKey: null,
       consumeSlot: false,
       env,
       nowMs: t0 + 300_000,
     });
-    assert.equal(blocked251.allowed, false);
-    if (blocked251.allowed === false) {
-      assert.equal(blocked251.status, 403);
-      assert.equal(blocked251.code, 'ZERO_CONFIG_TRIAL_EXHAUSTED');
+    assert.equal(blocked151.allowed, false);
+    if (blocked151.allowed === false) {
+      assert.equal(blocked151.status, 403);
+      assert.equal(blocked151.code, 'ZERO_CONFIG_TRIAL_EXHAUSTED');
     }
   });
 
@@ -481,5 +481,89 @@ describe('zeroConfigTrialGuard', () => {
     assert.equal(status.poolSource, 'env_fallback');
     assert.equal(status.poolKeyCount, 3);
     assert.equal(JSON.stringify(status).includes('AIzaSyDiagEnvKey'), false);
+  });
+
+  it('strictly locks paid non-admin accounts (pro/agency) to BYOK: 403 PAID_USER_BYOK_REQUIRED without calling pool, and status returns requiresByok=true + guideVideoUrl', async () => {
+    const proUser: ActiveUserAuthSuccess = {
+      ok: true,
+      userId: 'pro-user-1',
+      email: 'pro@customer.vn',
+      role: 'user',
+      plan: 'pro',
+      mode: 'local',
+    };
+    const agencyUser: ActiveUserAuthSuccess = {
+      ok: true,
+      userId: 'agency-user-1',
+      email: 'agency@customer.vn',
+      role: 'user',
+      plan: 'agency',
+      mode: 'local',
+    };
+    const guideUrl = 'https://drive.google.com/file/d/1ABCdemoGuideVideo/view';
+    setLocalTrialPoolConfigOverride({
+      ...DEFAULT_TRIAL_KEY_POOL_CONFIG,
+      guideVideoUrl: guideUrl,
+    });
+    const env = { GEMINI_API_KEY: 'server-key-must-never-be-used-by-paid' };
+
+    let fetchCalls = 0;
+    const spyFetch: typeof fetch = async () => {
+      fetchCalls += 1;
+      throw new Error('fetch should not be called when blocking paid user without BYOK');
+    };
+
+    for (const paidAuth of [proUser, agencyUser]) {
+      const blocked = await enforceZeroConfigTrialAccess({
+        auth: paidAuth,
+        customApiKey: null,
+        consumeSlot: true,
+        videoDurationSec: 30,
+        env,
+        fetchImpl: spyFetch,
+      });
+      assert.equal(blocked.allowed, false);
+      if (blocked.allowed === false) {
+        assert.equal(blocked.status, 403);
+        assert.equal(blocked.code, 'PAID_USER_BYOK_REQUIRED');
+        assert.equal(blocked.trialLimit, 0);
+      }
+      assert.equal(fetchCalls, 0);
+
+      // Supplying personal BYOK immediately bypasses cleanly
+      const allowedWithKey = await enforceZeroConfigTrialAccess({
+        auth: paidAuth,
+        customApiKey: 'AIzaSyPersonalPaidKey1234567890',
+        consumeSlot: true,
+        videoDurationSec: 180,
+        env,
+        fetchImpl: spyFetch,
+      });
+      assert.equal(allowedWithKey.allowed, true);
+      if (allowedWithKey.allowed) {
+        assert.equal(allowedWithKey.bypassed, true);
+      }
+
+      const status = await getZeroConfigTrialStatus(paidAuth, env);
+      assert.equal(status.enabled, false);
+      assert.equal(status.requiresByok, true);
+      assert.equal(status.limit, 0);
+      assert.equal(status.dailyLimit, 0);
+      assert.equal(status.remaining, 0);
+      assert.equal(status.poolSource, 'none');
+      assert.equal(status.poolKeyCount, 0);
+      assert.equal(status.guideVideoUrl, guideUrl);
+    }
+
+    // Admin with agency plan MUST still be exempt and allowed cleanly
+    const adminAccess = await enforceZeroConfigTrialAccess({
+      auth: LOCAL_ADMIN,
+      customApiKey: null,
+      consumeSlot: true,
+      videoDurationSec: 180,
+      env,
+    });
+    assert.equal(adminAccess.allowed, true);
+    if (adminAccess.allowed) assert.equal(adminAccess.bypassed, true);
   });
 });

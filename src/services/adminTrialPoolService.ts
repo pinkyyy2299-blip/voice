@@ -31,6 +31,7 @@ export interface AdminTrialPoolConfigDto {
   maxFollowupCallsPerDay: number;
   maxVideoDurationSec: number;
   maxDemucsPerDay: number;
+  guideVideoUrl?: string | null;
 }
 
 export interface AdminTrialPoolResponse {
@@ -58,6 +59,7 @@ export interface AdminTrialPoolSavePayload {
   maxFollowupCallsPerDay: number;
   maxVideoDurationSec: number;
   maxDemucsPerDay: number;
+  guideVideoUrl?: string | null;
   rawSystemKeys?: string;
   clearSystemKeys?: boolean;
 }
