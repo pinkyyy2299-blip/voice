@@ -70,7 +70,7 @@ import {
   subscribeKeyModelQuotas,
   type KeyTierBadgeStatus,
 } from '../utils/geminiModelSelector';
-import { fetchZeroConfigStatus, testGeminiApiKey } from '../services/studioApi';
+import { fetchZeroConfigStatus, testGeminiApiKey, geminiKeyFingerprint, type FreeAiProviderAvailability, type GeminiBudgetStatus } from '../services/studioApi';
 
 export type ApiKeyModalTab = 'single' | 'bulk';
 
@@ -104,6 +104,10 @@ interface ApiKeyManagerModalProps {
   onResetAllStatuses: () => void;
   syncState?: AccountSyncState;
   authMode?: AuthBackendMode;
+  freeAiStatus?: Partial<FreeAiProviderAvailability>;
+  geminiBudgetStatus?: GeminiBudgetStatus;
+  azureFallbackConsent?: boolean;
+  onAzureFallbackConsent?: (enabled:boolean)=>void;
   onNotify: (
     tone: 'success' | 'error' | 'info' | 'warning',
     title: string,
@@ -177,6 +181,10 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   onResetAllStatuses,
   syncState = 'synced',
   authMode = 'local',
+  freeAiStatus = {},
+  geminiBudgetStatus,
+  azureFallbackConsent = false,
+  onAzureFallbackConsent,
   onNotify,
 }) => {
   const [activeTab, setActiveTab] = useState<ApiKeyModalTab>(initialTab);
@@ -1239,6 +1247,22 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
       <div className="w-full max-w-4xl max-h-[90vh] flex flex-col rounded-2xl bg-white dark:bg-[#111A2E] border border-slate-200 dark:border-white/10 shadow-2xl overflow-hidden">
         {/* ================= STICKY TOP HEADER + FILTER PILLS + SUB-TOOLBAR ================= */}
         <div className="shrink-0 border-b border-slate-200 dark:border-white/10 bg-white dark:bg-[#111A2E] z-10">
+          <div className="mx-3 mt-3 rounded-lg border border-cyan-500/25 p-2 text-xs text-slate-700 dark:text-slate-300">
+            <div><strong>Gemini Auto:</strong> nhận diện model hỗ trợ yêu cầu, ưu tiên Flash-Lite cho dịch và bỏ qua quota đã biết đang hết. Số RPD chưa có dữ liệu từ Google được ghi là chưa xác minh.</div>
+            <div>Ngân sách theo project: {freeAiStatus.geminiManagedQuota ? 'đã cấu hình' : 'chưa cấu hình'}.
+              {geminiBudgetStatus?.managed && <span> Ước tính lượt ngày còn lại (tính các lượt qua web): {geminiBudgetStatus.models?.map(m=>m.model+': '+m.remainingDay+'/'+m.rpd).join(' · ')}</span>}
+              {freeAiStatus.geminiManagedQuota && !geminiBudgetStatus?.managed && <span> Project hiện tại chưa xác minh.</span>}
+              {isAdmin && <button type="button" className="ml-2 underline" onClick={async ()=>{
+                const active=apiKeyState.keys.find(k=>k.id===apiKeyState.activeKeyId);
+                if(!active){onNotify('info','Chọn một key cá nhân trước');return;}
+                try{const hash=await geminiKeyFingerprint(active.key);await navigator.clipboard.writeText(hash);onNotify('success','Đã sao chép mã SHA-256 của key','Dùng mã này khi đăng ký project, không phải API key gốc.');}
+                catch{onNotify('warning','Không thể sao chép mã nhận diện');}
+              }}>Sao chép mã nhận diện key</button>}
+            </div>
+            <strong>AI miễn phí dự phòng:</strong> Azure Translator {freeAiStatus.azureTranslate ? 'đã cấu hình' : 'chưa cấu hình'} · Azure Speech {freeAiStatus.azureSpeech ? 'đã cấu hình' : 'chưa cấu hình'}.
+            {(freeAiStatus.azureTranslate||freeAiStatus.azureSpeech)&&<label className="mt-1 flex items-start gap-2"><input type="checkbox" checked={azureFallbackConsent} onChange={e=>onAzureFallbackConsent?.(e.target.checked)} />Cho phép gửi lời thoại/văn bản sang Azure để xử lý dự phòng. Chỉ bật cho nội dung có quyền xử lý.</label>}
+            {isAdmin && <span> Chỉ bật khi tài nguyên Azure là F0 và đã thiết lập ngân sách Supabase. Không tự chuyển sang gói trả phí.</span>}
+          </div>
           {/* Header Row: Title + 3 Clickable Filter Pills + Backup/Close */}
           <div className="px-4 sm:px-5 pt-4 pb-3 flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex flex-wrap items-center gap-2 min-w-0">

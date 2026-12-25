@@ -212,6 +212,9 @@ import {
   registerApiKeyExecutionContext,
   setActiveZeroConfigJobId,
   setServerHasSystemApiKey,
+  setFreeAiProviderAvailability,
+  type FreeAiProviderAvailability,
+  type GeminiBudgetStatus,
   StudioApiError,
   SYSTEM_TRIAL_OVERLOAD_MESSAGE,
   QUOTA_UNALLOCATED_MESSAGE,
@@ -512,8 +515,15 @@ export default function App() {
     useState<SupabaseConnectionDiagnostics>(() => getSupabaseConnectionDiagnostics());
   const [authLoading, setAuthLoading] = useState<boolean>(true);
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
+  const [azureFallbackConsent, setAzureFallbackConsent] = useState(false);
   const currentUserRef = useRef<UserProfile | null>(currentUser);
   currentUserRef.current = currentUser;
+  useEffect(() => {
+    try { setAzureFallbackConsent(Boolean(currentUser?.id && localStorage.getItem('khmer_azure_consent_'+currentUser.id)==='1')); }
+    catch { setAzureFallbackConsent(false); }
+    setGeminiBudgetStatus(undefined);
+  }, [currentUser?.id]);
+
   const [isPasswordRecoveryMode, setIsPasswordRecoveryMode] = useState<boolean>(false);
   const [forcedLogoutNotice, setForcedLogoutNotice] = useState<string | null>(null);
   const [isLicenseModalOpen, setIsLicenseModalOpen] = useState<boolean>(false);
@@ -546,6 +556,8 @@ export default function App() {
   const [hasSystemEnvKey, setHasSystemEnvKey] = useState(false);
   const hasSystemEnvKeyRef = useRef(false);
   hasSystemEnvKeyRef.current = hasSystemEnvKey;
+  const [geminiBudgetStatus, setGeminiBudgetStatus] = useState<GeminiBudgetStatus | undefined>(undefined);
+  const [freeAiStatus, setFreeAiStatus] = useState<Partial<FreeAiProviderAvailability>>({});
   const [hasVocalRemovalApi, setHasVocalRemovalApi] = useState<boolean | undefined>(undefined);
   const [zeroConfigStatus, setZeroConfigStatus] = useState<ZeroConfigTrialStatus | null>(null);
   const zeroConfigStatusRef = useRef<ZeroConfigTrialStatus | null>(null);
@@ -1491,15 +1503,19 @@ export default function App() {
     let cancelled = false;
     fetch('/api/health', { cache: 'no-store' })
       .then((res) => (res.status === 200 ? res.json() : null))
-      .then((data: { hasApiKey?: boolean; hasVocalRemovalApi?: boolean } | null) => {
+      .then((data: { hasApiKey?: boolean; hasVocalRemovalApi?: boolean; freeAiProviders?: Partial<FreeAiProviderAvailability> } | null) => {
         if (cancelled) return;
         if (!data || typeof data !== 'object') {
           setHasSystemEnvKey(false);
           setServerHasSystemApiKey(false);
+          setFreeAiProviderAvailability(null);
+          setFreeAiStatus({});
           // Keep hasVocalRemovalApi as undefined so extractInstrumentalTrack still probes /api/remove-vocals
           return;
         }
         const available = Boolean(data.hasApiKey);
+        setFreeAiProviderAvailability(data.freeAiProviders);
+        setFreeAiStatus(data.freeAiProviders || {});
         setHasSystemEnvKey(available);
         setServerHasSystemApiKey(available);
         if (typeof data.hasVocalRemovalApi === 'boolean') {
@@ -1510,6 +1526,8 @@ export default function App() {
         if (cancelled) return;
         setHasSystemEnvKey(false);
         setServerHasSystemApiKey(false);
+        setFreeAiProviderAvailability(null);
+        setFreeAiStatus({});
         // Keep hasVocalRemovalApi as undefined on network/404 errors so Tier 1 is not prematurely skipped
       });
     return () => {
@@ -1537,6 +1555,16 @@ export default function App() {
   useEffect(() => {
     registerApiKeyExecutionContext({
       getKeyState: () => apiKeyStateRef.current,
+      autoDiscoverModels: true,
+      allowAzureFallback: () => {
+        try {const id=currentUserRef.current?.id;return Boolean(id&&localStorage.getItem('khmer_azure_consent_'+id)==='1');}
+        catch{return false;}
+      },
+      onGeminiBudgetStatus: setGeminiBudgetStatus,
+      canUseServerFreeAi: () => {
+        const user = currentUserRef.current;
+        return Boolean(user && (user.role === 'admin' || user.plan === 'pro' || user.plan === 'agency'));
+      },
       isPaidByokOnly: () => {
         const user = currentUserRef.current;
         return Boolean(
@@ -10179,6 +10207,13 @@ export default function App() {
             onRenameKey={handleRenameApiKey}
             onMoveKey={handleMoveApiKey}
             onToggleAutoRotate={handleToggleAutoRotate}
+            freeAiStatus={freeAiStatus}
+            geminiBudgetStatus={geminiBudgetStatus}
+            azureFallbackConsent={azureFallbackConsent}
+            onAzureFallbackConsent={(enabled)=>{
+              const id=currentUserRef.current?.id; if(!id)return;
+              try{localStorage.setItem('khmer_azure_consent_'+id,enabled?'1':'0');setAzureFallbackConsent(enabled);}catch{setAzureFallbackConsent(false);}
+            }}
             onUpdateKeyStatus={handleUpdateKeyStatus}
             onResetAllStatuses={handleResetAllStatuses}
             syncState={accountSyncState}

@@ -70,6 +70,7 @@ import {
   clearKeyModelQuotasForKey,
   DAILY_COOLDOWN_SEC,
   getEarliestTierRecoveryMs,
+  getCachedDiscoveredModelsForKey,
   getKeyModelQuotaStatus,
   isAccountInvalidKeyError,
   isGlobalModelEndpointUnsupportedError,
@@ -431,6 +432,10 @@ export interface ApiKeyExecutionContext {
   getKeyState: () => ApiKeyState;
   /** Returns true for paid non-admin accounts (pro/agency) that are strictly BYOK-only and must never use System/Admin key pool */
   isPaidByokOnly?: () => boolean;
+  canUseServerFreeAi?: () => boolean;
+  allowAzureFallback?: () => boolean;
+  autoDiscoverModels?: boolean;
+  onGeminiBudgetStatus?: (data: GeminiBudgetStatus) => void;
   getAnalysisModelQueue?: (preferredModel?: string) => string[];
   getDiscoveredModels?: () => string[];
   onActiveExecution?: (event: ActiveExecutionEvent) => void;
@@ -449,8 +454,25 @@ export interface ApiKeyExecutionContext {
 
 let keyExecutionContext: ApiKeyExecutionContext | null = null;
 let roundRobinKeyCursor = 0;
+let nextAutomaticDiscoveryAtMs = 0;
 let serverHasSystemApiKey = false;
 let serverHealthChecked = false;
+export interface FreeAiProviderAvailability {
+  azureTranslate: boolean;
+  azureSpeech: boolean;
+  azureSpeechFirst: boolean;
+  geminiManagedQuota: boolean;
+}
+let freeAiProviders: FreeAiProviderAvailability = { azureTranslate: false, azureSpeech: false, azureSpeechFirst: false, geminiManagedQuota: false };
+export function setFreeAiProviderAvailability(value?: Partial<FreeAiProviderAvailability> | null): void {
+  freeAiProviders = {
+    azureTranslate: value?.azureTranslate === true,
+    azureSpeech: value?.azureSpeech === true,
+    azureSpeechFirst: value?.azureSpeech === true && value?.azureSpeechFirst === true,
+    geminiManagedQuota: value?.geminiManagedQuota === true,
+  };
+}
+
 /**
  * Session-scoped adaptive transport flag:
  * - Default `false`: Personal API Keys call `@google/genai` directly in the browser (0 `/api/*` 404s on Vercel).
@@ -1247,6 +1269,78 @@ async function postServerJson<T>(
   return (await res.json()) as T;
 }
 
+export interface GeminiBudgetStatus {
+  managed: boolean;
+  source: 'unknown' | 'app_budget_estimate';
+  models?: Array<{model:string;rpd:number;rpm:number;remainingDay:number;remainingMinute:number}>;
+}
+export async function geminiKeyFingerprint(key: string): Promise<string> {
+  if (!globalThis.crypto?.subtle) throw new Error('Trình duyệt không hỗ trợ mã nhận diện khóa.');
+  const digest=await globalThis.crypto.subtle.digest('SHA-256',new TextEncoder().encode(key.trim()));
+  return Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('');
+}
+async function readManagedGeminiBudget(key:string,signal?:AbortSignal):Promise<{keySha256:string;status:GeminiBudgetStatus}> {
+  const keySha256=await geminiKeyFingerprint(key);
+  const status=await withTimeout(
+    sig=>postServerJson<GeminiBudgetStatus>('/api/ai?op=free-provider',{task:'gemini-quota-status',keySha256},null,undefined,sig),
+    TIMEOUT_LIST_TEST_MS,signal,'Gemini quota status'
+  );
+  if(typeof status?.managed!=='boolean'||(status.managed&&(!Array.isArray(status.models)||status.models.length===0))) {
+    throw new StudioApiError({status:503,code:'GEMINI_BUDGET_UNAVAILABLE',message:'Không xác nhận được dữ liệu ngân sách Gemini.'});
+  }
+  return {keySha256,status};
+}
+async function reserveManagedGeminiBudget(keySha256:string,model:string,signal?:AbortSignal) {
+  const data=await withTimeout(sig=>postServerJson<{allowed:boolean;remainingDay?:number}>('/api/ai?op=free-provider',{task:'gemini-reserve',keySha256,model},null,model,sig),
+    TIMEOUT_LIST_TEST_MS,signal,'Gemini quota reservation');
+  if(data?.allowed!==true) throw new StudioApiError({status:503,code:'GEMINI_BUDGET_UNAVAILABLE',message:'Không giữ được chỗ quota; chưa gọi Gemini.'});
+  return data;
+}
+
+function canTryAzureForError(error: unknown): boolean {
+  return error instanceof StudioApiError && !isAbortError(error) &&
+    !isZeroConfigTerminalError(error) && !error.isInvalidKey &&
+    (error.status === 429 || error.isTransientOverload || error.isTimeout);
+}
+
+export async function runWithOptionalAzure<T>(
+  task: 'translate-transcript' | 'tts-line' | 'tts-multispeaker',
+  payload: Record<string, unknown>,
+  runGemini: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  const allowed = keyExecutionContext?.canUseServerFreeAi?.() === true && keyExecutionContext?.allowAzureFallback?.() !== false &&
+    (task === 'translate-transcript' ? freeAiProviders.azureTranslate : freeAiProviders.azureSpeech);
+  if (!allowed) return runGemini();
+  const callAzure = () => withTimeout(
+    (sig) => postServerJson<T>('/api/ai?op=free-provider', {task,...payload}, null, 'azure-f0', sig),
+    40000, signal, 'Azure F0 fallback'
+  );
+  const firstAzure = task !== 'translate-transcript' && freeAiProviders.azureSpeechFirst;
+  if (signal?.aborted) throw createStudioAbortError();
+  if (firstAzure) {
+    try { return await callAzure(); }
+    catch (error) {
+      if (signal?.aborted || isAbortError(error)) throw error;
+      // No repeat Azure request after rejection; use the existing Gemini path once.
+      addDiagnosticLog({level:'warn',category:'rotation',message:'Azure F0 không khả dụng; thử nguồn Gemini.'});
+      return runGemini();
+    }
+  }
+  try { return await runGemini(); }
+  catch (originalError) {
+    if (signal?.aborted || !canTryAzureForError(originalError)) throw originalError;
+    addDiagnosticLog({level:'info',category:'rotation',message:'Gemini bị giới hạn hoặc quá tải; thử nguồn Azure F0 đã cấu hình.'});
+    try { return await callAzure(); }
+    catch (azureError) {
+      if (signal?.aborted || isAbortError(azureError)) throw azureError;
+      addDiagnosticLog({level:'warn',category:'rotation',message:'Azure F0 cũng không thể xử lý tác vụ.'});
+      if (azureError instanceof StudioApiError && azureError.status === 429) throw azureError;
+      throw originalError;
+    }
+  }
+}
+
 async function encodeProxyMediaBlob(blob: Blob): Promise<string> {
   if (blob.size > 2.6 * 1024 * 1024) {
     throw new StudioApiError({ status: 413, code: 'MEDIA_PAYLOAD_TOO_LARGE',
@@ -1809,7 +1903,7 @@ export async function executeWithKeyFailover<T>(
   }
 
   throw new StudioApiError({
-    message: 'Không còn API Key hợp lệ để thực hiện yêu cầu.',
+    message: 'Không có cặp API Key/model phù hợp trong phạm vi đã kiểm tra. Không thể xác nhận hạn mức ngày của các model chưa kiểm tra.',
     status: 429,
     isRateLimit: true,
     exhaustedPool: true,
@@ -1981,7 +2075,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
   const isPaidByokOnly = Boolean(ctx?.isPaidByokOnly?.());
 
   const nowStart = getNow();
-  const orderedCandidates: KeyCandidate[] = workingState
+  let orderedCandidates: KeyCandidate[] = workingState
     ? buildOrderedPoolCandidates(workingState, options, nowStart, isPaidByokOnly)
     : isPaidByokOnly
       ? []
@@ -2008,16 +2102,67 @@ export async function executeWithProPriorityAcrossKeys<T>(
     throw createStudioAbortError();
   }
 
-  // Zero-latency startup: run directly against the pinned 2-model plan without proactive models.list().
-  // models.list() is invoked ONLY passively if every pinned model fails with 404/unavailable.
+  // Auto-discovery is metadata only and is scoped to the selected personal credential.
+  // Never probe every key or confuse a models.list result with remaining RPD.
+  const selectedCandidate = orderedCandidates.find(c => c.id === workingState?.activeKeyId && Boolean(c.apiKey)) || orderedCandidates.find(c => Boolean(c.apiKey));
+  const autoModel = !config.preferredModel || config.preferredModel === 'auto';
+  // Registered projects share one central budget across every credential and employee.
+  // Keep this job on its explicitly selected project; don't rotate to other projects to defeat its budget.
+  let managedGemini: {keySha256:string;status:GeminiBudgetStatus} | undefined;
+  if (freeAiProviders.geminiManagedQuota && ctx?.canUseServerFreeAi?.() && selectedCandidate?.apiKey) {
+    managedGemini = await readManagedGeminiBudget(selectedCandidate.apiKey,options?.signal);
+    ctx.onGeminiBudgetStatus?.(managedGemini.status);
+    // An unmapped key remains unknown, and cannot rotate into a registered project without admission.
+    orderedCandidates = [selectedCandidate];
+  }
+
+  if (ctx?.autoDiscoverModels && autoModel && selectedCandidate?.apiKey && !getCachedDiscoveredModelsForKey(selectedCandidate.id, nowStart) && nowStart >= nextAutomaticDiscoveryAtMs) {
+    nextAutomaticDiscoveryAtMs = nowStart + 60_000;
+    const raw = await discoverRawModelsForKey(selectedCandidate.apiKey, options?.signal);
+    if (raw.length) setCachedDiscoveredModelsForKey(selectedCandidate.id, rankProPriorityAnalysisModels(raw), rankProPriorityTtsModels(raw), getNow());
+  }
+  const preferredForAuto = ctx?.autoDiscoverModels && autoModel && config.purpose === 'translate_khmer' && selectedCandidate
+    ? [
+      getVerifiedTranslationModel(selectedCandidate.id, getNow()),
+      'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.8-flash'
+    ].find(model => {
+      if (!model || !isKeyModelAvailable(selectedCandidate.id, model, getNow())) return false;
+      const discovered = getCachedDiscoveredModelsForKey(selectedCandidate.id, getNow());
+      return !discovered?.analysisModels.length || discovered.analysisModels.includes(model);
+    }) : undefined;
+  // Use the existing bounded plan; only add evidence-based preference.
+
   const verifiedPreferredTranslationModel = config.purpose === 'translate_khmer' && (!config.preferredModel || config.preferredModel === 'auto') && orderedCandidates.length === 1
     ? getVerifiedTranslationModel(orderedCandidates[0].id, nowStart)
     : undefined;
-  const tierPlan = buildTieredModelPlan(config.kind, {
+  let tierPlan = buildTieredModelPlan(config.kind, {
     purpose: config.purpose,
-    preferredModel: verifiedPreferredTranslationModel || config.preferredModel,
+    preferredModel: verifiedPreferredTranslationModel || preferredForAuto || config.preferredModel,
     excludeModels: config.excludeModels,
   });
+  if (managedGemini?.status.managed) {
+    const approved = new Map(managedGemini.status.models?.map(m=>[m.model,m]));
+    const relevant = tierPlan.flatMap(g=>g.models).filter(m=>approved.has(m));
+    const hasDayBudget = relevant.some(m=>(approved.get(m)?.remainingDay??0)>0);
+    const usable = new Set(relevant.filter(m=>{
+      const quota=approved.get(m)!;
+      return quota.remainingDay>0&&quota.remainingMinute>0&&quota.rpd>0&&quota.rpm>0;
+    }));
+    tierPlan = tierPlan.map(g=>({...g,models:g.models.filter(m=>usable.has(m))})).filter(g=>g.models.length>0);
+    if (autoModel && config.purpose === 'translate_khmer') {
+      const ranked = tierPlan.flatMap(g=>g.models).sort((a,b)=>
+        (approved.get(b)?.remainingDay??0)-(approved.get(a)?.remainingDay??0));
+      tierPlan=ranked.map(model=>({tier:classifyModelTier(model),models:[model]}));
+    }
+    if (!tierPlan.length) {
+      throw new StudioApiError({
+        status:429,isRateLimit:true,code:hasDayBudget?'GEMINI_BUDGET_RPM':'GEMINI_BUDGET_RPD',
+        message:hasDayBudget?'Các model được cấp ngân sách đang chạm RPM.':'Không còn model phù hợp có ngân sách RPD trong cấu hình project.',
+        detail:'Ngân sách do ứng dụng theo dõi, không phải số dư trực tiếp của Google. Kiểm tra Google AI Studio.',
+        retryAfterSec:hasDayBudget?65:undefined,
+      });
+    }
+  }
 
   if (tierPlan.length === 0) {
     throw new StudioApiError({
@@ -2163,12 +2308,24 @@ export async function executeWithProPriorityAcrossKeys<T>(
         if (!isSystemOnlyCandidate && workingState && (isKeyGloballyInvalid(workingState, candidate.id) || getCandidateEffectiveStatus(candidate, workingState, nowMs) === 'cooldown')) {
           continue;
         }
+        if (ctx?.autoDiscoverModels && autoModel && candidate.apiKey) {
+          const cache = getCachedDiscoveredModelsForKey(candidate.id, nowMs);
+          const supported = config.kind === 'tts' ? cache?.ttsModels : cache?.analysisModels;
+          if (supported?.length && !supported.includes(candidateModel)) {
+            sawModelUnavailable = true;
+            continue;
+          }
+        }
         if (!isSystemOnlyCandidate && !isKeyModelAvailable(candidate.id, candidateModel, nowMs)) {
           const pairStatus = getKeyModelQuotaStatus(candidate.id, candidateModel, nowMs);
-          if (pairStatus.status === 'unavailable') {
+          const zero = isZeroQuotaFreeTierModelError({ status:429, rawError:pairStatus.reason });
+          if (pairStatus.status === 'unavailable' && !zero) {
             sawModelUnavailable = true;
           } else {
             sawRateLimit = true;
+            if (zero && !lastRateLimitError) {
+              lastRateLimitError = new StudioApiError({message:QUOTA_UNALLOCATED_MESSAGE, status:429, isRateLimit:true, rawError:pairStatus.reason,modelAttempted:candidateModel});
+            }
           }
           continue;
         }
@@ -2281,6 +2438,13 @@ export async function executeWithProPriorityAcrossKeys<T>(
           const attemptStartMs = getNow();
           acquireKeyLease(candidate.id, attemptStartMs);
           try {
+            if (managedGemini?.status.managed) {
+              const reservation=await reserveManagedGeminiBudget(managedGemini.keySha256,candidateModel,options?.signal);
+              if(typeof reservation.remainingDay==='number') {
+                managedGemini.status={...managedGemini.status,models:managedGemini.status.models?.map(m=>m.model===candidateModel?{...m,remainingDay:reservation.remainingDay!}:m)};
+                ctx?.onGeminiBudgetStatus?.(managedGemini.status);
+              }
+            }
             const result = await apiTask(candidate, candidateModel, {
               tier: tierGroup.tier,
               pureTextOnly,
@@ -2341,7 +2505,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
             if (isNonRetryablePolicyError(apiErr)) {
               throw apiErr;
             }
-            if (apiErr.status === 413) throw apiErr;
+            if (apiErr.status === 413 || apiErr.code === 'GEMINI_BUDGET_UNAVAILABLE') throw apiErr;
             lastError = apiErr;
             const errNowMs = getNow();
 
@@ -2540,7 +2704,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
                 candidateModel,
                 cooldownSec,
                 errNowMs,
-                apiErr.message
+                raw429Text.slice(0, 1200)
               );
 
               const wasReadyCandidate =
@@ -2931,7 +3095,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
       .map((c) => c.id);
     const allPlannedModelsNow = tierPlan.flatMap((g) => g.models);
     const canTriggerPassive404Rescue =
-      sawModelUnavailable && !sawRateLimit &&
+      !managedGemini?.status.managed && sawModelUnavailable && !sawRateLimit &&
       !sawTransientOverload &&
       timedOutModels.size === 0 &&
       !passive404Rescued;
@@ -3526,7 +3690,6 @@ export function fetchAvailableAnalysisModels(options?: {
     async (candidate) => {
       if (options?.forceRefresh) {
         clearDiscoveredModelsCache(candidate.id);
-        clearKeyModelQuotasForKey(candidate.id);
       }
       const personalKey = candidate.apiKey?.trim() || null;
       const res = await runAdaptivePersonalOrServer<AvailableModelsApiResponse>(
@@ -3683,7 +3846,7 @@ export function synthesizeSingleLineTts(params: {
       ? 'tts_short'
       : 'tts_main';
 
-  return executeWithProPriorityAcrossKeys<TtsApiResponse>(
+  return runWithOptionalAzure<TtsApiResponse>('tts-line', {text:payload.text,gender:payload.gender}, () => executeWithProPriorityAcrossKeys<TtsApiResponse>(
     (candidate, selectedModel, execMeta) => {
       const personalKey = candidate.apiKey?.trim() || null;
       const targetModel = selectedModel || PINNED_TTS_MODELS[0];
@@ -3734,7 +3897,7 @@ export function synthesizeSingleLineTts(params: {
     { kind: 'tts', purpose: ttsPurpose, preferredModel: payload.ttsModel },
     undefined,
     loadBalance || signal ? { loadBalance, signal } : undefined
-  );
+  ), signal);
 }
 
 export function synthesizeMultiSpeakerTts(params: {
@@ -3743,7 +3906,7 @@ export function synthesizeMultiSpeakerTts(params: {
   ttsModel?: TtsModelId;
   signal?: AbortSignal;
 }): Promise<TtsApiResponse> {
-  return executeWithProPriorityAcrossKeys<TtsApiResponse>(
+  return runWithOptionalAzure<TtsApiResponse>('tts-multispeaker', {lines:params.lines,speakers:params.speakers}, () => executeWithProPriorityAcrossKeys<TtsApiResponse>(
     (candidate, selectedModel, execMeta) => {
       const personalKey = candidate.apiKey?.trim() || null;
       const targetModel = selectedModel || PINNED_TTS_MODELS[0];
@@ -3786,7 +3949,7 @@ export function synthesizeMultiSpeakerTts(params: {
     { kind: 'tts', purpose: 'tts_main', preferredModel: params.ttsModel },
     undefined,
     params.signal ? { signal: params.signal } : undefined
-  );
+  ), params.signal);
 }
 
 export function analyzeMediaInline(params: {
@@ -4051,7 +4214,7 @@ export function translateTranscriptToKhmer(params: {
   loadBalance?: 'round_robin';
   signal?: AbortSignal;
 }): Promise<MediaAnalysisApiResponse> {
-  return executeWithProPriorityAcrossKeys<MediaAnalysisApiResponse>(
+  return runWithOptionalAzure<MediaAnalysisApiResponse>('translate-transcript', {transcript:params.transcript}, () => executeWithProPriorityAcrossKeys<MediaAnalysisApiResponse>(
     (candidate, selectedModel) => {
       const personalKey = candidate.apiKey?.trim() || null;
       return runAdaptivePersonalOrServer<MediaAnalysisApiResponse>(
@@ -4103,7 +4266,7 @@ export function translateTranscriptToKhmer(params: {
     params.loadBalance || params.signal
       ? { loadBalance: params.loadBalance, signal: params.signal }
       : undefined
-  );
+  ), params.signal);
 }
 
 export function detectMediaSpeakersInline(params: {
