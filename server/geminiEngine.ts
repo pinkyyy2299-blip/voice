@@ -1237,7 +1237,7 @@ export function sanitizeConfigForModel(
         rawLevel === 'HIGH'
       ) {
         rest.thinkingConfig = {
-          thinkingLevel: rawLevel,
+          thinkingLevel: lower === 'gemini-3.8-flash' && rawLevel === 'MINIMAL' ? 'LOW' : rawLevel,
         };
       }
     }

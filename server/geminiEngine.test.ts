@@ -879,7 +879,7 @@ test('sanitizeConfigForModel prevents thinkingLevel/thinkingBudget cross-model 4
     ...baseCfg,
     thinkingConfig: { thinkingLevel: 'MINIMAL', thinkingBudget: 0 },
   });
-  assert.deepEqual(g3Flash?.thinkingConfig, { thinkingLevel: 'MINIMAL' });
+  assert.deepEqual(g3Flash?.thinkingConfig, { thinkingLevel: 'LOW' });
   assert.equal(g3Flash?.abortSignal, controller.signal);
 
   const g35FlashLite = sanitizeConfigForModel('gemini-3.5-flash-lite', {
@@ -1854,7 +1854,7 @@ test('serverTranscribeMediaAudioInline (Stage 1A Pro) embeds default single-spea
   }
 });
 
-test('serverAnalyzeMediaInline with analysisModel="auto" attaches MINIMAL thinking on gemini-3.8-flash and thinkingBudget=0 on gemini-2.5-flash, and exposes 25s inline vs 50s upload timeout', async () => {
+test('serverAnalyzeMediaInline with analysisModel="auto" attaches LOW thinking on gemini-3.8-flash and thinkingBudget=0 on gemini-2.5-flash, and exposes 25s inline vs 50s upload timeout', async () => {
   assert.equal(GEMINI_INLINE_ANALYSIS_TIMEOUT_MS, 25_000);
   assert.equal(GEMINI_REQUEST_TIMEOUT_MS, 50_000);
 
@@ -1926,7 +1926,7 @@ test('serverAnalyzeMediaInline with analysisModel="auto" attaches MINIMAL thinki
     assert.equal(trialRes.modelUsed, 'gemini-3.8-flash');
     assert.deepEqual(seenCalls[0], {
       model: 'gemini-3.8-flash',
-      thinkingConfig: { thinkingLevel: 'MINIMAL' },
+      thinkingConfig: { thinkingLevel: 'LOW' },
     });
 
     // 2) BYOK mode (analysisModel = 'auto') -> 3.8-flash (404) -> 3.5-flash-lite (404) -> gemini-2.5-flash-lite with thinkingBudget: 0
@@ -1940,7 +1940,7 @@ test('serverAnalyzeMediaInline with analysisModel="auto" attaches MINIMAL thinki
     });
     assert.equal(byokRes.modelUsed, 'gemini-2.5-flash-lite');
     assert.deepEqual(seenCalls, [
-      { model: 'gemini-3.8-flash', thinkingConfig: { thinkingLevel: 'MINIMAL' } },
+      { model: 'gemini-3.8-flash', thinkingConfig: { thinkingLevel: 'LOW' } },
       { model: 'gemini-3.5-flash-lite', thinkingConfig: { thinkingLevel: 'MINIMAL' } },
       { model: 'gemini-2.5-flash-lite', thinkingConfig: { thinkingBudget: 0 } },
     ]);
@@ -2016,7 +2016,7 @@ test('serverDetectMediaSpeakersInline with analysisModel=auto locks minimal/zero
     assert.equal(trialScan.modelUsed, 'gemini-3.8-flash');
     assert.deepEqual(seenCalls[0], {
       model: 'gemini-3.8-flash',
-      thinkingConfig: { thinkingLevel: 'MINIMAL' },
+      thinkingConfig: { thinkingLevel: 'LOW' },
     });
 
     // 2) BYOK mode (analysisModel = 'auto') -> 3.8-flash (404) -> 3.5-flash-lite (404) -> gemini-2.5-flash-lite gets { thinkingBudget: 0 }
@@ -2029,7 +2029,7 @@ test('serverDetectMediaSpeakersInline with analysisModel=auto locks minimal/zero
     });
     assert.equal(byokScan.modelUsed, 'gemini-2.5-flash-lite');
     assert.deepEqual(seenCalls, [
-      { model: 'gemini-3.8-flash', thinkingConfig: { thinkingLevel: 'MINIMAL' } },
+      { model: 'gemini-3.8-flash', thinkingConfig: { thinkingLevel: 'LOW' } },
       { model: 'gemini-3.5-flash-lite', thinkingConfig: { thinkingLevel: 'MINIMAL' } },
       { model: 'gemini-2.5-flash-lite', thinkingConfig: { thinkingBudget: 0 } },
     ]);

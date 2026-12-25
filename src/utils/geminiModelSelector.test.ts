@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { dailyQuotaCooldownSeconds, ZERO_QUOTA_REVALIDATION_SEC } from './quotaReset';
 import {
   ANALYSIS_FLASH_MODEL,
   ANALYSIS_SECONDARY_FLASH_MODEL,
@@ -424,7 +425,8 @@ test('per-(Key + Model) cooldown isolates Pro 429 without locking Flash and diff
   const T0 = 1_770_100_000_000;
 
   assert.equal(classifyCooldownSeconds('RESOURCE_EXHAUSTED: RPM limit reached'), RPM_COOLDOWN_SEC);
-  assert.equal(classifyCooldownSeconds('Quota exceeded: requests per day (RPD)'), DAILY_COOLDOWN_SEC);
+  const now = Date.parse('2026-12-25T06:00:00Z');
+  assert.equal(classifyCooldownSeconds('Quota exceeded: requests per day (RPD)', undefined, now), dailyQuotaCooldownSeconds(now));
   assert.equal(classifyCooldownSeconds('Rate limit', 42), 42);
 
   // Mark ONLY Key 1 :: gemini-3.1-pro-preview in 65s cooldown
@@ -606,6 +608,7 @@ test('unified purpose routing, 24h discovery cache TTL, short TTS detection, and
   assert.deepEqual(buildSafeThinkingConfig('gemini-3.5-flash', 'analyze_short_combined'), {
     thinkingLevel: 'MINIMAL',
   });
+  assert.deepEqual(buildSafeThinkingConfig('gemini-3.8-flash', 'analyze_short_combined'), { thinkingLevel: 'LOW' });
   assert.deepEqual(buildSafeThinkingConfig('gemini-3.6-flash', 'analyze_short_combined'), {
     thinkingLevel: 'MINIMAL',
   });
@@ -797,13 +800,13 @@ test('classifyCooldownSeconds keeps short RPM cooldown when PerMinute or retryAf
   assert.equal(
     classifyCooldownSeconds(
       'Quota exceeded for metric GenerateRequestsPerDayPerProjectPerModel, limit: 20',
-      20
+      20, Date.parse('2026-12-25T06:00:00Z')
     ),
-    DAILY_COOLDOWN_SEC
+    dailyQuotaCooldownSeconds(Date.parse('2026-12-25T06:00:00Z'))
   );
   assert.equal(
     classifyCooldownSeconds('Quota exceeded: free tier limit: 0 for this model', 18),
-    DAILY_COOLDOWN_SEC
+    ZERO_QUOTA_REVALIDATION_SEC
   );
 });
 
@@ -820,8 +823,8 @@ test('isZeroQuotaFreeTierModelError and classifyCooldownSeconds detect raw/escap
     isZeroQuotaFreeTierModelError({ status: 429, rawErrorMessage: doubleEscapedGoogle429 }),
     true
   );
-  assert.equal(classifyCooldownSeconds(realEscapedGoogle429, 30), DAILY_COOLDOWN_SEC);
-  assert.equal(classifyCooldownSeconds(doubleEscapedGoogle429), DAILY_COOLDOWN_SEC);
+  assert.equal(classifyCooldownSeconds(realEscapedGoogle429, 30), ZERO_QUOTA_REVALIDATION_SEC);
+  assert.equal(classifyCooldownSeconds(doubleEscapedGoogle429), ZERO_QUOTA_REVALIDATION_SEC);
 
   // Non-zero quota_limit_value must NOT be treated as Zero-Quota
   const nonZeroLimit =

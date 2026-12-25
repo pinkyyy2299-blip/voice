@@ -11,11 +11,9 @@ import type {
   TtsModelId,
   VisualKeyframe,
 } from '../types';
-import { serializeGlossaryHeaderValue } from '../utils/glossary';
 import type { RawTranslatedLine } from '../utils/scriptHelpers';
 import {
   acquireKeyLease,
-  DEFAULT_COOLDOWN_SEC,
   findNextAvailableKey,
   formatCountdownMs,
   getEarliestCooldownRecoveryMs,
@@ -1223,13 +1221,17 @@ async function postServerJson<T>(
   fallbackModel?: string,
   signal?: AbortSignal
 ): Promise<T> {
+  const requestBody = JSON.stringify(payload);
+  if (new TextEncoder().encode(requestBody).byteLength > 4.2 * 1024 * 1024) {
+    throw new StudioApiError({ status: 413, code: 'MEDIA_PAYLOAD_TOO_LARGE', message: 'Dữ liệu vượt 4.2 MB. Hãy chia âm thanh thành đoạn nhỏ hơn hoặc sử dụng đường dẫn lưu trữ bảo mật.' });
+  }
   const headers = await buildAuthenticatedServerApiHeaders(customApiKey, {
     'Content-Type': 'application/json',
   });
   const res = await fetch(endpoint, {
     method: 'POST',
     headers,
-    body: JSON.stringify(payload),
+    body: requestBody,
     ...(signal ? { signal } : {}),
   });
   if (!res.ok) {
@@ -1238,25 +1240,17 @@ async function postServerJson<T>(
   return (await res.json()) as T;
 }
 
-async function postServerBinary<T>(
-  endpoint: string,
-  blob: Blob,
-  extraHeaders: Record<string, string>,
-  customApiKey: string | null,
-  fallbackModel?: string,
-  signal?: AbortSignal
-): Promise<T> {
-  const headers = await buildAuthenticatedServerApiHeaders(customApiKey, extraHeaders);
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers,
-    body: blob,
-    ...(signal ? { signal } : {}),
-  });
-  if (!res.ok) {
-    throw await parseServerApiError(res, endpoint, fallbackModel);
+async function encodeProxyMediaBlob(blob: Blob): Promise<string> {
+  if (blob.size > 2.6 * 1024 * 1024) {
+    throw new StudioApiError({ status: 413, code: 'MEDIA_PAYLOAD_TOO_LARGE',
+      message: 'Tệp quá lớn cho API Vercel. Hãy chia audio thành đoạn nhỏ hoặc dùng Files API với tài khoản cá nhân hợp lệ.' });
   }
-  return (await res.json()) as T;
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let data = '';
+  for (let i = 0; i < bytes.length; i += 8192) {
+    data += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  }
+  return btoa(data);
 }
 
 function buildModelQueueForTask(
@@ -1395,7 +1389,7 @@ export async function executeWithKeyFailover<T>(
   }
   const keyCap = workingState ? workingState.keys.length + 2 : 1;
   const modelCap = Math.max(1, modelQueue.length * 2 + 3);
-  const maxAttempts = keyCap * modelCap + 4 + SYSTEM_TRIAL_MAX_SHORT_429_RETRIES;
+  const maxAttempts = Math.min(8, keyCap * modelCap + 4 + SYSTEM_TRIAL_MAX_SHORT_429_RETRIES);
   let systemTrial429Retries = 0;
   let systemTrialTotalWaitedSec = 0;
   let localSystemGateSatisfiedUntilMs = 0;
@@ -1706,7 +1700,7 @@ export async function executeWithKeyFailover<T>(
           });
         }
 
-        const cooldownSec = apiErr.retryAfterSec ?? DEFAULT_COOLDOWN_SEC;
+        const cooldownSec = classifyCooldownSeconds(`${apiErr.message} ${apiErr.detail} ${apiErr.rawError ?? ''}`, apiErr.retryAfterSec, getNow());
         const cooldownUntil = nowMs + cooldownSec * 1000;
 
         workingState = updatePoolKeyStatus(latestPoolState, currentCandidate.id, 'cooldown', {
@@ -2039,9 +2033,9 @@ export async function executeWithProPriorityAcrossKeys<T>(
   let pureTextOnly = false;
   let lastTierName: ModelTier | null = null;
   const orchestratorStartedAt = getNow();
-  // Overall hard ceiling sized for large multi-key pools (68+ keys) without prematurely halting mid-pool
-  const maxTotalAttempts = Math.max(60, Math.min(orderedCandidates.length, 35) * 3);
-  const maxRateLimitKeysPerModel = Math.max(1, Math.min(orderedCandidates.length, 30));
+  // Bounded attempts prevent retry amplification when many keys share quota
+  let maxTotalAttempts = 8; // safety budget across all models and credentials
+  const maxRateLimitKeysPerModel = Math.max(1, Math.min(orderedCandidates.length, 3));
   let totalAttempts = 0;
 
   const allFlattenedPlannedModels = tierPlan.flatMap((g) => g.models);
@@ -2168,7 +2162,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
         }
         const isSystemOnlyCandidate =
           candidate.id === SYSTEM_KEY_ID && (!workingState || workingState.keys.length === 0);
-        if (!isSystemOnlyCandidate && workingState && isKeyGloballyInvalid(workingState, candidate.id)) {
+        if (!isSystemOnlyCandidate && workingState && (isKeyGloballyInvalid(workingState, candidate.id) || getCandidateEffectiveStatus(candidate, workingState, nowMs) === 'cooldown')) {
           continue;
         }
         if (!isSystemOnlyCandidate && !isKeyModelAvailable(candidate.id, candidateModel, nowMs)) {
@@ -2349,6 +2343,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
             if (isNonRetryablePolicyError(apiErr)) {
               throw apiErr;
             }
+            if (apiErr.status === 413) throw apiErr;
             lastError = apiErr;
             const errNowMs = getNow();
 
@@ -2384,7 +2379,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
               break;
             }
 
-            // 2. 429 Rate Limit -> fast key rotation (up to min(pool, 15) keys) separated from slow-error cap
+            // 2. 429 Rate Limit -> limited failover (up to three key attempts/model) before deferring
             if (apiErr.isRateLimit || apiErr.status === 429) {
               sawRateLimit = true;
               lastRateLimitError = apiErr;
@@ -2544,15 +2539,14 @@ export async function executeWithProPriorityAcrossKeys<T>(
               const raw429Text = `${apiErr.message} ${apiErr.detail} ${apiErr.rawError ?? ''}`;
               let cooldownSec = classifyCooldownSeconds(
                 raw429Text,
-                apiErr.retryAfterSec
+                apiErr.retryAfterSec, errNowMs
               );
               const isExplicitPerDay429 =
                 /PerDay|GenerateRequestsPerDay|requests[\s_-]*per[\s_-]*day|\brpd\b/i.test(
                   raw429Text
                 );
               if (
-                isExplicitPerDay429 ||
-                (pair429Count >= 3 && (!apiErr.retryAfterSec || apiErr.retryAfterSec > 90))
+                !isExplicitPerDay429 && pair429Count >= 3 && (!apiErr.retryAfterSec || apiErr.retryAfterSec > 90)
               ) {
                 cooldownSec = Math.max(cooldownSec, DAILY_COOLDOWN_SEC);
               }
@@ -3113,7 +3107,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
 
           waitCycle += 1;
           startTierIdx = 0;
-          totalAttempts = 0;
+          if (totalAttempts >= maxTotalAttempts) maxTotalAttempts = totalAttempts + 1; // one recovery probe after actual cooldown
           sawRateLimit = false;
           sawTransientOverload = false;
           sawModelUnavailable = false;
@@ -3137,7 +3131,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
   addDiagnosticLog({
     level: 'error',
     category: 'rotation',
-    message: `Đã thử hết ${triedKeyIds.size || orderedCandidates.length} Key & ${triedModels.length} Model (${config.kind})`,
+    message: `Đã dừng sau ${triedKeyIds.size || orderedCandidates.length} Key & ${triedModels.length} Model (${config.kind})`,
     durationMs: Math.max(0, endNowMs - orchestratorStartedAt),
     detail: (lastRateLimitError ?? lastError)?.rawError || (lastRateLimitError ?? lastError)?.message,
   });
@@ -3206,11 +3200,11 @@ export async function executeWithProPriorityAcrossKeys<T>(
 
     throw new StudioApiError({
       message:
-        keyCount > 1
-          ? `Tất cả ${keyCount} API Key đã hết hạn mức trên mọi tầng Model (${triedModels.join(' → ')}).`
-          : `${lastExecutedCandidate?.label || 'API Key'} đã hết hạn mức (429) trên các tầng Model khả dụng.`,
+        totalAttempts >= maxTotalAttempts
+          ? 'Đã dừng thử API để tránh khuếch đại lỗi 429. Hãy kiểm tra quota project/model.'
+          : `Các lượt thử API đã gặp giới hạn 429 (${triedModels.join(' → ')}).`,
       status: 429,
-      detail: `Key sớm nhất sẽ hồi lại sau ${waitLabel}. Bạn có thể thêm API Key mới vào Kho để tiếp tục ngay.`,
+      detail: `Thời gian chờ dự kiến: ${waitLabel}. Kiểm tra quota và billing theo project/model trong Google AI Studio.`,
       rawError: primaryRateErr?.rawError,
       isRateLimit: true,
       retryAfterSec: waitSec,
@@ -3936,55 +3930,29 @@ export function analyzeMediaFileUpload(params: {
             clientManagedOverload: true,
             signal: sig,
           }),
-        (apiKey, sig) => {
-          const headers: Record<string, string> = {
-            'Content-Type': params.mimeType || 'application/octet-stream',
-            'x-media-mime-type': params.mimeType,
-            'x-media-filename': encodeURIComponent(params.fileName || 'media.bin'),
-            'x-media-context': params.context,
-            'x-analysis-model': selectedModel,
-            'x-task-purpose': params.purpose ?? 'analyze_short_combined',
-          };
-          if (params.forcedSpeakerMode) {
-            headers['x-forced-speaker-mode'] = params.forcedSpeakerMode;
-          }
-          if (params.usedAudioExtraction) {
-            headers['x-used-audio-extraction'] = '1';
-          }
-          if (typeof params.originalFileSizeBytes === 'number' && params.originalFileSizeBytes > 0) {
-            headers['x-original-file-size'] = String(params.originalFileSizeBytes);
-          }
-          if (typeof params.mediaDurationSec === 'number' && params.mediaDurationSec > 0) {
-            headers['x-media-duration-sec'] = String(Math.round(params.mediaDurationSec * 10) / 10);
-          }
-          if (params.responseFormat === 'plain_text') {
-            headers['x-response-format'] = 'plain_text';
-          }
-          if (params.clientManagedRescue) {
-            headers['x-client-managed-rescue'] = '1';
-          }
-          if (params.excludeModels && params.excludeModels.length > 0) {
-            headers['x-exclude-models'] = params.excludeModels.join(',');
-          }
-          if (params.preferStableFallbackModel) {
-            headers['x-prefer-stable-model'] = '1';
-          }
-          if (params.speakerContextHint) {
-            headers['x-speaker-context-hint'] = encodeURIComponent(params.speakerContextHint);
-          }
-          const glossaryHeader = serializeGlossaryHeaderValue(params.glossary);
-          if (glossaryHeader) {
-            headers['x-glossary-json'] = glossaryHeader;
-          }
-          return postServerBinary<MediaAnalysisApiResponse>(
-            '/api/analyze-media/upload',
-            params.blob,
-            headers,
-            apiKey,
-            selectedModel,
-            sig
-          );
-        },
+        async (apiKey, sig) => postServerJson<MediaAnalysisApiResponse>(
+          '/api/analyze-media',
+          {
+            mediaBase64: await encodeProxyMediaBlob(params.blob),
+            mimeType: params.mimeType,
+            context: params.context,
+            analysisModel: selectedModel,
+            forcedSpeakerMode: params.forcedSpeakerMode,
+            usedAudioExtraction: params.usedAudioExtraction,
+            originalFileSizeBytes: params.originalFileSizeBytes,
+            responseFormat: params.responseFormat,
+            clientManagedRescue: params.clientManagedRescue,
+            excludeModels: params.excludeModels,
+            preferStableFallbackModel: params.preferStableFallbackModel,
+            purpose: params.purpose ?? 'analyze_short_combined',
+            speakerContextHint: params.speakerContextHint,
+            visualKeyframes: params.visualKeyframes,
+            mediaDurationSec: params.mediaDurationSec,
+            glossary: params.glossary,
+            strictModel: true,
+          },
+          apiKey, selectedModel, sig
+        ),
         'analyze-media/upload',
         TIMEOUT_MEDIA_ANALYSIS_MS,
         params.signal,
@@ -4210,19 +4178,12 @@ export function detectMediaSpeakersFileUpload(params: {
             clientManagedOverload: true,
             signal: sig,
           }),
-        (apiKey, sig) =>
-          postServerBinary<SpeakerDetectionApiResponse>(
-            '/api/detect-speakers/upload',
-            params.blob,
-            {
-              'Content-Type': params.mimeType || 'application/octet-stream',
-              'x-media-mime-type': params.mimeType,
-              'x-media-filename': encodeURIComponent(params.fileName || 'media.bin'),
-              'x-analysis-model': selectedModel,
-            },
-            apiKey,
-            selectedModel,
-            sig
+        async (apiKey, sig) =>
+          postServerJson<SpeakerDetectionApiResponse>(
+            '/api/detect-speakers',
+            { mediaBase64: await encodeProxyMediaBlob(params.blob), mimeType: params.mimeType,
+              analysisModel: selectedModel, visualKeyframes: params.visualKeyframes, strictModel: true },
+            apiKey, selectedModel, sig
           ),
         'detect-speakers/upload',
         TIMEOUT_MEDIA_ANALYSIS_MS,

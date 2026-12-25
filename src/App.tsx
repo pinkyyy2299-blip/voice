@@ -241,7 +241,6 @@ import {
 import {
   computeTrialAwareConcurrency,
   computeTrialAwareLaunchStaggerMs,
-  computeTtsLaunchStaggerMs,
   runAdaptiveParallelPool,
 } from './utils/parallelPool';
 import {
@@ -4767,25 +4766,8 @@ export default function App() {
             const effectiveChunkReady = isSystemTrialPool
               ? Math.max(1, zeroConfigStatusRef.current?.poolKeyCount ?? livePool.ready)
               : livePool.ready;
-            const maxChunkWorkers = isSystemTrialPool
-              ? computeTrialAwareConcurrency(effectiveChunkReady, true)
-              : livePool.ready >= 15
-                ? 5
-                : livePool.ready >= 4
-                  ? 4
-                  : Math.max(1, livePool.ready);
-            const chunkConcurrency = Math.min(
-              maxChunkWorkers,
-              chunks.length - 1,
-              Math.max(1, effectiveChunkReady)
-            );
-            const chunkStaggerMs = computeTrialAwareLaunchStaggerMs(
-              effectiveChunkReady,
-              isSystemTrialPool,
-              livePool.ready >= 10
-                ? 200
-                : Math.max(350, computeTtsLaunchStaggerMs(livePool.ready))
-            );
+            const chunkConcurrency = 1; // conservatively pace one request until actual project quota is configured
+            const chunkStaggerMs = Math.max(2000, computeTrialAwareLaunchStaggerMs(effectiveChunkReady, isSystemTrialPool));
 
             setMediaStepLabel(
               isAdminUser
@@ -7416,11 +7398,8 @@ export default function App() {
           const effectiveReadyCount = isSystemTrialPool
             ? Math.max(1, zeroConfigStatusRef.current?.poolKeyCount ?? liveHealth.ready)
             : liveHealth.ready;
-          const concurrency = computeTrialAwareConcurrency(effectiveReadyCount, isSystemTrialPool);
-          const launchStaggerMs = computeTrialAwareLaunchStaggerMs(
-            effectiveReadyCount,
-            isSystemTrialPool
-          );
+          const concurrency = 1; // quotas are per project/model; key count is not capacity
+          const launchStaggerMs = Math.max(2000, computeTrialAwareLaunchStaggerMs(effectiveReadyCount, isSystemTrialPool));
           concurrencyUsed = concurrency;
           sawRateLimitInRenderRef.current = false;
           let completedLines = reusedFromCache;

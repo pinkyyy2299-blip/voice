@@ -10,6 +10,7 @@ import {
   selectRankedTtsModels,
   type RawGeminiModelInfo,
 } from './modelSelector.ts';
+import { dailyQuotaCooldownSeconds, ZERO_QUOTA_REVALIDATION_SEC } from './quotaReset';
 import type { KeyPoolStatus } from '../types';
 
 export { extractSuggestedReplacementModel };
@@ -101,7 +102,7 @@ export const ZERO_QUOTA_LIMIT_REGEX =
 
 /**
  * Models prone to >35–60s hanging timeouts on audio/video media analysis.
- * Strictly excludes `gemini-3.8-flash` now that thinkingLevel='MINIMAL' is enforced everywhere.
+ * Gemini 3.8 Flash uses LOW; MINIMAL is not supported by that model.
  */
 export const MEDIA_TIMEOUT_PRONE_MODELS = new Set<string>([
   'gemini-3.7-flash',
@@ -143,7 +144,7 @@ export const TTS_FLASH_MODEL = 'gemini-2.5-flash-preview-tts';
 /** Cache & Cooldown Durations */
 export const MODEL_DISCOVERY_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours per API Key hash in localStorage
 export const RPM_COOLDOWN_SEC = 65; // Standard RPM/TPM 429 cooldown
-export const DAILY_COOLDOWN_SEC = 15 * 60; // 15 minutes for daily/RPD quota exhaustion
+export const DAILY_COOLDOWN_SEC = 15 * 60; // 15-minute circuit break for repeated unknown 429; explicit RPD uses Pacific midnight
 export const MODEL_UNAVAILABLE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours (permanent for session/cache until Refresh Model)
 export const SHORT_TTS_WORD_THRESHOLD = 4; // <= 4 words routes directly to fast Flash TTS
 
@@ -314,7 +315,7 @@ export function buildSafeThinkingConfig(
   }
 
   if (lower.startsWith('gemini-3') && lower.includes('flash')) {
-    return { thinkingLevel: 'MINIMAL' };
+    return { thinkingLevel: lower === 'gemini-3.8-flash' ? 'LOW' : 'MINIMAL' };
   }
 
   if (lower.startsWith('gemini-2.5-') && lower.includes('flash')) {
@@ -375,7 +376,7 @@ export function resolveCandidateThinkingConfig(
     FAST_MINIMAL_THINKING_FLASH_MODELS.has(candLower) ||
     (candLower.startsWith('gemini-3') && candLower.includes('flash'))
   ) {
-    return { thinkingLevel: 'MINIMAL' };
+    return buildSafeThinkingConfig(candidateModel, purpose);
   }
 
   if (candLower.startsWith('gemini-2.5-') && candLower.includes('flash')) {
@@ -967,13 +968,14 @@ export function makeKeyModelPairId(keyId: string, modelName: string): string {
 
 /**
  * Determines cooldown duration for a 429 error:
- * - 15 minutes (900s) when Gemini reports daily / per-day / RPD quota exhaustion
+ * - Until the next Pacific midnight when Gemini explicitly reports RPD exhaustion
  * - Explicit retryAfterSec if provided by Gemini (clamped 15s..3600s)
  * - 65 seconds default for standard RPM/TPM rate limits
  */
 export function classifyCooldownSeconds(
   errorMessage: string | undefined,
-  retryAfterSec?: number
+  retryAfterSec?: number,
+  nowMs = Date.now()
 ): number {
   const msg = errorMessage ?? '';
   const isExplicitPerMinuteOrShortRetry =
@@ -982,8 +984,9 @@ export function classifyCooldownSeconds(
       Number.isFinite(retryAfterSec) &&
       retryAfterSec >= 1 &&
       retryAfterSec <= 60);
+  const isZeroLimit = ZERO_QUOTA_LIMIT_REGEX.test(msg);
   const isStrictDailyOrZeroLimit =
-    ZERO_QUOTA_LIMIT_REGEX.test(msg) ||
+    isZeroLimit ||
     /PerDay|GenerateRequestsPerDay|requests[\s_-]*per[\s_-]*day|\brpd\b/i.test(msg);
 
   if (isExplicitPerMinuteOrShortRetry && !isStrictDailyOrZeroLimit) {
@@ -998,16 +1001,8 @@ export function classifyCooldownSeconds(
     /per[\s_-]*day|daily[\s_-]*quota|requests[\s_-]*per[\s_-]*day|\brpd\b|day[\s_-]*limit|hạn mức ngày|quota.*day/i.test(
       msg
     );
-  if (isDailyQuota) {
-    if (
-      typeof retryAfterSec === 'number' &&
-      Number.isFinite(retryAfterSec) &&
-      retryAfterSec > DAILY_COOLDOWN_SEC
-    ) {
-      return Math.min(3600, Math.round(retryAfterSec));
-    }
-    return DAILY_COOLDOWN_SEC;
-  }
+  if (isZeroLimit) return ZERO_QUOTA_REVALIDATION_SEC;
+  if (isDailyQuota) return dailyQuotaCooldownSeconds(nowMs);
 
   if (typeof retryAfterSec === 'number' && Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
     return Math.max(15, Math.min(3600, Math.round(retryAfterSec)));

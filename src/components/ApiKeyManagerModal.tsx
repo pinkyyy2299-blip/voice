@@ -47,7 +47,6 @@ import {
   formatCountdownMs,
   getKeyVisualState,
   isValidGroqApiKeyFormat,
-  MAX_CONCURRENT_KEY_TESTS,
   parseApiKeysBackupJson,
   parseBulkApiKeys,
   partitionProblemCustomKeyIds,
@@ -56,9 +55,9 @@ import {
   shouldShowSystemKeyInFilter,
   summarizeApiKeyVaultCounts,
   SYSTEM_KEY_ID,
-  TEST_KEY_429_COOLDOWN_SEC,
 } from '../utils/apiKeyManager';
 import {
+  classifyCooldownSeconds,
   clearAllKeyModelQuotas,
   clearKeyModelQuotasForKey,
   getKeyTierBadgeStatus,
@@ -215,7 +214,6 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   const [testingKeyId, setTestingKeyId] = useState<string | null>(null);
   const [isBatchTesting, setIsBatchTesting] = useState(false);
   const [batchTestModeLabel, setBatchTestModeLabel] = useState<'all' | 'errors'>('all');
-  const [batchTestIsSequential, setBatchTestIsSequential] = useState(false);
   const [lastBatch429Count, setLastBatch429Count] = useState(0);
   const [batchProgress, setBatchProgress] = useState<{
     completed: number;
@@ -343,7 +341,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   const includeSystemInBulkTest =
     hasSystemEnvKey && apiKeyState.keys.length === 0 && Boolean(isAdmin);
   const testableKeyCount = apiKeyState.keys.length + (includeSystemInBulkTest ? 1 : 0);
-  const showSharedQuotaWarning = lastBatch429Count >= 5;
+  const showSharedQuotaWarning = lastBatch429Count >= 1;
 
   const hasAnyPerModelCooldown = useMemo(() => {
     void quotaVersion;
@@ -603,6 +601,11 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     rawKey: string | null,
     displayName: string
   ) => {
+    const existing = keyId === SYSTEM_KEY_ID ? apiKeyState.systemKeyMeta : apiKeyState.keys.find((k) => k.id === keyId);
+    if (existing?.status === 'cooldown' && existing.cooldownUntil && existing.cooldownUntil > Date.now()) {
+      onNotify('info', 'Key đang trong thời gian chờ hạn mức', 'Đợi hết thời gian chờ để không tăng lỗi 429.');
+      return;
+    }
     setTestingKeyId(keyId);
     try {
       if (keyId === SYSTEM_KEY_ID && !isAdmin) {
@@ -642,7 +645,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
           res.error || 'Vui lòng chờ vài giây rồi thử lại — trạng thái Key được giữ nguyên.'
         );
       } else if (res.isRateLimit) {
-        const waitSec = res.retryAfterSec ?? TEST_KEY_429_COOLDOWN_SEC;
+        const waitSec = classifyCooldownSeconds(`${res.error ?? ''} ${res.detail ?? ''} ${res.rawError ?? ''}`, res.retryAfterSec);
         onUpdateKeyStatus(keyId, 'cooldown', {
           cooldownUntil: Date.now() + waitSec * 1000,
           lastError: res.error,
@@ -693,25 +696,14 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     batchAbortRef.current?.abort();
     const controller = new AbortController();
     batchAbortRef.current = controller;
-    const isLargeBatch = targets.length > 10;
-    const effectiveConcurrency = isLargeBatch ? 3 : MAX_CONCURRENT_KEY_TESTS;
-    const effectiveDelayMs = isLargeBatch ? 150 : 0;
-
-    // Interleave test order by stride 8 when >10 keys so adjacent keys from the same Gmail are never hit back-to-back
-    const orderedTargets = (() => {
-      if (!isLargeBatch) return targets;
-      const stride = 8;
-      const interleaved: typeof targets = [];
-      for (let offset = 0; offset < stride; offset++) {
-        for (let idx = offset; idx < targets.length; idx += stride) {
-          interleaved.push(targets[idx]);
-        }
-      }
-      return interleaved;
-    })();
+    // Credential metadata is not generation quota. Do not spray probes or infer
+    // independent quota from the number/order of API keys.
+    const effectiveConcurrency = 1;
+    const effectiveDelayMs = 2000;
+    const orderedTargets = targets;
+    let stopProbing = false;
 
     setBatchTestModeLabel(mode);
-    setBatchTestIsSequential(isLargeBatch);
     setIsBatchTesting(true);
     let readyCount = 0;
     let cooldownCount = 0;
@@ -735,8 +727,12 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
           if (controller.signal.aborted) {
             return 'aborted' as const;
           }
+          const existing = target.id === SYSTEM_KEY_ID ? apiKeyState.systemKeyMeta : apiKeyState.keys.find((k) => k.id === target.id);
+          if (stopProbing || (existing?.status === 'cooldown' && existing.cooldownUntil && existing.cooldownUntil > Date.now())) {
+            return 'skipped' as const;
+          }
           try {
-            const res = await testGeminiApiKey(target.rawKey);
+            const res = await testGeminiApiKey(target.rawKey, controller.signal);
             if (controller.signal.aborted) return 'aborted' as const;
             if (res.ok) {
               onUpdateKeyStatus(target.id, 'ready');
@@ -745,10 +741,12 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             if (res.code === 'KEY_CHECK_RATE_LIMITED') {
               // Proxy rate limit on /api/test-key: NEVER mark the real API Key as cooldown; keep its true status untouched
               proxyRateLimitSkippedCount += 1;
+              stopProbing = true;
               return 'skipped' as const;
             }
             if (res.isRateLimit) {
-              const waitSec = res.retryAfterSec ?? TEST_KEY_429_COOLDOWN_SEC;
+              stopProbing = true;
+              const waitSec = classifyCooldownSeconds(`${res.error ?? ''} ${res.detail ?? ''} ${res.rawError ?? ''}`, res.retryAfterSec);
               onUpdateKeyStatus(target.id, 'cooldown', {
                 cooldownUntil: Date.now() + waitSec * 1000,
                 lastError: res.error,
@@ -772,6 +770,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
         {
           concurrency: effectiveConcurrency,
           delayBetweenStartsMs: effectiveDelayMs,
+          shouldPace: () => !stopProbing,
           signal: controller.signal,
           onItemComplete: (completed, total, outcome) => {
             if (outcome === 'ready') readyCount += 1;
@@ -800,7 +799,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
         onNotify(
           readyCount > 0 ? 'success' : 'warning',
           `Đã kiểm tra xong ${orderedTargets.length} Key`,
-          `Sẵn sàng: ${readyCount} · Đang nghỉ 429: ${cooldownCount} · Key hỏng: ${invalidCount}${skippedSuffix}${rateLimitHint}`
+          `Xác minh truy cập: ${readyCount} · Đang nghỉ 429: ${cooldownCount} · Key hỏng: ${invalidCount}${skippedSuffix}${rateLimitHint}`
         );
       }
     } finally {
@@ -1928,7 +1927,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             </label>
           </div>
 
-          {/* Soft non-blocking advisory when >= 5 keys hit 429 in batch test */}
+          {/* Show a quota advisory when a batch is stopped by 429 */}
           {showSharedQuotaWarning ? (
             <div
               data-testid="api-key-shared-quota-warning"
@@ -1940,7 +1939,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
               />
               <div className="space-y-0.5 leading-snug">
                 <p>
-                  Nhiều Key vừa chạm 429 khi kiểm tra nhanh — nếu các Project tạo chung trong 1 tài khoản Gmail hoặc vừa kiểm tra liên tiếp từ 1 IP, hãy chờ 1 phút rồi bấm Reset tất cả.
+                  Có lỗi 429 khi kiểm tra. Hạn mức Gemini tính theo project và model; không reset trạng thái để thử lại liên tục. Kiểm tra quota thực tế trong Google AI Studio.
                 </p>
               </div>
             </div>
@@ -1955,7 +1954,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                 <span className="font-semibold text-slate-700 dark:text-slate-200">
                   {isBatchTesting
-                    ? `Đang kiểm tra ${batchTestModeLabel === 'errors' ? 'Key lỗi' : batchTestIsSequential ? 'song song giãn nhịp (3 luồng · chống 429)' : `song song (tối đa ${MAX_CONCURRENT_KEY_TESTS} luồng)`}: ${batchProgress.completed}/${batchProgress.total} Key`
+                    ? `Đang kiểm tra ${batchTestModeLabel === 'errors' ? 'Key lỗi' : 'tuần tự giãn nhịp (dừng khi 429)'}: ${batchProgress.completed}/${batchProgress.total} Key`
                     : `Kết quả kiểm tra (${batchProgress.completed}/${batchProgress.total} Key):`}
                 </span>
                 <div className="flex items-center gap-2 font-mono tabular-nums">

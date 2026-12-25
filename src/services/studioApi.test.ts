@@ -232,7 +232,7 @@ test('executeWithKeyFailover marks 429 key in cooldown, skips invalid key, rotat
   assert.equal(state.activeKeyId, 'k3');
 });
 
-test('executeWithKeyFailover applies 15-minute default cooldown when 429 has no retryDelay and handles 403 invalid key failover', async () => {
+test('executeWithKeyFailover applies conservative short cooldown when 429 has no retryDelay and handles 403 invalid key failover', async () => {
   let state = makePoolState();
   state.keys[1].status = 'ready'; // Make k2 ready initially so it hits 403 at runtime
 
@@ -267,7 +267,7 @@ test('executeWithKeyFailover applies 15-minute default cooldown when 429 has no 
   );
 
   assert.equal(result, 'recovered-k3');
-  assert.equal(state.keys.find((k) => k.id === 'k1')?.cooldownUntil, T0 + DEFAULT_COOLDOWN_SEC * 1000);
+  assert.equal(state.keys.find((k) => k.id === 'k1')?.cooldownUntil, T0 + RPM_COOLDOWN_SEC * 1000);
   assert.equal(state.keys.find((k) => k.id === 'k2')?.status, 'invalid');
 });
 
@@ -2790,7 +2790,7 @@ test('executeWithProPriorityAcrossKeys Auto-Wait & Resume waits across 60s minut
   }
 });
 
-test('executeWithProPriorityAcrossKeys preserves lastRateLimitError rawError (not trailing 404), jumps model after 12 rapid 429s across ready keys in <5s, and still throws 429 cleanly under fixed mock clock', async () => {
+test('executeWithProPriorityAcrossKeys preserves lastRateLimitError rawError (not trailing 404), caps initial model at 3 rapid 429s across ready keys in <5s, and still throws 429 cleanly under fixed mock clock', async () => {
   clearAllKeyModelQuotas();
   clearDiscoveredModelsCache();
   resetKeyLoadTracker();
@@ -2855,7 +2855,7 @@ test('executeWithProPriorityAcrossKeys preserves lastRateLimitError rawError (no
 
     // 12 consecutive rapid 429s across ready keys on gemini-3.8-flash in <5s switched immediately instead of scanning all 16 keys!
     const flashCalls = trace.filter((t) => t.endsWith('::gemini-3.8-flash'));
-    assert.equal(flashCalls.length, 12);
+    assert.equal(flashCalls.length, 3);
   } finally {
     clearAllKeyModelQuotas();
     setClientGeminiFactoryForTesting(null);
@@ -3503,7 +3503,6 @@ test('executeWithProPriorityAcrossKeys preserves 502 / isEmptyModelResponse inst
           'gemini-3.1-flash-lite',
           'gemini-3.6-flash',
           'gemini-2.5-flash-lite',
-          'gemini-2.5-flash',
         ]);
         return true;
       }
@@ -4047,7 +4046,7 @@ test('isPaidByokOnly strictly blocks SYSTEM_KEY_ID fallback in both executeWithP
   }
 });
 
-test('Passive models.list() Rescue triggers when all planned models hit Zero-Quota (quota_limit_value:"0") and rescues via live discovered model', async () => {
+test('Stops repeated zero-quota attempts within budget instead of probing all models', async () => {
   clearAllKeyModelQuotas();
   clearDiscoveredModelsCache();
   clearSessionZeroQuotaDeprioritizedModels();
@@ -4080,8 +4079,10 @@ test('Passive models.list() Rescue triggers when all planned models hit Zero-Quo
     '{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"metadata":{"quota_limit":"GenerateContentRequestsPerMinutePerProjectPerRegion","quota_limit_value":"0"}}]}}';
 
   try {
-    const res = await executeWithProPriorityAcrossKeys(
+    let attempts = 0;
+    await assert.rejects(() => executeWithProPriorityAcrossKeys(
       async (_candidate, model) => {
+        attempts += 1;
         if (model !== 'gemini-3.9-flash') {
           throw new StudioApiError({
             message: '429 RESOURCE_EXHAUSTED',
@@ -4095,11 +4096,9 @@ test('Passive models.list() Rescue triggers when all planned models hit Zero-Quo
       },
       { kind: 'analysis', purpose: 'translate_khmer', preferredModel: 'auto' },
       { getKeyState: () => state, now: () => T0, sleep: async () => {} }
-    );
-
-    assert.equal(listCalls.length, 1);
-    assert.equal(res.rescuedFromZeroQuota, true);
-    assert.equal(res.model, 'gemini-3.9-flash');
+    ), (error: unknown) => error instanceof StudioApiError && error.status === 429);
+    assert.ok(attempts <= 8);
+    assert.equal(listCalls.length, 0);
   } finally {
     clearAllKeyModelQuotas();
     clearSessionZeroQuotaDeprioritizedModels();
@@ -4215,3 +4214,34 @@ test('executeWithProPriorityAcrossKeys strictly prioritizes ready keys ahead of 
 
 
 
+
+test('system file-upload fallback uses the deployed inline JSON routes, rejects oversized bodies before fetching', async () => {
+  clearAllKeyModelQuotas();
+  resetKeyLoadTracker();
+  resetSystemKeyCooldownGateForTesting();
+  setServerHasSystemApiKey(true);
+  const state: ApiKeyState = { activeKeyId: 'system', keys: [], autoRotateOn429: true, systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META } };
+  registerApiKeyExecutionContext({ getKeyState: () => state, now: () => T0, sleep: async () => {} });
+  const originalFetch = globalThis.fetch;
+  const requests: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    requests.push(url);
+    assert.equal(url, '/api/analyze-media');
+    assert.equal(JSON.parse(String(init?.body)).mediaBase64, Buffer.from('test wav').toString('base64'));
+    return jsonResponse({ title: 'Mock upload', modelUsed: 'gemini-3.8-flash', segments: [] });
+  }) as typeof fetch;
+  try {
+    const result = await analyzeMediaFileUpload({ blob: new Blob(['test wav'], {type:'audio/wav'}), mimeType:'audio/wav', fileName:'test.wav', context:'daily_family' });
+    assert.equal(result.title, 'Mock upload');
+    assert.deepEqual(requests, ['/api/analyze-media']);
+    requests.length = 0;
+    await assert.rejects(() => analyzeMediaFileUpload({blob: new Blob([new Uint8Array(3 * 1024 * 1024)], {type:'audio/wav'}), mimeType:'audio/wav', fileName:'large.wav', context:'daily_family'}), (err: unknown) => err instanceof StudioApiError && err.status === 413);
+    assert.deepEqual(requests, []);
+  } finally {
+    globalThis.fetch = originalFetch;
+    setServerHasSystemApiKey(false);
+    clearAllKeyModelQuotas();
+    resetSystemKeyCooldownGateForTesting();
+  }
+});

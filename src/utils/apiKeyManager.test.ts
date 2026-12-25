@@ -219,16 +219,16 @@ test('loadApiKeyState falls back safely on null, array, or corrupted localStorag
   }
 });
 
-test('estimateKeyPoolDailyCapacity calculates short-video throughput accurately', () => {
+test('estimateKeyPoolDailyCapacity does not invent quota from key counts', () => {
   const empty = estimateKeyPoolDailyCapacity(0);
   assert.equal(empty.readyKeys, 0);
-  assert.equal(empty.estimatedShortVideosPerDay, 0);
+  assert.equal(empty.estimatedShortVideosPerDay, null);
 
   const three = estimateKeyPoolDailyCapacity(3);
   assert.equal(three.readyKeys, 3);
-  assert.equal(three.estimatedShortVideosPerDay, 45);
-  assert.ok(three.summaryText.includes('3 Key sẵn sàng'));
-  assert.ok(three.summaryText.includes('~45 video ngắn/ngày'));
+  assert.equal(three.estimatedShortVideosPerDay, null);
+  assert.ok(three.summaryText.includes('3 Key'));
+  assert.ok(three.summaryText.includes('quota project/model'));
 });
 
 test('runConcurrentKeyTests enforces max 3 concurrent workers and reports progress', async () => {

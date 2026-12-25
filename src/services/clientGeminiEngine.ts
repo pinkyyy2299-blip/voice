@@ -715,7 +715,8 @@ export function sanitizeConfigForModel(
       const rawTc = thinkingConfig as Record<string, unknown>;
       if (typeof rawTc.thinkingLevel === 'string' && rawTc.thinkingLevel.trim()) {
         rest.thinkingConfig = {
-          thinkingLevel: rawTc.thinkingLevel.trim().toUpperCase(),
+          thinkingLevel: lower === 'gemini-3.8-flash' && rawTc.thinkingLevel.trim().toUpperCase() === 'MINIMAL'
+            ? 'LOW' : rawTc.thinkingLevel.trim().toUpperCase(),
         };
       }
     }
