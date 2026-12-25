@@ -847,6 +847,16 @@ export function buildTieredModelPlan(
 // =============================================================================
 
 const keyModelQuotaStore = new Map<string, KeyModelQuotaEntry>();
+
+// A successful user-initiated generation probe is evidence for this key/model only.
+const verifiedTranslationModels = new Map<string, {model: string; checkedAt: number}>();
+export function rememberVerifiedTranslationModel(keyId: string, model: string, nowMs = Date.now()): void {
+  verifiedTranslationModels.set(keyId, { model, checkedAt: nowMs });
+}
+export function getVerifiedTranslationModel(keyId: string, nowMs = Date.now()): string | undefined {
+  const item = verifiedTranslationModels.get(keyId);
+  return item && nowMs - item.checkedAt < 10 * 60 * 1000 && isKeyModelAvailable(keyId, item.model, nowMs) ? item.model : undefined;
+}
 const quotaListeners = new Set<() => void>();
 let quotaStoreVersion = 0;
 
@@ -1341,6 +1351,7 @@ export function isKeyModelAvailable(
 }
 
 export function clearKeyModelQuotasForKey(keyId: string): void {
+  verifiedTranslationModels.delete(keyId);
   let changed = false;
   const prefix = `${keyId}::`;
   for (const key of Array.from(consecutive429ByPair.keys())) {
@@ -1362,6 +1373,7 @@ export function clearKeyModelQuotasForKey(keyId: string): void {
 }
 
 export function clearAllKeyModelQuotas(): void {
+  verifiedTranslationModels.clear();
   clearAllPersistedUnavailableEntries();
   clearSessionZeroQuotaDeprioritizedModels();
   clearSessionTimeoutDeprioritizedModels();

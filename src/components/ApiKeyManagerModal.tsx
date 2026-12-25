@@ -58,6 +58,12 @@ import {
 } from '../utils/apiKeyManager';
 import {
   classifyCooldownSeconds,
+  ANALYSIS_SECONDARY_FLASH_MODEL,
+  isZeroQuotaFreeTierModelError,
+  markKeyModelCooldown,
+  markKeyModelReady,
+  markKeyModelUnavailable,
+  rememberVerifiedTranslationModel,
   clearAllKeyModelQuotas,
   clearKeyModelQuotasForKey,
   getKeyTierBadgeStatus,
@@ -596,6 +602,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     });
   };
 
+  const lastGenerationProbeRef = useRef(new Map<string, number>());
   const handleTestKey = async (
     keyId: string,
     rawKey: string | null,
@@ -605,6 +612,14 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     if (existing?.status === 'cooldown' && existing.cooldownUntil && existing.cooldownUntil > Date.now()) {
       onNotify('info', 'Key đang trong thời gian chờ hạn mức', 'Đợi hết thời gian chờ để không tăng lỗi 429.');
       return;
+    }
+    if (rawKey) {
+      const last = lastGenerationProbeRef.current.get(keyId);
+      if (last !== undefined && Date.now() - last < 65_000) {
+        onNotify('info', 'Đã kiểm tra quota gần đây', 'Chờ ít nhất 65 giây trước khi kiểm tra lại.');
+        return;
+      }
+      lastGenerationProbeRef.current.set(keyId, Date.now());
     }
     setTestingKeyId(keyId);
     try {
@@ -634,10 +649,15 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
         return;
       }
 
-      const res = await testGeminiApiKey(rawKey);
+      const probeModel = rawKey ? ANALYSIS_SECONDARY_FLASH_MODEL : undefined;
+      const res = await testGeminiApiKey(rawKey, undefined, probeModel);
       if (res.ok) {
+        if (probeModel) {
+          markKeyModelReady(keyId, probeModel);
+          rememberVerifiedTranslationModel(keyId, probeModel);
+        }
         onUpdateKeyStatus(keyId, 'ready');
-        onNotify('success', `${displayName} sẵn sàng hoạt động`, res.message);
+        onNotify('success', probeModel ? `${displayName}: quota dịch đã được kiểm tra` : `${displayName}: kết nối hợp lệ`, res.message);
       } else if (res.code === 'KEY_CHECK_RATE_LIMITED') {
         onNotify(
           'warning',
@@ -646,16 +666,15 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
         );
       } else if (res.isRateLimit) {
         const waitSec = classifyCooldownSeconds(`${res.error ?? ''} ${res.detail ?? ''} ${res.rawError ?? ''}`, res.retryAfterSec);
-        onUpdateKeyStatus(keyId, 'cooldown', {
-          cooldownUntil: Date.now() + waitSec * 1000,
-          lastError: res.error,
-        });
-        onNotify(
-          'warning',
-          `${displayName} đang hết lượt (429)`,
-          `Tạm nghỉ ${formatCountdownMs(waitSec * 1000)} trước khi xoay lại.`
-        );
-      } else if (res.isInvalidKey) {
+        const zeroQuota = isZeroQuotaFreeTierModelError({ isRateLimit: true, message: res.error, detail: res.detail, rawError: res.rawError });
+        if (probeModel) {
+          const reason = res.rawError || res.detail || res.error;
+          if (zeroQuota) markKeyModelUnavailable(keyId, probeModel, Date.now(), reason);
+          else markKeyModelCooldown(keyId, probeModel, waitSec, Date.now(), reason);
+        }
+        onNotify('warning', zeroQuota ? `${displayName}: project/model có quota = 0` : `${displayName}: bị giới hạn yêu cầu (429)`,
+          zeroQuota ? 'Kiểm tra hạn mức đúng project/model và vùng. Không phải hết lượt ngày.' : 'Không kết luận các model khác hết quota. Kiểm tra RPM, TPM và RPD.');
+      } else if (res.isInvalidKey && (!probeModel || /API_KEY_INVALID|API key not valid|API_KEY_REVOKED|UNAUTHENTICATED/i.test(`${res.error} ${res.detail} ${res.rawError}`))) {
         onUpdateKeyStatus(keyId, 'invalid', {
           lastError: res.error || 'Key không hợp lệ (400/403)',
         });
@@ -746,12 +765,9 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             }
             if (res.isRateLimit) {
               stopProbing = true;
-              const waitSec = classifyCooldownSeconds(`${res.error ?? ''} ${res.detail ?? ''} ${res.rawError ?? ''}`, res.retryAfterSec);
-              onUpdateKeyStatus(target.id, 'cooldown', {
-                cooldownUntil: Date.now() + waitSec * 1000,
-                lastError: res.error,
-              });
-              return 'cooldown' as const;
+              // Bulk checks query metadata, not GenerateContent quota.
+              // Preserve existing key/model quota evidence and stop after this limit.
+              return 'skipped' as const;
             }
             if (res.isInvalidKey) {
               onUpdateKeyStatus(target.id, 'invalid', {
@@ -774,7 +790,6 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
           signal: controller.signal,
           onItemComplete: (completed, total, outcome) => {
             if (outcome === 'ready') readyCount += 1;
-            else if (outcome === 'cooldown') cooldownCount += 1;
             else if (outcome === 'invalid') invalidCount += 1;
             else if (outcome === 'skipped') skippedCount += 1;
             setLastBatch429Count(cooldownCount);
@@ -1112,13 +1127,13 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
               type="button"
               disabled={isTesting || isBatchTesting}
               onClick={() => void handleTestKey(params.id, params.rawKey, params.label)}
-              title="Kiểm tra kết nối API Key này"
+              title={params.rawKey ? 'Kiểm tra quota thật 3.5 Flash Lite (tốn 1 lượt gọi từ trình duyệt)' : 'Kiểm tra kết nối API Key này'}
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/80 dark:hover:bg-slate-700 border border-slate-200 dark:border-white/10 text-[11px] font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-50 transition-colors whitespace-nowrap"
             >
               {isTesting ? (
                 <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
               ) : null}
-              <span>{isTesting ? 'Đang thử...' : 'Kiểm tra'}</span>
+              <span>{isTesting ? 'Đang thử...' : params.rawKey ? 'Kiểm tra quota dịch' : 'Kiểm tra kết nối'}</span>
             </button>
 
             <button
@@ -1434,7 +1449,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                       onNotify(
                         'info',
                         'Đã reset toàn bộ trạng thái kho Key',
-                        'Cả hạn mức Pro & Flash của tất cả Key đã trở về trạng thái Sẵn sàng.'
+                        'Đã xóa trạng thái cục bộ; quota Google không thay đổi.'
                       );
                     }}
                     className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/80 dark:hover:bg-slate-700 border border-slate-200 dark:border-white/10 text-[11px] font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-50 transition-colors whitespace-nowrap"
@@ -1449,7 +1464,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                   data-testid="test-all-api-keys-button"
                   disabled={isBatchTesting || testingKeyId !== null || testableKeyCount === 0}
                   onClick={() => void handleTestAllKeys()}
-                  title="Kiểm tra song song tối đa 3 luồng để tự phân loại Sẵn sàng / Đang nghỉ 429 / Key lỗi"
+                  title="Chỉ kiểm tra kết nối thông tin model, không xác minh quota tạo nội dung"
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-gradient-to-r from-[#06B6D4] to-[#22D3EE] hover:from-cyan-500 hover:to-cyan-300 text-slate-950 text-[11px] font-extrabold disabled:opacity-50 transition-all whitespace-nowrap shadow-xs"
                 >
                   {isBatchTesting ? (
@@ -1460,7 +1475,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                   <span>
                     {isBatchTesting
                       ? `Đang kiểm tra (${batchProgress?.completed ?? 0}/${batchProgress?.total ?? testableKeyCount})`
-                      : 'Kiểm tra tất cả Key'}
+                      : 'Kiểm tra kết nối tất cả Key'}
                   </span>
                 </button>
               </div>

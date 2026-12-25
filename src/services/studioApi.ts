@@ -76,7 +76,7 @@ import {
   isKeyModelAvailable,
   isMediaTimeoutProneModel,
   isModelDeprioritizedForTimeoutSession,
-  isModelDeprioritizedForZeroQuotaSession,
+  getVerifiedTranslationModel,
   isModelSpecificUnavailableError,
   isShortTtsExclamation,
   isZeroQuotaFreeTierModelError,
@@ -2010,9 +2010,12 @@ export async function executeWithProPriorityAcrossKeys<T>(
 
   // Zero-latency startup: run directly against the pinned 2-model plan without proactive models.list().
   // models.list() is invoked ONLY passively if every pinned model fails with 404/unavailable.
+  const verifiedPreferredTranslationModel = config.purpose === 'translate_khmer' && (!config.preferredModel || config.preferredModel === 'auto') && orderedCandidates.length === 1
+    ? getVerifiedTranslationModel(orderedCandidates[0].id, nowStart)
+    : undefined;
   const tierPlan = buildTieredModelPlan(config.kind, {
     purpose: config.purpose,
-    preferredModel: config.preferredModel,
+    preferredModel: verifiedPreferredTranslationModel || config.preferredModel,
     excludeModels: config.excludeModels,
   });
 
@@ -2058,8 +2061,8 @@ export async function executeWithProPriorityAcrossKeys<T>(
     ];
     return remaining.some(
       (m) =>
-        !isModelDeprioritizedForZeroQuotaSession(m) &&
-        !isModelDeprioritizedForTimeoutSession(m)
+        !isModelDeprioritizedForTimeoutSession(m) &&
+        orderedCandidates.some((candidate) => isKeyModelAvailable(candidate.id, m, getNow()))
     );
   };
 
@@ -2079,20 +2082,8 @@ export async function executeWithProPriorityAcrossKeys<T>(
       }
       const candidateModel = tierGroup.models[modelIdx];
 
-      // RAM session fast-skip: if >=3 distinct keys already hit `429 limit: 0` on this model in this session
-      // (and another viable fallback model exists), skip straight to the next model without wasting 35+ 429 calls.
-      if (
-        isModelDeprioritizedForZeroQuotaSession(candidateModel) &&
-        hasViableRemainingModelsAfter(tierIdx, modelIdx)
-      ) {
-        sawRateLimit = true;
-        addDiagnosticLog({
-          level: 'info',
-          category: 'rotation',
-          message: `Bỏ qua nhanh ${candidateModel} trong phiên (đã phát hiện 429 limit: 0 trên nhiều Key)`,
-        });
-        continue modelLoop;
-      }
+      // Never infer a model-wide quota restriction from errors on unrelated keys.
+      // Individual unavailable pairs are still skipped below and retry budgets remain bounded.
 
       // RAM session fast-skip for models that already timed out earlier in this session
       if (
@@ -2508,25 +2499,12 @@ export async function executeWithProPriorityAcrossKeys<T>(
 
               if (isZeroQuotaFreeTierModelError(apiErr)) {
                 consecutiveRapid429Count = 0;
-                const zq = recordZeroQuotaHitForModel(
+                recordZeroQuotaHitForModel(
                   candidate.id,
                   candidateModel,
                   errNowMs,
-                  apiErr.rawErrorMessage || apiErr.message
+                  apiErr.rawErrorMessage || apiErr.rawError || apiErr.message
                 );
-                if (
-                  zq.deprioritizedForSession &&
-                  hasViableRemainingModelsAfter(tierIdx, modelIdx)
-                ) {
-                  addDiagnosticLog({
-                    level: 'warn',
-                    category: 'rotation',
-                    message: `Bỏ qua nhanh ${candidateModel} cho cả phiên (${zq.distinctKeyCount} Key liên tiếp trả 429 limit: 0) → chuyển thẳng tầng dự phòng`,
-                    detail: apiErr.rawErrorMessage || apiErr.message,
-                  });
-                  pendingRotation = null;
-                  continue modelLoop;
-                }
                 pendingRotation = {
                   fromCandidate: candidate,
                   reason: 'skip_unavailable',
@@ -2952,11 +2930,8 @@ export async function executeWithProPriorityAcrossKeys<T>(
       .filter((c) => !workingState || !isKeyGloballyInvalid(workingState, c.id))
       .map((c) => c.id);
     const allPlannedModelsNow = tierPlan.flatMap((g) => g.models);
-    const allPlannedDeprioritizedZeroQuota =
-      allPlannedModelsNow.length > 0 &&
-      allPlannedModelsNow.every((m) => isModelDeprioritizedForZeroQuotaSession(m));
     const canTriggerPassive404Rescue =
-      ((sawModelUnavailable && !sawRateLimit) || allPlannedDeprioritizedZeroQuota) &&
+      sawModelUnavailable && !sawRateLimit &&
       !sawTransientOverload &&
       timedOutModels.size === 0 &&
       !passive404Rescued;
@@ -3471,7 +3446,8 @@ async function testGeminiApiKeyViaServerProxy(
 
 export async function testGeminiApiKey(
   customApiKey: string | null,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  generationModel?: string
 ): Promise<TestKeyApiResponse> {
   const cleanKey = customApiKey?.trim() || null;
   if (!cleanKey) {
@@ -3481,7 +3457,7 @@ export async function testGeminiApiKey(
   const runDirectTest = async (): Promise<TestKeyApiResponse> => {
     try {
       const direct = await withTimeout(
-        (sig) => clientTestGeminiApiKey(cleanKey, sig),
+        (sig) => clientTestGeminiApiKey(cleanKey, sig, generationModel),
         TIMEOUT_LIST_TEST_MS,
         signal,
         'test-key'
@@ -3515,6 +3491,8 @@ export async function testGeminiApiKey(
     }
   };
 
+  // Do not substitute a metadata-only server check for a manual generation probe.
+  if (generationModel) return runDirectTest();
   if (isBrowserProxyGenerationBlocked) {
     const proxied = await testGeminiApiKeyViaServerProxy(cleanKey, signal);
     if (proxied.isVercel404) {

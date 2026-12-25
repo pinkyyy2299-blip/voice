@@ -3356,9 +3356,7 @@ export default function App() {
     status: KeyPoolStatus,
     options?: { cooldownUntil?: number; lastError?: string }
   ) => {
-    if (status === 'ready') {
-      clearKeyModelQuotasForKey(keyId);
-    }
+    // Metadata-only key checks must not erase model-specific quota evidence.
     updateApiKeyStateSync((prev) => updatePoolKeyStatus(prev, keyId, status, options));
   };
 

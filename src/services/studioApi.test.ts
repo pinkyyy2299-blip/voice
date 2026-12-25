@@ -29,6 +29,7 @@ import {
   resetRoundRobinKeyCursor,
   resetSystemKeyCooldownGateForTesting,
   setServerHasSystemApiKey,
+  testGeminiApiKey,
   StudioApiError,
   SYSTEM_TRIAL_DAILY_QUOTA_EXHAUSTED_MESSAGE,
   SYSTEM_TRIAL_MAX_SHORT_429_RETRIES,
@@ -62,6 +63,7 @@ import {
   isKeyModelAvailable,
   isModelDeprioritizedForZeroQuotaSession,
   markKeyModelUnavailable,
+  rememberVerifiedTranslationModel,
   RPM_COOLDOWN_SEC,
 } from '../utils/geminiModelSelector';
 
@@ -2506,7 +2508,7 @@ test('executeWithProPriorityAcrossKeys caps isTimeout failover at 2 distinct mod
   }
 });
 
-test('executeWithProPriorityAcrossKeys fast-skips 429 limit:0 Free-Tier model after 3 distinct keys for the rest of the RAM session without locking untested keys', async () => {
+test('executeWithProPriorityAcrossKeys does not block an explicitly selected untested key after 3 other keys return quota zero', async () => {
   clearAllKeyModelQuotas();
   clearDiscoveredModelsCache();
   clearSessionZeroQuotaDeprioritizedModels();
@@ -2559,18 +2561,18 @@ test('executeWithProPriorityAcrossKeys fast-skips 429 limit:0 Free-Tier model af
     // Untested key k4 must NOT be marked unavailable in quota store!
     assert.equal(isKeyModelAvailable('k4', 'gemini-2.5-pro-preview-tts', T0 + 1000), true);
 
-    // Call 2 in same session: skips gemini-2.5-pro-preview-tts with ZERO API calls straight to gemini-3.8-flash-tts!
+    // Explicitly selected key in same session must not inherit quota errors from other keys.
     const res2 = await executeWithProPriorityAcrossKeys(
       async (candidate, model) => {
         secondTrace.push(`${candidate.id}::${model}`);
         return { keyId: candidate.id, model };
       },
       { kind: 'tts', purpose: 'tts_main', preferredModel: 'gemini-2.5-pro-preview-tts' },
-      { getKeyState: () => state, now: () => T0 + 5000 }
+      { getKeyState: () => ({ ...state, activeKeyId: 'k4', autoRotateOn429: false }), now: () => T0 + 5000 }
     );
 
-    assert.equal(res2.model, 'gemini-3.8-flash-tts');
-    assert.deepEqual(secondTrace, ['k1::gemini-3.8-flash-tts']);
+    assert.equal(res2.model, 'gemini-2.5-pro-preview-tts');
+    assert.deepEqual(secondTrace, ['k4::gemini-2.5-pro-preview-tts']);
   } finally {
     clearSessionZeroQuotaDeprioritizedModels();
     setClientGeminiFactoryForTesting(null);
@@ -4263,4 +4265,43 @@ test('StudioApiError distinguishes regional project zero allocation from tempora
   const failure = new StudioApiError({message: 'Quota exceeded', status: 429, isRateLimit: true, rawError: wrapped});
   assert.equal(failure.isQuotaUnallocated, true);
   assert.equal(new StudioApiError({message: 'Quota exceeded', status: 429, rawError: providerError.replace('"0"', '"15"')}).isQuotaUnallocated, false);
+});
+
+test('manual quota probe generates once; bulk metadata test does not generate or claim quota', async () => {
+  const calls: string[] = [];
+  resetBrowserProxyFallbackForTesting();
+  setClientGeminiFactoryForTesting((() => ({
+    models: {
+      get: async () => { calls.push('metadata'); return {}; },
+      generateContent: async (request: {model: string}) => { calls.push(request.model); return {text: 'OK'}; },
+    },
+  })) as unknown as ClientGeminiFactory);
+  try {
+    const metadata = await testGeminiApiKey('test-key');
+    assert.equal(metadata.ok, true);
+    assert.match(metadata.message || '', /chưa kiểm tra quota/);
+    const quota = await testGeminiApiKey('test-key', undefined, 'gemini-3.5-flash-lite');
+    assert.equal(quota.ok, true);
+    assert.deepEqual(calls, ['metadata', 'gemini-3.5-flash-lite']);
+  } finally { setClientGeminiFactoryForTesting(null); }
+});
+
+test('translation uses the recent verified model of a deliberately pinned key', async () => {
+  clearAllKeyModelQuotas();
+  const state: ApiKeyState = {
+    activeKeyId: 'verified-key', autoRotateOn429: false,
+    systemKeyMeta: {...DEFAULT_SYSTEM_KEY_META},
+    keys: [{ id: 'verified-key', label: 'Test', key: 'test-key', status: 'ready', addedAt: '2026-01-01' }],
+  };
+  rememberVerifiedTranslationModel('verified-key', 'gemini-3.5-flash-lite', T0);
+  try {
+    const trace: string[] = [];
+    const result = await executeWithProPriorityAcrossKeys(async (candidate, model) => {
+      trace.push(candidate.id + '::' + model);
+      return model;
+    }, { kind: 'analysis', purpose: 'translate_khmer', preferredModel: 'auto' },
+    { getKeyState: () => state, now: () => T0 + 1000 });
+    assert.equal(result, 'gemini-3.5-flash-lite');
+    assert.deepEqual(trace, ['verified-key::gemini-3.5-flash-lite']);
+  } finally { clearAllKeyModelQuotas(); }
 });
