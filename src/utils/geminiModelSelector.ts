@@ -58,20 +58,35 @@ export interface DiscoveredModelsCacheEntry {
 // Model Hierarchy Constants (Pinned 2-Model-Per-Task + Passive 404 Rescue)
 // =============================================================================
 
-/** Pinned model sets for each auto task (0ms startup, consistent Khmer tone, zero limit:0 Pro TTS spam) */
-export const PINNED_MEDIA_ANALYSIS_MODELS = ['gemini-2.5-flash', 'gemini-3.5-flash'] as const;
-export const MEDIA_ANALYSIS_TIER1_FLASH_MODELS = [
+/** Pinned model sets prioritizing live Free-Tier 3.x / Flash-Lite models ahead of legacy 2.5 */
+export const PINNED_MEDIA_ANALYSIS_MODELS = [
+  'gemini-3.8-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.6-flash',
+  'gemini-2.5-flash-lite',
   'gemini-2.5-flash',
+] as const;
+export const MEDIA_ANALYSIS_TIER1_FLASH_MODELS = [
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
   'gemini-3.5-flash',
-  'gemini-3.0-flash',
 ] as const;
 export const MEDIA_ANALYSIS_TIER2_FLASH_LITE_MODELS = [
-  'gemini-2.5-flash-lite',
   'gemini-3.5-flash-lite',
-  'gemini-3.1-flash-lite-preview',
+  'gemini-3.1-flash-lite',
+  'gemini-2.5-flash-lite',
+  'gemini-2.5-flash',
 ] as const;
 export const MEDIA_ANALYSIS_TIER3_PRO_RESCUE_MODELS = ['gemini-2.5-pro'] as const;
-export const PINNED_TEXT_ANALYSIS_MODELS = ['gemini-2.5-flash', 'gemini-2.5-pro'] as const;
+export const PINNED_TEXT_ANALYSIS_MODELS = [
+  'gemini-3.8-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.6-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-2.5-flash',
+] as const;
 export const PINNED_TTS_MODELS = [
   'gemini-3.8-flash-tts',
   'gemini-3.8-flash-lite-tts',
@@ -79,12 +94,17 @@ export const PINNED_TTS_MODELS = [
 ] as const;
 
 /**
+ * Shared Zero-Quota regex matching both `limit: 0` and raw/escaped JSON `quota_limit_value: "0"`.
+ */
+export const ZERO_QUOTA_LIMIT_REGEX =
+  /(?:\blimit\s*[:=]\s*0\b|quota_limit_value\\?["']?\s*[:=]\s*\\?["']?0\\?["']?(?!\d))/i;
+
+/**
  * Models prone to >35–60s hanging timeouts on audio/video media analysis.
- * Strictly exact match on Flash analysis models so `gemini-3.8-flash-tts` is NEVER blocked.
+ * Strictly excludes `gemini-3.8-flash` now that thinkingLevel='MINIMAL' is enforced everywhere.
  */
 export const MEDIA_TIMEOUT_PRONE_MODELS = new Set<string>([
   'gemini-3.7-flash',
-  'gemini-3.8-flash',
 ]);
 
 export function isMediaTimeoutProneModel(modelName: string | undefined): boolean {
@@ -92,13 +112,16 @@ export function isMediaTimeoutProneModel(modelName: string | undefined): boolean
   return MEDIA_TIMEOUT_PRONE_MODELS.has(normalizeModelId(modelName).toLowerCase());
 }
 
-/** Exact priority order for Step 1 analysis passive 404 rescue (excludes timeout-prone 3.7/3.8 flash) */
+/** Exact priority order for Step 1 analysis passive 404 / zero-quota rescue */
 export const ANALYSIS_404_RESCUE_PRIORITY = [
+  'gemini-3.8-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.6-flash',
+  'gemini-2.5-flash-lite',
   'gemini-2.5-flash',
   'gemini-3.5-flash',
-  'gemini-3.6-flash',
   'gemini-3.0-flash',
-  'gemini-3.1-flash-lite',
 ] as const;
 
 /** Fallback Pro candidates when Pro tier needs a safe baseline */
@@ -107,10 +130,10 @@ export const ANALYSIS_PRO_CANDIDATES: readonly string[] = [
   'gemini-2.5-pro',
 ];
 
-/** Default primary model constants pinned to stable high-speed gemini-2.5-flash */
-export const ANALYSIS_FLASH_MODEL = 'gemini-2.5-flash';
-export const ANALYSIS_SECONDARY_FLASH_MODEL = 'gemini-2.5-flash';
-export const DEFAULT_ANALYSIS_PRO_MODEL = 'gemini-2.5-flash';
+/** Default primary model constants pinned to live Free-Tier 3.x Flash / Flash-Lite */
+export const ANALYSIS_FLASH_MODEL = 'gemini-3.8-flash';
+export const ANALYSIS_SECONDARY_FLASH_MODEL = 'gemini-3.5-flash-lite';
+export const DEFAULT_ANALYSIS_PRO_MODEL = 'gemini-3.8-flash';
 export const ANALYSIS_COMPAT_MODEL = 'gemini-2.5-flash';
 
 /** Group B (TTS Voice Generation) reference model constants */
@@ -782,9 +805,10 @@ export function buildTieredModelPlan(
     ? PINNED_MEDIA_ANALYSIS_MODELS
     : PINNED_TEXT_ANALYSIS_MODELS;
 
-  // Explicit model override (dropdown selection or directed rescue pass): [rawPreferred] + at most 1 pinned backup
+  // Explicit model override (dropdown selection or directed rescue pass):
+  // Keep [rawPreferred, ...pinnedForPurpose] up to 6 models so full Free-Tier backups are preserved.
   if (rawPreferred) {
-    const chosen = dedupeFilter([rawPreferred, ...pinnedForPurpose]).slice(0, 2);
+    const chosen = dedupeFilter([rawPreferred, ...pinnedForPurpose]).slice(0, 6);
     return groupModelsByTier(chosen);
   }
 
@@ -803,12 +827,17 @@ export function buildTieredModelPlan(
   }
 
   // 2) Pure text Khmer translation & auto-cast (`translate_khmer` / `general_analysis`):
-  //    Tier 1 flash: ['gemini-2.5-flash'], Tier 2 pro: ['gemini-2.5-pro']
-  const tier1Flash = dedupeFilter([PINNED_TEXT_ANALYSIS_MODELS[0]]);
-  const tier2Pro = dedupeFilter([PINNED_TEXT_ANALYSIS_MODELS[1]]);
+  //    Full 2-tier Flash plan prioritizing live 3.x / Flash-Lite models ahead of legacy 2.5
+  const tier1Flash = dedupeFilter([
+    'gemini-3.8-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
+    'gemini-3.6-flash',
+  ]);
+  const tier2Flash = dedupeFilter(['gemini-2.5-flash-lite', 'gemini-2.5-flash']);
   const plan: ModelTierGroup[] = [];
   if (tier1Flash.length > 0) plan.push({ tier: 'flash', models: tier1Flash });
-  if (tier2Pro.length > 0) plan.push({ tier: 'pro', models: tier2Pro });
+  if (tier2Flash.length > 0) plan.push({ tier: 'flash', models: tier2Flash });
   return plan;
 }
 
@@ -954,7 +983,8 @@ export function classifyCooldownSeconds(
       retryAfterSec >= 1 &&
       retryAfterSec <= 60);
   const isStrictDailyOrZeroLimit =
-    /limit\s*:\s*0|PerDay|GenerateRequestsPerDay|requests[\s_-]*per[\s_-]*day|\brpd\b/i.test(msg);
+    ZERO_QUOTA_LIMIT_REGEX.test(msg) ||
+    /PerDay|GenerateRequestsPerDay|requests[\s_-]*per[\s_-]*day|\brpd\b/i.test(msg);
 
   if (isExplicitPerMinuteOrShortRetry && !isStrictDailyOrZeroLimit) {
     if (typeof retryAfterSec === 'number' && Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
@@ -1099,7 +1129,7 @@ export function isZeroQuotaFreeTierModelError(err: {
 }): boolean {
   if (!(err.status === 429 || err.isRateLimit)) return false;
   const combined = `${err.message ?? ''} ${err.detail ?? ''} ${err.rawErrorMessage ?? ''} ${err.rawError ?? ''}`;
-  return /\blimit:\s*0\b/i.test(combined);
+  return ZERO_QUOTA_LIMIT_REGEX.test(combined);
 }
 
 /** Number of distinct keys returning `429 limit: 0` on a model before deprioritizing it for this RAM session only. */
@@ -1388,11 +1418,14 @@ const PRO_TRACKED_MODELS = [
 ];
 const FLASH_TRACKED_MODELS = [
   'gemini-3.8-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.6-flash',
   'gemini-3.5-flash',
   'gemini-3.1-flash',
   'gemini-3.0-flash',
-  ANALYSIS_FLASH_MODEL,
   'gemini-2.5-flash-lite',
+  'gemini-2.5-flash',
   'gemini-3.8-flash-tts',
   'gemini-3.8-flash-lite-tts',
   TTS_FLASH_MODEL,

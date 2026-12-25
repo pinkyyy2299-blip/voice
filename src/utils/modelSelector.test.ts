@@ -20,16 +20,16 @@ import {
   selectStableRescueModels,
 } from './modelSelector';
 
-test('buildInitialModelQueue defaults to gemini-3.0-flash first and keeps gemini-3.* models unblocked', () => {
+test('buildInitialModelQueue defaults to gemini-3.8-flash first and keeps gemini-3.* models unblocked', () => {
   assert.deepEqual(buildInitialModelQueue('auto'), [
     DEFAULT_ANALYSIS_MODEL,
     FALLBACK_ANALYSIS_MODEL,
     SECONDARY_FALLBACK_ANALYSIS_MODEL,
   ]);
   assert.deepEqual(buildInitialModelQueue('auto'), [
-    'gemini-3.0-flash',
-    'gemini-2.5-flash',
     'gemini-3.8-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-2.5-flash-lite',
   ]);
 
   assert.equal(isRetiredDefaultModel('gemini-1.5-pro'), true);
@@ -41,14 +41,22 @@ test('buildInitialModelQueue defaults to gemini-3.0-flash first and keeps gemini
   // Live gemini-3.* and preview models are allowed directly in queue
   assert.deepEqual(
     buildInitialModelQueue('gemini-3.1-pro-preview', ['gemini-3.0-flash', 'gemini-2.5-flash']),
-    ['gemini-3.1-pro-preview', 'gemini-3.0-flash', 'gemini-2.5-flash', 'gemini-3.8-flash']
+    [
+      'gemini-3.1-pro-preview',
+      'gemini-3.0-flash',
+      'gemini-2.5-flash',
+      'gemini-3.8-flash',
+      'gemini-3.5-flash-lite',
+      'gemini-2.5-flash-lite',
+    ]
   );
 
   // Retired 1.5 models are stripped cleanly
   assert.deepEqual(buildInitialModelQueue('models/gemini-1.5-pro', ['gemini-3.0-flash']), [
     'gemini-3.0-flash',
-    'gemini-2.5-flash',
     'gemini-3.8-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-2.5-flash-lite',
   ]);
 });
 
@@ -156,26 +164,28 @@ test('selectRankedTtsModels dynamically keeps any *-tts model and ranks Pro TTS 
   assert.equal(ranked.includes('gemini-2.5-pro'), false);
 });
 
-test('buildInitialTtsModelQueue defaults to Pro TTS first -> Flash TTS without duplicates', () => {
-  assert.deepEqual(buildInitialTtsModelQueue('auto', 'gemini-2.5-pro-preview-tts'), [
-    'gemini-2.5-pro-preview-tts',
+test('buildInitialTtsModelQueue defaults to live Flash TTS models without duplicates', () => {
+  assert.deepEqual(buildInitialTtsModelQueue('auto', 'gemini-3.8-flash-tts'), [
+    'gemini-3.8-flash-tts',
+    'gemini-3.8-flash-lite-tts',
     'gemini-2.5-flash-preview-tts',
   ]);
 
   assert.deepEqual(
-    buildInitialTtsModelQueue('gemini-2.5-flash-preview-tts', 'gemini-2.5-pro-preview-tts'),
-    ['gemini-2.5-flash-preview-tts', 'gemini-2.5-pro-preview-tts']
+    buildInitialTtsModelQueue('gemini-2.5-flash-preview-tts', 'gemini-3.8-flash-tts'),
+    ['gemini-2.5-flash-preview-tts', 'gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts']
   );
 
   assert.deepEqual(
-    buildInitialTtsModelQueue('auto', 'gemini-2.5-pro-preview-tts', [
+    buildInitialTtsModelQueue('auto', 'gemini-3.8-flash-tts', [
       'gemini-3.0-pro-tts',
       'gemini-3.0-flash-tts',
     ]),
     [
       'gemini-3.0-pro-tts',
       'gemini-3.0-flash-tts',
-      'gemini-2.5-pro-preview-tts',
+      'gemini-3.8-flash-tts',
+      'gemini-3.8-flash-lite-tts',
       'gemini-2.5-flash-preview-tts',
     ]
   );
@@ -228,7 +238,7 @@ test('isTransientUnavailableError and extractTransientStatusCode accurately clas
   );
 });
 
-test('selectStableRescueModels excludes timeout-prone 3.7/3.8 flash, TTS/retired/latest/tried models and prioritizes 2.5-flash -> 3.5-flash -> 3.6-flash -> 3.0-flash', () => {
+test('selectStableRescueModels excludes timeout-prone 3.7 flash, includes 3.8 flash first, and prioritizes 3.8-flash -> 3.6-flash -> 3.5-flash -> 3.0-flash', () => {
   const candidates = selectStableRescueModels(
     [
       'gemini-pro-latest',
@@ -251,7 +261,7 @@ test('selectStableRescueModels excludes timeout-prone 3.7/3.8 flash, TTS/retired
 
   assert.equal(candidates.includes('gemini-4-hydrogen'), false);
   assert.equal(candidates.includes('gemini-2.0-flash'), false);
-  assert.equal(candidates.includes('gemini-3.8-flash'), false);
+  assert.equal(candidates.includes('gemini-3.8-flash'), true);
   assert.equal(candidates.includes('gemini-3.7-flash'), false);
   assert.equal(candidates.includes('gemini-pro-latest'), false);
   assert.equal(candidates.includes('gemini-flash-latest'), false);
@@ -259,24 +269,24 @@ test('selectStableRescueModels excludes timeout-prone 3.7/3.8 flash, TTS/retired
   assert.equal(candidates.includes('gemini-2.5-flash-preview-tts'), false);
   assert.equal(candidates.includes('gemini-1.5-pro'), false);
   assert.deepEqual(candidates.slice(0, 4), [
+    'gemini-3.8-flash',
+    'gemini-3.6-flash',
     'gemini-2.5-flash',
     'gemini-3.5-flash',
-    'gemini-3.6-flash',
-    'gemini-3.0-flash',
   ]);
   assert.ok(candidates.includes('gemini-3.1-pro-preview'));
 
-  // When gemini-2.5-flash already failed/excluded, next rescue candidate is gemini-3.5-flash -> gemini-3.6-flash -> gemini-3.0-flash
+  // When gemini-3.8-flash already failed/excluded, next rescue candidate follows STABLE_RESCUE_PRIORITY
   const afterExcluded = selectStableRescueModels(
     ['gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3.0-flash'],
-    ['gemini-2.5-flash']
+    ['gemini-3.8-flash']
   );
   assert.equal(afterExcluded.includes('gemini-3.8-flash'), false);
   assert.equal(afterExcluded.includes('gemini-3.7-flash'), false);
   assert.deepEqual(afterExcluded.slice(0, 3), [
-    'gemini-3.5-flash',
     'gemini-3.6-flash',
-    'gemini-3.0-flash',
+    'gemini-2.5-flash',
+    'gemini-3.5-flash',
   ]);
 
   const ranked = selectRankedGenerateContentModels([

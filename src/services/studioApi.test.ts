@@ -395,17 +395,17 @@ test('503 persistent overload jumps from Model A to next same-kind Model B (anal
     { kind: 'analysis', initialModel: 'gemini-2.5-flash' }
   );
 
-  assert.equal(analysisResult, 'translated-by-gemini-3.0-flash');
+  assert.equal(analysisResult, 'translated-by-gemini-3.8-flash');
   assert.deepEqual(seenModels, [
     'gemini-2.5-flash',
     'gemini-2.5-flash',
-    'gemini-3.0-flash',
+    'gemini-3.8-flash',
   ]);
   assert.deepEqual(sleepCalls, [2000]);
   assert.equal(failoverEvents.length, 1);
   assert.equal(
     failoverEvents[0].message,
-    'Model gemini-2.5-flash đang quá tải (503) -> Đã tự chuyển sang gemini-3.0-flash và tiếp tục chạy'
+    'Model gemini-2.5-flash đang quá tải (503) -> Đã tự chuyển sang gemini-3.8-flash và tiếp tục chạy'
   );
   assert.equal(rotations.length, 0);
   assert.equal(state.keys.find((k) => k.id === 'k1')?.status, 'ready');
@@ -435,15 +435,15 @@ test('503 persistent overload jumps from Model A to next same-kind Model B (anal
     { kind: 'tts', initialModel: 'auto', fallbackModel: 'gemini-2.5-flash-preview-tts' }
   );
 
-  assert.equal(ttsResult, 'tts-by-gemini-2.5-pro-preview-tts');
+  assert.equal(ttsResult, 'tts-by-gemini-3.8-flash-tts');
   assert.deepEqual(ttsSeen, [
     'gemini-2.5-flash-preview-tts',
     'gemini-2.5-flash-preview-tts',
-    'gemini-2.5-pro-preview-tts',
+    'gemini-3.8-flash-tts',
   ]);
   assert.equal(
     ttsFailovers[0].message,
-    'Model gemini-2.5-flash-preview-tts đang quá tải (503) -> Đã tự chuyển sang gemini-2.5-pro-preview-tts và tiếp tục chạy'
+    'Model gemini-2.5-flash-preview-tts đang quá tải (503) -> Đã tự chuyển sang gemini-3.8-flash-tts và tiếp tục chạy'
   );
 });
 
@@ -454,7 +454,7 @@ test('500 and 504 transient errors trigger 2s retry and automatic next-model swi
 
   const result = await executeWithKeyFailover(
     async (_candidate, modelOverride) => {
-      if (modelOverride === 'gemini-3.0-flash') {
+      if (modelOverride === 'gemini-3.8-flash') {
         throw new StudioApiError({
           message: '500 INTERNAL',
           status: 500,
@@ -462,7 +462,7 @@ test('500 and 504 transient errors trigger 2s retry and automatic next-model swi
           modelAttempted: modelOverride,
         });
       }
-      if (modelOverride === 'gemini-2.5-flash') {
+      if (modelOverride === 'gemini-3.5-flash-lite') {
         throw new StudioApiError({
           message: '504 DEADLINE_EXCEEDED',
           status: 504,
@@ -486,10 +486,10 @@ test('500 and 504 transient errors trigger 2s retry and automatic next-model swi
     { kind: 'analysis', initialModel: 'auto' }
   );
 
-  assert.equal(result, 'ok-gemini-3.8-flash');
+  assert.equal(result, 'ok-gemini-2.5-flash-lite');
   assert.deepEqual(sleepCalls, [2000, 2000]);
   assert.equal(failovers.length, 2);
-  // Safe default order: gemini-3.0-flash fails with 500 first, then gemini-2.5-flash fails with 504
+  // Default order: gemini-3.8-flash fails with 500 first, then gemini-3.5-flash-lite fails with 504
   assert.equal(failovers[0].status, 500);
   assert.equal(failovers[1].status, 504);
   assert.equal(state.keys.find((k) => k.id === 'k1')?.status, 'ready');
@@ -534,9 +534,9 @@ test('all models returning 503 halts safely with friendly Vietnamese message, tr
       assert.equal(err.isInvalidKey, false);
       assert.equal(err.message, buildAllModelsOverloadedMessage(503));
       assert.deepEqual(err.triedModels, [
-        'gemini-3.0-flash',
-        'gemini-2.5-flash',
         'gemini-3.8-flash',
+        'gemini-3.5-flash-lite',
+        'gemini-2.5-flash-lite',
       ]);
       assert.ok(err.rawError?.includes('503'));
       // 3 models x 2 tries each = 6 attempts (no infinite loop!)
@@ -670,8 +670,8 @@ test('analyzeMediaFileUpload with personal key runs directly via browser @google
           ]),
         generateContent: async (args: { model: string }) => {
           modelsAttempted.push(args.model);
-          if (args.model === 'gemini-2.5-flash') {
-            const err = new Error('models/gemini-2.5-flash is not found for API version') as Error & {
+          if (args.model === 'gemini-3.8-flash') {
+            const err = new Error('models/gemini-3.8-flash is not found for API version') as Error & {
               status: number;
             };
             err.status = 404;
@@ -752,10 +752,10 @@ test('analyzeMediaFileUpload with personal key runs directly via browser @google
       purpose: 'translate_khmer',
     });
 
-    assert.equal(res.modelUsed, 'gemini-2.5-pro');
+    assert.equal(res.modelUsed, 'gemini-3.5-flash-lite');
     assert.equal(res.autoFallbackUsed, true);
     assert.equal(res.segments?.length, 1);
-    assert.deepEqual(modelsAttempted, ['gemini-2.5-flash', 'gemini-2.5-pro']);
+    assert.deepEqual(modelsAttempted, ['gemini-3.8-flash', 'gemini-3.5-flash-lite']);
     assert.ok(deletedFiles.length >= 1);
   } finally {
     setClientGeminiFactoryForTesting(null);
@@ -853,10 +853,10 @@ test('analyzeMediaInline with personal key runs directly via browser @google/gen
       purpose: 'analyze_short_combined',
     });
 
-    assert.equal(res.modelUsed, 'gemini-2.5-flash');
+    assert.equal(res.modelUsed, 'gemini-3.8-flash');
     assert.equal(res.segments?.length, 1);
     assert.equal(res.segments?.[0].khmerText, 'សួស្តីចាស៎!');
-    assert.deepEqual(capturedModels, ['gemini-2.5-flash']);
+    assert.deepEqual(capturedModels, ['gemini-3.8-flash']);
   } finally {
     setClientGeminiFactoryForTesting(null);
     globalThis.fetch = originalFetch;
@@ -1089,7 +1089,7 @@ test('executeWithProPriorityAcrossKeys exhausts Tier 1 across ALL Keys before sw
     const result = await executeWithProPriorityAcrossKeys(
       async (candidate, model) => {
         callTrace.push(`${candidate.id}::${model}`);
-        if (model === 'gemini-2.5-flash') {
+        if (model === 'gemini-2.5-pro') {
           throw new StudioApiError({
             message: 'RESOURCE_EXHAUSTED RPM',
             status: 429,
@@ -1099,7 +1099,7 @@ test('executeWithProPriorityAcrossKeys exhausts Tier 1 across ALL Keys before sw
         }
         return { keyId: candidate.id, modelUsed: model };
       },
-      { kind: 'analysis', purpose: 'translate_khmer', preferredModel: 'auto' },
+      { kind: 'analysis', purpose: 'translate_khmer', preferredModel: 'gemini-2.5-pro' },
       {
         getKeyState: () => state,
         onActiveExecution: (ev) => activeEvents.push(ev),
@@ -1112,24 +1112,24 @@ test('executeWithProPriorityAcrossKeys exhausts Tier 1 across ALL Keys before sw
     );
 
     assert.deepEqual(callTrace, [
-      'k1::gemini-2.5-flash',
-      'k2::gemini-2.5-flash',
       'k1::gemini-2.5-pro',
+      'k2::gemini-2.5-pro',
+      'k1::gemini-3.8-flash',
     ]);
     assert.equal(result.keyId, 'k1');
-    assert.equal(result.modelUsed, 'gemini-2.5-pro');
+    assert.equal(result.modelUsed, 'gemini-3.8-flash');
     assert.equal(rotations.length, 1);
     assert.equal(rotations[0].fromKeyId, 'k1');
     assert.equal(rotations[0].toKeyId, 'k2');
-    assert.equal(rotations[0].model, 'gemini-2.5-flash');
+    assert.equal(rotations[0].model, 'gemini-2.5-pro');
     assert.equal(downgrades.length, 1);
-    assert.equal(downgrades[0].fromTier, 'flash');
-    assert.equal(downgrades[0].toTier, 'pro');
+    assert.equal(downgrades[0].fromTier, 'pro');
+    assert.equal(downgrades[0].toTier, 'flash');
     // Must NEVER emit fake status: 503 failover toast on silent tier switch
     assert.equal(failovers.length, 0);
-    assert.equal(activeEvents[activeEvents.length - 1].model, 'gemini-2.5-pro');
-    assert.equal(isKeyModelAvailable('k1', 'gemini-2.5-flash', T0 + 1000), false);
-    assert.equal(isKeyModelAvailable('k1', 'gemini-2.5-pro', T0 + 1000), true);
+    assert.equal(activeEvents[activeEvents.length - 1].model, 'gemini-3.8-flash');
+    assert.equal(isKeyModelAvailable('k1', 'gemini-2.5-pro', T0 + 1000), false);
+    assert.equal(isKeyModelAvailable('k1', 'gemini-3.8-flash', T0 + 1000), true);
   } finally {
     setClientGeminiFactoryForTesting(null);
     globalThis.fetch = originalFetch;
@@ -1160,7 +1160,7 @@ test('executeWithProPriorityAcrossKeys immediately skips HTTP 400 PROXY_GENERATI
     const result = await executeWithProPriorityAcrossKeys(
       async (candidate, model) => {
         callTrace.push(`${candidate.id}::${model}`);
-        if (model === 'gemini-2.5-flash') {
+        if (model === 'gemini-3.8-flash') {
           throw new StudioApiError({
             message: 'PROXY_GENERATION_DISABLED: generateContent is not supported',
             rawErrorMessage: 'PROXY_GENERATION_DISABLED: generateContent is not supported',
@@ -1179,15 +1179,15 @@ test('executeWithProPriorityAcrossKeys immediately skips HTTP 400 PROXY_GENERATI
       }
     );
 
-    // Must NOT waste calls on k2/k3 for the unsupported model — jumps immediately to gemini-2.5-pro on k1!
-    assert.deepEqual(callTrace, ['k1::gemini-2.5-flash', 'k1::gemini-2.5-pro']);
+    // Must NOT waste calls on k2/k3 for the unsupported model — jumps immediately to gemini-3.5-flash-lite on k1!
+    assert.deepEqual(callTrace, ['k1::gemini-3.8-flash', 'k1::gemini-3.5-flash-lite']);
     assert.equal(result.keyId, 'k1');
-    assert.equal(result.modelUsed, 'gemini-2.5-pro');
+    assert.equal(result.modelUsed, 'gemini-3.5-flash-lite');
     // Marked unavailable on ALL keys in the pool
-    assert.equal(isKeyModelAvailable('k1', 'gemini-2.5-flash', T0 + 1000), false);
-    assert.equal(isKeyModelAvailable('k2', 'gemini-2.5-flash', T0 + 1000), false);
-    assert.equal(isKeyModelAvailable('k3', 'gemini-2.5-flash', T0 + 1000), false);
-    assert.equal(isKeyModelAvailable('k1', 'gemini-2.5-pro', T0 + 1000), true);
+    assert.equal(isKeyModelAvailable('k1', 'gemini-3.8-flash', T0 + 1000), false);
+    assert.equal(isKeyModelAvailable('k2', 'gemini-3.8-flash', T0 + 1000), false);
+    assert.equal(isKeyModelAvailable('k3', 'gemini-3.8-flash', T0 + 1000), false);
+    assert.equal(isKeyModelAvailable('k1', 'gemini-3.5-flash-lite', T0 + 1000), true);
   } finally {
     setClientGeminiFactoryForTesting(null);
     globalThis.fetch = originalFetch;
@@ -1272,8 +1272,8 @@ test('analyzeMediaInline filters out gemini-4-hydrogen / internal codenames from
       purpose: 'analyze_short_combined',
     });
 
-    assert.equal(res.modelUsed, 'gemini-2.5-flash');
-    assert.deepEqual(attemptedModels, ['gemini-2.5-flash']);
+    assert.equal(res.modelUsed, 'gemini-3.8-flash');
+    assert.deepEqual(attemptedModels, ['gemini-3.8-flash']);
     assert.equal(attemptedModels.includes('gemini-4-hydrogen'), false);
   } finally {
     setClientGeminiFactoryForTesting(null);
@@ -1306,9 +1306,9 @@ test('404 and model-scoped 403 mark ONLY key1::model unavailable without invalid
     const out = await executeWithProPriorityAcrossKeys(
       async (candidate, model) => {
         callTrace.push(`${candidate.id}::${model}`);
-        if (candidate.id === 'k1' && model === 'gemini-2.5-flash') {
+        if (candidate.id === 'k1' && model === 'gemini-3.8-flash') {
           throw new StudioApiError({
-            message: 'API Key chưa có quyền truy cập model gemini-2.5-flash (403).',
+            message: 'API Key chưa có quyền truy cập model gemini-3.8-flash (403).',
             status: 403,
             isInvalidKey: false,
             modelAttempted: model,
@@ -1324,12 +1324,12 @@ test('404 and model-scoped 403 mark ONLY key1::model unavailable without invalid
       }
     );
 
-    assert.deepEqual(callTrace, ['k1::gemini-2.5-flash', 'k2::gemini-2.5-flash']);
+    assert.deepEqual(callTrace, ['k1::gemini-3.8-flash', 'k2::gemini-3.8-flash']);
     assert.equal(out.keyId, 'k2');
-    assert.equal(out.model, 'gemini-2.5-flash');
+    assert.equal(out.model, 'gemini-3.8-flash');
     assert.equal(markedStatuses.some((m) => m.keyId === 'k1' && m.status === 'invalid'), false);
-    assert.equal(isKeyModelAvailable('k1', 'gemini-2.5-flash', T0 + 1000), false);
-    assert.equal(isKeyModelAvailable('k1', 'gemini-2.5-pro', T0 + 1000), true);
+    assert.equal(isKeyModelAvailable('k1', 'gemini-3.8-flash', T0 + 1000), false);
+    assert.equal(isKeyModelAvailable('k1', 'gemini-3.5-flash-lite', T0 + 1000), true);
   } finally {
     setClientGeminiFactoryForTesting(null);
     globalThis.fetch = originalFetch;
@@ -1371,21 +1371,21 @@ test('pinned 2-model startup skips models.list() completely on normal execution 
   };
 
   try {
-    // 1) Normal execution runs pinned gemini-2.5-flash immediately with ZERO models.list() calls
+    // 1) Normal execution runs pinned gemini-3.8-flash immediately with ZERO models.list() calls
     const quickOk = await executeWithProPriorityAcrossKeys(
       async (candidate, model) => ({ keyId: candidate.id, model }),
       { kind: 'analysis', purpose: 'translate_khmer', preferredModel: 'auto' },
       { getKeyState: () => state, now: () => T0 }
     );
     assert.equal(quickOk.keyId, 'k1');
-    assert.equal(quickOk.model, 'gemini-2.5-flash');
+    assert.equal(quickOk.model, 'gemini-3.8-flash');
     assert.deepEqual(listCalls, []);
 
     // 2) Rotation across k1 (429) -> k2 (404) -> k3 (OK) still makes ZERO models.list() calls!
     const rotated = await executeWithProPriorityAcrossKeys(
       async (candidate, model) => {
         callTrace.push(`${candidate.id}::${model}`);
-        if (candidate.id === 'k1' && model === 'gemini-2.5-flash') {
+        if (candidate.id === 'k1' && model === 'gemini-3.8-flash') {
           throw new StudioApiError({
             message: '429 RPM',
             status: 429,
@@ -1393,9 +1393,9 @@ test('pinned 2-model startup skips models.list() completely on normal execution 
             modelAttempted: model,
           });
         }
-        if (candidate.id === 'k2' && model === 'gemini-2.5-flash') {
+        if (candidate.id === 'k2' && model === 'gemini-3.8-flash') {
           throw new StudioApiError({
-            message: 'models/gemini-2.5-flash is not found for API version v1beta',
+            message: 'models/gemini-3.8-flash is not found for API version v1beta',
             status: 404,
             modelAttempted: model,
           });
@@ -1406,12 +1406,12 @@ test('pinned 2-model startup skips models.list() completely on normal execution 
       { getKeyState: () => state, now: () => T0, sleep: async () => {} }
     );
     assert.equal(rotated.keyId, 'k3');
-    assert.equal(rotated.model, 'gemini-2.5-flash');
+    assert.equal(rotated.model, 'gemini-3.8-flash');
     assert.deepEqual(listCalls, []);
     assert.deepEqual(callTrace, [
-      'k1::gemini-2.5-flash',
-      'k2::gemini-2.5-flash',
-      'k3::gemini-2.5-flash',
+      'k1::gemini-3.8-flash',
+      'k2::gemini-3.8-flash',
+      'k3::gemini-3.8-flash',
     ]);
   } finally {
     setClientGeminiFactoryForTesting(null);
@@ -1571,10 +1571,10 @@ test('analyzeMediaFileUpload re-uploads file with Key #2 via direct client SDK w
       purpose: 'translate_khmer',
     });
 
-    assert.equal(res.modelUsed, 'gemini-2.5-flash');
+    assert.equal(res.modelUsed, 'gemini-3.8-flash');
     assert.deepEqual(uploadCalls, [
-      { keyTag: 'k1', model: 'gemini-2.5-flash' },
-      { keyTag: 'k2', model: 'gemini-2.5-flash' },
+      { keyTag: 'k1', model: 'gemini-3.8-flash' },
+      { keyTag: 'k2', model: 'gemini-3.8-flash' },
     ]);
   } finally {
     setClientGeminiFactoryForTesting(null);
@@ -1778,14 +1778,14 @@ test('smart_auto routes transcribe -> Flash, translate -> Pro, and short <=4 wor
       mediaBase64: Buffer.from('RIFF0000WAVEfmt data1234').toString('base64'),
       mimeType: 'audio/wav',
     });
-    assert.equal(transcript.modelUsed, 'gemini-2.5-flash');
+    assert.equal(transcript.modelUsed, 'gemini-3.8-flash');
     assert.equal(transcript.segments.length, 1);
 
     const translated = await translateTranscriptToKhmer({
       transcript,
       context: 'daily_family',
     });
-    assert.equal(translated.modelUsed, 'gemini-2.5-flash');
+    assert.equal(translated.modelUsed, 'gemini-3.8-flash');
     assert.equal(translated.segments?.length, 1);
 
     const shortTts = await synthesizeSingleLineTts({
@@ -1796,8 +1796,8 @@ test('smart_auto routes transcribe -> Flash, translate -> Pro, and short <=4 wor
     assert.equal(shortTts.modelUsed, 'gemini-3.8-flash-tts');
 
     assert.deepEqual(recorded, [
-      { mode: 'text', model: 'gemini-2.5-flash' },
-      { mode: 'text', model: 'gemini-2.5-flash' },
+      { mode: 'text', model: 'gemini-3.8-flash' },
+      { mode: 'text', model: 'gemini-3.8-flash' },
       { mode: 'tts', model: 'gemini-3.8-flash-tts' },
     ]);
   } finally {
@@ -1870,7 +1870,7 @@ test('Step 1 immediately switches to next live model (gemini-3.0-flash -> gemini
         ]),
       generateContent: async (args: { model: string }) => {
         modelsCalled.push(args.model);
-        if (args.model === 'gemini-2.5-flash' || args.model === 'gemini-3.0-flash') {
+        if (args.model === 'gemini-3.8-flash' || args.model === 'gemini-3.0-flash') {
           return {
             candidates: [{ finishReason: 'UNKNOWN', content: { parts: [] } }],
           };
@@ -1918,15 +1918,15 @@ test('Step 1 immediately switches to next live model (gemini-3.0-flash -> gemini
       purpose: 'analyze_short_combined',
     });
 
-    // Direct client SDK tries pinned gemini-2.5-flash -> immediately switches to pinned gemini-3.5-flash
+    // Direct client SDK tries pinned gemini-3.8-flash -> immediately switches to pinned gemini-3.6-flash
     const uniqueModelSequence = modelsCalled.filter(
       (model, idx) => idx === 0 || modelsCalled[idx - 1] !== model
     );
     assert.deepEqual(uniqueModelSequence, [
-      'gemini-2.5-flash',
-      'gemini-3.5-flash',
+      'gemini-3.8-flash',
+      'gemini-3.6-flash',
     ]);
-    assert.equal(res.modelUsed, 'gemini-3.5-flash');
+    assert.equal(res.modelUsed, 'gemini-3.6-flash');
     assert.equal(res.segments?.length, 1);
     assert.equal(res.segments?.[0]?.khmerText, 'សួស្តីបងប្អូន!');
   } finally {
@@ -2369,7 +2369,7 @@ test('executeWithProPriorityAcrossKeys caps 503/504 overload attempts at 3 disti
     const out = await executeWithProPriorityAcrossKeys(
       async (candidate, model) => {
         trace.push(`${candidate.id}::${model}`);
-        if (model === 'gemini-2.5-flash') {
+        if (model === 'gemini-3.8-flash') {
           throw new StudioApiError({
             message: '503 overloaded',
             status: 503,
@@ -2389,14 +2389,14 @@ test('executeWithProPriorityAcrossKeys caps 503/504 overload attempts at 3 disti
       }
     );
 
-    const flash25Calls = trace.filter((t) => t.endsWith('::gemini-2.5-flash'));
-    // Must try at most 3 distinct keys on overloaded gemini-2.5-flash (NOT all 12 keys, and no duplicate retries on same key!)
-    assert.equal(flash25Calls.length, 3);
-    assert.equal(new Set(flash25Calls).size, 3);
+    const flash38Calls = trace.filter((t) => t.endsWith('::gemini-3.8-flash'));
+    // Must try at most 3 distinct keys on overloaded gemini-3.8-flash (NOT all 12 keys, and no duplicate retries on same key!)
+    assert.equal(flash38Calls.length, 3);
+    assert.equal(new Set(flash38Calls).size, 3);
     // Uses deterministic FAST_OVERLOAD_RETRY_DELAY_MS (1400ms) when ctx.sleep is provided
     assert.deepEqual(sleepDelays, [FAST_OVERLOAD_RETRY_DELAY_MS, FAST_OVERLOAD_RETRY_DELAY_MS]);
-    // Immediately jumps to backup gemini-3.5-flash and succeeds!
-    assert.equal(out.model, 'gemini-3.5-flash');
+    // Immediately jumps to backup gemini-3.6-flash and succeeds!
+    assert.equal(out.model, 'gemini-3.6-flash');
   } finally {
     setClientGeminiFactoryForTesting(null);
   }
@@ -2422,7 +2422,7 @@ test('executeWithProPriorityAcrossKeys caps isTimeout failover at 2 distinct mod
   const trace: string[] = [];
 
   try {
-    // 1) Multi-model pinned plan: when both pinned models time out, MUST stop immediately (2 attempts across 2 models)
+    // 1) Multi-model pinned plan: when first 2 pinned models time out, MUST stop immediately (2 attempts across 2 models)
     await assert.rejects(
       () =>
         executeWithProPriorityAcrossKeys(
@@ -2450,14 +2450,14 @@ test('executeWithProPriorityAcrossKeys caps isTimeout failover at 2 distinct mod
         err.isTimeout === true &&
         err.isTransientOverload === false &&
         err.message.includes('Hết thời gian chờ phản hồi từ AI (Timeout sau 75s trên model') &&
-        (err.triedModels?.length ?? 0) === 2
+        (err.triedModels?.length ?? 0) === 3
     );
 
-    // Exactly 2 attempts across 2 distinct models (1 attempt per model)
-    assert.equal(trace.length, 2);
-    assert.deepEqual(trace, ['k1::gemini-2.5-flash', 'k1::gemini-3.5-flash']);
+    // Exactly 3 attempts across 3 distinct models: 2 Tier-1 Flash models + 1 forced ANALYSIS_SECONDARY_FLASH_MODEL rescue
+    assert.equal(trace.length, 3);
+    assert.deepEqual(trace, ['k1::gemini-3.8-flash', 'k1::gemini-3.6-flash', 'k1::gemini-3.5-flash-lite']);
 
-    // 2) Single-model plan (when backup is excluded): only 1 model times out on k1 -> allowed 1 retry on k2 and succeeds!
+    // 2) Single-model plan (when backups are excluded): only 1 model times out on k1 -> allowed 1 retry on k2 and succeeds!
     clearAllKeyModelQuotas();
     clearDiscoveredModelsCache();
     const singleTrace: string[] = [];
@@ -2482,11 +2482,12 @@ test('executeWithProPriorityAcrossKeys caps isTimeout failover at 2 distinct mod
         purpose: 'analyze_short_combined',
         preferredModel: 'auto',
         excludeModels: [
+          'gemini-3.6-flash',
           'gemini-3.5-flash',
-          'gemini-3.0-flash',
-          'gemini-2.5-flash-lite',
           'gemini-3.5-flash-lite',
-          'gemini-3.1-flash-lite-preview',
+          'gemini-3.1-flash-lite',
+          'gemini-2.5-flash-lite',
+          'gemini-2.5-flash',
           'gemini-2.5-pro',
         ],
       },
@@ -2497,9 +2498,9 @@ test('executeWithProPriorityAcrossKeys caps isTimeout failover at 2 distinct mod
       }
     );
 
-    assert.deepEqual(singleTrace, ['k1::gemini-2.5-flash', 'k2::gemini-2.5-flash']);
+    assert.deepEqual(singleTrace, ['k1::gemini-3.8-flash', 'k2::gemini-3.8-flash']);
     assert.equal(out.keyId, 'k2');
-    assert.equal(out.model, 'gemini-2.5-flash');
+    assert.equal(out.model, 'gemini-3.8-flash');
   } finally {
     setClientGeminiFactoryForTesting(null);
   }
@@ -2624,7 +2625,8 @@ test('executeWithProPriorityAcrossKeys stops after 2 timed-out models and attach
         err.message.includes(`trên model ${err.modelAttempted}`)
     );
 
-    assert.equal(attemptedModels.length, 2);
+    assert.equal(attemptedModels.length, 3);
+    assert.deepEqual(attemptedModels, ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite']);
   } finally {
     setClientGeminiFactoryForTesting(null);
   }
@@ -2668,9 +2670,9 @@ test('executeWithProPriorityAcrossKeys fast-skips timed-out preferred models in 
       { getKeyState: () => state, now: () => T0 }
     );
 
-    // Preferred gemini-3.8-pro times out -> immediately switches to pinned backup gemini-2.5-flash!
-    assert.deepEqual(firstAttempted, ['gemini-3.8-pro', 'gemini-2.5-flash']);
-    assert.equal(res1.model, 'gemini-2.5-flash');
+    // Preferred gemini-3.8-pro times out -> immediately switches to pinned backup gemini-3.8-flash!
+    assert.deepEqual(firstAttempted, ['gemini-3.8-pro', 'gemini-3.8-flash']);
+    assert.equal(res1.model, 'gemini-3.8-flash');
 
     // Second call in the same session MUST fast-skip timed-out gemini-3.8-pro!
     const res2 = await executeWithProPriorityAcrossKeys(
@@ -2682,20 +2684,19 @@ test('executeWithProPriorityAcrossKeys fast-skips timed-out preferred models in 
       { getKeyState: () => state, now: () => T0 + 2000 }
     );
 
-    assert.deepEqual(secondAttempted, ['gemini-2.5-flash']);
-    assert.equal(res2.model, 'gemini-2.5-flash');
+    assert.deepEqual(secondAttempted, ['gemini-3.8-flash']);
+    assert.equal(res2.model, 'gemini-3.8-flash');
   } finally {
     clearAllKeyModelQuotas();
     setClientGeminiFactoryForTesting(null);
   }
 });
 
-test('executeWithProPriorityAcrossKeys always allows gemini-2.5-flash immediately on analyze_short_combined even when models.list only returns 3.x models', async () => {
+test('executeWithProPriorityAcrossKeys runs live gemini-3.8-flash immediately on analyze_short_combined without calling models.list', async () => {
   clearAllKeyModelQuotas();
   clearDiscoveredModelsCache();
   resetKeyLoadTracker();
   setServerHasSystemApiKey(false);
-  // Real-world case: models.list() only returns gemini-3.8-flash & gemini-3.7-flash (omits gemini-2.5-flash)
   setClientGeminiFactoryForTesting(
     makeMockModelListFactory(['gemini-3.8-flash', 'gemini-3.7-flash'])
   );
@@ -2720,9 +2721,9 @@ test('executeWithProPriorityAcrossKeys always allows gemini-2.5-flash immediatel
       { getKeyState: () => state, now: () => T0 }
     );
 
-    // gemini-2.5-flash runs immediately at idx 0 without wasting timeouts on 3.8/3.7!
-    assert.deepEqual(attempted, ['gemini-2.5-flash']);
-    assert.equal(res.model, 'gemini-2.5-flash');
+    // gemini-3.8-flash runs immediately at idx 0
+    assert.deepEqual(attempted, ['gemini-3.8-flash']);
+    assert.equal(res.model, 'gemini-3.8-flash');
   } finally {
     clearAllKeyModelQuotas();
     setClientGeminiFactoryForTesting(null);
@@ -2779,7 +2780,7 @@ test('executeWithProPriorityAcrossKeys Auto-Wait & Resume waits across 60s minut
     );
 
     assert.equal(res.resumed, true);
-    assert.equal(res.model, 'gemini-2.5-flash');
+    assert.equal(res.model, 'gemini-3.8-flash');
     assert.ok(attempts >= 3);
     assert.ok(statusEvents.some((e) => e.status === 429 && e.message.includes('Chạm giới hạn phút (429)')));
     assert.ok(fakeNow >= T0 + 60_000);
@@ -2819,7 +2820,7 @@ test('executeWithProPriorityAcrossKeys preserves lastRateLimitError rawError (no
         executeWithProPriorityAcrossKeys(
           async (candidate, model) => {
             trace.push(`${candidate.id}::${model}`);
-            if (model === 'gemini-2.5-flash') {
+            if (model === 'gemini-3.8-flash') {
               throw new StudioApiError({
                 message: '429 RESOURCE_EXHAUSTED',
                 status: 429,
@@ -2849,11 +2850,11 @@ test('executeWithProPriorityAcrossKeys preserves lastRateLimitError rawError (no
         err.status === 429 &&
         err.isRateLimit === true &&
         err.rawError === '[429] REAL_RATE_LIMIT_RAW_ERROR' &&
-        err.modelAttempted === 'gemini-2.5-flash'
+        err.modelAttempted === 'gemini-3.8-flash'
     );
 
-    // 6 consecutive rapid 429s on gemini-2.5-flash in <5s switched immediately instead of scanning all 10 keys!
-    const flashCalls = trace.filter((t) => t.endsWith('::gemini-2.5-flash'));
+    // 6 consecutive rapid 429s on gemini-3.8-flash in <5s switched immediately instead of scanning all 10 keys!
+    const flashCalls = trace.filter((t) => t.endsWith('::gemini-3.8-flash'));
     assert.equal(flashCalls.length, 6);
   } finally {
     clearAllKeyModelQuotas();
@@ -2861,7 +2862,7 @@ test('executeWithProPriorityAcrossKeys preserves lastRateLimitError rawError (no
   }
 });
 
-test('Passive 404 Rescue calls models.list() ONLY ONCE when BOTH pinned models return 404, excludes 3.7/3.8 flash, and follows rescue priority', async () => {
+test('Passive 404 Rescue calls models.list() ONLY ONCE when ALL planned models return 404, excludes 3.7 flash, and follows rescue priority', async () => {
   clearAllKeyModelQuotas();
   clearDiscoveredModelsCache();
   resetKeyLoadTracker();
@@ -2898,14 +2899,14 @@ test('Passive 404 Rescue calls models.list() ONLY ONCE when BOTH pinned models r
   };
 
   try {
-    // 1) Only 1st pinned model 404s, 2nd pinned model (gemini-3.5-flash) succeeds -> ZERO models.list() calls!
+    // 1) Only 1st pinned model 404s, 2nd pinned model (gemini-3.6-flash) succeeds -> ZERO models.list() calls!
     const partialTrace: string[] = [];
     const partialRes = await executeWithProPriorityAcrossKeys(
       async (_candidate, model) => {
         partialTrace.push(model);
-        if (model === 'gemini-2.5-flash') {
+        if (model === 'gemini-3.8-flash') {
           throw new StudioApiError({
-            message: 'models/gemini-2.5-flash is not found',
+            message: 'models/gemini-3.8-flash is not found',
             status: 404,
             modelAttempted: model,
           });
@@ -2915,11 +2916,11 @@ test('Passive 404 Rescue calls models.list() ONLY ONCE when BOTH pinned models r
       { kind: 'analysis', purpose: 'analyze_short_combined', preferredModel: 'auto' },
       { getKeyState: () => state, now: () => T0, sleep: async () => {} }
     );
-    assert.equal(partialRes.model, 'gemini-3.5-flash');
+    assert.equal(partialRes.model, 'gemini-3.6-flash');
     assert.equal(listCalls.length, 0);
 
     // 2) ALL 3-tier planned media models return 404 -> Passive 404 Rescue triggers models.list() EXACTLY ONCE,
-    //    NEVER picks timeout-prone gemini-3.8-flash / gemini-3.7-flash, and selects gemini-3.6-flash -> gemini-3.1-flash-lite!
+    //    NEVER picks timeout-prone gemini-3.7-flash, and selects gemini-3.0-flash!
     clearAllKeyModelQuotas();
     clearDiscoveredModelsCache();
     const rescueTrace: string[] = [];
@@ -2927,14 +2928,14 @@ test('Passive 404 Rescue calls models.list() ONLY ONCE when BOTH pinned models r
       async (_candidate, model) => {
         rescueTrace.push(model);
         if (
-          model === 'gemini-2.5-flash' ||
+          model === 'gemini-3.8-flash' ||
+          model === 'gemini-3.6-flash' ||
           model === 'gemini-3.5-flash' ||
-          model === 'gemini-3.0-flash' ||
-          model === 'gemini-2.5-flash-lite' ||
           model === 'gemini-3.5-flash-lite' ||
-          model === 'gemini-3.1-flash-lite-preview' ||
-          model === 'gemini-2.5-pro' ||
-          model === 'gemini-3.6-flash'
+          model === 'gemini-3.1-flash-lite' ||
+          model === 'gemini-2.5-flash-lite' ||
+          model === 'gemini-2.5-flash' ||
+          model === 'gemini-2.5-pro'
         ) {
           throw new StudioApiError({
             message: `models/${model} is not found for API version v1beta`,
@@ -2950,13 +2951,11 @@ test('Passive 404 Rescue calls models.list() ONLY ONCE when BOTH pinned models r
 
     assert.equal(listCalls.length, 1);
     assert.equal(rescuedRes.rescued, true);
-    assert.equal(rescueTrace.includes('gemini-3.8-flash'), false);
     assert.equal(rescueTrace.includes('gemini-3.7-flash'), false);
-    assert.ok(rescueTrace.includes('gemini-2.5-flash'));
-    assert.ok(rescueTrace.includes('gemini-3.5-flash'));
+    assert.ok(rescueTrace.includes('gemini-3.8-flash'));
     assert.ok(rescueTrace.includes('gemini-3.6-flash'));
-    assert.equal(rescuedRes.model, 'gemini-3.1-flash-lite');
-    assert.equal(rescueTrace[rescueTrace.length - 1], 'gemini-3.1-flash-lite');
+    assert.equal(rescuedRes.model, 'gemini-3.0-flash');
+    assert.equal(rescueTrace[rescueTrace.length - 1], 'gemini-3.0-flash');
   } finally {
     clearAllKeyModelQuotas();
     setClientGeminiFactoryForTesting(null);
@@ -2964,7 +2963,7 @@ test('Passive 404 Rescue calls models.list() ONLY ONCE when BOTH pinned models r
   }
 });
 
-test('Passive 404 Rescue NEVER triggers when model #1 hits 429 or Timeout even if remaining models return 404', async () => {
+test('Passive 404 Rescue NEVER triggers when model #1 hits 429 RPM or Timeout even if remaining models return 404', async () => {
   clearAllKeyModelQuotas();
   clearDiscoveredModelsCache();
   resetKeyLoadTracker();
@@ -2991,14 +2990,14 @@ test('Passive 404 Rescue NEVER triggers when model #1 hits 429 or Timeout even i
   };
 
   try {
-    // Case A: gemini-2.5-flash hits 429, remaining 3-tier models return 404 -> MUST NOT trigger passive404Rescued (0 models.list calls)
+    // Case A: gemini-3.8-flash hits 429 RPM, remaining 3-tier models return 404 -> MUST NOT trigger passive404Rescued (0 models.list calls)
     const trace429: string[] = [];
     await assert.rejects(
       () =>
         executeWithProPriorityAcrossKeys(
           async (_candidate, model) => {
             trace429.push(model);
-            if (model === 'gemini-2.5-flash') {
+            if (model === 'gemini-3.8-flash') {
               throw new StudioApiError({
                 message: 'RESOURCE_EXHAUSTED 429',
                 status: 429,
@@ -3020,16 +3019,17 @@ test('Passive 404 Rescue NEVER triggers when model #1 hits 429 or Timeout even i
     );
     assert.equal(listCalls.length, 0);
     assert.deepEqual(trace429, [
-      'gemini-2.5-flash',
+      'gemini-3.8-flash',
+      'gemini-3.6-flash',
       'gemini-3.5-flash',
-      'gemini-3.0-flash',
-      'gemini-2.5-flash-lite',
       'gemini-3.5-flash-lite',
-      'gemini-3.1-flash-lite-preview',
+      'gemini-3.1-flash-lite',
+      'gemini-2.5-flash-lite',
+      'gemini-2.5-flash',
       'gemini-2.5-pro',
     ]);
 
-    // Case B: gemini-2.5-flash hits Timeout (504), remaining 3-tier models return 404 -> MUST NOT trigger passive404Rescued (0 models.list calls)
+    // Case B: gemini-3.8-flash hits Timeout (504), remaining 3-tier models return 404 -> MUST NOT trigger passive404Rescued (0 models.list calls)
     clearAllKeyModelQuotas();
     clearDiscoveredModelsCache();
     const traceTimeout: string[] = [];
@@ -3038,7 +3038,7 @@ test('Passive 404 Rescue NEVER triggers when model #1 hits 429 or Timeout even i
         executeWithProPriorityAcrossKeys(
           async (_candidate, model) => {
             traceTimeout.push(model);
-            if (model === 'gemini-2.5-flash') {
+            if (model === 'gemini-3.8-flash') {
               throw new StudioApiError({
                 message: 'Client hard timeout after 50000ms',
                 status: 504,
@@ -3061,12 +3061,13 @@ test('Passive 404 Rescue NEVER triggers when model #1 hits 429 or Timeout even i
     );
     assert.equal(listCalls.length, 0);
     assert.deepEqual(traceTimeout, [
-      'gemini-2.5-flash',
+      'gemini-3.8-flash',
+      'gemini-3.6-flash',
       'gemini-3.5-flash',
-      'gemini-3.0-flash',
-      'gemini-2.5-flash-lite',
       'gemini-3.5-flash-lite',
-      'gemini-3.1-flash-lite-preview',
+      'gemini-3.1-flash-lite',
+      'gemini-2.5-flash-lite',
+      'gemini-2.5-flash',
       'gemini-2.5-pro',
     ]);
   } finally {
@@ -3302,9 +3303,9 @@ test('executeWithProPriorityAcrossKeys fast-skips 404 model after >= 2 distinct 
     const out = await executeWithProPriorityAcrossKeys(
       async (candidate, model) => {
         trace.push(`${candidate.id}::${model}`);
-        if (model === 'gemini-2.5-flash') {
+        if (model === 'gemini-3.8-flash') {
           throw new StudioApiError({
-            message: 'models/gemini-2.5-flash is not found',
+            message: 'models/gemini-3.8-flash is not found',
             status: 404,
             modelAttempted: model,
           });
@@ -3315,9 +3316,9 @@ test('executeWithProPriorityAcrossKeys fast-skips 404 model after >= 2 distinct 
       { getKeyState: () => state, now: () => T0, sleep: async () => {} }
     );
 
-    const flash25Calls = trace.filter((t) => t.endsWith('::gemini-2.5-flash'));
-    assert.equal(flash25Calls.length, 2);
-    assert.equal(out.model, 'gemini-3.5-flash');
+    const flash38Calls = trace.filter((t) => t.endsWith('::gemini-3.8-flash'));
+    assert.equal(flash38Calls.length, 2);
+    assert.equal(out.model, 'gemini-3.6-flash');
   } finally {
     clearAllKeyModelQuotas();
   }
@@ -3360,12 +3361,13 @@ test('executeWithProPriorityAcrossKeys cascades 503 overload across all 3 media 
     assert.equal(res.rescuedByPro, true);
     assert.equal(res.model, 'gemini-2.5-pro');
     assert.deepEqual(modelsAttempted, [
-      'gemini-2.5-flash',
+      'gemini-3.8-flash',
+      'gemini-3.6-flash',
       'gemini-3.5-flash',
-      'gemini-3.0-flash',
-      'gemini-2.5-flash-lite',
       'gemini-3.5-flash-lite',
-      'gemini-3.1-flash-lite-preview',
+      'gemini-3.1-flash-lite',
+      'gemini-2.5-flash-lite',
+      'gemini-2.5-flash',
       'gemini-2.5-pro',
     ]);
   } finally {
@@ -3495,7 +3497,14 @@ test('executeWithProPriorityAcrossKeys preserves 502 / isEmptyModelResponse inst
         assert.equal(err.isTransientOverload, false);
         assert.equal(err.apiFinishReason, 'STOP');
         assert.equal(err.rawModelTextSnippet, '[{}]');
-        assert.deepEqual(err.triedModels, ['gemini-2.5-flash', 'gemini-2.5-pro']);
+        assert.deepEqual(err.triedModels, [
+          'gemini-3.8-flash',
+          'gemini-3.5-flash-lite',
+          'gemini-3.1-flash-lite',
+          'gemini-3.6-flash',
+          'gemini-2.5-flash-lite',
+          'gemini-2.5-flash',
+        ]);
         return true;
       }
     );
@@ -4037,6 +4046,68 @@ test('isPaidByokOnly strictly blocks SYSTEM_KEY_ID fallback in both executeWithP
     resetKeyLoadTracker();
   }
 });
+
+test('Passive models.list() Rescue triggers when all planned models hit Zero-Quota (quota_limit_value:"0") and rescues via live discovered model', async () => {
+  clearAllKeyModelQuotas();
+  clearDiscoveredModelsCache();
+  clearSessionZeroQuotaDeprioritizedModels();
+  resetKeyLoadTracker();
+  setServerHasSystemApiKey(false);
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = assertFetchNeverCalled();
+
+  const listCalls: string[] = [];
+  setClientGeminiFactoryForTesting(
+    makeMockModelListFactory(
+      ['gemini-3.9-flash', 'gemini-3.8-flash', 'gemini-2.5-flash'],
+      [],
+      (apiKey) => listCalls.push(apiKey)
+    )
+  );
+
+  const state: ApiKeyState = {
+    activeKeyId: 'k1',
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [
+      { id: 'k1', label: 'Key #1', key: 'AIzaSyZeroQuotaRescueKey001', addedAt: '2026-01-01', status: 'ready' },
+      { id: 'k2', label: 'Key #2', key: 'AIzaSyZeroQuotaRescueKey002', addedAt: '2026-01-02', status: 'ready' },
+      { id: 'k3', label: 'Key #3', key: 'AIzaSyZeroQuotaRescueKey003', addedAt: '2026-01-03', status: 'ready' },
+    ],
+  };
+
+  const zeroQuotaJson =
+    '{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"metadata":{"quota_limit":"GenerateContentRequestsPerMinutePerProjectPerRegion","quota_limit_value":"0"}}]}}';
+
+  try {
+    const res = await executeWithProPriorityAcrossKeys(
+      async (_candidate, model) => {
+        if (model !== 'gemini-3.9-flash') {
+          throw new StudioApiError({
+            message: '429 RESOURCE_EXHAUSTED',
+            status: 429,
+            isRateLimit: true,
+            rawError: zeroQuotaJson,
+            modelAttempted: model,
+          });
+        }
+        return { model, rescuedFromZeroQuota: true };
+      },
+      { kind: 'analysis', purpose: 'translate_khmer', preferredModel: 'auto' },
+      { getKeyState: () => state, now: () => T0, sleep: async () => {} }
+    );
+
+    assert.equal(listCalls.length, 1);
+    assert.equal(res.rescuedFromZeroQuota, true);
+    assert.equal(res.model, 'gemini-3.9-flash');
+  } finally {
+    clearAllKeyModelQuotas();
+    clearSessionZeroQuotaDeprioritizedModels();
+    setClientGeminiFactoryForTesting(null);
+    globalThis.fetch = originalFetch;
+  }
+});
+
 
 
 

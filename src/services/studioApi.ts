@@ -1267,7 +1267,7 @@ function buildModelQueueForTask(
     modelFailover.kind === 'tts'
       ? buildInitialTtsModelQueue(
           modelFailover.initialModel,
-          modelFailover.fallbackModel || 'gemini-2.5-pro-preview-tts'
+          modelFailover.fallbackModel || PINNED_TTS_MODELS[0]
         )
       : ctx?.getAnalysisModelQueue
         ? ctx.getAnalysisModelQueue(modelFailover.initialModel)
@@ -1450,8 +1450,9 @@ export async function executeWithKeyFailover<T>(
         }
 
         const tier3Candidates = [
-          'gemini-2.5-pro-preview-tts',
+          ...PINNED_TTS_MODELS,
           ...modelQueue,
+          'gemini-2.5-pro-preview-tts',
         ];
         const nextTtsModel = tier3Candidates.find(
           (candidateModel) =>
@@ -1500,7 +1501,9 @@ export async function executeWithKeyFailover<T>(
             reason: 'tts_fallback',
           });
           currentCandidate = nextReadyKey;
-          activeModel = 'gemini-2.5-pro-preview-tts';
+          activeModel =
+            PINNED_TTS_MODELS.find((m) => m !== failedModel) ||
+            PINNED_TTS_MODELS[0];
           pureTextOnly = true;
           retriedCurrentModel = false;
           continue;
@@ -2215,8 +2218,8 @@ export async function executeWithProPriorityAcrossKeys<T>(
               durationMs: Math.max(0, getNow() - attemptStartMs),
             });
 
-            // Annotate autoFallbackUsed if we had to step down from Tier 0 (Pro)
-            if (tierIdx > 0 && result && typeof result === 'object' && !Array.isArray(result)) {
+            // Annotate autoFallbackUsed if we had to step down from Tier 0 primary model
+            if ((tierIdx > 0 || modelIdx > 0) && result && typeof result === 'object' && !Array.isArray(result)) {
               const rec = result as Record<string, unknown>;
               if (rec.autoFallbackUsed === undefined || rec.autoFallbackUsed === false) {
                 rec.autoFallbackUsed = true;
@@ -2823,9 +2826,11 @@ export async function executeWithProPriorityAcrossKeys<T>(
       .filter((c) => !workingState || !isKeyGloballyInvalid(workingState, c.id))
       .map((c) => c.id);
     const allPlannedModelsNow = tierPlan.flatMap((g) => g.models);
+    const allPlannedDeprioritizedZeroQuota =
+      allPlannedModelsNow.length > 0 &&
+      allPlannedModelsNow.every((m) => isModelDeprioritizedForZeroQuotaSession(m));
     const canTriggerPassive404Rescue =
-      sawModelUnavailable &&
-      !sawRateLimit &&
+      ((sawModelUnavailable && !sawRateLimit) || allPlannedDeprioritizedZeroQuota) &&
       !sawTransientOverload &&
       timedOutModels.size === 0 &&
       !passive404Rescued;

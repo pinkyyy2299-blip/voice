@@ -1730,6 +1730,93 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
     assert.equal(redacted.includes('AIzaSyDemoGemini'), false);
     assert.equal(redacted.includes('[REDACTED]'), true);
   });
+
+  it('classifies JSON quota_limit_value:"0" (even alongside PerMinute metric) as per-day/limit_zero with 2h cooldown on model_scope and skips immediately to next key', async () => {
+    const keyZeroQuota = 'AIzaSyZeroQuotaJsonKey000001';
+    const keyHealthy = 'AIzaSyZeroQuotaHealthy000002';
+    const env = { GEMINI_API_KEYS: `${keyZeroQuota}\n${keyHealthy}` };
+    const nowMs = Date.parse('2026-06-15T10:00:00.000Z');
+    const triedKeys: string[] = [];
+
+    const realJson429 =
+      '{"error":{"code":429,"message":"You exceeded your current quota.","status":"RESOURCE_EXHAUSTED","details":[{"metadata":{"quota_limit":"GenerateContentRequestsPerMinutePerProjectPerRegion","quota_limit_value":"0"}}]}}';
+
+    // 1) When key #1 returns 429 with quota_limit_value:"0" and key #2 succeeds -> fails over cleanly to key #2
+    const res = await executeWithSystemKeyPool(
+      async (apiKey) => {
+        triedKeys.push(apiKey);
+        if (apiKey === keyZeroQuota) {
+          throw Object.assign(new Error(realJson429), { status: 429, isRateLimit: true });
+        }
+        return `ok:${apiKey}`;
+      },
+      {
+        operation: 'zero-quota-json-failover',
+        healthScope: 'gemini-2.5-flash',
+        env,
+        nowMs,
+        random: () => 0,
+      }
+    );
+    assert.equal(res, `ok:${keyHealthy}`);
+    assert.deepEqual(triedKeys, [keyZeroQuota, keyHealthy]);
+
+    // Key #1 is cooled down for the full 2h PER_DAY_OR_LIMIT_ZERO_429_COOLDOWN_MS on gemini-2.5-flash,
+    // while remaining READY on gemini-3.8-flash!
+    assert.equal(
+      countReadySystemPoolKeys(
+        [{ key: keyZeroQuota }, { key: keyHealthy }],
+        nowMs + 5 * 60 * 1000,
+        'gemini-2.5-flash'
+      ).ready,
+      1
+    );
+    assert.equal(
+      countReadySystemPoolKeys(
+        [{ key: keyZeroQuota }, { key: keyHealthy }],
+        nowMs + 5 * 60 * 1000,
+        'gemini-3.8-flash'
+      ).ready,
+      2
+    );
+    assert.equal(
+      countReadySystemPoolKeys(
+        [{ key: keyZeroQuota }, { key: keyHealthy }],
+        nowMs + PER_DAY_OR_LIMIT_ZERO_429_COOLDOWN_MS + 1000,
+        'gemini-2.5-flash'
+      ).ready,
+      2
+    );
+
+    // 2) When ALL keys hit quota_limit_value:"0" on the scope, poolDiag MUST report rateLimitPerDayCount > 0 & rateLimitPerMinuteCount === 0
+    resetSystemKeyPoolStateForTesting();
+    let capturedDiag: PoolExecutionDiagnostics | undefined;
+    await assert.rejects(
+      () =>
+        executeWithSystemKeyPool(
+          async () => {
+            throw Object.assign(new Error(realJson429), { status: 429, isRateLimit: true });
+          },
+          {
+            operation: 'zero-quota-all-keys',
+            healthScope: 'gemini-2.5-flash',
+            env,
+            nowMs,
+            random: () => 0,
+          }
+        ),
+      (err: unknown) => {
+        const e = err as { status?: number; poolDiag?: PoolExecutionDiagnostics };
+        capturedDiag = e.poolDiag;
+        assert.equal(e.status, 429);
+        return true;
+      }
+    );
+    assert.ok(capturedDiag);
+    assert.equal(capturedDiag.rateLimitPerDayCount, 2);
+    assert.equal(capturedDiag.rateLimitPerMinuteCount, 0);
+  });
 });
+
 
 

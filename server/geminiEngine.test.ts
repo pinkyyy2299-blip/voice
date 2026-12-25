@@ -1154,11 +1154,11 @@ test('Trial mode (empty customApiKey) runs Model-Outer Key-Inner: tries all keys
     [...TRIAL_ANALYSIS_MODEL_QUEUE],
     [
       'gemini-3.8-flash',
-      'gemini-2.5-flash',
-      'gemini-2.5-flash-lite',
       'gemini-3.5-flash-lite',
       'gemini-3.1-flash-lite',
       'gemini-3.6-flash',
+      'gemini-2.5-flash-lite',
+      'gemini-2.5-flash',
     ]
   );
 
@@ -1244,14 +1244,14 @@ test('Trial mode (empty customApiKey) runs Model-Outer Key-Inner: tries all keys
   }) as never);
 
   try {
-    // 1. Analysis tries ALL 3 keys on gemini-3.8-flash BEFORE ever calling gemini-2.5-flash
+    // 1. Analysis tries ALL 3 keys on gemini-3.8-flash BEFORE ever calling gemini-3.5-flash-lite
     const analysisRes = await serverAnalyzeMediaInline(null, {
       mediaBase64: Buffer.alloc(64, 1).toString('base64'),
       mimeType: 'audio/wav',
       analysisModel: 'gemini-3.8-flash',
       strictModel: true,
     });
-    assert.equal(analysisRes.modelUsed, 'gemini-2.5-flash');
+    assert.equal(analysisRes.modelUsed, 'gemini-3.5-flash-lite');
     assert.equal(analysisRes.autoFallbackUsed, true);
     assert.equal(analysisCalls.length, 4);
     assert.deepEqual(
@@ -1259,7 +1259,7 @@ test('Trial mode (empty customApiKey) runs Model-Outer Key-Inner: tries all keys
       ['gemini-3.8-flash', 'gemini-3.8-flash', 'gemini-3.8-flash']
     );
     assert.equal(new Set(analysisCalls.slice(0, 3).map((c) => c.key)).size, 3);
-    assert.equal(analysisCalls[3].model, 'gemini-2.5-flash');
+    assert.equal(analysisCalls[3].model, 'gemini-3.5-flash-lite');
 
     // 2. TTS tries ALL 3 keys on gemini-2.5-flash-preview-tts BEFORE calling gemini-3.8-flash-tts
     //    AND because text & tts buckets are isolated, all 3 keys are still ready for TTS!
@@ -1354,10 +1354,10 @@ test('Trial mode 1-key pool preserves 4-model fallback (3.8-flash -> 3.5-flash-l
         triedModels.push(req.model);
         if (
           req.model === 'gemini-3.8-flash' ||
-          req.model === 'gemini-2.5-flash' ||
-          req.model === 'gemini-2.5-flash-lite' ||
           req.model === 'gemini-3.5-flash-lite' ||
-          req.model === 'gemini-3.1-flash-lite'
+          req.model === 'gemini-3.1-flash-lite' ||
+          req.model === 'gemini-3.6-flash' ||
+          req.model === 'gemini-2.5-flash-lite'
         ) {
           throw Object.assign(new Error('429 RESOURCE_EXHAUSTED limit: 0'), { status: 429 });
         }
@@ -1369,7 +1369,7 @@ test('Trial mode 1-key pool preserves 4-model fallback (3.8-flash -> 3.5-flash-l
                 parts: [
                   {
                     text: JSON.stringify({
-                      title: 'Fallback 3.6 Flash OK',
+                      title: 'Fallback 2.5 Flash OK',
                       detectedLanguage: 'Tiếng Việt',
                       characters: [
                         { id: 'spk_1', name: 'MC', gender: 'female', ageGroup: 'young', voiceId: 'Kore' },
@@ -1401,15 +1401,15 @@ test('Trial mode 1-key pool preserves 4-model fallback (3.8-flash -> 3.5-flash-l
       analysisModel: 'gemini-3.8-flash',
       strictModel: true,
     });
-    assert.equal(res.modelUsed, 'gemini-3.6-flash');
+    assert.equal(res.modelUsed, 'gemini-2.5-flash');
     assert.equal(res.autoFallbackUsed, true);
     assert.deepEqual(triedModels, [
       'gemini-3.8-flash',
-      'gemini-2.5-flash',
-      'gemini-2.5-flash-lite',
       'gemini-3.5-flash-lite',
       'gemini-3.1-flash-lite',
       'gemini-3.6-flash',
+      'gemini-2.5-flash-lite',
+      'gemini-2.5-flash',
     ]);
 
     // formatServerGeminiError propagates sanitized poolDiag and omits retryAfterSec on pure per-day 429
@@ -1502,11 +1502,11 @@ test('Trial mode NEVER lets a secondary 404 overwrite an earlier 429 (preserves 
     );
     assert.deepEqual(triedPartA, [
       'gemini-3.8-flash',
-      'gemini-2.5-flash',
-      'gemini-2.5-flash-lite',
       'gemini-3.5-flash-lite',
       'gemini-3.1-flash-lite',
       'gemini-3.6-flash',
+      'gemini-2.5-flash-lite',
+      'gemini-2.5-flash',
     ]);
 
     // Part B: Primary hits 429, second model returns 404 suggesting models/gemini-3.9-flash -> auto-inserts & succeeds!
@@ -1522,10 +1522,10 @@ test('Trial mode NEVER lets a secondary 404 overwrite an earlier 429 (preserves 
               retryAfterSec: 17,
             });
           }
-          if (req.model === 'gemini-2.5-flash') {
+          if (req.model === 'gemini-3.5-flash-lite') {
             throw Object.assign(
               new Error(
-                'This model models/gemini-2.5-flash is no longer available. Please update your code to use models/gemini-3.9-flash for the latest features.'
+                'This model models/gemini-3.5-flash-lite is no longer available. Please update your code to use models/gemini-3.9-flash for the latest features.'
               ),
               { status: 404 }
             );
@@ -1571,7 +1571,7 @@ test('Trial mode NEVER lets a secondary 404 overwrite an earlier 429 (preserves 
     });
     assert.equal(recovered.modelUsed, 'gemini-3.9-flash');
     assert.equal(recovered.autoFallbackUsed, true);
-    assert.deepEqual(triedPartB, ['gemini-3.8-flash', 'gemini-2.5-flash', 'gemini-3.9-flash']);
+    assert.deepEqual(triedPartB, ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.9-flash']);
   } finally {
     resetSystemKeyPoolStateForTesting();
     setServerGeminiClientFactoryForTesting(null);
@@ -1863,6 +1863,7 @@ test('serverAnalyzeMediaInline with analysisModel="auto" attaches MINIMAL thinki
   resetSystemKeyPoolStateForTesting();
 
   const seenCalls: Array<{ model: string; thinkingConfig: unknown }> = [];
+  let failByokPrimaryModels = false;
 
   setServerGeminiClientFactoryForTesting(() => ({
     models: {
@@ -1871,9 +1872,12 @@ test('serverAnalyzeMediaInline with analysisModel="auto" attaches MINIMAL thinki
           model: req.model,
           thinkingConfig: req.config?.thinkingConfig,
         });
-        // For the BYOK fallback sub-case: make gemini-3.0-flash 404 so it falls through to gemini-2.5-flash
-        if (req.model === 'gemini-3.0-flash') {
-          const err = new Error('models/gemini-3.0-flash is not found') as Error & { status?: number };
+        // For the BYOK fallback sub-case: make 3.8-flash & 3.5-flash-lite 404 so it falls through to gemini-2.5-flash-lite
+        if (
+          failByokPrimaryModels &&
+          (req.model === 'gemini-3.8-flash' || req.model === 'gemini-3.5-flash-lite')
+        ) {
+          const err = new Error(`models/${req.model} is not found`) as Error & { status?: number };
           err.status = 404;
           throw err;
         }
@@ -1925,18 +1929,20 @@ test('serverAnalyzeMediaInline with analysisModel="auto" attaches MINIMAL thinki
       thinkingConfig: { thinkingLevel: 'MINIMAL' },
     });
 
-    // 2) BYOK mode (analysisModel = 'auto') -> gemini-3.0-flash (404) -> gemini-2.5-flash with thinkingBudget: 0
+    // 2) BYOK mode (analysisModel = 'auto') -> 3.8-flash (404) -> 3.5-flash-lite (404) -> gemini-2.5-flash-lite with thinkingBudget: 0
     seenCalls.length = 0;
+    failByokPrimaryModels = true;
     const byokRes = await serverAnalyzeMediaInline('AIzaSyAutoThinkByokKey0001', {
       mediaBase64: Buffer.alloc(64, 4).toString('base64'),
       mimeType: 'audio/wav',
       analysisModel: 'auto',
       purpose: 'analyze_short_combined',
     });
-    assert.equal(byokRes.modelUsed, 'gemini-2.5-flash');
+    assert.equal(byokRes.modelUsed, 'gemini-2.5-flash-lite');
     assert.deepEqual(seenCalls, [
-      { model: 'gemini-3.0-flash', thinkingConfig: { thinkingLevel: 'MINIMAL' } },
-      { model: 'gemini-2.5-flash', thinkingConfig: { thinkingBudget: 0 } },
+      { model: 'gemini-3.8-flash', thinkingConfig: { thinkingLevel: 'MINIMAL' } },
+      { model: 'gemini-3.5-flash-lite', thinkingConfig: { thinkingLevel: 'MINIMAL' } },
+      { model: 'gemini-2.5-flash-lite', thinkingConfig: { thinkingBudget: 0 } },
     ]);
   } finally {
     setServerGeminiClientFactoryForTesting(null);
@@ -1952,6 +1958,7 @@ test('serverDetectMediaSpeakersInline with analysisModel=auto locks minimal/zero
   process.env.GEMINI_API_KEYS = 'AIzaSyQuickScanThinkingTestKey0001';
 
   const seenCalls: Array<{ model: string; thinkingConfig?: unknown }> = [];
+  let failByokPrimaryModels = false;
 
   setServerGeminiClientFactoryForTesting(() => ({
     models: {
@@ -1960,8 +1967,11 @@ test('serverDetectMediaSpeakersInline with analysisModel=auto locks minimal/zero
           model: req.model,
           thinkingConfig: req.config?.thinkingConfig,
         });
-        if (req.model === 'gemini-3.0-flash') {
-          const err = new Error('models/gemini-3.0-flash is not found') as Error & { status?: number };
+        if (
+          failByokPrimaryModels &&
+          (req.model === 'gemini-3.8-flash' || req.model === 'gemini-3.5-flash-lite')
+        ) {
+          const err = new Error(`models/${req.model} is not found`) as Error & { status?: number };
           err.status = 404;
           throw err;
         }
@@ -2009,17 +2019,19 @@ test('serverDetectMediaSpeakersInline with analysisModel=auto locks minimal/zero
       thinkingConfig: { thinkingLevel: 'MINIMAL' },
     });
 
-    // 2) BYOK mode (analysisModel = 'auto') -> gemini-3.0-flash (404) -> gemini-2.5-flash gets { thinkingBudget: 0 }
+    // 2) BYOK mode (analysisModel = 'auto') -> 3.8-flash (404) -> 3.5-flash-lite (404) -> gemini-2.5-flash-lite gets { thinkingBudget: 0 }
     seenCalls.length = 0;
+    failByokPrimaryModels = true;
     const byokScan = await serverDetectMediaSpeakersInline('AIzaSyQuickScanByokKey0002', {
       mediaBase64: Buffer.alloc(64, 6).toString('base64'),
       mimeType: 'audio/wav',
       analysisModel: 'auto',
     });
-    assert.equal(byokScan.modelUsed, 'gemini-2.5-flash');
+    assert.equal(byokScan.modelUsed, 'gemini-2.5-flash-lite');
     assert.deepEqual(seenCalls, [
-      { model: 'gemini-3.0-flash', thinkingConfig: { thinkingLevel: 'MINIMAL' } },
-      { model: 'gemini-2.5-flash', thinkingConfig: { thinkingBudget: 0 } },
+      { model: 'gemini-3.8-flash', thinkingConfig: { thinkingLevel: 'MINIMAL' } },
+      { model: 'gemini-3.5-flash-lite', thinkingConfig: { thinkingLevel: 'MINIMAL' } },
+      { model: 'gemini-2.5-flash-lite', thinkingConfig: { thinkingBudget: 0 } },
     ]);
 
     // 3) serverTranscribeMediaAudioInline zero-segment error logs transcribeModelUsed (gemini-3.8-flash), not initial fallback model

@@ -25,6 +25,7 @@ import {
 } from '../src/utils/supabaseEnv.ts';
 import { decryptVaultPayload } from '../src/utils/authCrypto.ts';
 import { maskApiKey, parseRetryAfterSeconds } from '../src/utils/apiKeyManager.ts';
+import { ZERO_QUOTA_LIMIT_REGEX } from '../src/utils/geminiModelSelector.ts';
 import {
   decryptServerVaultPayload,
   detectVaultEnvelopeVersion,
@@ -1086,8 +1087,11 @@ export async function getResolvedSystemPoolEntriesForAdminProbe(
  */
 const TRIAL_POOL_ANALYSIS_MODEL_SCOPES = [
   'gemini-3.8-flash',
-  'gemini-2.5-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.6-flash',
   'gemini-2.5-flash-lite',
+  'gemini-2.5-flash',
 ] as const;
 const TRIAL_POOL_TTS_MODEL_SCOPES = [
   'gemini-3.8-flash-tts',
@@ -1261,12 +1265,16 @@ function markKeyForbiddenCooldown(
   keyHealthMap.set(mapKey, existing);
 }
 
-const PER_DAY_OR_LIMIT_ZERO_429_REGEX =
-  /limit\s*:\s*0|PerDay|GenerateRequestsPerDay|daily\s*quota|quota.*per\s*day|requests\s*per\s*day/i;
+const LIMIT_ZERO_REGEX = ZERO_QUOTA_LIMIT_REGEX;
+const PER_DAY_OR_LIMIT_ZERO_429_REGEX = new RegExp(
+  `${ZERO_QUOTA_LIMIT_REGEX.source}|PerDay|GenerateRequestsPerDay|daily\\s*quota|quota.*per\\s*day|requests\\s*per\\s*day`,
+  'i'
+);
 const PER_MINUTE_429_REGEX = /PerMinute|RequestsPerMinute|TokensPerMinute|\brpm\b|\btpm\b/i;
-const STRICT_PER_DAY_OR_LIMIT_ZERO_REGEX =
-  /limit\s*:\s*0|PerDay|GenerateRequestsPerDay|requests[\s_-]*per[\s_-]*day|\brpd\b/i;
-const LIMIT_ZERO_REGEX = /limit\s*:\s*0/i;
+const STRICT_PER_DAY_OR_LIMIT_ZERO_REGEX = new RegExp(
+  `${ZERO_QUOTA_LIMIT_REGEX.source}|PerDay|GenerateRequestsPerDay|requests[\\s_-]*per[\\s_-]*day|\\brpd\\b`,
+  'i'
+);
 
 function classifyPoolRotatableError(err: unknown): {
   kind: 'rate_limit' | 'invalid_key' | 'forbidden_rotate' | 'other';

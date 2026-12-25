@@ -1,6 +1,6 @@
-export const DEFAULT_ANALYSIS_MODEL = 'gemini-3.0-flash';
-export const FALLBACK_ANALYSIS_MODEL = 'gemini-2.5-flash';
-export const SECONDARY_FALLBACK_ANALYSIS_MODEL = 'gemini-3.8-flash';
+export const DEFAULT_ANALYSIS_MODEL = 'gemini-3.8-flash';
+export const FALLBACK_ANALYSIS_MODEL = 'gemini-3.5-flash-lite';
+export const SECONDARY_FALLBACK_ANALYSIS_MODEL = 'gemini-2.5-flash-lite';
 
 export interface AnalysisModelOption {
   id: string;
@@ -12,17 +12,17 @@ export const DEFAULT_ANALYSIS_MODEL_OPTIONS: AnalysisModelOption[] = [
   {
     id: 'auto',
     label: 'Tự động (Model sống từ API Key)',
-    hint: 'Tự động chọn model sống từ danh sách thực tế của API Key: ưu tiên gemini-3.0-flash / 3.* Flash để nghe âm thanh & video ngắn, ưu tiên 3.* Pro cho dịch khẩu ngữ Khmer',
+    hint: 'Tự động chọn model sống từ danh sách thực tế của API Key: ưu tiên gemini-3.8-flash / 3.x Flash-Lite còn hạn mức Free Tier và dự phòng sang 2.5 Flash-Lite / 2.5 Flash',
   },
   {
-    id: 'gemini-3.0-flash',
-    label: 'gemini-3.0-flash (Ưu tiên · Flash 3.0)',
-    hint: 'Model đa phương thức thế hệ mới nhanh, ổn định, khả dụng cho mọi tài khoản Gemini mới',
+    id: 'gemini-3.8-flash',
+    label: 'gemini-3.8-flash (Ưu tiên · Flash 3.8)',
+    hint: 'Model đa phương thức tốc độ cao thế hệ mới với suy luận tối thiểu (MINIMAL), tối ưu cho Free Tier',
   },
   {
-    id: 'gemini-2.5-flash',
-    label: 'gemini-2.5-flash (Dự phòng · Flash 2.5)',
-    hint: 'Model Flash 2.5 dự phòng nếu API Key vẫn hỗ trợ',
+    id: 'gemini-3.5-flash-lite',
+    label: 'gemini-3.5-flash-lite (Dự phòng · Flash-Lite 3.5)',
+    hint: 'Model Flash-Lite 3.5 siêu nhẹ, hạn mức Free Tier dồi dào',
   },
 ];
 
@@ -378,15 +378,17 @@ export function selectRankedGenerateContentModels(
 
 const STABLE_RESCUE_TIMEOUT_BLOCKLIST = new Set<string>([
   'gemini-3.7-flash',
-  'gemini-3.8-flash',
 ]);
 
 const STABLE_RESCUE_PRIORITY = [
+  'gemini-3.8-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.6-flash',
+  'gemini-2.5-flash-lite',
   'gemini-2.5-flash',
   'gemini-3.5-flash',
-  'gemini-3.6-flash',
   'gemini-3.0-flash',
-  'gemini-3.1-flash-lite',
 ] as const;
 
 /**
@@ -472,7 +474,8 @@ export function buildInitialModelQueue(
 }
 
 export const DEFAULT_TTS_FALLBACK_ORDER = [
-  'gemini-2.5-pro-preview-tts',
+  'gemini-3.8-flash-tts',
+  'gemini-3.8-flash-lite-tts',
   'gemini-2.5-flash-preview-tts',
 ] as const;
 

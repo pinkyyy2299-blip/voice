@@ -20,6 +20,7 @@ import {
   validateSupabaseConfig,
 } from '../src/utils/supabaseEnv.ts';
 import { verifyAdminRequest, type HeaderLookupInput } from './adminAuthGuard.ts';
+import { ZERO_QUOTA_LIMIT_REGEX } from '../src/utils/geminiModelSelector.ts';
 import { buildSupabaseServiceHeaders, redactSupabaseSecrets } from './supabaseServerAuth.ts';
 import {
   DEFAULT_TRIAL_KEY_POOL_CONFIG,
@@ -144,11 +145,11 @@ function classifyProbeFailure(
   secretsToRedact: readonly string[]
 ): { httpStatus: number; quotaType: AdminPoolProbeQuotaType; shortReason: string } {
   const safeReason = sanitizeProbeReason(rawMessage, secretsToRedact);
-  if (/limit\s*:\s*0/i.test(rawMessage)) {
+  if (ZERO_QUOTA_LIMIT_REGEX.test(rawMessage)) {
     return {
       httpStatus: httpStatus || 429,
       quotaType: 'limit_zero',
-      shortReason: safeReason || 'Model trả về limit: 0 (không cấp hạn mức miễn phí).',
+      shortReason: safeReason || 'Model trả về limit: 0 / quota_limit_value: 0 (không cấp hạn mức miễn phí).',
     };
   }
   if (httpStatus === 429 || /RESOURCE_EXHAUSTED|quota|rate limit/i.test(rawMessage)) {

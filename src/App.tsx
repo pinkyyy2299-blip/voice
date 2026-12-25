@@ -2841,9 +2841,9 @@ export default function App() {
         setCachedDiscoveredModelsForKey(activeKeyId, models, existingTts);
         const safeModels = models.filter((m) => !isMediaTimeoutProneModel(m));
         const preferredDisplayModel =
-          safeModels.find((m) => m.toLowerCase() === 'gemini-2.5-flash') ??
+          safeModels.find((m) => m.toLowerCase() === 'gemini-3.8-flash') ??
           safeModels[0] ??
-          'gemini-2.5-flash';
+          'gemini-3.8-flash';
         setLastUsedAnalysisModel(preferredDisplayModel);
         pushToast(
           'success',
@@ -2854,7 +2854,7 @@ export default function App() {
         pushToast(
           'warning',
           'Không tìm thấy Model mới nào',
-          'Vẫn đang giữ bộ đôi Model mặc định (gemini-2.5-flash).'
+          'Vẫn đang giữ hàng đợi Model mặc định (gemini-3.8-flash).'
         );
       }
     } catch (err) {
@@ -3492,7 +3492,7 @@ export default function App() {
         vietnameseInput,
         selectedContext,
         voiceMode,
-        translationQualityRef.current === 'pro' ? 'gemini-2.5-pro' : 'auto',
+        'auto',
         undefined,
         glossaryRef.current
       );
@@ -4410,7 +4410,7 @@ export default function App() {
         return translateTranscriptToKhmer({
           transcript,
           context: selectedContext,
-          analysisModel: 'gemini-2.5-pro',
+          analysisModel: 'auto',
           speakerContextHint: params.speakerContextHint,
           glossary: glossaryRef.current,
           loadBalance: params.loadBalance,
@@ -4420,7 +4420,8 @@ export default function App() {
 
       // Progress Step 2/3 (Fastest 0-cost BYOK Hybrid Path):
       // Prioritize Groq Whisper BYOK (Step 1A) -> Gemini Step 1B (1-4 character inference + keyframes + Khmer translation)
-      // whenever user has saved a personal Groq API key; fall back silently to Gemini flow on any issue.
+      // whenever user has saved a personal Groq API key.
+      // Step 1A and Step 1B have strictly separated try/catch blocks so terminal Gemini 1B errors NEVER fall back into heavy Gemini Audio retries.
       if (!built) {
         const personalGroqKey = apiKeyStateRef.current.groqApiKey?.trim() || '';
         const hasAudioSourceForGroq =
@@ -4431,6 +4432,13 @@ export default function App() {
         if (personalGroqKey.length >= 20 && hasAudioSourceForGroq) {
           if (signal.aborted) return { ok: false };
           const groqTotalStartedAt = performance.now();
+          let groqSttMs = 0;
+          let groqLines: Array<{ s: string; e: string; text: string }> = [];
+          let groqDetectedLang = 'unknown';
+          let groqModelUsed = 'whisper-large-v3-turbo';
+          let fetchedGroqKeyframes: VisualKeyframe[] = visualKeyframes;
+
+          // --- STEP 1A: Groq Whisper STT (falls back silently to Gemini Audio on any Groq failure) ---
           try {
             setMediaStepIndex(2);
             setMediaStepLabel('2/3: Đang bóc băng siêu tốc bằng Groq Whisper...');
@@ -4515,7 +4523,7 @@ export default function App() {
 
             const needGroqKeyframes =
               isVideoMedia(targetFile.name, targetFile.type) && visualKeyframes.length === 0;
-            const [groqAudioAsset, fetchedGroqKeyframes] = await Promise.all([
+            const [groqAudioAsset, nextGroqKeyframes] = await Promise.all([
               buildGroqAudioBlob(),
               needGroqKeyframes
                 ? getOrExtractVisualKeyframes(targetFile).catch(() => [] as VisualKeyframe[])
@@ -4523,6 +4531,7 @@ export default function App() {
             ]);
             if (signal.aborted) return { ok: false };
 
+            fetchedGroqKeyframes = nextGroqKeyframes;
             if (fetchedGroqKeyframes.length > 0 && visualKeyframes.length === 0) {
               visualKeyframes = fetchedGroqKeyframes;
               effectiveVisualKeyframes = selectEffectiveVisualKeyframes(visualKeyframes);
@@ -4537,75 +4546,11 @@ export default function App() {
                 signal,
               });
               if (signal.aborted) return { ok: false };
-              const groqSttMs = Math.max(0, performance.now() - groqSttStartedAt);
-
-              const groqLines = buildGroqTranscriptForGeminiStep1B(groqRes);
-              if (groqLines.length >= 1) {
-                setMediaStepLabel(
-                  `2/3: Đã khóa mốc giờ (${groqLines.length} câu) — AI đang phân vai & dịch khẩu ngữ Khmer...`
-                );
-                setProgress({
-                  stage: 'translating',
-                  message: `2/3: Đã khóa mốc giờ (${groqLines.length} câu) — AI đang phân vai & dịch khẩu ngữ Khmer...`,
-                  currentStep: 2,
-                  totalSteps: 3,
-                });
-
-                const groqTranscriptPayload: TranscribedMediaStageResult = {
-                  detectedMode: forcedSpeakerMode ?? 'single',
-                  speakerCount: 1,
-                  speakersSummary: '',
-                  detectedLanguage: groqRes.language || 'unknown',
-                  title: targetFile.name.replace(/\.[^.]+$/, '') || 'Kịch bản lồng tiếng',
-                  contextSummary: '',
-                  relationship: '',
-                  characters: [],
-                  segments: groqLines.map((row) => ({
-                    s: row.s,
-                    e: row.e,
-                    p: 'spk_1',
-                    v: row.text,
-                  })),
-                  modelUsed: groqRes.modelUsed,
-                };
-
-                analysisApiCallsUsed += 1;
-                const step1BStartedAt = performance.now();
-                const groqTranslated = await translateTranscriptToKhmer({
-                  transcript: groqTranscriptPayload,
-                  context: selectedContext,
-                  analysisModel: activeTranslationQuality === 'pro' ? 'gemini-2.5-pro' : 'auto',
-                  inferCharactersFromTranscript: true,
-                  forcedSpeakerMode,
-                  visualKeyframes:
-                    fetchedGroqKeyframes.length > 0 ? fetchedGroqKeyframes.slice(0, 3) : undefined,
-                  glossary: glossaryRef.current,
-                  signal,
-                });
-                if (signal.aborted) return { ok: false };
-                const step1BMs = Math.max(0, performance.now() - step1BStartedAt);
-
-                const builtFromGroq = buildCastAndLinesFromMediaAnalysis(groqTranslated, {
-                  forcedSpeakerMode,
-                });
-                if (builtFromGroq.lines.length > 0) {
-                  result = groqTranslated;
-                  built = builtFromGroq;
-                  addDiagnosticLog({
-                    level: 'success',
-                    category: 'media',
-                    message: `Hybrid Groq Whisper → Gemini Step 1B thành công (${builtFromGroq.lines.length} câu · ${builtFromGroq.characters.length} vai · Groq ${(groqSttMs / 1000).toFixed(1)}s + Dịch ${(step1BMs / 1000).toFixed(1)}s)`,
-                    durationMs: Math.max(0, performance.now() - groqTotalStartedAt),
-                  });
-                } else {
-                  addDiagnosticLog({
-                    level: 'warn',
-                    category: 'media',
-                    message:
-                      'Groq Whisper → Gemini Step 1B trả về 0 câu hợp lệ — tự động chuyển về luồng Gemini chuẩn.',
-                  });
-                }
-              } else {
+              groqSttMs = Math.max(0, performance.now() - groqSttStartedAt);
+              groqDetectedLang = groqRes.language || 'unknown';
+              groqModelUsed = groqRes.modelUsed;
+              groqLines = buildGroqTranscriptForGeminiStep1B(groqRes);
+              if (groqLines.length === 0) {
                 addDiagnosticLog({
                   level: 'warn',
                   category: 'media',
@@ -4625,9 +4570,6 @@ export default function App() {
             if (signal.aborted || isAbortError(groqErr)) {
               return { ok: false };
             }
-            if (isZeroConfigTerminalError(groqErr)) {
-              throw groqErr;
-            }
             const safeErrMsg = scrubGroqErrorText(
               groqErr instanceof Error ? groqErr.message : String(groqErr ?? 'Lỗi không xác định'),
               personalGroqKey
@@ -4640,6 +4582,118 @@ export default function App() {
               detail: safeErrMsg,
               durationMs: Math.max(0, performance.now() - groqTotalStartedAt),
             });
+            groqLines = [];
+          }
+
+          // --- STEP 1B: Gemini Character Inference + Colloquial Khmer Translation ---
+          // Terminal Gemini errors (rate limit, exhaustedPool, invalidKey, timeout, policy) MUST propagate directly
+          // without falling back into heavy Gemini Audio retries.
+          if (groqLines.length >= 1) {
+            try {
+              setMediaStepLabel(
+                `2/3: Đã khóa mốc giờ (${groqLines.length} câu) — AI đang phân vai & dịch khẩu ngữ Khmer...`
+              );
+              setProgress({
+                stage: 'translating',
+                message: `2/3: Đã khóa mốc giờ (${groqLines.length} câu) — AI đang phân vai & dịch khẩu ngữ Khmer...`,
+                currentStep: 2,
+                totalSteps: 3,
+              });
+
+              const groqTranscriptPayload: TranscribedMediaStageResult = {
+                detectedMode: forcedSpeakerMode ?? 'single',
+                speakerCount: 1,
+                speakersSummary: '',
+                detectedLanguage: groqDetectedLang,
+                title: targetFile.name.replace(/\.[^.]+$/, '') || 'Kịch bản lồng tiếng',
+                contextSummary: '',
+                relationship: '',
+                characters: [],
+                segments: groqLines.map((row) => ({
+                  s: row.s,
+                  e: row.e,
+                  p: 'spk_1',
+                  v: row.text,
+                })),
+                modelUsed: groqModelUsed,
+              };
+
+              analysisApiCallsUsed += 1;
+              const step1BStartedAt = performance.now();
+              const groqTranslated = await translateTranscriptToKhmer({
+                transcript: groqTranscriptPayload,
+                context: selectedContext,
+                analysisModel: 'auto',
+                inferCharactersFromTranscript: true,
+                forcedSpeakerMode,
+                visualKeyframes:
+                  fetchedGroqKeyframes.length > 0 ? fetchedGroqKeyframes.slice(0, 3) : undefined,
+                glossary: glossaryRef.current,
+                signal,
+              });
+              if (signal.aborted) return { ok: false };
+              const step1BMs = Math.max(0, performance.now() - step1BStartedAt);
+
+              const builtFromGroq = buildCastAndLinesFromMediaAnalysis(groqTranslated, {
+                forcedSpeakerMode,
+              });
+              if (builtFromGroq.lines.length > 0) {
+                result = groqTranslated;
+                built = builtFromGroq;
+                addDiagnosticLog({
+                  level: 'success',
+                  category: 'media',
+                  message: `Hybrid Groq Whisper → Gemini Step 1B thành công (${builtFromGroq.lines.length} câu · ${builtFromGroq.characters.length} vai · Groq ${(groqSttMs / 1000).toFixed(1)}s + Dịch ${(step1BMs / 1000).toFixed(1)}s)`,
+                  durationMs: Math.max(0, performance.now() - groqTotalStartedAt),
+                });
+              } else {
+                addDiagnosticLog({
+                  level: 'warn',
+                  category: 'media',
+                  message:
+                    'Groq Whisper → Gemini Step 1B trả về 0 câu hợp lệ — tự động chuyển về luồng Gemini chuẩn.',
+                });
+              }
+            } catch (step1BErr) {
+              if (signal.aborted || isAbortError(step1BErr)) {
+                return { ok: false };
+              }
+              const errRec =
+                step1BErr && typeof step1BErr === 'object'
+                  ? (step1BErr as {
+                      status?: number;
+                      isRateLimit?: boolean;
+                      exhaustedPool?: boolean;
+                      isInvalidKey?: boolean;
+                      isTimeout?: boolean;
+                      isEmptyModelResponse?: boolean;
+                    })
+                  : null;
+              const isTerminalGeminiError =
+                isZeroConfigTerminalError(step1BErr) ||
+                Boolean(
+                  errRec?.isRateLimit ||
+                    errRec?.exhaustedPool ||
+                    errRec?.isInvalidKey ||
+                    errRec?.isTimeout
+                );
+              const isEmptyStep1BResponse =
+                !isTerminalGeminiError &&
+                (errRec?.status === 502 || errRec?.isEmptyModelResponse === true);
+
+              if (!isEmptyStep1BResponse) {
+                throw step1BErr;
+              }
+
+              addDiagnosticLog({
+                level: 'warn',
+                category: 'media',
+                message:
+                  'Gemini Step 1B trả về JSON rỗng (502) — tự động chuyển về luồng phân tích Gemini chuẩn.',
+                detail: step1BErr instanceof Error ? step1BErr.message : String(step1BErr ?? ''),
+                durationMs: Math.max(0, performance.now() - groqTotalStartedAt),
+              });
+            }
           }
         }
       }
@@ -5884,7 +5938,7 @@ export default function App() {
           userEmail: activeUser.email,
           action: 'analyze_video',
           videoDurationSec: resolvedDurationSec,
-          detail: `${targetFile.name} · ${built.lines.length} câu (${built.voiceMode === 'single' ? '1 người' : '2 người'})`,
+          detail: `${targetFile.name} · ${built.lines.length} câu (${built.voiceMode === 'single' ? 'Độc thoại' : `Đối thoại ${built.characters.length} nhân vật`})`,
           authMode: activeUser.authMode,
         });
       }
@@ -8372,7 +8426,7 @@ export default function App() {
           res = await translateTranscriptToKhmer({
             transcript,
             context: selectedContext,
-            analysisModel: 'gemini-2.5-pro',
+            analysisModel: 'auto',
             glossary: glossaryRef.current,
             loadBalance: 'round_robin',
             signal: prewarmSignal,
