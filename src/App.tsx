@@ -3175,7 +3175,9 @@ export default function App() {
         sessionCheck = { valid: true };
       }
       if (!sessionCheck.valid) {
-        await handleForceSignOut(sessionCheck.message || FORCED_LOGOUT_MESSAGE);
+        const msg = sessionCheck.message || FORCED_LOGOUT_MESSAGE;
+        mediaErrorRef.current = msg;
+        await handleForceSignOut(msg);
         return false;
       }
 
@@ -3196,11 +3198,14 @@ export default function App() {
 
       const access = evaluateCommercialAccess(latestProfile);
       if (access.isLocked) {
+        mediaErrorRef.current = FORCED_LOGOUT_MESSAGE;
         await handleForceSignOut(FORCED_LOGOUT_MESSAGE);
         return false;
       }
 
       if (access.isExpired) {
+        mediaErrorRef.current =
+          'Gói tài khoản đã hết hạn. Vui lòng nhập mã kích hoạt để tiếp tục tạo mới.';
         pushToast(
           'warning',
           'Gói tài khoản đã hết hạn',
@@ -3215,6 +3220,8 @@ export default function App() {
       }
 
       if (options?.requiresProFeature && !access.canExportMp4) {
+        mediaErrorRef.current =
+          'Gói tài khoản đã hết hạn. Vui lòng gia hạn hoặc nhập mã kích hoạt để xuất Video .MP4.';
         pushToast(
           'warning',
           'Gói tài khoản đã hết hạn',
@@ -3234,6 +3241,7 @@ export default function App() {
           const msg =
             durCheck.reason ||
             'Gói dịch vụ đã hết hạn. Vui lòng gia hạn gói để tiếp tục xử lý video.';
+          mediaErrorRef.current = msg;
           setMediaError(msg);
           pushToast('warning', 'Không thể xử lý video', msg, {
             label: 'Gia hạn ngay',
@@ -3247,6 +3255,8 @@ export default function App() {
         latestProfile.role !== 'admin' &&
         (latestProfile.plan === 'pro' || latestProfile.plan === 'agency');
       if (isPaidNonAdmin && apiKeyStateRef.current.keys.length === 0) {
+        mediaErrorRef.current =
+          'Cần thêm Gemini API Key cá nhân (tài khoản Pro/Agency chạy bằng BYOK cá nhân).';
         pushToast(
           'warning',
           'Cần thêm Gemini API Key cá nhân',
@@ -3910,21 +3920,30 @@ export default function App() {
         apiCallsUsed: number;
         analysisCacheHit: boolean;
       }
-    | { ok: false }
+    | { ok: false; errorMessage?: string }
   > => {
-    if (isAnalyzingMediaRef.current) return { ok: false };
+    if (isAnalyzingMediaRef.current) {
+      return { ok: false, errorMessage: 'Đang có tiến trình phân tích khác đang chạy.' };
+    }
     prewarmWebAudioContext();
     const targetFile = fileOverride ?? mediaFile;
     if (!targetFile) {
-      setMediaError('Vui lòng kéo thả hoặc chọn một file Video / Âm thanh trước.');
-      return { ok: false };
+      const msg = 'Vui lòng kéo thả hoặc chọn một file Video / Âm thanh trước.';
+      mediaErrorRef.current = msg;
+      setMediaError(msg);
+      return { ok: false, errorMessage: msg };
     }
     if (
       !(await ensureActionAllowed({
         videoDurationSec: fileOverride ? null : mediaDurationSec,
       }))
     ) {
-      return { ok: false };
+      return {
+        ok: false,
+        errorMessage:
+          mediaErrorRef.current ||
+          'Tài khoản chưa đủ điều kiện hoặc chưa cấu hình Gemini API Key cá nhân.',
+      };
     }
 
     // Supersede any in-flight quick speaker scan cleanly
@@ -3962,6 +3981,7 @@ export default function App() {
         forceFilesApiUpload?: boolean;
         visualKeyframes?: VisualKeyframe[];
         mediaDurationSec?: number;
+        loadBalance?: 'round_robin';
       }
     ) => {
       const targetModel = opts?.modelOverride ?? 'auto';
@@ -4030,6 +4050,7 @@ export default function App() {
         visualKeyframes: safeFrames,
         mediaDurationSec: effectiveDurationSec,
         glossary: glossaryRef.current,
+        loadBalance: opts?.loadBalance,
         signal,
       });
     };
@@ -4213,6 +4234,7 @@ export default function App() {
           const msg =
             durCheck.reason ||
             'Gói dịch vụ đã hết hạn. Vui lòng gia hạn gói để tiếp tục xử lý video.';
+          mediaErrorRef.current = msg;
           setMediaError(msg);
           setProgress({
             stage: 'idle',
@@ -4222,7 +4244,7 @@ export default function App() {
             label: 'Gia hạn ngay',
             onClick: () => setIsLicenseModalOpen(true),
           });
-          return { ok: false };
+          return { ok: false, errorMessage: msg };
         }
       }
 
@@ -4629,6 +4651,11 @@ export default function App() {
                 visualKeyframes:
                   fetchedGroqKeyframes.length > 0 ? fetchedGroqKeyframes.slice(0, 3) : undefined,
                 glossary: glossaryRef.current,
+                loadBalance:
+                  !resolvedDurationForStrategy ||
+                  resolvedDurationForStrategy <= LONG_MEDIA_CHUNK_THRESHOLD_SEC
+                    ? 'round_robin'
+                    : undefined,
                 signal,
               });
               if (signal.aborted) return { ok: false };
@@ -5329,6 +5356,11 @@ export default function App() {
 
         try {
           let res1: MediaAnalysisApiResponse;
+          const shortVideoLoadBalance =
+            !resolvedDurationForStrategy ||
+            resolvedDurationForStrategy <= LONG_MEDIA_CHUNK_THRESHOLD_SEC
+              ? ('round_robin' as const)
+              : undefined;
           if (useSingleShotProTwoTier && prepared.transport === 'inline') {
             res1 = await runProTwoTierInlineAnalysis({
               mediaBase64: prepared.base64,
@@ -5337,6 +5369,7 @@ export default function App() {
                 resolvedDurationForStrategy > 0 ? resolvedDurationForStrategy : undefined,
               visualKeyframes:
                 effectiveVisualKeyframes.length > 0 ? effectiveVisualKeyframes : undefined,
+              loadBalance: shortVideoLoadBalance,
               workerSignal: signal,
             });
           } else {
@@ -5347,6 +5380,7 @@ export default function App() {
               visualKeyframes: effectiveVisualKeyframes,
               mediaDurationSec:
                 resolvedDurationForStrategy > 0 ? resolvedDurationForStrategy : undefined,
+              loadBalance: shortVideoLoadBalance,
             });
           }
           const built1 = buildCastAndLinesFromMediaAnalysis(res1, { forcedSpeakerMode });
@@ -6019,10 +6053,11 @@ export default function App() {
         void handleAnalyzeMedia(targetFile, options);
       };
       lastMediaActionRef.current = retryAnalyze;
+      mediaErrorRef.current = msg;
       setMediaError(msg);
       setMediaRawError(rawDiag);
       reportApiError('Phân tích Video / Âm thanh thất bại', err, retryAnalyze);
-      return { ok: false };
+      return { ok: false, errorMessage: msg };
     } finally {
       if (analysisAbortRef.current === abortController) {
         analysisAbortRef.current = null;
@@ -6794,9 +6829,16 @@ export default function App() {
         mergedTtsGroups: number;
         lineTimingMetrics: Record<string, LineTimingMetrics>;
       }
-    | { ok: false }
+    | { ok: false; errorMessage?: string }
   > => {
-    if (!(await ensureActionAllowed())) return { ok: false };
+    if (!(await ensureActionAllowed())) {
+      return {
+        ok: false,
+        errorMessage:
+          mediaErrorRef.current ||
+          'Tài khoản chưa đủ điều kiện hoặc chưa cấu hình Gemini API Key cá nhân.',
+      };
+    }
 
     const effectiveVoiceMode = overrides?.voiceMode ?? voiceMode;
     const effectiveAllChars = overrides?.characters ?? characters;
@@ -6824,12 +6866,13 @@ export default function App() {
         : mixerSettings;
 
     if (effectiveValidLines.length === 0) {
+      const emptyMsg = 'Chưa có nội dung lời thoại tiếng Khmer.';
       setProgress({
         stage: 'error',
         message: 'Chưa có nội dung lời thoại tiếng Khmer',
         detail: 'Vui lòng nhập hoặc dịch ít nhất 1 đoạn thoại có chữ Khmer trước khi tạo bản thu.',
       });
-      return { ok: false };
+      return { ok: false, errorMessage: emptyMsg };
     }
 
     previewPlayer.stop();
@@ -8066,12 +8109,31 @@ export default function App() {
           stage: 'idle',
           message: 'Sẵn sàng biên kịch, phân vai và lồng tiếng Khmer bản xứ.',
         });
-        return { ok: false };
+        return { ok: false, errorMessage: 'Đã hủy tiến trình tạo giọng đọc.' };
       }
+      const baseRenderErrMsg =
+        err instanceof Error
+          ? err.message
+          : typeof err === 'string' && err.trim()
+            ? err.trim()
+            : 'Tạo giọng đọc lồng tiếng & mix âm thanh thất bại.';
+      const renderErrorMessage =
+        err instanceof StudioApiError
+          ? `${baseRenderErrMsg}${
+              err.status || err.modelAttempted
+                ? ` (${[
+                    err.status ? `HTTP ${err.status}` : '',
+                    err.modelAttempted ? err.modelAttempted : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')})`
+                : ''
+            }`
+          : baseRenderErrMsg;
       reportApiError('Tạo lồng tiếng & Mix âm thanh thất bại', err, () => {
         void handleRenderMix();
       });
-      return { ok: false };
+      return { ok: false, errorMessage: renderErrorMessage };
     } finally {
       if (ttsRenderAbortRef.current === renderAbortController) {
         ttsRenderAbortRef.current = null;
@@ -8350,7 +8412,7 @@ export default function App() {
       try {
         if (prewarmSignal.aborted || batchCancelRef.current || isBatchPausedRef.current) return;
         const poolHealth = summarizePoolHealth(apiKeyStateRef.current, Date.now());
-        if (poolHealth.ready < 2) return;
+        if (poolHealth.ready < 4 || poolHealth.cooldown > poolHealth.ready) return;
 
         const prepared = await prepareMediaPayloadForAnalysis(nextFile, {
           compactForServerProxy: apiKeyStateRef.current.keys.length === 0,
@@ -8556,6 +8618,7 @@ export default function App() {
     setIsBatchRunning(true);
 
     try {
+      let processedBatchItemsCount = 0;
       const summary = await executeBatchQueue<BatchQueueItem>({
         getItems: () => batchItemsRef.current,
         updateItem: updateBatchItem,
@@ -8570,6 +8633,18 @@ export default function App() {
             batchPauseResolversRef.current.push(resolve);
           }),
         processItem: async (item, setStage) => {
+          if (processedBatchItemsCount > 0 && !batchCancelRef.current) {
+            // 1500ms breather between consecutive Batch videos to avoid same-IP RPM burst collisions
+            for (let waitedMs = 0; waitedMs < 1500; waitedMs += 150) {
+              if (batchCancelRef.current) break;
+              await new Promise<void>((resolve) => window.setTimeout(resolve, 150));
+            }
+            if (batchCancelRef.current) {
+              return { ok: false, errorMessage: 'Đã hủy hàng đợi.' };
+            }
+          }
+          processedBatchItemsCount += 1;
+
           const tempPreviewUrl = URL.createObjectURL(item.file);
           try {
             // Stage 1: Analyze & Translate (await in-flight lookahead pre-warm first to avoid duplicate Gemini calls)
@@ -8593,7 +8668,9 @@ export default function App() {
               return {
                 ok: false,
                 errorMessage:
-                  mediaErrorRef.current || 'Không thể phân tích hoặc dịch file này.',
+                  analysisOutcome.errorMessage ||
+                  mediaErrorRef.current ||
+                  'Không thể phân tích hoặc dịch file này.',
               };
             }
             if (batchCancelRef.current) {
@@ -8620,7 +8697,9 @@ export default function App() {
             if (!renderOutcome.ok) {
               return {
                 ok: false,
-                errorMessage: 'Tạo giọng đọc lồng tiếng & mix âm thanh thất bại.',
+                errorMessage:
+                  renderOutcome.errorMessage ||
+                  'Tạo giọng đọc lồng tiếng & mix âm thanh thất bại.',
               };
             }
             if (batchCancelRef.current) {

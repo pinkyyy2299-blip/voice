@@ -2790,7 +2790,7 @@ test('executeWithProPriorityAcrossKeys Auto-Wait & Resume waits across 60s minut
   }
 });
 
-test('executeWithProPriorityAcrossKeys preserves lastRateLimitError rawError (not trailing 404), jumps model after 6 rapid 429s in <5s, and still throws 429 cleanly under fixed mock clock', async () => {
+test('executeWithProPriorityAcrossKeys preserves lastRateLimitError rawError (not trailing 404), jumps model after 12 rapid 429s across ready keys in <5s, and still throws 429 cleanly under fixed mock clock', async () => {
   clearAllKeyModelQuotas();
   clearDiscoveredModelsCache();
   resetKeyLoadTracker();
@@ -2799,7 +2799,7 @@ test('executeWithProPriorityAcrossKeys preserves lastRateLimitError rawError (no
     makeMockModelListFactory(['gemini-2.5-flash', 'gemini-3.1-pro-preview'])
   );
 
-  const keys = Array.from({ length: 10 }, (_, idx) => ({
+  const keys = Array.from({ length: 16 }, (_, idx) => ({
     id: `k${idx + 1}`,
     label: `Key #${idx + 1}`,
     key: `AIzaSyRapidBurstKey${String(idx + 1).padStart(8, '0')}`,
@@ -2853,9 +2853,9 @@ test('executeWithProPriorityAcrossKeys preserves lastRateLimitError rawError (no
         err.modelAttempted === 'gemini-3.8-flash'
     );
 
-    // 6 consecutive rapid 429s on gemini-3.8-flash in <5s switched immediately instead of scanning all 10 keys!
+    // 12 consecutive rapid 429s across ready keys on gemini-3.8-flash in <5s switched immediately instead of scanning all 16 keys!
     const flashCalls = trace.filter((t) => t.endsWith('::gemini-3.8-flash'));
-    assert.equal(flashCalls.length, 6);
+    assert.equal(flashCalls.length, 12);
   } finally {
     clearAllKeyModelQuotas();
     setClientGeminiFactoryForTesting(null);
@@ -4105,6 +4105,106 @@ test('Passive models.list() Rescue triggers when all planned models hit Zero-Quo
     clearSessionZeroQuotaDeprioritizedModels();
     setClientGeminiFactoryForTesting(null);
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('executeWithProPriorityAcrossKeys strictly prioritizes ready keys ahead of 10 unexpired cooldown keys on attempt #1 and pins activeKeyId via onRotateKey on success', async () => {
+  clearAllKeyModelQuotas();
+  clearDiscoveredModelsCache();
+  clearSessionZeroQuotaDeprioritizedModels();
+  resetKeyLoadTracker();
+  setServerHasSystemApiKey(false);
+
+  const coolingKeys = Array.from({ length: 10 }, (_, idx) => ({
+    id: `k${idx + 1}`,
+    label: `Cooling Key #${idx + 1}`,
+    key: `AIzaSyCoolingPoolKey${String(idx + 1).padStart(8, '0')}`,
+    addedAt: '2026-01-01',
+    status: 'cooldown' as const,
+    cooldownUntil: T0 + (idx + 1) * 60_000,
+  }));
+  const readyKeys = [
+    {
+      id: 'k11',
+      label: 'Ready Key #11',
+      key: 'AIzaSyReadyPoolKey00000011',
+      addedAt: '2026-01-01',
+      status: 'ready' as const,
+    },
+    {
+      id: 'k12',
+      label: 'Ready Key #12',
+      key: 'AIzaSyReadyPoolKey00000012',
+      addedAt: '2026-01-01',
+      status: 'ready' as const,
+    },
+  ];
+
+  let currentState: ApiKeyState = {
+    activeKeyId: 'k1', // Active key is currently cooling!
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [...coolingKeys, ...readyKeys],
+  };
+
+  const calledKeyIds: string[] = [];
+  const rotationEvents: KeyRotationEvent[] = [];
+
+  try {
+    const res = await executeWithProPriorityAcrossKeys(
+      async (candidate, model) => {
+        calledKeyIds.push(candidate.id);
+        return { usedKeyId: candidate.id, model };
+      },
+      { kind: 'analysis', purpose: 'analyze_short_combined', preferredModel: 'auto' },
+      {
+        getKeyState: () => currentState,
+        now: () => T0,
+        sleep: async () => {},
+        onRotateKey: (ev) => {
+          rotationEvents.push(ev);
+          currentState = { ...currentState, activeKeyId: ev.toKeyId };
+        },
+      }
+    );
+
+    // Must hit a ready key (k11) on attempt #1 with ZERO calls wasted on k1..k10
+    assert.deepEqual(calledKeyIds, ['k11']);
+    assert.equal(res.usedKeyId, 'k11');
+    // Must pin activeKeyId to k11 via onRotateKey
+    assert.equal(currentState.activeKeyId, 'k11');
+    assert.equal(rotationEvents.length, 1);
+    assert.equal(rotationEvents[0].fromKeyId, 'k1');
+    assert.equal(rotationEvents[0].toKeyId, 'k11');
+    assert.equal(rotationEvents[0].reason, 'skip_unavailable');
+
+    // Also verify round_robin loadBalance strictly picks from ready keys (k11/k12) and never a cooling key
+    const rrCalledKeyIds: string[] = [];
+    const rrRes = await executeWithProPriorityAcrossKeys(
+      async (candidate, model) => {
+        rrCalledKeyIds.push(candidate.id);
+        return { usedKeyId: candidate.id, model };
+      },
+      { kind: 'analysis', purpose: 'analyze_short_combined', preferredModel: 'auto' },
+      {
+        getKeyState: () => currentState,
+        now: () => T0,
+        sleep: async () => {},
+        onRotateKey: (ev) => {
+          currentState = { ...currentState, activeKeyId: ev.toKeyId };
+        },
+      },
+      { loadBalance: 'round_robin' }
+    );
+    assert.equal(rrCalledKeyIds.length, 1);
+    assert.ok(
+      rrRes.usedKeyId === 'k11' || rrRes.usedKeyId === 'k12',
+      `Expected round_robin to call a ready key, got ${rrRes.usedKeyId}`
+    );
+  } finally {
+    clearAllKeyModelQuotas();
+    clearSessionZeroQuotaDeprioritizedModels();
+    setClientGeminiFactoryForTesting(null);
   }
 });
 

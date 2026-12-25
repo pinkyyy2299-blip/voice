@@ -25,6 +25,7 @@ import {
   rankCandidatesByLeastBusy,
   releaseKeyLease,
   resetKeyLoadTracker,
+  resolvePoolStatus,
   SYSTEM_KEY_ID,
   updatePoolKeyStatus,
   type KeyCandidate,
@@ -1815,6 +1816,28 @@ export async function executeWithKeyFailover<T>(
   });
 }
 
+function getCandidateEffectiveStatus(
+  candidate: KeyCandidate,
+  state: ApiKeyState | null,
+  nowMs: number
+): KeyPoolStatus {
+  if (state) {
+    if (candidate.id === SYSTEM_KEY_ID) {
+      const sysMeta = state.systemKeyMeta;
+      return resolvePoolStatus(
+        sysMeta?.status ?? candidate.status,
+        sysMeta?.cooldownUntil ?? candidate.cooldownUntil,
+        nowMs
+      );
+    }
+    const stored = state.keys.find((k) => k.id === candidate.id);
+    if (stored) {
+      return resolvePoolStatus(stored.status, stored.cooldownUntil, nowMs);
+    }
+  }
+  return resolvePoolStatus(candidate.status, candidate.cooldownUntil, nowMs);
+}
+
 function buildOrderedPoolCandidates(
   state: ApiKeyState,
   options?: KeyFailoverExecutionOptions,
@@ -1828,6 +1851,8 @@ function buildOrderedPoolCandidates(
       label: k.label,
       apiKey: k.key,
       status: k.status,
+      cooldownUntil: k.cooldownUntil,
+      lastError: k.lastError,
     }));
 
   const systemCandidate: KeyCandidate = {
@@ -1835,6 +1860,8 @@ function buildOrderedPoolCandidates(
     label: 'Key mặc định hệ thống',
     apiKey: null,
     status: state.systemKeyMeta?.status ?? 'ready',
+    cooldownUntil: state.systemKeyMeta?.cooldownUntil,
+    lastError: state.systemKeyMeta?.lastError,
   };
 
   let allCandidates: KeyCandidate[];
@@ -1853,26 +1880,62 @@ function buildOrderedPoolCandidates(
     return allCandidates;
   }
 
+  // Drop globally invalid keys unless every key in the pool is invalid
+  const nonInvalidCandidates = allCandidates.filter(
+    (c) => resolvePoolStatus(c.status, c.cooldownUntil, nowMs) !== 'invalid'
+  );
+  const eligibleCandidates =
+    nonInvalidCandidates.length > 0 ? nonInvalidCandidates : allCandidates;
+
   if (!state.autoRotateOn429) {
     const active =
-      allCandidates.find((c) => c.id === state.activeKeyId) ?? allCandidates[0];
+      eligibleCandidates.find((c) => c.id === state.activeKeyId) ??
+      allCandidates.find((c) => c.id === state.activeKeyId) ??
+      eligibleCandidates[0];
     return [active];
   }
 
-  let startIdx = 0;
-  if (options?.loadBalance === 'round_robin') {
-    startIdx = roundRobinKeyCursor % allCandidates.length;
-    roundRobinKeyCursor = (roundRobinKeyCursor + 1) % 1_000_000;
-    const rotated = [...allCandidates.slice(startIdx), ...allCandidates.slice(0, startIdx)];
-    return rankCandidatesByLeastBusy(rotated, nowMs);
-  } else {
-    const activeIdx = allCandidates.findIndex((c) => c.id === state.activeKeyId);
-    if (activeIdx >= 0) {
-      startIdx = activeIdx;
+  const readyCandidates: KeyCandidate[] = [];
+  const coolingCandidates: KeyCandidate[] = [];
+  for (const c of eligibleCandidates) {
+    const effective = resolvePoolStatus(c.status, c.cooldownUntil, nowMs);
+    if (effective === 'cooldown') {
+      coolingCandidates.push(c);
+    } else {
+      readyCandidates.push(c);
     }
   }
 
-  return [...allCandidates.slice(startIdx), ...allCandidates.slice(0, startIdx)];
+  // Order ready keys first (round-robin + least-busy OR starting from activeKeyId)
+  let orderedReady = readyCandidates;
+  if (readyCandidates.length > 1) {
+    if (options?.loadBalance === 'round_robin') {
+      const startIdx = roundRobinKeyCursor % readyCandidates.length;
+      roundRobinKeyCursor = (roundRobinKeyCursor + 1) % 1_000_000;
+      const rotated = [
+        ...readyCandidates.slice(startIdx),
+        ...readyCandidates.slice(0, startIdx),
+      ];
+      orderedReady = rankCandidatesByLeastBusy(rotated, nowMs);
+    } else {
+      const activeIdx = readyCandidates.findIndex((c) => c.id === state.activeKeyId);
+      const startIdx = activeIdx >= 0 ? activeIdx : 0;
+      orderedReady = [
+        ...readyCandidates.slice(startIdx),
+        ...readyCandidates.slice(0, startIdx),
+      ];
+    }
+  }
+
+  // Append cooling keys sorted ascending by cooldownUntil (soonest to recover first)
+  const orderedCooling =
+    coolingCandidates.length > 1
+      ? [...coolingCandidates].sort(
+          (a, b) => (a.cooldownUntil ?? 0) - (b.cooldownUntil ?? 0)
+        )
+      : coolingCandidates;
+
+  return [...orderedReady, ...orderedCooling];
 }
 
 function isKeyGloballyInvalid(state: ApiKeyState, keyId: string): boolean {
@@ -1976,9 +2039,9 @@ export async function executeWithProPriorityAcrossKeys<T>(
   let pureTextOnly = false;
   let lastTierName: ModelTier | null = null;
   const orchestratorStartedAt = getNow();
-  // Overall hard ceiling sized for large multi-key pools without prematurely halting mid-pool
-  const maxTotalAttempts = Math.max(40, Math.min(orderedCandidates.length, 24) * 3);
-  const maxRateLimitKeysPerModel = Math.max(1, Math.min(orderedCandidates.length, 15));
+  // Overall hard ceiling sized for large multi-key pools (68+ keys) without prematurely halting mid-pool
+  const maxTotalAttempts = Math.max(60, Math.min(orderedCandidates.length, 35) * 3);
+  const maxRateLimitKeysPerModel = Math.max(1, Math.min(orderedCandidates.length, 30));
   let totalAttempts = 0;
 
   const allFlattenedPlannedModels = tierPlan.flatMap((g) => g.models);
@@ -2052,13 +2115,41 @@ export async function executeWithProPriorityAcrossKeys<T>(
       const overloadKeysForModel = new Set<string>();
       const notFoundKeysForModel = new Set<string>();
 
-      // Re-rank keys by least-busy right before each model pass when running in parallel round_robin mode
-      const passCandidates =
-        options?.loadBalance === 'round_robin'
-          ? rankCandidatesByLeastBusy(orderedCandidates, getNow())
+      // Re-rank keys by least-busy right before each model pass when running in parallel round_robin mode,
+      // strictly preserving all 'ready' keys ahead of 'cooling' keys
+      const passStartNowMs = getNow();
+      if (ctx) {
+        workingState = ctx.getKeyState();
+      }
+      const passReadyGroup: KeyCandidate[] = [];
+      const passCoolingGroup: KeyCandidate[] = [];
+      for (const c of orderedCandidates) {
+        const eff = getCandidateEffectiveStatus(c, workingState, passStartNowMs);
+        if (eff === 'cooldown') {
+          passCoolingGroup.push(c);
+        } else if (eff !== 'invalid') {
+          passReadyGroup.push(c);
+        }
+      }
+      const passBaseCandidates =
+        passReadyGroup.length > 0 || passCoolingGroup.length > 0
+          ? options?.loadBalance === 'round_robin'
+            ? [
+                ...rankCandidatesByLeastBusy(passReadyGroup, passStartNowMs),
+                ...passCoolingGroup,
+              ]
+            : [...passReadyGroup, ...passCoolingGroup]
           : orderedCandidates;
+      const passCandidates = passBaseCandidates;
+      const readyInPassCount = passCandidates.filter(
+        (c) =>
+          getCandidateEffectiveStatus(c, workingState, passStartNowMs) === 'ready' &&
+          isKeyModelAvailable(c.id, candidateModel, passStartNowMs)
+      ).length;
+      let triedReadyInPassCount = 0;
 
-      for (const candidate of passCandidates) {
+      for (let candIdx = 0; candIdx < passCandidates.length; candIdx++) {
+        const candidate = passCandidates[candIdx];
         if (options?.signal?.aborted) {
           throw createStudioAbortError();
         }
@@ -2207,7 +2298,25 @@ export async function executeWithProPriorityAcrossKeys<T>(
             if (workingState) {
               const updated = updatePoolKeyStatus(workingState, candidate.id, 'ready');
               if (updated !== workingState) {
+                workingState = updated;
                 ctx?.onMarkKeyStatus?.(candidate.id, 'ready');
+              }
+              if (workingState.activeKeyId !== candidate.id) {
+                const prevActiveId = workingState.activeKeyId;
+                const prevActiveLabel =
+                  prevActiveId === SYSTEM_KEY_ID
+                    ? 'Key mặc định hệ thống'
+                    : workingState.keys.find((k) => k.id === prevActiveId)?.label ?? '';
+                workingState = { ...workingState, activeKeyId: candidate.id };
+                ctx?.onRotateKey?.({
+                  fromKeyId: prevActiveId,
+                  fromLabel: prevActiveLabel,
+                  toKeyId: candidate.id,
+                  toLabel: candidate.label,
+                  reason: 'skip_unavailable',
+                  model: candidateModel,
+                  tier: tierGroup.tier,
+                });
               }
             }
 
@@ -2455,6 +2564,12 @@ export async function executeWithProPriorityAcrossKeys<T>(
                 apiErr.message
               );
 
+              const wasReadyCandidate =
+                getCandidateEffectiveStatus(candidate, workingState, errNowMs) === 'ready';
+              if (wasReadyCandidate) {
+                triedReadyInPassCount += 1;
+              }
+
               if (consecutiveRapid429Count === 0 || errNowMs - rapid429WindowStartMs >= 5_000) {
                 rapid429WindowStartMs = errNowMs;
                 consecutiveRapid429Count = 1;
@@ -2462,15 +2577,25 @@ export async function executeWithProPriorityAcrossKeys<T>(
                 consecutiveRapid429Count += 1;
               }
 
+              const hasUntriedReadyAhead = passCandidates.slice(candIdx + 1).some(
+                (c) =>
+                  getCandidateEffectiveStatus(c, workingState, errNowMs) === 'ready' &&
+                  isKeyModelAvailable(c.id, candidateModel, errNowMs)
+              );
+              const rapid429ReadyThreshold = Math.min(12, readyInPassCount);
+              const allowRapid429EarlyCut =
+                !hasUntriedReadyAhead || triedReadyInPassCount >= rapid429ReadyThreshold;
+
               if (
                 consecutiveRapid429Count >= 6 &&
+                allowRapid429EarlyCut &&
                 errNowMs - rapid429WindowStartMs < 5_000 &&
                 hasViableRemainingModelsAfter(tierIdx, modelIdx)
               ) {
                 addDiagnosticLog({
                   level: 'warn',
                   category: 'rotation',
-                  message: `6 Key liên tiếp trả 429 trên ${candidateModel} trong <5s (nghi chung hạn mức Project) → chuyển ngay model kế tiếp`,
+                  message: `${consecutiveRapid429Count} Key liên tiếp trả 429 trên ${candidateModel} trong <5s (nghi chung hạn mức Project) → chuyển ngay model kế tiếp`,
                   detail: apiErr.rawError || apiErr.message,
                 });
                 pendingRotation = null;
