@@ -1269,6 +1269,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                   type="button"
                   data-testid="api-key-filter-ready"
                   aria-pressed={statusFilter === 'ready'}
+                  title="Trạng thái cục bộ; không xác nhận quota thực tế của project/model"
                   onClick={() => toggleStatusFilter('ready')}
                   className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all whitespace-nowrap ${
                     statusFilter === 'ready'
@@ -1276,7 +1277,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                       : 'bg-emerald-500/12 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-400 border-emerald-500/35'
                   }`}
                 >
-                  Sẵn sàng: {vaultCounts.readyCount}
+                  Chưa khóa: {vaultCounts.readyCount}
                 </button>
 
                 <button

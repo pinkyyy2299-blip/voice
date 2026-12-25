@@ -222,6 +222,7 @@ export interface BatchExecutionCallbacks<TItem extends { id: string; status: Bat
     savedToFolder?: boolean;
     durationSec?: number | null;
     errorMessage?: string;
+    pauseReason?: string;
   }>;
   isPaused: () => boolean;
   isCanceled: () => boolean;
@@ -234,6 +235,7 @@ export interface BatchExecutionSummary {
   succeeded: number;
   failed: number;
   canceled: boolean;
+  pauseReason?: string;
 }
 
 /**
@@ -282,6 +284,12 @@ export async function executeBatchQueue<TItem extends { id: string; status: Batc
           elapsedMs: Math.max(0, getNow() - startedAt),
         });
         continue;
+      }
+
+      if (!outcome.ok && outcome.pauseReason) {
+        // A provider-wide quota failure is not a corrupt file: leave unfinished work queued.
+        callbacks.updateItem(nextItem.id, { status: 'queued', errorMessage: outcome.pauseReason });
+        return { processed, succeeded, failed, canceled: false, pauseReason: outcome.pauseReason };
       }
 
       if (outcome.ok) {

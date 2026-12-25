@@ -214,6 +214,8 @@ import {
   setServerHasSystemApiKey,
   StudioApiError,
   SYSTEM_TRIAL_OVERLOAD_MESSAGE,
+  QUOTA_UNALLOCATED_MESSAGE,
+  QUOTA_UNALLOCATED_DETAIL,
   synthesizeMultiSpeakerTts,
   synthesizeSingleLineTts,
   TIMEOUT_MEDIA_CHUNK_MS,
@@ -2630,6 +2632,20 @@ export default function App() {
           }
           return;
         }
+        if (err.isQuotaUnallocated) {
+          setProgress({
+            stage: 'error',
+            message: QUOTA_UNALLOCATED_MESSAGE,
+            detail: QUOTA_UNALLOCATED_DETAIL,
+            rawError: isAdminUser ? err.rawError || err.rawErrorMessage : undefined,
+            isRateLimit: true,
+            isQuotaUnallocated: true,
+            statusCode: isAdminUser ? 429 : undefined,
+            triedKeyCount: err.triedKeyCount,
+          });
+          pushToast('error', 'Google chưa cấp quota API', QUOTA_UNALLOCATED_DETAIL);
+          return;
+        }
         if (err.isTimeout) {
           setProgress({
             stage: 'error',
@@ -2732,7 +2748,7 @@ export default function App() {
           message: err.exhaustedPool
             ? isAdminUser
               ? err.message
-              : 'Tất cả API Key hiện tại đều đang tạm hết lượt. Vui lòng thêm API Key mới hoặc đợi hồi lại.'
+              : 'Các lượt thử API bị giới hạn. Vui lòng kiểm tra quota của project.'
             : err.isRateLimit
               ? isAdminUser
                 ? `${fallbackTitle} — Giới hạn lượt gọi (429)`
@@ -2756,7 +2772,7 @@ export default function App() {
 
         if (err.exhaustedPool || err.isRateLimit) {
           const waitText = err.earliestRecoveryMs
-            ? `Key sớm nhất hồi lại sau ${formatCountdownMs(
+            ? `Thời gian kiểm tra lại dự kiến sau ${formatCountdownMs(
                 Math.max(0, err.earliestRecoveryMs - Date.now())
               )}.`
             : err.retryAfterSec
@@ -2767,7 +2783,7 @@ export default function App() {
           pushToast(
             'error',
             err.exhaustedPool
-              ? `Toàn bộ ${err.triedKeyCount ?? 1} API Key đều hết lượt`
+              ? `Đã dừng sau ${err.triedKeyCount ?? 1} Key gặp giới hạn API`
               : isAdminUser
                 ? 'Chạm giới hạn API (429)'
                 : 'API Key đang chạm giới hạn lượt dùng',
@@ -3919,7 +3935,7 @@ export default function App() {
         apiCallsUsed: number;
         analysisCacheHit: boolean;
       }
-    | { ok: false; errorMessage?: string }
+    | { ok: false; errorMessage?: string; pauseReason?: string }
   > => {
     if (isAnalyzingMediaRef.current) {
       return { ok: false, errorMessage: 'Đang có tiến trình phân tích khác đang chạy.' };
@@ -6039,7 +6055,7 @@ export default function App() {
       setMediaError(msg);
       setMediaRawError(rawDiag);
       reportApiError('Phân tích Video / Âm thanh thất bại', err, retryAnalyze);
-      return { ok: false, errorMessage: msg };
+      return { ok: false, errorMessage: msg, pauseReason: err instanceof StudioApiError && (err.isRateLimit || err.status === 429) ? (err.isQuotaUnallocated ? QUOTA_UNALLOCATED_MESSAGE : 'API bị giới hạn (429). Kiểm tra quota trước khi chạy lại.') : undefined };
     } finally {
       if (analysisAbortRef.current === abortController) {
         analysisAbortRef.current = null;
@@ -6811,7 +6827,7 @@ export default function App() {
         mergedTtsGroups: number;
         lineTimingMetrics: Record<string, LineTimingMetrics>;
       }
-    | { ok: false; errorMessage?: string }
+    | { ok: false; errorMessage?: string; pauseReason?: string }
   > => {
     if (!(await ensureActionAllowed())) {
       return {
@@ -8112,7 +8128,7 @@ export default function App() {
       reportApiError('Tạo lồng tiếng & Mix âm thanh thất bại', err, () => {
         void handleRenderMix();
       });
-      return { ok: false, errorMessage: renderErrorMessage };
+      return { ok: false, errorMessage: renderErrorMessage, pauseReason: err instanceof StudioApiError && (err.isRateLimit || err.status === 429) ? (err.isQuotaUnallocated ? QUOTA_UNALLOCATED_MESSAGE : 'API bị giới hạn (429). Kiểm tra quota trước khi chạy lại.') : undefined };
     } finally {
       if (ttsRenderAbortRef.current === renderAbortController) {
         ttsRenderAbortRef.current = null;
@@ -8646,6 +8662,7 @@ export default function App() {
             if (!analysisOutcome.ok) {
               return {
                 ok: false,
+                pauseReason: analysisOutcome.pauseReason,
                 errorMessage:
                   analysisOutcome.errorMessage ||
                   mediaErrorRef.current ||
@@ -8676,6 +8693,7 @@ export default function App() {
             if (!renderOutcome.ok) {
               return {
                 ok: false,
+                pauseReason: renderOutcome.pauseReason,
                 errorMessage:
                   renderOutcome.errorMessage ||
                   'Tạo giọng đọc lồng tiếng & mix âm thanh thất bại.',
@@ -8787,7 +8805,9 @@ export default function App() {
         },
       });
 
-      if (summary.canceled) {
+      if (summary.pauseReason) {
+        pushToast('warning', 'Đã tạm dừng Batch vì giới hạn API', summary.pauseReason + ' Các file chưa hoàn tất vẫn ở hàng đợi.');
+      } else if (summary.canceled) {
         pushToast(
           'info',
           `Đã dừng hàng đợi Batch (${summary.succeeded} hoàn tất, ${summary.failed} lỗi).`

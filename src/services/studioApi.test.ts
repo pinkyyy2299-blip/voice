@@ -4096,7 +4096,15 @@ test('Stops repeated zero-quota attempts within budget instead of probing all mo
       },
       { kind: 'analysis', purpose: 'translate_khmer', preferredModel: 'auto' },
       { getKeyState: () => state, now: () => T0, sleep: async () => {} }
-    ), (error: unknown) => error instanceof StudioApiError && error.status === 429);
+    ), (error: unknown) => {
+      assert.ok(error instanceof StudioApiError);
+      assert.equal(error.status, 429);
+      assert.equal(error.isQuotaUnallocated, true);
+      assert.match(error.message, /quota = 0/);
+      assert.equal(error.earliestRecoveryMs, undefined);
+      assert.equal(error.retryAfterSec, undefined);
+      return true;
+    });
     assert.ok(attempts <= 8);
     assert.equal(listCalls.length, 0);
   } finally {
@@ -4244,4 +4252,15 @@ test('system file-upload fallback uses the deployed inline JSON routes, rejects 
     clearAllKeyModelQuotas();
     resetSystemKeyCooldownGateForTesting();
   }
+});
+
+test('StudioApiError distinguishes regional project zero allocation from temporary RPM exhaustion', () => {
+  const providerError = JSON.stringify({error: {code: 429, status: 'RESOURCE_EXHAUSTED', details: [{metadata: {
+    quota_limit: 'GenerateContentRequestsPerMinutePerProjectPerRegion', quota_location: 'asia-east1',
+    quota_limit_value: '0'
+  }}]}});
+  const wrapped = JSON.stringify({error: {message: providerError}});
+  const failure = new StudioApiError({message: 'Quota exceeded', status: 429, isRateLimit: true, rawError: wrapped});
+  assert.equal(failure.isQuotaUnallocated, true);
+  assert.equal(new StudioApiError({message: 'Quota exceeded', status: 429, rawError: providerError.replace('"0"', '"15"')}).isQuotaUnallocated, false);
 });

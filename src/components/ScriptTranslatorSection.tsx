@@ -463,7 +463,7 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                 Kéo thả 2–{MAX_BATCH_QUEUE_FILES} file Video / Âm thanh vào đây hoặc bấm để chọn
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                Hỗ trợ .MP4, .MOV, .WEBM, .MP3, .WAV · Lỗi 1 file không làm dừng hàng đợi
+                Hỗ trợ .MP4, .MOV, .WEBM, .MP3, .WAV · Lỗi file lẻ không dừng hàng đợi · Giới hạn API sẽ tạm dừng
               </p>
               <button
                 type="button"

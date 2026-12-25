@@ -186,3 +186,38 @@ describe('batchQueue', () => {
     assert.deepEqual(executedFiles, ['a.mp4']);
   });
 });
+
+it('pauses on a provider quota failure, leaving all unfinished files queued and resumable', async () => {
+  let items = enqueueBatchFiles([], [makeMockFile('a.mp4'), makeMockFile('b.mp4')]).items;
+  let calls = 0;
+  const callbacks = {
+    getItems: () => items,
+    updateItem: (id: string, patch: Partial<BatchQueueItem>) => {
+      items = items.map((item) => item.id === id ? {...item, ...patch} : item);
+    },
+    isPaused: () => false,
+    isCanceled: () => false,
+    waitWhilePaused: async () => {},
+  };
+  const first = await executeBatchQueue({
+    ...callbacks,
+    processItem: async (_item, stage) => {
+      calls++;
+      stage('analyzing');
+      return {ok: false, pauseReason: 'Quota = 0'};
+    },
+  });
+  assert.equal(calls, 1);
+  assert.equal(first.failed, 0);
+  assert.equal(first.pauseReason, 'Quota = 0');
+  assert.deepEqual(items.map(item => item.status), ['queued', 'queued']);
+  const resumed = await executeBatchQueue({
+    ...callbacks,
+    processItem: async (_item, stage) => {
+      stage('analyzing');
+      return {ok: true, outputFileName: 'result.mp4'};
+    },
+  });
+  assert.equal(resumed.succeeded, 2);
+  assert.equal(resumed.pauseReason, undefined);
+});

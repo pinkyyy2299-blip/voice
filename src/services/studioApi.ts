@@ -211,6 +211,9 @@ export const SYSTEM_TRIAL_OVERLOAD_MESSAGE =
 export const SYSTEM_TRIAL_DAILY_QUOTA_EXHAUSTED_MESSAGE =
   'Kho API dùng thử đã hết hạn mức ngày (RPD / limit: 0). Vui lòng thêm Gemini API Key cá nhân miễn phí (60 giây) để chạy tốc độ cao.';
 
+export const QUOTA_UNALLOCATED_MESSAGE = 'Google chưa cấp hạn mức API (quota = 0) cho ít nhất một project/model đã thử.';
+export const QUOTA_UNALLOCATED_DETAIL = 'Kiểm tra Rate Limits, Billing và xác minh project trong Google AI Studio. Chờ hết bộ đếm không đảm bảo có quota.';
+
 export interface PoolExecutionDiagnosticsDto {
   totalKeys: number;
   attemptedKeys: number;
@@ -243,6 +246,10 @@ function isPureSystemPoolPerDayExhausted(err: StudioApiError): boolean {
 }
 
 export class StudioApiError extends Error {
+  get isQuotaUnallocated(): boolean {
+    return isZeroQuotaFreeTierModelError(this);
+  }
+
   status: number;
   code?: string;
   trialUsed?: number;
@@ -3163,6 +3170,20 @@ export async function executeWithProPriorityAcrossKeys<T>(
 
   if (sawRateLimit) {
     const primaryRateErr = lastRateLimitError ?? lastError;
+    if (primaryRateErr?.isQuotaUnallocated) {
+      throw new StudioApiError({
+        message: QUOTA_UNALLOCATED_MESSAGE,
+        detail: QUOTA_UNALLOCATED_DETAIL,
+        rawError: primaryRateErr.rawError,
+        rawErrorMessage: primaryRateErr.rawErrorMessage || primaryRateErr.detail,
+        status: 429,
+        isRateLimit: true,
+        exhaustedPool: true,
+        triedKeyCount: triedKeyIds.size,
+        triedModels,
+        modelAttempted: primaryRateErr.modelAttempted || allPlannedModels[0],
+      });
+    }
     const isSystemOnlyPool =
       (!workingState || workingState.keys.length === 0) &&
       orderedCandidates.every((c) => c.id === SYSTEM_KEY_ID);
