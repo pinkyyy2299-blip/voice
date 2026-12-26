@@ -64,3 +64,16 @@ test('only admins can change shared project block; slots remain scoped to the re
   assert.equal(slot.position,2);
   await assert.rejects(()=>manageGeminiJobSlot(auth,'f'.repeat(64),'batch_test_1','acquire',enabled,mock),(e:unknown)=>e instanceof FreeAiProviderError&&e.code==='GEMINI_BUDGET_UNKNOWN_PROJECT');
 });
+
+test('initial lookup matches supplied keys from one approved project, rejects ambiguous projects without checking their quotas',async()=>{
+  const other='c'.repeat(64), unknown='d'.repeat(64);
+  const configured={...env,GEMINI_FREE_QUOTA_PROJECTS_JSON:JSON.stringify([project,{...project,projectId:'other-project',keySha256:[other]}])};
+  let calls=0;
+  const mock=(async()=>{calls++;return json([{model:'gemini-3.5-flash-lite',rpd:500,rpm:15,remainingDay:498,remainingMinute:14}]);}) as typeof fetch;
+  const ambiguous=await getGeminiFreeBudgetStatus(auth,undefined,configured,mock,[hash,other]);
+  assert.equal(ambiguous.managed,false);assert.equal(ambiguous.selectionRequired,true);assert.equal(calls,0);
+  const result=await getGeminiFreeBudgetStatus(auth,undefined,configured,mock,[unknown,hash2]);
+  assert.equal(result.managed,true);assert.deepEqual(result.matchingKeySha256,[hash2]);assert.equal(calls,1);
+  const explicitUnknown=await getGeminiFreeBudgetStatus(auth,unknown,configured,mock,[hash2]);
+  assert.equal(explicitUnknown.managed,false);assert.equal(calls,1);
+});

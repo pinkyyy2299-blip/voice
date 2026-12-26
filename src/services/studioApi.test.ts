@@ -4428,3 +4428,45 @@ test('preflight checks both analysis and TTS budgets, project quarantine, and pe
   assert.match(getManagedVideoPreflightFailure({...status,ops})??'',/cách ly/);
   assert.match(getManagedVideoPreflightFailure({...status,ops:{...ops,blocked:false,userTtsAttempts:100}})??'',/ngân sách API riêng/);
 });
+
+test('initial managed selection uses only the registered key when system is selected, before any model call',async()=>{
+  clearAllKeyModelQuotas();resetKeyLoadTracker();
+  const state:ApiKeyState={activeKeyId:SYSTEM_KEY_ID,autoRotateOn429:true,systemKeyMeta:{...DEFAULT_SYSTEM_KEY_META},keys:[
+    {id:'unregistered',label:'Unknown project',key:'other-key',status:'ready',addedAt:'2026-01-01'},
+    {id:'approved-auto',label:'Approved project',key:'ready-key',status:'ready',addedAt:'2026-01-01'},
+  ]};
+  const {geminiKeyFingerprint}=await import('./studioApi');
+  const hash=await geminiKeyFingerprint('ready-key');
+  const original=globalThis.fetch;
+  const trace:string[]=[];let activated='';
+  const status={managed:true,source:'app_budget_estimate',matchingKeySha256:[hash],models:[{model:'gemini-3.5-flash-lite',rpd:500,rpm:15,remainingDay:498,remainingMinute:14}]};
+  setFreeAiProviderAvailability({geminiManagedQuota:true});
+  globalThis.fetch=(async(_url:RequestInfo|URL,init?:RequestInit)=>{
+    const body=JSON.parse(String(init?.body));trace.push(body.task);
+    if(body.task==='gemini-quota-status') {
+      if(trace.length===1){assert.equal(body.keySha256,undefined);assert.ok(body.candidateHashes.includes(hash));}
+      else assert.equal(body.keySha256,hash);
+      return jsonResponse(status);
+    }
+    assert.equal(body.keySha256,hash);return jsonResponse({allowed:true,remainingDay:497});
+  }) as typeof fetch;
+  try{
+    const result=await executeWithProPriorityAcrossKeys(async(c,m)=>{assert.equal(c.id,'approved-auto');trace.push('generate');return m;},
+      {kind:'analysis',purpose:'translate_khmer',preferredModel:'auto'},
+      {getKeyState:()=>state,canUseServerFreeAi:()=>true,now:()=>T0,onRotateKey:e=>{activated=e.toKeyId;}});
+    assert.equal(result,'gemini-3.5-flash-lite');assert.equal(activated,'approved-auto');
+    assert.deepEqual(trace,['gemini-quota-status','gemini-quota-status','gemini-reserve','generate']);
+  }finally{globalThis.fetch=original;setFreeAiProviderAvailability(null);clearAllKeyModelQuotas();}
+});
+
+test('initial managed selection never chooses a project automatically when multiple projects are registered',async()=>{
+  const state:ApiKeyState={activeKeyId:SYSTEM_KEY_ID,autoRotateOn429:true,systemKeyMeta:{...DEFAULT_SYSTEM_KEY_META},keys:[{id:'one',label:'One',key:'key-one',status:'ready',addedAt:'2026-01-01'}]};
+  const original=globalThis.fetch;let calls=0;
+  setFreeAiProviderAvailability({geminiManagedQuota:true});
+  globalThis.fetch=(async()=>jsonResponse({managed:false,source:'unknown',selectionRequired:true})) as typeof fetch;
+  try{
+    await assert.rejects(()=>executeWithProPriorityAcrossKeys(async()=>{calls++;return '';},{kind:'analysis',purpose:'translate_khmer'},
+      {getKeyState:()=>state,canUseServerFreeAi:()=>true,now:()=>T0}),(e:unknown)=>e instanceof StudioApiError&&e.code==='GEMINI_BUDGET_UNKNOWN_PROJECT');
+    assert.equal(calls,0);
+  }finally{globalThis.fetch=original;setFreeAiProviderAvailability(null);}
+});
