@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertTriangle, Check, Copy, RefreshCw, Trash2 } from 'lucide-react';
+import { sanitizeRawApiError } from '../utils/modelSelector';
 
 interface ErrorBoundaryProps {
   children: React.ReactNode;
@@ -13,7 +14,23 @@ interface ErrorBoundaryState {
   copied: boolean;
 }
 
+const PRESERVED_LOCAL_STORAGE_PREFIXES = [
+  'khmer_studio_gemini_keys_',
+  'api_keys_',
+  'settings_',
+  'sb-',
+  'khmer_studio_local_accounts_',
+  'khmer_studio_local_license_keys_',
+  'khmer_studio_local_payment_',
+];
+
+function shouldPreserveLocalStorageKey(key: string): boolean {
+  return PRESERVED_LOCAL_STORAGE_PREFIXES.some((prefix) => key.startsWith(prefix));
+}
+
 export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoundaryState> {
+  private copyResetTimerId: number | null = null;
+
   constructor(props: ErrorBoundaryProps) {
     super(props);
     this.state = {
@@ -29,18 +46,29 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
     return {
       hasError: true,
       errorName: error?.name || 'Error',
-      errorMessage: error?.message || 'Đã xảy ra lỗi không xác định trong quá trình hiển thị ứng dụng.',
-      errorStack: typeof error?.stack === 'string' ? error.stack : '',
+      errorMessage:
+        sanitizeRawApiError(error?.message || '') ||
+        'Đã xảy ra lỗi không xác định trong quá trình hiển thị ứng dụng.',
+      errorStack: typeof error?.stack === 'string' ? sanitizeRawApiError(error.stack) : '',
     };
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo): void {
     const componentStack = info?.componentStack ? `\n${info.componentStack}` : '';
-    const fullStack = [error?.stack || '', componentStack].filter(Boolean).join('\n').trim();
+    const fullStack = sanitizeRawApiError(
+      [error?.stack || '', componentStack].filter(Boolean).join('\n').trim()
+    );
     if (fullStack && fullStack !== this.state.errorStack) {
       this.setState({ errorStack: fullStack });
     }
     console.error('[ErrorBoundary] Uncaught React render error:', error, info);
+  }
+
+  componentWillUnmount(): void {
+    if (this.copyResetTimerId !== null) {
+      window.clearTimeout(this.copyResetTimerId);
+      this.copyResetTimerId = null;
+    }
   }
 
   handleReload = (): void => {
@@ -49,7 +77,17 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
 
   handleClearStorageAndReload = (): void => {
     try {
-      window.localStorage.clear();
+      // Clear only temporary UI/cache entries; preserve user BYOK API keys and auth credentials
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < window.localStorage.length; i += 1) {
+        const key = window.localStorage.key(i);
+        if (key && !shouldPreserveLocalStorageKey(key)) {
+          keysToRemove.push(key);
+        }
+      }
+      for (const key of keysToRemove) {
+        window.localStorage.removeItem(key);
+      }
     } catch {
       // Ignore storage access errors in restricted iframes
     }
@@ -62,13 +100,19 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
   };
 
   handleCopyDetails = (): void => {
-    const payload = `${this.state.errorName}: ${this.state.errorMessage}\n\n${this.state.errorStack}`.trim();
+    const payload = sanitizeRawApiError(
+      `${this.state.errorName}: ${this.state.errorMessage}\n\n${this.state.errorStack}`.trim()
+    );
     if (!navigator.clipboard?.writeText) return;
     void navigator.clipboard
       .writeText(payload)
       .then(() => {
         this.setState({ copied: true });
-        window.setTimeout(() => {
+        if (this.copyResetTimerId !== null) {
+          window.clearTimeout(this.copyResetTimerId);
+        }
+        this.copyResetTimerId = window.setTimeout(() => {
+          this.copyResetTimerId = null;
           this.setState({ copied: false });
         }, 2000);
       })

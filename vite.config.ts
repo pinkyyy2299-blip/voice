@@ -108,13 +108,21 @@ export default defineConfig(({mode}) => {
               },
               {
                 name: 'studio-admin',
-                test: /src[\\/](components[\\/](AdminDashboardModal|AdminVietQrTab|AdminUserDetailDrawer|AdminReplicateUsageTab|LicenseActivationModal|ApiKeyManagerModal|DiagnosticsModal)|services[\\/](commercialService|paymentService|adminUserDetailsService|replicateAdminService))/,
+                test: /src[\\/](components[\\/](AdminDashboardModal|AdminVietQrTab|AdminUserDetailDrawer|AdminReplicateUsageTab)|services[\\/](adminUserDetailsService|replicateAdminService|adminTrialPoolService))/,
                 priority: 12,
+                includeDependenciesRecursively: false,
+              },
+              {
+                name: 'studio-services',
+                test: /src[\\/]services[\\/](studioApi|clientGeminiEngine|commercialService|authService|accountSyncService|supabaseClient|groqSttClient)/,
+                priority: 11,
+                includeDependenciesRecursively: false,
               },
               {
                 name: 'studio-audio',
                 test: /src[\\/]audio[\\/]/,
                 priority: 10,
+                includeDependenciesRecursively: false,
               },
             ],
           },

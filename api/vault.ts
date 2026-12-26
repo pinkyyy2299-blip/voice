@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'http';
 import { handleVaultHttpRequest } from '../server/vaultEngine.ts';
+import { redactServerErrorText } from '../server/errorRedaction.ts';
 
 export const config = {
   maxDuration: 15,
@@ -32,13 +33,32 @@ function sendJson(res: VercelLikeResponse, statusCode: number, payload: unknown)
 }
 
 async function readJsonBody(req: VercelLikeRequest): Promise<unknown> {
+  const rawContentLength = Array.isArray(req.headers['content-length'])
+    ? req.headers['content-length'][0]
+    : req.headers['content-length'];
+  const declaredLength = rawContentLength ? Number(rawContentLength) : NaN;
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES) {
+    throw new Error('PAYLOAD_TOO_LARGE');
+  }
+
   if (req.body !== undefined && req.body !== null) {
     if (typeof req.body === 'string') {
+      if (Buffer.byteLength(req.body, 'utf8') > MAX_BODY_BYTES) {
+        throw new Error('PAYLOAD_TOO_LARGE');
+      }
       return req.body.trim() ? JSON.parse(req.body) : {};
     }
     if (Buffer.isBuffer(req.body)) {
+      if (req.body.length > MAX_BODY_BYTES) {
+        throw new Error('PAYLOAD_TOO_LARGE');
+      }
       const str = req.body.toString('utf8').trim();
       return str ? JSON.parse(str) : {};
+    }
+    if (typeof req.body === 'object') {
+      if (Buffer.byteLength(JSON.stringify(req.body), 'utf8') > MAX_BODY_BYTES) {
+        throw new Error('PAYLOAD_TOO_LARGE');
+      }
     }
     return req.body;
   }
@@ -111,12 +131,24 @@ export default async function handler(
     }
   }
 
-  const result = await handleVaultHttpRequest({
-    method,
-    headers: req.headers,
-    body: parsedBody,
-    env: process.env,
-  });
+  try {
+    const result = await handleVaultHttpRequest({
+      method,
+      headers: req.headers,
+      body: parsedBody,
+      env: process.env,
+    });
 
-  sendJson(res, result.status, result.body);
+    sendJson(res, result.status, result.body);
+  } catch (err) {
+    console.error(
+      '[API_VAULT_ERROR]',
+      redactServerErrorText(err instanceof Error ? err.message : String(err))
+    );
+    sendJson(res, 500, {
+      ok: false,
+      code: 'VAULT_INTERNAL_ERROR',
+      error: 'Lỗi xử lý nội bộ khi truy cập Kho API Key.',
+    });
+  }
 }

@@ -126,7 +126,16 @@ function sanitizeJobId(raw?: string | null): string | null {
   return trimmed.slice(0, 80);
 }
 
+const MAX_LOCAL_ZERO_CONFIG_ENTRIES = 500;
+
 function getOrResetLocalRecord(userId: string, todayVn: string): LocalTrialRecord {
+  if (localZeroConfigStore.size > MAX_LOCAL_ZERO_CONFIG_ENTRIES) {
+    for (const [key, rec] of localZeroConfigStore.entries()) {
+      if (rec.dailyDate !== todayVn) {
+        localZeroConfigStore.delete(key);
+      }
+    }
+  }
   const existing = localZeroConfigStore.get(userId);
   if (existing && existing.dailyDate === todayVn) {
     return existing;

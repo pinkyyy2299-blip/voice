@@ -3,6 +3,7 @@ import {
   ADMIN_TRIAL_POOL_NO_CACHE_HEADERS,
   handleAdminTrialPoolRequest,
 } from '../server/adminTrialPoolEngine.ts';
+import { redactServerErrorText } from '../server/errorRedaction.ts';
 
 export const config = {
   maxDuration: 30,
@@ -44,6 +45,14 @@ function sendJson(
 async function readJsonBody(
   req: VercelLikeRequest
 ): Promise<{ ok: true; data: unknown } | { ok: false; status: 400 | 413; error: string }> {
+  const rawContentLength = Array.isArray(req.headers['content-length'])
+    ? req.headers['content-length'][0]
+    : req.headers['content-length'];
+  const declaredLength = rawContentLength ? Number(rawContentLength) : NaN;
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES) {
+    return { ok: false, status: 413, error: 'Dữ liệu cấu hình vượt quá giới hạn 256 KB.' };
+  }
+
   if (req.body !== undefined && req.body !== null) {
     if (Buffer.isBuffer(req.body)) {
       if (req.body.length > MAX_BODY_BYTES) {
@@ -64,6 +73,15 @@ async function readJsonBody(
       if (!req.body.trim()) return { ok: true, data: {} };
       try {
         return { ok: true, data: JSON.parse(req.body) };
+      } catch {
+        return { ok: false, status: 400, error: 'Dữ liệu JSON không hợp lệ.' };
+      }
+    }
+    if (typeof req.body === 'object') {
+      try {
+        if (Buffer.byteLength(JSON.stringify(req.body), 'utf8') > MAX_BODY_BYTES) {
+          return { ok: false, status: 413, error: 'Dữ liệu cấu hình vượt quá giới hạn 256 KB.' };
+        }
       } catch {
         return { ok: false, status: 400, error: 'Dữ liệu JSON không hợp lệ.' };
       }
@@ -118,12 +136,24 @@ export default async function handler(
     parsedBody = readRes.data;
   }
 
-  const result = await handleAdminTrialPoolRequest({
-    method,
-    headers: req.headers,
-    body: parsedBody,
-    env: process.env,
-  });
+  try {
+    const result = await handleAdminTrialPoolRequest({
+      method,
+      headers: req.headers,
+      body: parsedBody,
+      env: process.env,
+    });
 
-  sendJson(res, result.status, result.body, result.headers);
+    sendJson(res, result.status, result.body, result.headers);
+  } catch (err) {
+    console.error(
+      '[API_ADMIN_TRIAL_POOL_ERROR]',
+      redactServerErrorText(err instanceof Error ? err.message : String(err))
+    );
+    sendJson(res, 500, {
+      ok: false,
+      code: 'TRIAL_POOL_INTERNAL_ERROR',
+      error: 'Lỗi xử lý nội bộ khi truy cập cấu hình Kho API dùng thử.',
+    });
+  }
 }

@@ -17,6 +17,7 @@
  *   disabled whenever `NODE_ENV === 'production'` OR `VERCEL` is set (returns `503`).
  */
 
+import { createHash, timingSafeEqual } from 'node:crypto';
 import {
   cleanEnvString,
   resolveSupabasePublicEnv,
@@ -357,7 +358,7 @@ export async function verifyAdminRequest(
       return {
         ok: false,
         status: 403,
-        error: 'Chỉ tài khoản Quản trị viên (Admin) mới được xem thống kê Replicate.',
+        error: 'Chỉ tài khoản Quản trị viên (Admin) mới có quyền truy cập chức năng này.',
       };
     }
     if (status !== 'active') {
@@ -956,7 +957,9 @@ export async function verifyActiveUserRequest(
   if (role !== 'admin' && plan !== 'agency' && activeSessionToken) {
     const reqSessionToken = readHeaderValue(headers, 'x-session-token');
     if (reqSessionToken) {
-      if (reqSessionToken !== activeSessionToken) {
+      const reqDigest = createHash('sha256').update(reqSessionToken, 'utf8').digest();
+      const activeDigest = createHash('sha256').update(activeSessionToken, 'utf8').digest();
+      if (!timingSafeEqual(reqDigest, activeDigest)) {
         return {
           ok: false,
           status: 401,

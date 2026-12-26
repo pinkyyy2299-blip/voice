@@ -2409,12 +2409,6 @@ export async function executeWithProPriorityAcrossKeys<T>(
       const passCandidates = managedGemini?.status.managed
         ? [...passBaseCandidates].sort((a,b)=>Number(getVerifiedTranslationModel(b.id,passStartNowMs)===candidateModel)-Number(getVerifiedTranslationModel(a.id,passStartNowMs)===candidateModel))
         : passBaseCandidates;
-      const readyInPassCount = passCandidates.filter(
-        (c) =>
-          getCandidateEffectiveStatus(c, workingState, passStartNowMs) === 'ready' &&
-          isKeyModelAvailable(c.id, candidateModel, passStartNowMs)
-      ).length;
-      let triedReadyInPassCount = 0;
 
       for (let candIdx = 0; candIdx < passCandidates.length; candIdx++) {
         const candidate = passCandidates[candIdx];
@@ -2853,12 +2847,6 @@ export async function executeWithProPriorityAcrossKeys<T>(
                 raw429Text.slice(0, 1200)
               );
 
-              const wasReadyCandidate =
-                getCandidateEffectiveStatus(candidate, workingState, errNowMs) === 'ready';
-              if (wasReadyCandidate) {
-                triedReadyInPassCount += 1;
-              }
-
               if (consecutiveRapid429Count === 0 || errNowMs - rapid429WindowStartMs >= 5_000) {
                 rapid429WindowStartMs = errNowMs;
                 consecutiveRapid429Count = 1;
@@ -2866,14 +2854,14 @@ export async function executeWithProPriorityAcrossKeys<T>(
                 consecutiveRapid429Count += 1;
               }
 
+              // Never cut over to the next model while a ready key later in this pass
+              // has not yet been tried on candidateModel.
               const hasUntriedReadyAhead = passCandidates.slice(candIdx + 1).some(
                 (c) =>
                   getCandidateEffectiveStatus(c, workingState, errNowMs) === 'ready' &&
                   isKeyModelAvailable(c.id, candidateModel, errNowMs)
               );
-              const rapid429ReadyThreshold = Math.min(12, readyInPassCount);
-              const allowRapid429EarlyCut =
-                !hasUntriedReadyAhead || triedReadyInPassCount >= rapid429ReadyThreshold;
+              const allowRapid429EarlyCut = !hasUntriedReadyAhead;
 
               if (
                 consecutiveRapid429Count >= 6 &&

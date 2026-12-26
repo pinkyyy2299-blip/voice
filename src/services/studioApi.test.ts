@@ -4470,3 +4470,64 @@ test('initial managed selection never chooses a project automatically when multi
     assert.equal(calls,0);
   }finally{globalThis.fetch=original;setFreeAiProviderAvailability(null);}
 });
+
+test('executeWithProPriorityAcrossKeys jumps straight to a ready key when the first 10 keys are still cooling down, and promotes it to activeKeyId', async () => {
+  clearAllKeyModelQuotas();
+  clearDiscoveredModelsCache();
+  resetKeyLoadTracker();
+  resetRoundRobinKeyCursor();
+  setServerHasSystemApiKey(false);
+
+  const coolingKeys = Array.from({ length: 10 }, (_, idx) => ({
+    id: `k${idx + 1}`,
+    label: `Key #${idx + 1}`,
+    key: `AIzaSyCoolingPoolKey${String(idx + 1).padStart(10, '0')}`,
+    addedAt: '2026-01-01',
+    status: 'cooldown' as const,
+    // Still cooling: expires well after T0 (staggered so cooldownUntil ordering is exercised)
+    cooldownUntil: T0 + 60_000 + idx * 1_000,
+  }));
+  const readyKeys = [
+    { id: 'k11', label: 'Key #11', key: 'AIzaSyReadyPoolKey0000000011', addedAt: '2026-01-11', status: 'ready' as const },
+    { id: 'k12', label: 'Key #12', key: 'AIzaSyReadyPoolKey0000000012', addedAt: '2026-01-12', status: 'ready' as const },
+  ];
+
+  let state: ApiKeyState = {
+    activeKeyId: 'k1',
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [...coolingKeys, ...readyKeys],
+  };
+
+  const attempts: string[] = [];
+  const rotations: KeyRotationEvent[] = [];
+
+  const out = await executeWithProPriorityAcrossKeys(
+    async (candidate, model) => {
+      attempts.push(candidate.id);
+      return { keyId: candidate.id, model };
+    },
+    { kind: 'analysis', purpose: 'analyze_short_combined', preferredModel: 'auto' },
+    {
+      getKeyState: () => state,
+      onRotateKey: (ev) => {
+        rotations.push(ev);
+        state = { ...state, activeKeyId: ev.toKeyId };
+      },
+      now: () => T0,
+      sleep: async () => {},
+    }
+  );
+
+  // Attempt #1 must already land on a ready key — no cooling key is ever called
+  assert.equal(attempts.length, 1);
+  assert.ok(['k11', 'k12'].includes(attempts[0]), `attempt #1 used ${attempts[0]}`);
+  assert.equal(out.keyId, attempts[0]);
+
+  // activeKeyId is promoted from the cooling k1 to the key that actually succeeded
+  assert.equal(state.activeKeyId, attempts[0]);
+  const lastRotation = rotations[rotations.length - 1];
+  assert.ok(lastRotation, 'expected an onRotateKey event');
+  assert.equal(lastRotation.fromKeyId, 'k1');
+  assert.equal(lastRotation.toKeyId, attempts[0]);
+});

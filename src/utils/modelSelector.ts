@@ -216,7 +216,12 @@ export function isRecoverableMediaFormatError(err: unknown): boolean {
 export function sanitizeRawApiError(raw: string): string {
   return raw
     .replace(/AIza[0-9A-Za-z_-]{10,}/g, 'AIza***REDACTED***')
+    .replace(/AQ\.[0-9A-Za-z._-]{8,}/g, '[REDACTED]')
     .replace(/gsk_[0-9A-Za-z_-]{10,}/g, '[REDACTED]')
+    .replace(/\br8_[0-9A-Za-z_-]{8,}\b/g, '[REDACTED]')
+    .replace(/\bsb_secret_[0-9A-Za-z._-]{8,}\b/gi, '[REDACTED]')
+    .replace(/\beyJ[0-9A-Za-z_-]+\.[0-9A-Za-z_-]+\.[0-9A-Za-z_-]+\b/g, '[REDACTED]')
+    .replace(/\b(Bearer|Apikey|Api[_-]?Key)\s+[0-9A-Za-z._-]{8,}/gi, '$1 [REDACTED]')
     .replace(/(key=)[^&\s"']+/gi, '$1***REDACTED***')
     .trim()
     .slice(0, 4500);

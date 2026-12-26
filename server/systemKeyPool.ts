@@ -1225,6 +1225,25 @@ function collectScopeCooldownStats(
   return { rateLimitPerDayCount, rateLimitPerMinuteCount, invalidCount };
 }
 
+const MAX_POOL_HEALTH_MAP_ENTRIES = 500;
+
+function pruneExpiredPoolHealthMaps(nowMs: number): void {
+  if (keyHealthMap.size > MAX_POOL_HEALTH_MAP_ENTRIES) {
+    for (const [k, entry] of keyHealthMap.entries()) {
+      if (entry.cooldownUntilMs <= nowMs && entry.invalidUntilMs <= nowMs) {
+        keyHealthMap.delete(k);
+      }
+    }
+  }
+  if (keyInvalidMap.size > MAX_POOL_HEALTH_MAP_ENTRIES) {
+    for (const [k, untilMs] of keyInvalidMap.entries()) {
+      if (untilMs <= nowMs) {
+        keyInvalidMap.delete(k);
+      }
+    }
+  }
+}
+
 function markKeyCooldown(
   fingerprint: string,
   scope: string,
@@ -1232,6 +1251,7 @@ function markKeyCooldown(
   retryAfterSec?: number,
   options?: { isPerDayOrLimitZero?: boolean; isLimitZero?: boolean }
 ): void {
+  pruneExpiredPoolHealthMaps(nowMs);
   const isPerDay = Boolean(options?.isPerDayOrLimitZero);
   const waitMs = isPerDay
     ? (options?.isLimitZero ? ZERO_LIMIT_COOLDOWN_MS : dailyQuotaCooldownSeconds(nowMs) * 1000)
@@ -1250,6 +1270,7 @@ function markKeyCooldown(
 }
 
 function markKeyTemporaryInvalid(fingerprint: string, nowMs: number): void {
+  pruneExpiredPoolHealthMaps(nowMs);
   const until = nowMs + DEFAULT_INVALID_COOLDOWN_MS;
   const existingGlobal = keyInvalidMap.get(fingerprint) ?? 0;
   keyInvalidMap.set(fingerprint, Math.max(existingGlobal, until));
@@ -1260,6 +1281,7 @@ function markKeyForbiddenCooldown(
   scope: string,
   nowMs: number
 ): void {
+  pruneExpiredPoolHealthMaps(nowMs);
   const mapKey = healthScopeKey(fingerprint, scope);
   const existing = keyHealthMap.get(mapKey) ?? { cooldownUntilMs: 0, invalidUntilMs: 0 };
   existing.cooldownUntilMs = Math.max(existing.cooldownUntilMs, nowMs + DEFAULT_FORBIDDEN_COOLDOWN_MS);

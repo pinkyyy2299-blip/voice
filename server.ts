@@ -130,6 +130,7 @@ app.use((_req: Request, res: Response, next: NextFunction) => {
 });
 
 const LARGE_INLINE_MEDIA_JSON_PATHS = new Set([
+  '/api/ai',
   '/api/analyze-media',
   '/api/transcribe-media',
   '/api/detect-speakers',
@@ -137,6 +138,19 @@ const LARGE_INLINE_MEDIA_JSON_PATHS = new Set([
 ]);
 const standardJsonParser = express.json({ limit: '1mb' });
 const largeInlineMediaJsonParser = express.json({ limit: '25mb' });
+
+/**
+ * Express 4 does not forward rejected async promises to error middleware automatically.
+ * Wrapping async route handlers/middlewares ensures any unexpected throw reaches the
+ * structured `/api` error handler instead of triggering UnhandledPromiseRejection.
+ */
+function asyncHandler(
+  fn: (req: Request, res: Response, next: NextFunction) => Promise<void>
+): (req: Request, res: Response, next: NextFunction) => void {
+  return (req, res, next) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+}
 
 app.use((req: Request, res: Response, next: NextFunction) => {
   if (LARGE_INLINE_MEDIA_JSON_PATHS.has(req.path)) {
@@ -147,11 +161,11 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 });
 
 // Active authenticated user guard for AI/TTS/Media routes (does NOT share Demucs vocal-removal rate limit)
-async function requireActiveAiUser(
+const requireActiveAiUser = asyncHandler(async (
   req: Request,
   res: Response,
   next: NextFunction
-): Promise<void> {
+): Promise<void> => {
   const isTestKeyRoute = req.path === '/api/test-key';
   const auth = await verifyActiveUserRequest(req.headers, process.env, {
     enforceRateLimit: false,
@@ -170,7 +184,7 @@ async function requireActiveAiUser(
   }
   res.locals.activeAiUser = auth;
   next();
-}
+});
 
 async function enforceZeroConfigRouteAccess(
   req: Request,
@@ -241,7 +255,7 @@ async function enforceZeroConfigRouteAccess(
 }
 
 // Health check (never exposes GEMINI_API_KEY, Admin Vault keys, or REPLICATE_API_TOKEN)
-app.get('/api/health', async (_req: Request, res: Response) => {
+app.get('/api/health', asyncHandler(async (_req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
   const hasApiKey = await hasAvailableSystemPoolKey(process.env);
   res.json({
@@ -250,14 +264,14 @@ app.get('/api/health', async (_req: Request, res: Response) => {
     hasVocalRemovalApi: hasConfiguredVocalRemovalApi(),
     freeAiProviders: {...getFreeAiProviderAvailability(), geminiManagedQuota:hasConfiguredGeminiFreeBudget(), geminiOpsEnabled:hasGeminiOperationalControls()},
   });
-});
+}));
 
-app.post('/api/ai', (req: Request, res: Response) => {
-  void aiRouterHandler(req as unknown as VercelLikeRequest, res as unknown as VercelLikeResponse);
-});
+app.post('/api/ai', asyncHandler(async (req: Request, res: Response) => {
+  await aiRouterHandler(req as unknown as VercelLikeRequest, res as unknown as VercelLikeResponse);
+}));
 
 // 0-Config Trial Status (backend-authoritative count of free <=60s videos remaining)
-app.get('/api/zero-config-status', async (req: Request, res: Response) => {
+app.get('/api/zero-config-status', asyncHandler(async (req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
   const auth = await verifyActiveUserRequest(req.headers, process.env, {
     enforceRateLimit: false,
@@ -277,12 +291,12 @@ app.get('/api/zero-config-status', async (req: Request, res: Response) => {
     ok: true,
     ...status,
   });
-});
+}));
 
 // 0C. AI Vocal Separation Endpoint via Demucs (supports raw binary audio <= 20MB or JSON { audioBase64, mimeType })
 app.post(
   '/api/remove-vocals',
-  async (req: Request, res: Response, next: NextFunction) => {
+  asyncHandler(async (req: Request, res: Response, next: NextFunction) => {
     const auth = await verifyActiveUserRequest(req.headers, process.env, {
       requireSessionToken: true,
       enforceRateLimit: false,
@@ -302,10 +316,10 @@ app.post(
     }
     res.locals.vocalRemovalAuth = auth;
     next();
-  },
+  }),
   largeInlineMediaJsonParser,
   express.raw({ type: ['audio/*', 'application/octet-stream'], limit: '20mb' }),
-  async (req: Request, res: Response) => {
+  asyncHandler(async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!hasConfiguredVocalRemovalApi()) {
       res.status(501).json({
@@ -426,11 +440,11 @@ app.post(
       mimeType: result.mimeType,
       engine: result.engine,
     });
-  }
+  })
 );
 
 // 0C-2. Async Poll Endpoint for Long Demucs Jobs (authenticated, never burns extra quota)
-app.get('/api/remove-vocals', async (req: Request, res: Response) => {
+app.get('/api/remove-vocals', asyncHandler(async (req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
   const auth = await verifyActiveUserRequest(req.headers, process.env, {
     requireSessionToken: true,
@@ -518,10 +532,10 @@ app.get('/api/remove-vocals', async (req: Request, res: Response) => {
     mimeType: pollResult.mimeType,
     engine: pollResult.engine,
   });
-});
+}));
 
 // 0D. Admin-only Replicate Credit & Usage Summary Endpoint (never exposes REPLICATE_API_TOKEN)
-app.get('/api/replicate-usage', async (req: Request, res: Response) => {
+app.get('/api/replicate-usage', asyncHandler(async (req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
   const auth = await verifyAdminRequest(req.headers, process.env);
   if (auth.ok === false) {
@@ -553,12 +567,12 @@ app.get('/api/replicate-usage', async (req: Request, res: Response) => {
   }
 
   res.json(summary);
-});
+}));
 
 // 0D-1. Admin-only User Details Endpoint (Videos Exported, AI Demucs Cost & Decrypted BYOK Vault)
 app.get(
   ['/api/admin/user-details', '/api/admin-user-details'],
-  async (req: Request, res: Response) => {
+  asyncHandler(async (req: Request, res: Response) => {
     const targetUserId = typeof req.query.userId === 'string' ? req.query.userId : '';
     const result = await handleAdminUserDetailsRequest({
       headers: req.headers,
@@ -569,13 +583,13 @@ app.get(
       res.setHeader(k, v);
     }
     res.status(result.status).json(result.body);
-  }
+  })
 );
 
 // 0D-1B. Admin-only 3-Day Trial Shared API Key Pool Configuration Endpoint
 app.all(
   ['/api/admin/trial-pool', '/api/admin-trial-pool'],
-  async (req: Request, res: Response) => {
+  asyncHandler(async (req: Request, res: Response) => {
     const result = await handleAdminTrialPoolRequest({
       method: req.method,
       headers: req.headers,
@@ -586,11 +600,11 @@ app.all(
       res.setHeader(k, v);
     }
     res.status(result.status).json(result.body);
-  }
+  })
 );
 
 // 0D-2. Server-side AES-256-GCM BYOK API Key Vault Endpoint (uses VAULT_MASTER_SECRET)
-app.all('/api/vault', async (req: Request, res: Response) => {
+app.all('/api/vault', asyncHandler(async (req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Pragma', 'no-cache');
   const method = req.method.toUpperCase();
@@ -606,14 +620,14 @@ app.all('/api/vault', async (req: Request, res: Response) => {
     env: process.env,
   });
   res.status(result.status).json(result.body);
-});
+}));
 
 // 0E. Automated VietQR Payment Webhook Endpoint (SePay + Casso -> atomic Supabase RPC)
-app.post('/api/vietqr-webhook', async (req: Request, res: Response) => {
+app.post('/api/vietqr-webhook', asyncHandler(async (req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
   const result = await processVietqrWebhookRequest(req.headers, req.body, process.env);
   res.status(result.status).json(result.payload);
-});
+}));
 
 // Public runtime config for browser Supabase initialization (only validated public URL + Anon/Publishable Key; never private secrets)
 app.get('/api/public-config', (_req: Request, res: Response) => {
@@ -682,10 +696,10 @@ function checkExpressKeyCheckRateLimit(
 }
 
 // 0. Lightweight API Key Validation Endpoint (never logs or echoes the raw key)
-app.post('/api/test-key', requireActiveAiUser, async (req: Request, res: Response) => {
+app.post('/api/test-key', requireActiveAiUser, asyncHandler(async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
   const auth = res.locals.activeAiUser as ActiveUserAuthSuccess | undefined;
   if (!auth) {
-    res.setHeader('Cache-Control', 'no-store');
     res.status(401).json({ ok: false, error: 'Phiên xác thực không hợp lệ.' });
     return;
   }
@@ -695,7 +709,6 @@ app.post('/api/test-key', requireActiveAiUser, async (req: Request, res: Respons
       : KEY_CHECK_RATE_LIMIT_ACTIVE_MAX_REQ;
     const rateCheck = checkExpressKeyCheckRateLimit(auth.userId, maxReq);
     if (rateCheck.allowed === false) {
-      res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Retry-After', String(rateCheck.retryAfterSec));
       res.status(429).json({
         ok: false,
@@ -709,7 +722,6 @@ app.post('/api/test-key', requireActiveAiUser, async (req: Request, res: Respons
   }
   const customApiKey = extractRequestApiKey(req);
   if (!customApiKey && auth.role !== 'admin') {
-    res.setHeader('Cache-Control', 'no-store');
     res.status(400).json({
       ok: false,
       code: 'API_KEY_REQUIRED',
@@ -736,13 +748,13 @@ app.post('/api/test-key', requireActiveAiUser, async (req: Request, res: Respons
     modelAttempted: result.modelAttempted,
     retryAfterSec: result.retryAfterSec,
   });
-});
+}));
 
 // 0B. List Available generateContent Models for the Active API Key (Pro-priority ranked + raw models for 15-min discovery)
-app.post('/api/models/list', requireActiveAiUser, async (req: Request, res: Response) => {
+app.post('/api/models/list', requireActiveAiUser, asyncHandler(async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
   const auth = res.locals.activeAiUser as ActiveUserAuthSuccess | undefined;
   if (!auth) {
-    res.setHeader('Cache-Control', 'no-store');
     res.status(401).json({ ok: false, error: 'Phiên xác thực không hợp lệ.' });
     return;
   }
@@ -752,7 +764,6 @@ app.post('/api/models/list', requireActiveAiUser, async (req: Request, res: Resp
       : KEY_CHECK_RATE_LIMIT_ACTIVE_MAX_REQ;
     const rateCheck = checkExpressKeyCheckRateLimit(auth.userId, maxReq);
     if (rateCheck.allowed === false) {
-      res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Retry-After', String(rateCheck.retryAfterSec));
       res.status(429).json({
         ok: false,
@@ -766,7 +777,6 @@ app.post('/api/models/list', requireActiveAiUser, async (req: Request, res: Resp
   }
   const customApiKey = extractRequestApiKey(req);
   if (!customApiKey && auth.role !== 'admin') {
-    res.setHeader('Cache-Control', 'no-store');
     res.status(400).json({
       ok: false,
       code: 'API_KEY_REQUIRED',
@@ -784,10 +794,10 @@ app.post('/api/models/list', requireActiveAiUser, async (req: Request, res: Resp
       usedCustomKey: Boolean(customApiKey),
     });
   }
-});
+}));
 
 // 1. Natural Spoken Khmer Scriptwriter & Translator
-app.post('/api/translate', requireActiveAiUser, async (req: Request, res: Response) => {
+app.post('/api/translate', requireActiveAiUser, asyncHandler(async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
   if (!(await enforceZeroConfigRouteAccess(req, res, { customApiKey, consumeSlot: true }))) {
     return;
@@ -818,14 +828,14 @@ app.post('/api/translate', requireActiveAiUser, async (req: Request, res: Respon
       usedCustomKey: Boolean(customApiKey),
     });
   }
-});
+}));
 
 // 1B. Multimodal Media Analysis (Inline Base64 <= ~12MB binary payload)
 app.post(
   '/api/analyze-media',
   requireActiveAiUser,
   largeInlineMediaJsonParser,
-  async (req: Request, res: Response) => {
+  asyncHandler(async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
   try {
     const {
@@ -927,14 +937,14 @@ app.post(
       usedCustomKey: Boolean(customApiKey),
     });
   }
-});
+}));
 
 // 1B-2. Stage 1A (Smart Auto > 60s): Fast Audio Transcription & Speaker Diarization
 app.post(
   '/api/transcribe-media',
   requireActiveAiUser,
   largeInlineMediaJsonParser,
-  async (req: Request, res: Response) => {
+  asyncHandler(async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
   try {
     const {
@@ -995,10 +1005,10 @@ app.post(
       usedCustomKey: Boolean(customApiKey),
     });
   }
-});
+}));
 
 // 1B-3. Stage 1B (Smart Auto > 60s): Pro Colloquial Khmer Translation from Transcript
-app.post('/api/translate-transcript', requireActiveAiUser, async (req: Request, res: Response) => {
+app.post('/api/translate-transcript', requireActiveAiUser, asyncHandler(async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
   if (!(await enforceZeroConfigRouteAccess(req, res, { customApiKey, consumeSlot: false }))) {
     return;
@@ -1051,14 +1061,14 @@ app.post('/api/translate-transcript', requireActiveAiUser, async (req: Request, 
       usedCustomKey: Boolean(customApiKey),
     });
   }
-});
+}));
 
 // 1C. Multimodal Media Analysis via Gemini Files API (Raw binary upload up to 65MB)
 app.post(
   '/api/analyze-media/upload',
   requireActiveAiUser,
   express.raw({ type: '*/*', limit: '65mb' }),
-  async (req: Request, res: Response) => {
+  asyncHandler(async (req: Request, res: Response) => {
     const customApiKey = extractRequestApiKey(req);
     if (
       !(await enforceZeroConfigRouteAccess(req, res, {
@@ -1145,7 +1155,7 @@ app.post(
         usedCustomKey: Boolean(customApiKey),
       });
     }
-  }
+  })
 );
 
 // 1D. Quick Audio+Visual Speaker Detection (Inline Base64 <= ~12MB)
@@ -1153,7 +1163,7 @@ app.post(
   '/api/detect-speakers',
   requireActiveAiUser,
   largeInlineMediaJsonParser,
-  async (req: Request, res: Response) => {
+  asyncHandler(async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
   if (!(await enforceZeroConfigRouteAccess(req, res, { customApiKey, consumeSlot: false }))) {
     return;
@@ -1183,14 +1193,14 @@ app.post(
       usedCustomKey: Boolean(customApiKey),
     });
   }
-});
+}));
 
 // 1E. Quick Audio+Visual Speaker Detection via Gemini Files API (Raw binary upload up to 65MB)
 app.post(
   '/api/detect-speakers/upload',
   requireActiveAiUser,
   express.raw({ type: '*/*', limit: '65mb' }),
-  async (req: Request, res: Response) => {
+  asyncHandler(async (req: Request, res: Response) => {
     const customApiKey = extractRequestApiKey(req);
     if (!(await enforceZeroConfigRouteAccess(req, res, { customApiKey, consumeSlot: false }))) {
       return;
@@ -1229,11 +1239,11 @@ app.post(
         usedCustomKey: Boolean(customApiKey),
       });
     }
-  }
+  })
 );
 
 // 2. Smart Auto-Casting (Voice ID + Character Profile + Khmer Greeting)
-app.post('/api/auto-cast', requireActiveAiUser, async (req: Request, res: Response) => {
+app.post('/api/auto-cast', requireActiveAiUser, asyncHandler(async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
   if (!(await enforceZeroConfigRouteAccess(req, res, { customApiKey, consumeSlot: false }))) {
     return;
@@ -1271,10 +1281,10 @@ app.post('/api/auto-cast', requireActiveAiUser, async (req: Request, res: Respon
       usedCustomKey: Boolean(customApiKey),
     });
   }
-});
+}));
 
 // 3. Single-Speaker / Single-Line TTS (1-speaker combined, preview, or segmented per-line)
-app.post('/api/tts/line', requireActiveAiUser, async (req: Request, res: Response) => {
+app.post('/api/tts/line', requireActiveAiUser, asyncHandler(async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
   if (!(await enforceZeroConfigRouteAccess(req, res, { customApiKey, consumeSlot: false }))) {
     return;
@@ -1311,10 +1321,10 @@ app.post('/api/tts/line', requireActiveAiUser, async (req: Request, res: Respons
       usedCustomKey: Boolean(customApiKey),
     });
   }
-});
+}));
 
 // 4. Combined 1-Request Dual-Speaker TTS (multiSpeakerVoiceConfig)
-app.post('/api/tts/multispeaker', requireActiveAiUser, async (req: Request, res: Response) => {
+app.post('/api/tts/multispeaker', requireActiveAiUser, asyncHandler(async (req: Request, res: Response) => {
   const customApiKey = extractRequestApiKey(req);
   if (!(await enforceZeroConfigRouteAccess(req, res, { customApiKey, consumeSlot: false }))) {
     return;
@@ -1344,7 +1354,7 @@ app.post('/api/tts/multispeaker', requireActiveAiUser, async (req: Request, res:
       usedCustomKey: Boolean(customApiKey),
     });
   }
-});
+}));
 
 // Structured JSON error handler for /api/* (logs details server-side; hides 5xx details from clients)
 app.use('/api', (err: unknown, req: Request, res: Response, next: NextFunction) => {

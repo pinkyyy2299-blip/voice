@@ -69,3 +69,26 @@ test('diagnosticsLog scrubs Gemini API keys from message and detail fields', () 
 
   clearDiagnosticLogs();
 });
+
+test('diagnosticsLog scrubs Replicate r8_, Supabase sb_secret_, Google AQ., JWTs, and Bearer tokens', () => {
+  clearDiagnosticLogs();
+
+  const entry = addDiagnosticLog({
+    level: 'error',
+    category: 'system',
+    message: 'Replicate r8_LiveSecretToken998877 & sb_secret_DbKey112233',
+    detail:
+      'AQ.AbCdEfGh12345678 | eyJhbGciOiJIUzI1NiJ9.eyJ1aWQiOiIxIn0.sigXYZ123 | Bearer my_live_bearer_token_999',
+  });
+
+  assert.equal(entry.message.includes('r8_LiveSecretToken'), false);
+  assert.equal(entry.message.includes('sb_secret_DbKey'), false);
+  assert.equal(entry.detail?.includes('AQ.AbCdEfGh'), false);
+  assert.equal(entry.detail?.includes('eyJhbGciOiJIUzI1NiJ9'), false);
+  assert.equal(entry.detail?.includes('my_live_bearer_token_999'), false);
+  assert.ok(entry.message.includes('[REDACTED]'));
+  assert.ok(entry.detail?.includes('[REDACTED]'));
+
+  clearDiagnosticLogs();
+});
+
