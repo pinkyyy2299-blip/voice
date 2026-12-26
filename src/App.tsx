@@ -89,8 +89,10 @@ import {
   enqueueBatchFiles,
   executeBatchQueue,
   MAX_BATCH_QUEUE_FILES,
+  requeueFailedBatchItems,
   type BatchQueueItem,
 } from './utils/batchQueue';
+import { recordApiQuotaEvent } from './utils/dailyQuotaTracker';
 import {
   cloneLineTimingMetrics,
   cloneScriptSnapshot,
@@ -4358,6 +4360,7 @@ export default function App() {
             built = builtFromCache;
             analysisCacheHit = true;
             analysisApiCallsUsed = 0;
+            recordApiQuotaEvent({ provider: 'cacheHit', outcome: 'ok' });
             addDiagnosticLog({
               level: 'success',
               category: 'media',
@@ -7026,6 +7029,7 @@ export default function App() {
         if (cachedMaster || idbMaster) {
           cacheHits = effectiveValidLines.length;
           savedByMerge = Math.max(0, effectiveValidLines.length - 1);
+          recordApiQuotaEvent({ provider: 'cacheHit', outcome: 'ok' });
           modelUsed = cachedMaster?.modelUsed || idbMaster?.modelUsed || effectiveMixerSettings.ttsModel;
           buffer = cachedMaster
             ? cachedMaster.buffer
@@ -7114,6 +7118,7 @@ export default function App() {
         if (cachedMaster || idbMaster) {
           cacheHits = effectiveValidLines.length;
           savedByMerge = Math.max(0, effectiveValidLines.length - 1);
+          recordApiQuotaEvent({ provider: 'cacheHit', outcome: 'ok' });
           modelUsed = cachedMaster?.modelUsed || idbMaster?.modelUsed || effectiveMixerSettings.ttsModel;
           buffer = cachedMaster
             ? cachedMaster.buffer
@@ -7371,6 +7376,9 @@ export default function App() {
         }
 
         cacheHits = reusedFromCache;
+        if (reusedFromCache > 0) {
+          recordApiQuotaEvent({ provider: 'cacheHit', outcome: 'ok', count: reusedFromCache });
+        }
         const activeLineTotal = Math.max(1, pronounceableLineCount);
 
         if (uncachedTasks.length === 0) {
@@ -8697,6 +8705,23 @@ export default function App() {
     }
   };
 
+  const handleRetryFailedBatchItems = () => {
+    if (isBatchRunningRef.current) return;
+    const { items: requeued, requeuedCount } = requeueFailedBatchItems(batchItemsRef.current);
+    if (requeuedCount === 0) {
+      pushToast('info', 'Không có mục lỗi hoặc đã hủy nào cần chạy lại.');
+      return;
+    }
+    batchItemsRef.current = requeued;
+    setBatchItems(requeued);
+    pushToast(
+      'info',
+      `Đã xếp lại ${requeuedCount} video lỗi vào hàng đợi`,
+      'Hệ thống sẽ bỏ qua các video đã xong và chỉ chạy lại các mục bị lỗi hoặc đã hủy.'
+    );
+    void handleStartBatchQueue();
+  };
+
   // Keep fresh references for Global Keyboard Shortcuts (Ctrl+Enter, Ctrl+Shift+G, Ctrl+Shift+E)
   const shortcutHandlersRef = useRef({
     onPrimaryStep1: () => {},
@@ -9512,6 +9537,7 @@ export default function App() {
               onRemoveBatchItem={handleRemoveBatchItem}
               onClearBatchQueue={handleClearBatchQueue}
               onStartBatchQueue={() => void handleStartBatchQueue()}
+              onRetryFailedBatchItems={handleRetryFailedBatchItems}
               onTogglePauseBatchQueue={handleTogglePauseBatchQueue}
               onCancelBatchQueue={handleCancelBatchQueue}
               lineCount={lines.length}
@@ -9693,6 +9719,7 @@ export default function App() {
               onRemoveBatchItem={handleRemoveBatchItem}
               onClearBatchQueue={handleClearBatchQueue}
               onStartBatchQueue={() => void handleStartBatchQueue()}
+              onRetryFailedBatchItems={handleRetryFailedBatchItems}
               onTogglePauseBatchQueue={handleTogglePauseBatchQueue}
               onCancelBatchQueue={handleCancelBatchQueue}
               lineCount={lines.length}

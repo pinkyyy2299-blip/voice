@@ -5,6 +5,7 @@ import {
   canUseBatchQueueAccess,
   enqueueBatchFiles,
   executeBatchQueue,
+  requeueFailedBatchItems,
   summarizeBatchQueue,
   type BatchQueueItem,
 } from './batchQueue.ts';
@@ -220,4 +221,25 @@ it('pauses on a provider quota failure, leaving all unfinished files queued and 
   });
   assert.equal(resumed.succeeded, 2);
   assert.equal(resumed.pauseReason, undefined);
+});
+
+it('requeueFailedBatchItems resets error and canceled items to queued while keeping done items intact', () => {
+  const base = enqueueBatchFiles([], [
+    makeMockFile('done.mp4', 1000, 'video/mp4', 1),
+    makeMockFile('err.mp4', 2000, 'video/mp4', 2),
+    makeMockFile('cancel.mp4', 3000, 'video/mp4', 3),
+    makeMockFile('wait.mp4', 4000, 'video/mp4', 4),
+  ]).items;
+  base[0] = { ...base[0], status: 'done', outputFileName: 'done-km.mp4', elapsedMs: 1200 };
+  base[1] = { ...base[1], status: 'error', errorMessage: '429', elapsedMs: 800 };
+  base[2] = { ...base[2], status: 'canceled', elapsedMs: 500 };
+
+  const res = requeueFailedBatchItems(base);
+  assert.equal(res.requeuedCount, 2);
+  assert.equal(res.items[0].status, 'done');
+  assert.equal(res.items[0].outputFileName, 'done-km.mp4');
+  assert.equal(res.items[1].status, 'queued');
+  assert.equal(res.items[1].errorMessage, undefined);
+  assert.equal(res.items[2].status, 'queued');
+  assert.equal(res.items[3].status, 'queued');
 });

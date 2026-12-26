@@ -212,6 +212,30 @@ export function summarizeBatchQueue(items: ReadonlyArray<Pick<BatchQueueItem, 's
   };
 }
 
+/**
+ * Resets `'error'` and `'canceled'` items back to `'queued'` so the user can retry only
+ * failed/interrupted videos without re-processing completed (`'done'`) items.
+ */
+export function requeueFailedBatchItems(items: ReadonlyArray<BatchQueueItem>): {
+  items: BatchQueueItem[];
+  requeuedCount: number;
+} {
+  let requeuedCount = 0;
+  const next = items.map((item) => {
+    if (item.status === 'error' || item.status === 'canceled') {
+      requeuedCount += 1;
+      return {
+        ...item,
+        status: 'queued' as const,
+        errorMessage: undefined,
+        elapsedMs: undefined,
+      };
+    }
+    return item;
+  });
+  return { items: next, requeuedCount };
+}
+
 export interface BatchExecutionCallbacks<TItem extends { id: string; status: BatchItemStatus }> {
   getItems: () => TItem[];
   updateItem: (id: string, patch: Partial<BatchQueueItem>) => void;
