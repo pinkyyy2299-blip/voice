@@ -1,4 +1,5 @@
 import { sanitizeRawApiError } from '../utils/modelSelector';
+import { recordApiQuotaEvent } from '../utils/dailyQuotaTracker';
 
 export const GROQ_WHISPER_API_URL = 'https://api.groq.com/openai/v1/audio/transcriptions';
 export const GROQ_WHISPER_DEFAULT_MODEL = 'whisper-large-v3-turbo';
@@ -312,19 +313,24 @@ export async function transcribeAudioWithGroqWhisper(
       }
       const safeDetail = scrubGroqErrorText(extractedDetail || response.statusText || 'Request failed', cleanKey);
       if (response.status === 401 || response.status === 403) {
+        recordApiQuotaEvent({ provider: 'groqStt', outcome: 'error' });
         throw new Error(`[Groq HTTP ${response.status}] Groq API Key không hợp lệ hoặc đã bị thu hồi: ${safeDetail}`);
       }
       if (response.status === 429) {
+        recordApiQuotaEvent({ provider: 'groqStt', outcome: '429' });
         throw new Error(`[Groq HTTP 429] Groq Whisper tạm chạm giới hạn tần suất (429): ${safeDetail}`);
       }
+      recordApiQuotaEvent({ provider: 'groqStt', outcome: 'error' });
       throw new Error(`[Groq HTTP ${response.status}] ${safeDetail}`);
     }
 
     const jsonPayload = (await response.json()) as unknown;
     const normalized = parseGroqVerboseJsonResponse(jsonPayload);
     if (!normalized) {
+      recordApiQuotaEvent({ provider: 'groqStt', outcome: 'error' });
       throw new Error('Groq Whisper không trích xuất được câu thoại hợp lệ từ tệp âm thanh.');
     }
+    recordApiQuotaEvent({ provider: 'groqStt', outcome: 'ok' });
     return {
       ...normalized,
       modelUsed: modelName,

@@ -114,7 +114,7 @@ export default defineConfig(({mode}) => {
               },
               {
                 name: 'studio-services',
-                test: /src[\\/]services[\\/](studioApi|clientGeminiEngine|commercialService|authService|accountSyncService|supabaseClient|groqSttClient)/,
+                test: /src[\\/]services[\\/](studioApi|commercialService|authService|accountSyncService|supabaseClient|groqSttClient)/,
                 priority: 11,
                 includeDependenciesRecursively: false,
               },

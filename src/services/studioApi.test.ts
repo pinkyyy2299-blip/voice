@@ -14,6 +14,7 @@ import {
   analyzeMediaFileUpload,
   analyzeMediaInline,
   buildAllModelsOverloadedMessage,
+  clearTranslateScriptCacheForTesting,
   createStudioAbortError,
   executeWithKeyFailover,
   executeWithProPriorityAcrossKeys,
@@ -26,8 +27,10 @@ import {
   MAX_OVERLOAD_KEYS_PER_MODEL,
   registerApiKeyExecutionContext,
   resetBrowserProxyFallbackForTesting,
+  resetPreferGroqLlmOffloadForTesting,
   resetRoundRobinKeyCursor,
   resetSystemKeyCooldownGateForTesting,
+  setPreferGroqLlmOffload,
   setServerHasSystemApiKey,
   setFreeAiProviderAvailability,
   testGeminiApiKey,
@@ -44,6 +47,7 @@ import {
   TRANSIENT_RETRY_DELAY_MS,
   transcribeMediaAudioInline,
   translateTranscriptToKhmer,
+  translateVietnameseToKhmer,
   withTimeout,
   type ActiveExecutionEvent,
   type KeyRotationEvent,
@@ -51,6 +55,10 @@ import {
   type TierDowngradeEvent,
   type TransientStatusEvent,
 } from './studioApi';
+import {
+  getDailyQuotaSnapshot,
+  resetDailyQuotaTracker,
+} from '../utils/dailyQuotaTracker';
 import {
   setClientGeminiFactoryForTesting,
   type ClientGeminiFactory,
@@ -4530,4 +4538,350 @@ test('executeWithProPriorityAcrossKeys jumps straight to a ready key when the fi
   assert.ok(lastRotation, 'expected an onRotateKey event');
   assert.equal(lastRotation.fromKeyId, 'k1');
   assert.equal(lastRotation.toKeyId, attempts[0]);
+});
+
+test('translateVietnameseToKhmer serves identical requests from bounded LRU cache with 0 extra Gemini calls', async () => {
+  clearAllKeyModelQuotas();
+  clearDiscoveredModelsCache();
+  clearTranslateScriptCacheForTesting();
+  resetPreferGroqLlmOffloadForTesting();
+  resetDailyQuotaTracker();
+  resetKeyLoadTracker();
+  resetRoundRobinKeyCursor();
+  setServerHasSystemApiKey(false);
+
+  const state: ApiKeyState = {
+    activeKeyId: 'k-cache',
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [
+      {
+        id: 'k-cache',
+        label: 'Cache Key',
+        key: 'AIzaSyCacheTestKey00000000001',
+        addedAt: '2026-01-01',
+        status: 'ready',
+      },
+    ],
+  };
+
+  let geminiCalls = 0;
+  const mockFactory: ClientGeminiFactory = () =>
+    ({
+      models: {
+        generateContent: async () => {
+          geminiCalls += 1;
+          return {
+            text: JSON.stringify({
+              title: 'Quảng cáo trà',
+              contextSummary: 'Bán hàng',
+              lines: [
+                {
+                  characterName: 'Người bán',
+                  khmerText: 'សួស្តីបងប្អូន',
+                  vietnameseMeaning: 'Xin chào mọi người',
+                  emotion: 'vui vẻ',
+                },
+              ],
+            }),
+          };
+        },
+        list: async () => ({ page: [] }),
+      },
+    }) as unknown as ReturnType<ClientGeminiFactory>;
+
+  setClientGeminiFactoryForTesting(mockFactory);
+  registerApiKeyExecutionContext({
+    getKeyState: () => state,
+    onRotateKey: () => {},
+  });
+
+  try {
+    const first = await translateVietnameseToKhmer('Xin chào mọi người', 'market_sales', 'single');
+    assert.equal(geminiCalls, 1);
+    assert.equal(first.lines.length, 1);
+
+    // Mutate caller copy to confirm cached entry is isolated
+    first.lines[0].khmerText = 'MUTATED';
+
+    const second = await translateVietnameseToKhmer('Xin chào mọi người', 'market_sales', 'single');
+    assert.equal(geminiCalls, 1, 'second identical call must hit LRU cache');
+    assert.equal(second.lines[0].khmerText, 'សួស្តីបងប្អូន');
+
+    const quota = getDailyQuotaSnapshot();
+    assert.equal(quota.geminiCallsToday, 1);
+    assert.equal(quota.cacheSavedToday, 1);
+    assert.equal(quota.offloadRatioPct, 50);
+  } finally {
+    setClientGeminiFactoryForTesting(null);
+    registerApiKeyExecutionContext({
+      getKeyState: () => ({
+        activeKeyId: SYSTEM_KEY_ID,
+        autoRotateOn429: true,
+        systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+        keys: [],
+      }),
+    });
+    clearTranslateScriptCacheForTesting();
+    resetPreferGroqLlmOffloadForTesting();
+  }
+});
+
+test('translateVietnameseToKhmer offloads to Groq LLM when preferGroqLlmOffload is enabled and rescues Gemini 429 when disabled', async () => {
+  clearAllKeyModelQuotas();
+  clearDiscoveredModelsCache();
+  clearTranslateScriptCacheForTesting();
+  resetPreferGroqLlmOffloadForTesting();
+  resetDailyQuotaTracker();
+  resetKeyLoadTracker();
+  resetRoundRobinKeyCursor();
+  setServerHasSystemApiKey(false);
+
+  const state: ApiKeyState = {
+    activeKeyId: 'k-groq-test',
+    autoRotateOn429: true,
+    groqApiKey: 'gsk_test_groq_offload_key_1234567890',
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [
+      {
+        id: 'k-groq-test',
+        label: 'Key 1',
+        key: 'AIzaSyGroqOffloadTestKey00001',
+        addedAt: '2026-01-01',
+        status: 'ready',
+      },
+    ],
+  };
+
+  let geminiCalls = 0;
+  let groqCalls = 0;
+  const origFetch = globalThis.fetch;
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.includes('api.groq.com/openai/v1/chat/completions')) {
+      groqCalls += 1;
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  title: 'Groq Khmer',
+                  contextSummary: 'Offload',
+                  detectedVoiceMode: 'single',
+                  characters: [
+                    { name: 'MC', role: 'Host', gender: 'female', ageGroup: 'adult', voiceName: 'Kore', actingNote: 'Tự nhiên' },
+                  ],
+                  lines: [
+                    {
+                      characterName: 'MC',
+                      khmerText: 'សួស្តីមិត្តភក្តិទាំងអស់គ្នា',
+                      vietnameseMeaning: 'Xin chào các bạn',
+                      emotion: 'vui vẻ',
+                      voiceSpeed: 1,
+                    },
+                  ],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return origFetch(input);
+  }) as typeof fetch;
+
+  const mockFactory: ClientGeminiFactory = () =>
+    ({
+      models: {
+        generateContent: async () => {
+          geminiCalls += 1;
+          const err = new Error('RESOURCE_EXHAUSTED: 429 quota exceeded');
+          (err as unknown as { status: number }).status = 429;
+          throw err;
+        },
+        list: async () => ({ page: [] }),
+      },
+    }) as unknown as ReturnType<ClientGeminiFactory>;
+
+  setClientGeminiFactoryForTesting(mockFactory);
+  registerApiKeyExecutionContext({
+    getKeyState: () => state,
+    onRotateKey: () => {},
+  });
+
+  try {
+    // Mode A: preferGroqLlmOffload ON -> 0 Gemini calls!
+    setPreferGroqLlmOffload(true);
+    const offloadRes = await translateVietnameseToKhmer('Xin chào các bạn', 'market_sales', 'single');
+    assert.equal(geminiCalls, 0, 'proactive Groq LLM offload must spend 0 Gemini RPD');
+    assert.equal(groqCalls, 1);
+    assert.match(offloadRes.modelUsed || '', /^groq\//);
+    assert.equal(offloadRes.lines[0].khmerText, 'សួស្តីមិត្តភក្តិទាំងអស់គ្នា');
+
+    // Mode B: preferGroqLlmOffload OFF -> tries Gemini first, then rescues via Groq LLM on 429!
+    clearTranslateScriptCacheForTesting();
+    setPreferGroqLlmOffload(false);
+    const rescueRes = await translateVietnameseToKhmer('Xin chào lần hai', 'market_sales', 'single');
+    assert.ok(geminiCalls >= 1, 'default mode must attempt Gemini first');
+    assert.equal(groqCalls, 2, 'Groq LLM must rescue after Gemini 429');
+    assert.match(rescueRes.modelUsed || '', /^groq\//);
+  } finally {
+    globalThis.fetch = origFetch;
+    setClientGeminiFactoryForTesting(null);
+    registerApiKeyExecutionContext({
+      getKeyState: () => ({
+        activeKeyId: SYSTEM_KEY_ID,
+        autoRotateOn429: true,
+        systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+        keys: [],
+      }),
+    });
+    clearTranslateScriptCacheForTesting();
+    resetPreferGroqLlmOffloadForTesting();
+  }
+});
+
+test('translateTranscriptToKhmer keeps Gemini first when inferCharactersFromTranscript is true (protects 1-4 speaker detection), but offloads diarized transcripts when preferGroqLlmOffload is ON', async () => {
+  clearAllKeyModelQuotas();
+  clearDiscoveredModelsCache();
+  resetPreferGroqLlmOffloadForTesting();
+  resetDailyQuotaTracker();
+  resetKeyLoadTracker();
+  resetRoundRobinKeyCursor();
+  setServerHasSystemApiKey(false);
+
+  const state: ApiKeyState = {
+    activeKeyId: 'k-trans-guard',
+    autoRotateOn429: true,
+    groqApiKey: 'gsk_test_groq_transcript_key_1234567890',
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [
+      {
+        id: 'k-trans-guard',
+        label: 'Key 1',
+        key: 'AIzaSyTransGuardTestKey00001',
+        addedAt: '2026-01-01',
+        status: 'ready',
+      },
+    ],
+  };
+
+  let geminiCalls = 0;
+  let groqCalls = 0;
+  const origFetch = globalThis.fetch;
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.includes('api.groq.com/openai/v1/chat/completions')) {
+      groqCalls += 1;
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  title: 'Đã tách vai',
+                  contextSummary: 'Hội thoại 2 người',
+                  translations: [
+                    { i: 0, km: 'សួស្តីបង', vi: 'Chào anh', em: 'vui vẻ' },
+                    { i: 1, km: 'បាទ សួស្តីអូន', vi: 'Chào em', em: 'tự nhiên' },
+                  ],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return origFetch(input);
+  }) as typeof fetch;
+
+  const mockFactory: ClientGeminiFactory = () =>
+    ({
+      models: {
+        generateContent: async () => {
+          geminiCalls += 1;
+          return {
+            text: JSON.stringify({
+              detectedMode: 'duo',
+              speakerCount: 2,
+              title: 'Gemini Detected',
+              contextSummary: '2 nhân vật',
+              characters: [
+                { id: 'spk_1', name: 'A', gender: 'male', ageGroup: 'adult' },
+                { id: 'spk_2', name: 'B', gender: 'female', ageGroup: 'adult' },
+              ],
+              segments: [
+                { speakerId: 'spk_1', startTime: '00:00.0', endTime: '00:02.0', khmerText: 'សួស្តីបង', vietnameseText: 'Chào anh' },
+                { speakerId: 'spk_2', startTime: '00:02.2', endTime: '00:04.0', khmerText: 'បាទ សួស្តីអូន', vietnameseText: 'Chào em' },
+              ],
+            }),
+          };
+        },
+        list: async () => ({ page: [] }),
+      },
+    }) as unknown as ReturnType<ClientGeminiFactory>;
+
+  setClientGeminiFactoryForTesting(mockFactory);
+  registerApiKeyExecutionContext({
+    getKeyState: () => state,
+    onRotateKey: () => {},
+  });
+  setPreferGroqLlmOffload(true);
+
+  const diarizedTranscript = {
+    detectedMode: 'duo' as const,
+    speakerCount: 2,
+    speakersSummary: '2 người nói',
+    detectedLanguage: 'vi',
+    title: 'Test',
+    contextSummary: 'Test',
+    characters: [
+      { id: 'spk_1', name: 'Nam', gender: 'male', ageGroup: 'adult' },
+      { id: 'spk_2', name: 'Nữ', gender: 'female', ageGroup: 'adult' },
+    ],
+    segments: [
+      { p: 'spk_1', s: '00:00.0', e: '00:02.0', v: 'Chào anh' },
+      { p: 'spk_2', s: '00:02.2', e: '00:04.0', v: 'Chào em' },
+    ],
+    modelUsed: 'gemini-2.5-flash',
+  };
+
+  try {
+    // 1. Multi-speaker inference needed -> MUST keep Gemini first even when preferGroqLlmOffload=true
+    await translateTranscriptToKhmer({
+      transcript: diarizedTranscript,
+      context: 'market_sales',
+      inferCharactersFromTranscript: true,
+    });
+    assert.equal(geminiCalls, 1, 'multi-speaker inference must still run on Gemini proactively');
+    assert.equal(groqCalls, 0);
+
+    // 2. Speakers already diarized -> offloads proactively to Groq LLM (0 extra Gemini calls)
+    const offloaded = await translateTranscriptToKhmer({
+      transcript: diarizedTranscript,
+      context: 'market_sales',
+      inferCharactersFromTranscript: false,
+    });
+    assert.equal(geminiCalls, 1, 'diarized transcript must not burn extra Gemini RPD when Groq offload is ON');
+    assert.equal(groqCalls, 1);
+    assert.equal(offloaded.segments?.[0].speakerId, 'spk_1');
+    assert.equal(offloaded.segments?.[1].speakerId, 'spk_2');
+  } finally {
+    globalThis.fetch = origFetch;
+    setClientGeminiFactoryForTesting(null);
+    registerApiKeyExecutionContext({
+      getKeyState: () => ({
+        activeKeyId: SYSTEM_KEY_ID,
+        autoRotateOn429: true,
+        systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+        keys: [],
+      }),
+    });
+    resetPreferGroqLlmOffloadForTesting();
+  }
 });

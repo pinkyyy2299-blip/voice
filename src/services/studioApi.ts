@@ -28,21 +28,25 @@ import {
   updatePoolKeyStatus,
   type KeyCandidate,
 } from '../utils/apiKeyManager';
-import {
-  ClientGeminiEngineError,
-  clientAnalyzeMediaFileUpload,
-  clientAnalyzeMediaInline,
-  clientAutoCastCharacters,
-  clientDetectMediaSpeakersFileUpload,
-  clientDetectMediaSpeakersInline,
-  clientListAvailableAnalysisModels,
-  clientSynthesizeMultiSpeakerTts,
-  clientSynthesizeSingleLineTts,
-  clientTestGeminiApiKey,
-  clientTranscribeMediaAudioInline,
-  clientTranslateTranscriptToKhmer,
-  clientTranslateVietnameseToKhmer,
-} from './clientGeminiEngine';
+import type { ClientGeminiEngineError } from './clientGeminiEngine';
+import { recordApiQuotaEvent } from '../utils/dailyQuotaTracker';
+
+type ClientGeminiEngineModule = typeof import('./clientGeminiEngine');
+let cachedClientGeminiEnginePromise: Promise<ClientGeminiEngineModule> | null = null;
+function loadClientGeminiEngine(): Promise<ClientGeminiEngineModule> {
+  if (!cachedClientGeminiEnginePromise) {
+    cachedClientGeminiEnginePromise = import('./clientGeminiEngine');
+  }
+  return cachedClientGeminiEnginePromise;
+}
+
+function isClientGeminiEngineError(err: unknown): err is ClientGeminiEngineError {
+  return (
+    err instanceof Error &&
+    err.name === 'ClientGeminiEngineError' &&
+    typeof (err as Partial<ClientGeminiEngineError>).status === 'number'
+  );
+}
 import { getSupabaseClient } from './supabaseClient';
 import { getStoredSessionToken } from './commercialService';
 import {
@@ -961,7 +965,7 @@ function toStudioApiError(err: unknown, operation: string, modelAttempted?: stri
     }
     return err;
   }
-  if (err instanceof ClientGeminiEngineError) {
+  if (isClientGeminiEngineError(err)) {
     const combinedClient = `${err.message} ${err.detail} ${err.rawErrorMessage ?? ''} ${err.rawError ?? ''}`;
     const blockedFalseInvalid =
       err.status === 404 ||
@@ -1382,6 +1386,154 @@ async function reserveManagedGeminiBudget(keySha256:string,model:string,signal?:
   return data;
 }
 
+export interface AzureProviderQuotaBucket {
+  monthlyUsed: number;
+  monthlyLimit: number;
+  monthlyRemaining: number;
+  userDailyUsed: number;
+  userDailyLimit: number;
+  userDailyRemaining: number;
+  rpmUsed: number;
+  rpmLimit: number;
+}
+
+export interface FreeAiQuotaStatus {
+  configured: boolean;
+  azureTranslate?: AzureProviderQuotaBucket;
+  azureSpeech?: AzureProviderQuotaBucket;
+}
+
+export async function fetchFreeAiQuotaStatus(signal?: AbortSignal): Promise<FreeAiQuotaStatus> {
+  if (!freeAiProviders.azureTranslate && !freeAiProviders.azureSpeech) {
+    return { configured: false };
+  }
+  try {
+    const res = await withTimeout(
+      (sig) =>
+        postServerJson<FreeAiQuotaStatus>(
+          '/api/ai?op=free-provider',
+          { task: 'free-provider-budget-status' },
+          null,
+          undefined,
+          sig
+        ),
+      TIMEOUT_LIST_TEST_MS,
+      signal,
+      'Azure F0 quota status'
+    );
+    return res && typeof res.configured === 'boolean' ? res : { configured: false };
+  } catch {
+    return { configured: false };
+  }
+}
+
+export const PREFER_GROQ_LLM_OFFLOAD_STORAGE_KEY = 'khmer_studio_prefer_groq_llm_v1';
+let preferGroqLlmOffloadOverride: boolean | null = null;
+
+export function getPreferGroqLlmOffload(): boolean {
+  if (preferGroqLlmOffloadOverride !== null) {
+    return preferGroqLlmOffloadOverride;
+  }
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      return window.localStorage.getItem(PREFER_GROQ_LLM_OFFLOAD_STORAGE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function setPreferGroqLlmOffload(enabled: boolean): void {
+  preferGroqLlmOffloadOverride = Boolean(enabled);
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      window.localStorage.setItem(PREFER_GROQ_LLM_OFFLOAD_STORAGE_KEY, enabled ? '1' : '0');
+    } catch {
+      // Ignore storage errors
+    }
+  }
+}
+
+export function resetPreferGroqLlmOffloadForTesting(): void {
+  preferGroqLlmOffloadOverride = null;
+}
+
+function canTryGroqLlmOffloadForError(error: unknown): boolean {
+  return (
+    error instanceof StudioApiError &&
+    !isAbortError(error) &&
+    !isZeroConfigTerminalError(error) &&
+    !error.isInvalidKey &&
+    (error.status === 429 || error.isRateLimit || error.isTransientOverload || error.isTimeout)
+  );
+}
+
+/**
+ * Optional Groq LLM text-translation offload using the user's existing personal Groq API Key (`gsk_...`).
+ * - When `preferGroqLlmOffload` is ON: runs Groq LLM first (0 Gemini RPD!) and falls back to Gemini on error.
+ * - When OFF (default): runs Gemini first, and automatically rescues with Groq LLM if Gemini hits 429/overload/timeout.
+ */
+async function runWithOptionalGroqLlmOffload<T>(
+  taskLabel: 'translate-script' | 'translate-transcript',
+  runGroq: (groqKey: string) => Promise<T>,
+  runGemini: () => Promise<T>,
+  signal?: AbortSignal,
+  allowProactiveOffload = true
+): Promise<T> {
+  const groqKey = keyExecutionContext?.getKeyState?.()?.groqApiKey?.trim() || '';
+  if (!groqKey || !/^gsk_\S{16,}$/.test(groqKey)) {
+    return runGemini();
+  }
+  if (signal?.aborted) throw createStudioAbortError();
+
+  if (allowProactiveOffload && getPreferGroqLlmOffload()) {
+    try {
+      const result = await runGroq(groqKey);
+      addDiagnosticLog({
+        level: 'info',
+        category: 'rotation',
+        message: `Đã dịch giảm tải qua Groq LLM (${taskLabel}) — tiết kiệm 1 lượt Gemini RPD`,
+      });
+      return result;
+    } catch (groqErr) {
+      if (signal?.aborted || isAbortError(groqErr)) throw groqErr;
+      addDiagnosticLog({
+        level: 'warn',
+        category: 'rotation',
+        message: `Groq LLM tạm không khả dụng (${taskLabel}) -> chuyển tự động về Gemini`,
+        detail: groqErr instanceof Error ? groqErr.message : String(groqErr),
+      });
+      return runGemini();
+    }
+  }
+
+  try {
+    return await runGemini();
+  } catch (geminiErr) {
+    if (signal?.aborted || !canTryGroqLlmOffloadForError(geminiErr)) {
+      throw geminiErr;
+    }
+    addDiagnosticLog({
+      level: 'info',
+      category: 'rotation',
+      message: `Gemini chạm giới hạn/quá tải (${taskLabel}) -> tự động cứu hộ bằng Groq LLM`,
+    });
+    try {
+      return await runGroq(groqKey);
+    } catch (groqErr) {
+      if (signal?.aborted || isAbortError(groqErr)) throw groqErr;
+      addDiagnosticLog({
+        level: 'warn',
+        category: 'rotation',
+        message: `Cứu hộ Groq LLM thất bại (${taskLabel})`,
+        detail: groqErr instanceof Error ? groqErr.message : String(groqErr),
+      });
+      throw geminiErr;
+    }
+  }
+}
+
 function canTryAzureForError(error: unknown): boolean {
   return error instanceof StudioApiError && !isAbortError(error) &&
     !isZeroConfigTerminalError(error) && !error.isInvalidKey &&
@@ -1397,10 +1549,23 @@ export async function runWithOptionalAzure<T>(
   const allowed = keyExecutionContext?.canUseServerFreeAi?.() === true && keyExecutionContext?.allowAzureFallback?.() !== false &&
     (task === 'translate-transcript' ? freeAiProviders.azureTranslate : freeAiProviders.azureSpeech);
   if (!allowed) return runGemini();
-  const callAzure = () => withTimeout(
-    (sig) => postServerJson<T>('/api/ai?op=free-provider', {task,...payload}, null, 'azure-f0', sig),
-    40000, signal, 'Azure F0 fallback'
-  );
+  const azureProviderId = task === 'translate-transcript' ? 'azureTranslate' : 'azureSpeech';
+  const callAzure = async () => {
+    try {
+      const result = await withTimeout(
+        (sig) => postServerJson<T>('/api/ai?op=free-provider', {task,...payload}, null, 'azure-f0', sig),
+        40000, signal, 'Azure F0 fallback'
+      );
+      recordApiQuotaEvent({ provider: azureProviderId, outcome: 'ok' });
+      return result;
+    } catch (err) {
+      if (!signal?.aborted && !isAbortError(err)) {
+        const is429 = err instanceof StudioApiError && (err.status === 429 || err.isRateLimit);
+        recordApiQuotaEvent({ provider: azureProviderId, outcome: is429 ? '429' : 'error' });
+      }
+      throw err;
+    }
+  };
   const firstAzure = task !== 'translate-transcript' && freeAiProviders.azureSpeechFirst;
   if (signal?.aborted) throw createStudioAbortError();
   if (firstAzure) {
@@ -2576,6 +2741,13 @@ export async function executeWithProPriorityAcrossKeys<T>(
               pureTextOnly,
             });
 
+            recordApiQuotaEvent({
+              provider: 'gemini',
+              outcome: 'ok',
+              model: candidateModel,
+              keyId: candidate.id,
+              nowMs: getNow(),
+            });
             markKeyModelReady(candidate.id, candidateModel);
             if (workingState) {
               const updated = updatePoolKeyStatus(workingState, candidate.id, 'ready');
@@ -2628,12 +2800,19 @@ export async function executeWithProPriorityAcrossKeys<T>(
             if (!apiErr.modelAttempted && candidateModel) {
               apiErr.modelAttempted = candidateModel;
             }
+            const errNowMs = getNow();
+            recordApiQuotaEvent({
+              provider: 'gemini',
+              outcome: apiErr.isRateLimit || apiErr.status === 429 ? '429' : 'error',
+              model: candidateModel,
+              keyId: candidate.id,
+              nowMs: errNowMs,
+            });
             if (isNonRetryablePolicyError(apiErr)) {
               throw apiErr;
             }
             if (apiErr.status === 413 || apiErr.code === 'GEMINI_BUDGET_UNAVAILABLE') throw apiErr;
             lastError = apiErr;
-            const errNowMs = getNow();
             if (candidate.apiKey && isProjectWideZeroQuotaError(apiErr)) {
               // Stop immediately; all of the selected project's registered credentials share the same restriction.
               const affected = managedGemini?.status.managed ? managedProjectCandidates : [candidate];
@@ -3624,7 +3803,7 @@ async function discoverRawModelsForKey(
   try {
     const data = await runAdaptivePersonalOrServer<AvailableModelsApiResponse>(
       cleanKey,
-      (apiKey, sig) => clientListAvailableAnalysisModels(apiKey, sig),
+      async (apiKey, sig) => (await loadClientGeminiEngine()).clientListAvailableAnalysisModels(apiKey, sig),
       (apiKey, sig) => postServerJson<AvailableModelsApiResponse>('/api/models/list', {}, apiKey, undefined, sig),
       'models.list',
       TIMEOUT_LIST_TEST_MS,
@@ -3755,7 +3934,7 @@ export async function testGeminiApiKey(
   const runDirectTest = async (): Promise<TestKeyApiResponse> => {
     try {
       const direct = await withTimeout(
-        (sig) => clientTestGeminiApiKey(cleanKey, sig, generationModel),
+        async (sig) => (await loadClientGeminiEngine()).clientTestGeminiApiKey(cleanKey, sig, generationModel),
         TIMEOUT_LIST_TEST_MS,
         signal,
         'test-key'
@@ -3843,7 +4022,7 @@ export function fetchAvailableAnalysisModels(options?: {
       const personalKey = candidate.apiKey?.trim() || null;
       const res = await runAdaptivePersonalOrServer<AvailableModelsApiResponse>(
         personalKey,
-        (apiKey, sig) => clientListAvailableAnalysisModels(apiKey, sig),
+        async (apiKey, sig) => (await loadClientGeminiEngine()).clientListAvailableAnalysisModels(apiKey, sig),
         (apiKey, sig) =>
           postServerJson<AvailableModelsApiResponse>('/api/models/list', {}, apiKey, undefined, sig),
         'fetchAvailableAnalysisModels',
@@ -3869,7 +4048,51 @@ export function fetchAvailableAnalysisModels(options?: {
   );
 }
 
-export function translateVietnameseToKhmer(
+const TRANSLATE_SCRIPT_CACHE_MAX = 50;
+const TRANSLATE_SCRIPT_CACHE_TTL_MS = 30 * 60 * 1000;
+const translateScriptCache = new Map<
+  string,
+  { expiresAt: number; value: TranslateApiResponse }
+>();
+
+export function clearTranslateScriptCacheForTesting(): void {
+  translateScriptCache.clear();
+}
+
+function buildTranslateScriptCacheKey(
+  inputText: string,
+  context: ScriptContextId,
+  voiceMode: 'single' | 'dual',
+  analysisModel?: string,
+  glossary?: GlossaryEntry[]
+): string {
+  const activeGlossary = Array.isArray(glossary)
+    ? glossary
+        .filter((g) => g && g.enabled && g.source?.trim() && g.target?.trim())
+        .map((g) => `${g.source.trim()}=>${g.target.trim()}`)
+        .sort()
+        .join('|')
+    : '';
+  return [
+    context,
+    voiceMode,
+    normalizeModelId(analysisModel || 'auto'),
+    activeGlossary,
+    inputText.trim(),
+  ].join('\u0001');
+}
+
+function cloneTranslateResponse(value: TranslateApiResponse): TranslateApiResponse {
+  return {
+    ...value,
+    lines: Array.isArray(value.lines) ? value.lines.map((l) => ({ ...l })) : [],
+    characters: Array.isArray(value.characters)
+      ? value.characters.map((c) => ({ ...c }))
+      : undefined,
+  };
+}
+
+export async function translateVietnameseToKhmer(
   inputText: string,
   context: ScriptContextId,
   voiceMode: 'single' | 'dual',
@@ -3877,47 +4100,120 @@ export function translateVietnameseToKhmer(
   signal?: AbortSignal,
   glossary?: GlossaryEntry[]
 ): Promise<TranslateApiResponse> {
-  return executeWithProPriorityAcrossKeys<TranslateApiResponse>(
-    (candidate, selectedModel) => {
-      const personalKey = candidate.apiKey?.trim() || null;
-      return runAdaptivePersonalOrServer<TranslateApiResponse>(
-        personalKey,
-        (apiKey, sig) =>
-          clientTranslateVietnameseToKhmer(apiKey, {
-            inputText,
-            context,
-            voiceMode,
-            analysisModel: selectedModel,
-            strictModel: true,
-            clientManagedOverload: true,
-            glossary,
-            signal: sig,
-          }) as Promise<TranslateApiResponse>,
-        (apiKey, sig) =>
-          postServerJson<TranslateApiResponse>(
-            '/api/translate',
-            {
-              inputText,
-              context,
-              voiceMode,
-              analysisModel: selectedModel,
-              strictModel: true,
-              glossary,
-            },
-            apiKey,
-            selectedModel,
-            sig
-          ),
-        'translate',
-        TIMEOUT_TEXT_MS,
-        signal,
-        selectedModel
-      );
-    },
-    { kind: 'analysis', purpose: 'translate_khmer', preferredModel: analysisModel },
-    undefined,
-    signal ? { signal } : undefined
+  const cacheKey = buildTranslateScriptCacheKey(
+    inputText,
+    context,
+    voiceMode,
+    analysisModel,
+    glossary
   );
+  const nowMs = Date.now();
+  const cachedEntry = translateScriptCache.get(cacheKey);
+  if (cachedEntry && cachedEntry.expiresAt > nowMs) {
+    // Refresh LRU order
+    translateScriptCache.delete(cacheKey);
+    translateScriptCache.set(cacheKey, cachedEntry);
+    recordApiQuotaEvent({ provider: 'cacheHit', outcome: 'ok' });
+    return cloneTranslateResponse(cachedEntry.value);
+  }
+  if (cachedEntry) {
+    translateScriptCache.delete(cacheKey);
+  }
+
+  const result = await runWithOptionalGroqLlmOffload<TranslateApiResponse>(
+    'translate-script',
+    async (groqKey) => {
+      const { translateVietnameseScriptWithGroqLlm } = await import('./groqLlmTranslator');
+      const groqRes = await translateVietnameseScriptWithGroqLlm({
+        apiKey: groqKey,
+        inputText,
+        context,
+        voiceMode,
+        glossary,
+        signal,
+      });
+      return {
+        title: groqRes.title,
+        contextSummary: groqRes.contextSummary,
+        characters: groqRes.characters.map((c) => ({
+          name: c.name,
+          gender: c.gender === 'female' ? 'Nữ' : 'Nam',
+          ageGroup: c.ageGroup,
+          socialRole: c.role,
+          voiceId: c.voiceName,
+          voiceName: c.voiceName,
+          actingDirection: c.actingNote,
+        })),
+        lines: groqRes.lines.map((l) => ({
+          characterName: l.characterName,
+          khmerText: l.khmerText,
+          vietnameseMeaning: l.vietnameseMeaning,
+          emotion: l.emotion,
+        })),
+        modelUsed: groqRes.modelUsed,
+        autoFallbackUsed: groqRes.autoFallbackUsed,
+      };
+    },
+    () =>
+      executeWithProPriorityAcrossKeys<TranslateApiResponse>(
+        (candidate, selectedModel) => {
+          const personalKey = candidate.apiKey?.trim() || null;
+          return runAdaptivePersonalOrServer<TranslateApiResponse>(
+            personalKey,
+            async (apiKey, sig) =>
+              (await loadClientGeminiEngine()).clientTranslateVietnameseToKhmer(apiKey, {
+                inputText,
+                context,
+                voiceMode,
+                analysisModel: selectedModel,
+                strictModel: true,
+                clientManagedOverload: true,
+                glossary,
+                signal: sig,
+              }) as Promise<TranslateApiResponse>,
+            (apiKey, sig) =>
+              postServerJson<TranslateApiResponse>(
+                '/api/translate',
+                {
+                  inputText,
+                  context,
+                  voiceMode,
+                  analysisModel: selectedModel,
+                  strictModel: true,
+                  glossary,
+                },
+                apiKey,
+                selectedModel,
+                sig
+              ),
+            'translate',
+            TIMEOUT_TEXT_MS,
+            signal,
+            selectedModel
+          );
+        },
+        { kind: 'analysis', purpose: 'translate_khmer', preferredModel: analysisModel },
+        undefined,
+        signal ? { signal } : undefined
+      ),
+    signal,
+    true
+  );
+
+  if (Array.isArray(result.lines) && result.lines.length > 0) {
+    if (translateScriptCache.size >= TRANSLATE_SCRIPT_CACHE_MAX) {
+      const oldestKey = translateScriptCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        translateScriptCache.delete(oldestKey);
+      }
+    }
+    translateScriptCache.set(cacheKey, {
+      expiresAt: Date.now() + TRANSLATE_SCRIPT_CACHE_TTL_MS,
+      value: cloneTranslateResponse(result),
+    });
+  }
+
+  return result;
 }
 
 export function autoCastCharacters(
@@ -3940,8 +4236,8 @@ export function autoCastCharacters(
       const personalKey = candidate.apiKey?.trim() || null;
       return runAdaptivePersonalOrServer<AutoCastApiResponse>(
         personalKey,
-        (apiKey, sig) =>
-          clientAutoCastCharacters(apiKey, {
+        async (apiKey, sig) =>
+          (await loadClientGeminiEngine()).clientAutoCastCharacters(apiKey, {
             lines: mappedLines,
             context,
             voiceMode,
@@ -4007,8 +4303,8 @@ export function synthesizeSingleLineTts(params: {
           : targetModel;
       return runAdaptivePersonalOrServer<TtsApiResponse>(
         personalKey,
-        (apiKey, sig) =>
-          clientSynthesizeSingleLineTts(apiKey, {
+        async (apiKey, sig) =>
+          (await loadClientGeminiEngine()).clientSynthesizeSingleLineTts(apiKey, {
             text: payload.text,
             voiceName: payload.voiceName,
             gender: payload.gender,
@@ -4065,8 +4361,8 @@ export function synthesizeMultiSpeakerTts(params: {
           : targetModel;
       return runAdaptivePersonalOrServer<TtsApiResponse>(
         personalKey,
-        (apiKey, sig) =>
-          clientSynthesizeMultiSpeakerTts(apiKey, {
+        async (apiKey, sig) =>
+          (await loadClientGeminiEngine()).clientSynthesizeMultiSpeakerTts(apiKey, {
             lines: params.lines,
             speakers: params.speakers,
             ttsModel: targetModel,
@@ -4127,8 +4423,8 @@ export function analyzeMediaInline(params: {
       const personalKey = candidate.apiKey?.trim() || null;
       return runAdaptivePersonalOrServer<MediaAnalysisApiResponse>(
         personalKey,
-        (apiKey, sig) =>
-          clientAnalyzeMediaInline(apiKey, {
+        async (apiKey, sig) =>
+          (await loadClientGeminiEngine()).clientAnalyzeMediaInline(apiKey, {
             mediaBase64: params.mediaBase64,
             mimeType: params.mimeType,
             context: params.context,
@@ -4219,8 +4515,8 @@ export function analyzeMediaFileUpload(params: {
       const personalKey = candidate.apiKey?.trim() || null;
       return runAdaptivePersonalOrServer<MediaAnalysisApiResponse>(
         personalKey,
-        (apiKey, sig) =>
-          clientAnalyzeMediaFileUpload(apiKey, {
+        async (apiKey, sig) =>
+          (await loadClientGeminiEngine()).clientAnalyzeMediaFileUpload(apiKey, {
             blob: params.blob,
             mimeType: params.mimeType,
             context: params.context,
@@ -4301,8 +4597,8 @@ export function transcribeMediaAudioInline(params: {
       const personalKey = candidate.apiKey?.trim() || null;
       return runAdaptivePersonalOrServer<TranscribedMediaStageResult>(
         personalKey,
-        (apiKey, sig) =>
-          clientTranscribeMediaAudioInline(apiKey, {
+        async (apiKey, sig) =>
+          (await loadClientGeminiEngine()).clientTranscribeMediaAudioInline(apiKey, {
             mediaBase64: params.mediaBase64,
             mimeType: params.mimeType,
             analysisModel: selectedModel,
@@ -4363,59 +4659,88 @@ export function translateTranscriptToKhmer(params: {
   loadBalance?: 'round_robin';
   signal?: AbortSignal;
 }): Promise<MediaAnalysisApiResponse> {
-  return runWithOptionalAzure<MediaAnalysisApiResponse>('translate-transcript', {transcript:params.transcript}, () => executeWithProPriorityAcrossKeys<MediaAnalysisApiResponse>(
-    (candidate, selectedModel) => {
-      const personalKey = candidate.apiKey?.trim() || null;
-      return runAdaptivePersonalOrServer<MediaAnalysisApiResponse>(
-        personalKey,
-        (apiKey, sig) =>
-          clientTranslateTranscriptToKhmer(apiKey, {
+  // Preserve 1-4 speaker detection via Gemini + keyframes when inferring multi-speaker from Groq STT.
+  // Only allow proactive Groq LLM offload when speakers are already diarized or single-speaker mode is forced;
+  // Groq LLM still rescues automatically if Gemini hits 429/overload/timeout.
+  const allowProactiveGroqOffload =
+    !params.inferCharactersFromTranscript || params.forcedSpeakerMode === 'single';
+
+  return runWithOptionalAzure<MediaAnalysisApiResponse>(
+    'translate-transcript',
+    { transcript: params.transcript },
+    () =>
+      runWithOptionalGroqLlmOffload<MediaAnalysisApiResponse>(
+        'translate-transcript',
+        async (groqKey) => {
+          const { translateTranscriptWithGroqLlm } = await import('./groqLlmTranslator');
+          return translateTranscriptWithGroqLlm({
+            apiKey: groqKey,
             transcript: params.transcript,
             context: params.context,
-            analysisModel: selectedModel,
-            speakerContextHint: params.speakerContextHint,
             glossary: params.glossary,
-            inferCharactersFromTranscript: params.inferCharactersFromTranscript,
-            visualKeyframes: params.visualKeyframes,
-            forcedSpeakerMode: params.forcedSpeakerMode,
-            strictModel: true,
-            clientManagedOverload: true,
-            signal: sig,
-          }),
-        (apiKey, sig) =>
-          postServerJson<MediaAnalysisApiResponse>(
-            '/api/translate-transcript',
-            {
-              transcript: params.transcript,
-              context: params.context,
-              analysisModel: selectedModel,
-              speakerContextHint: params.speakerContextHint,
-              glossary: params.glossary,
-              inferCharactersFromTranscript: params.inferCharactersFromTranscript,
-              visualKeyframes: params.visualKeyframes,
-              forcedSpeakerMode: params.forcedSpeakerMode,
-              strictModel: true,
+            speakerContextHint: params.speakerContextHint,
+            signal: params.signal,
+          });
+        },
+        () =>
+          executeWithProPriorityAcrossKeys<MediaAnalysisApiResponse>(
+            (candidate, selectedModel) => {
+              const personalKey = candidate.apiKey?.trim() || null;
+              return runAdaptivePersonalOrServer<MediaAnalysisApiResponse>(
+                personalKey,
+                async (apiKey, sig) =>
+                  (await loadClientGeminiEngine()).clientTranslateTranscriptToKhmer(apiKey, {
+                    transcript: params.transcript,
+                    context: params.context,
+                    analysisModel: selectedModel,
+                    speakerContextHint: params.speakerContextHint,
+                    glossary: params.glossary,
+                    inferCharactersFromTranscript: params.inferCharactersFromTranscript,
+                    visualKeyframes: params.visualKeyframes,
+                    forcedSpeakerMode: params.forcedSpeakerMode,
+                    strictModel: true,
+                    clientManagedOverload: true,
+                    signal: sig,
+                  }),
+                (apiKey, sig) =>
+                  postServerJson<MediaAnalysisApiResponse>(
+                    '/api/translate-transcript',
+                    {
+                      transcript: params.transcript,
+                      context: params.context,
+                      analysisModel: selectedModel,
+                      speakerContextHint: params.speakerContextHint,
+                      glossary: params.glossary,
+                      inferCharactersFromTranscript: params.inferCharactersFromTranscript,
+                      visualKeyframes: params.visualKeyframes,
+                      forcedSpeakerMode: params.forcedSpeakerMode,
+                      strictModel: true,
+                    },
+                    apiKey,
+                    selectedModel,
+                    sig
+                  ),
+                'translate-transcript',
+                TIMEOUT_TEXT_MS,
+                params.signal,
+                selectedModel
+              );
             },
-            apiKey,
-            selectedModel,
-            sig
+            {
+              kind: 'analysis',
+              purpose: 'translate_khmer',
+              preferredModel: params.analysisModel,
+            },
+            undefined,
+            params.loadBalance || params.signal
+              ? { loadBalance: params.loadBalance, signal: params.signal }
+              : undefined
           ),
-        'translate-transcript',
-        TIMEOUT_TEXT_MS,
         params.signal,
-        selectedModel
-      );
-    },
-    {
-      kind: 'analysis',
-      purpose: 'translate_khmer',
-      preferredModel: params.analysisModel,
-    },
-    undefined,
-    params.loadBalance || params.signal
-      ? { loadBalance: params.loadBalance, signal: params.signal }
-      : undefined
-  ), params.signal);
+        allowProactiveGroqOffload
+      ),
+    params.signal
+  );
 }
 
 export function detectMediaSpeakersInline(params: {
@@ -4430,8 +4755,8 @@ export function detectMediaSpeakersInline(params: {
       const personalKey = candidate.apiKey?.trim() || null;
       return runAdaptivePersonalOrServer<SpeakerDetectionApiResponse>(
         personalKey,
-        (apiKey, sig) =>
-          clientDetectMediaSpeakersInline(apiKey, {
+        async (apiKey, sig) =>
+          (await loadClientGeminiEngine()).clientDetectMediaSpeakersInline(apiKey, {
             mediaBase64: params.mediaBase64,
             mimeType: params.mimeType,
             analysisModel: selectedModel,
@@ -4479,8 +4804,8 @@ export function detectMediaSpeakersFileUpload(params: {
       const personalKey = candidate.apiKey?.trim() || null;
       return runAdaptivePersonalOrServer<SpeakerDetectionApiResponse>(
         personalKey,
-        (apiKey, sig) =>
-          clientDetectMediaSpeakersFileUpload(apiKey, {
+        async (apiKey, sig) =>
+          (await loadClientGeminiEngine()).clientDetectMediaSpeakersFileUpload(apiKey, {
             blob: params.blob,
             mimeType: params.mimeType,
             analysisModel: selectedModel,
