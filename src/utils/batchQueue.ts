@@ -23,6 +23,8 @@ export interface BatchQueueItem {
   savedToFolder?: boolean;
   durationSec?: number | null;
   elapsedMs?: number;
+  apiCallsUsed?: number;
+  apiCallsSaved?: number;
 }
 
 export interface BatchStatusMeta {
@@ -223,6 +225,8 @@ export interface BatchExecutionCallbacks<TItem extends { id: string; status: Bat
     durationSec?: number | null;
     errorMessage?: string;
     pauseReason?: string;
+    apiCallsUsed?: number;
+    apiCallsSaved?: number;
   }>;
   isPaused: () => boolean;
   isCanceled: () => boolean;
@@ -299,6 +303,7 @@ export async function executeBatchQueue<TItem extends { id: string; status: Batc
           outputFileName: outcome.outputFileName,
           savedToFolder: outcome.savedToFolder,
           durationSec: outcome.durationSec,
+          apiCallsUsed: outcome.apiCallsUsed,apiCallsSaved:outcome.apiCallsSaved,
           errorMessage: undefined,
           elapsedMs: Math.max(0, getNow() - startedAt),
         });

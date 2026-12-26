@@ -74,7 +74,7 @@ import {
   subscribeKeyModelQuotas,
   type KeyTierBadgeStatus,
 } from '../utils/geminiModelSelector';
-import { fetchZeroConfigStatus, testGeminiApiKey, geminiKeyFingerprint, type FreeAiProviderAvailability, type GeminiBudgetStatus } from '../services/studioApi';
+import { fetchZeroConfigStatus, testGeminiApiKey, geminiKeyFingerprint, refreshManagedGeminiBudget, setManagedGeminiProjectBlock, type FreeAiProviderAvailability, type GeminiBudgetStatus } from '../services/studioApi';
 
 export type ApiKeyModalTab = 'single' | 'bulk';
 
@@ -688,6 +688,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
         const waitSec = classifyCooldownSeconds(`${res.error ?? ''} ${res.detail ?? ''} ${res.rawError ?? ''}`, res.retryAfterSec);
         if (isProjectWideZeroQuotaError({isRateLimit:true,message:res.error,detail:res.detail,rawError:res.rawError})) {
           markKeyProjectQuotaBlocked(keyId);
+          if(rawKey&&isAdmin&&freeAiStatus.geminiOpsEnabled)await setManagedGeminiProjectBlock(rawKey,true).catch(()=>undefined);
           onNotify('warning',`${displayName}: quota toàn project = 0`,PROJECT_QUOTA_BLOCK_REASON);
           return;
         }
@@ -1276,7 +1277,32 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 try{const hash=await geminiKeyFingerprint(active.key);await navigator.clipboard.writeText(hash);onNotify('success','Đã sao chép mã SHA-256 của key','Dùng mã này khi đăng ký project, không phải API key gốc.');}
                 catch{onNotify('warning','Không thể sao chép mã nhận diện');}
               }}>Sao chép mã nhận diện key</button>}
+              {freeAiStatus.geminiManagedQuota && <button type="button" className="ml-2 underline" onClick={async()=>{
+                const key=apiKeyState.keys.find(k=>k.id===apiKeyState.activeKeyId);
+                if(!key){onNotify('warning','Chọn key cá nhân trước');return;}
+                try{const status=await refreshManagedGeminiBudget(key.key);onNotify(status.managed?'success':'warning',status.managed?'Đã đọc ngân sách dùng chung':'Project chưa xác minh');}
+                catch(e){onNotify('warning','Không đọc được ngân sách',e instanceof Error?e.message:String(e));}
+              }}>Đọc ngân sách (không gọi model)</button>}
             </div>
+            {freeAiStatus.geminiOpsEnabled && <div className="mt-1">
+              <strong>Điều phối dùng chung:</strong> {geminiBudgetStatus?.ops?.blocked?'Project đang cách ly':'Xem trạng thái bằng nút Đọc ngân sách'}.
+              {geminiBudgetStatus?.ops && <span> Tổng hôm nay (lượt giữ chỗ): dịch {geminiBudgetStatus.ops.analysisAttempts}, TTS {geminiBudgetStatus.ops.ttsAttempts}. Tài khoản: dịch {geminiBudgetStatus.ops.userAnalysisAttempts}/{geminiBudgetStatus.ops.userAnalysisLimit}, TTS {geminiBudgetStatus.ops.userTtsAttempts}/{geminiBudgetStatus.ops.userTtsLimit}.</span>}
+              {isAdmin && <button type="button" className="ml-2 underline" onClick={async()=>{
+                const key=apiKeyState.keys.find(k=>k.id===apiKeyState.activeKeyId);
+                if(!key){onNotify('warning','Chọn key cá nhân trước');return;}
+                try{
+                  const status=await refreshManagedGeminiBudget(key.key);
+                  if(!status.managed||!status.ops){onNotify('warning','Project chưa được quản lý');return;}
+                  const block=!status.ops.blocked;
+                  if(!window.confirm(block?'Cách ly project đối với mọi nhân viên đang dùng bộ quản lý?':'Chỉ mở khóa sau khi đã xác minh Google khôi phục project. Bạn đã xác minh chưa?'))return;
+                  await setManagedGeminiProjectBlock(key.key,block);
+                  if(!block)clearKeyModelQuotasForKey(key.id);
+                  await refreshManagedGeminiBudget(key.key);
+                  onNotify('success',block?'Đã cách ly project dùng chung':'Đã bỏ cách ly project');
+                }catch(e){onNotify('warning','Không thể cập nhật',e instanceof Error?e.message:String(e));}
+              }}>Quản lý cách ly project</button>}
+            </div>}
+
             <strong>AI miễn phí dự phòng:</strong> Azure Translator {freeAiStatus.azureTranslate ? 'đã cấu hình' : 'chưa cấu hình'} · Azure Speech {freeAiStatus.azureSpeech ? 'đã cấu hình' : 'chưa cấu hình'}.
             {(freeAiStatus.azureTranslate||freeAiStatus.azureSpeech)&&<label className="mt-1 flex items-start gap-2"><input type="checkbox" checked={azureFallbackConsent} onChange={e=>onAzureFallbackConsent?.(e.target.checked)} />Cho phép gửi lời thoại/văn bản sang Azure để xử lý dự phòng. Chỉ bật cho nội dung có quyền xử lý.</label>}
             {isAdmin && <span> Chỉ bật khi tài nguyên Azure là F0 và đã thiết lập ngân sách Supabase. Không tự chuyển sang gói trả phí.</span>}

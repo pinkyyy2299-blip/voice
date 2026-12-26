@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'http';
 import { hasConfiguredVocalRemovalApi } from '../server/vocalRemovalEngine.ts';
-import { hasConfiguredGeminiFreeBudget } from '../server/geminiFreeBudget.ts';
+import { hasConfiguredGeminiFreeBudget, hasGeminiOperationalControls } from '../server/geminiFreeBudget.ts';
 import { getFreeAiProviderAvailability } from '../server/freeAiProviders.ts';
 import { hasAvailableSystemPoolKey } from '../server/systemKeyPool.ts';
 
@@ -47,6 +47,6 @@ export default async function handler(
     ok: true,
     hasApiKey,
     hasVocalRemovalApi: hasConfiguredVocalRemovalApi(process.env),
-    freeAiProviders: {...getFreeAiProviderAvailability(process.env), geminiManagedQuota:hasConfiguredGeminiFreeBudget(process.env)},
+    freeAiProviders: {...getFreeAiProviderAvailability(process.env), geminiManagedQuota:hasConfiguredGeminiFreeBudget(process.env), geminiOpsEnabled:hasGeminiOperationalControls(process.env)},
   });
 }

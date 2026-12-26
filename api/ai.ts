@@ -29,7 +29,7 @@ import {
   serverTranslateVietnameseToKhmer,
   type TranscribedMediaStageResult,
 } from '../server/geminiEngine.ts';
-import { getGeminiFreeBudgetStatus, reserveGeminiFreeBudget } from '../server/geminiFreeBudget.ts';
+import { getGeminiFreeBudgetStatus, reserveGeminiFreeBudget, setGeminiProjectOpsBlock, manageGeminiJobSlot } from '../server/geminiFreeBudget.ts';
 import { azureTranslateTranscript, azureSynthesizeKhmer, canUseFreeAiProviders, FreeAiProviderError } from '../server/freeAiProviders.ts';
 import { enforceZeroConfigTrialAccess } from '../server/zeroConfigTrialGuard.ts';
 import type { GlossaryEntry, SpeakerDetectionMode, VisualKeyframe } from '../src/types.ts';
@@ -470,6 +470,10 @@ export default async function handler(
           sendJson(res, 200, await getGeminiFreeBudgetStatus(auth,body.keySha256,undefined,undefined,body.candidateHashes));
         } else if (body.task === 'gemini-reserve') {
           sendJson(res, 200, await reserveGeminiFreeBudget(auth,body.keySha256,body.model));
+        } else if (body.task === 'gemini-ops-block') {
+          sendJson(res,200,await setGeminiProjectOpsBlock(auth,body.keySha256,body.blocked));
+        } else if (body.task === 'gemini-ops-job') {
+          sendJson(res,200,await manageGeminiJobSlot(auth,body.keySha256,body.jobId,body.action));
         } else if (body.task === 'translate-transcript') {
           const result = await azureTranslateTranscript(auth, body.transcript as TranscribedMediaStageResult);
           sendJson(res, 200, result);

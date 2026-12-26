@@ -4416,3 +4416,15 @@ test('managed mode does not run an unmapped project or probe alternative project
     assert.equal(calls,0);
   }finally{globalThis.fetch=original;setFreeAiProviderAvailability(null);}
 });
+
+test('preflight checks both analysis and TTS budgets, project quarantine, and per-user limits',async()=>{
+  const {getManagedVideoPreflightFailure}=await import('./studioApi');
+  const analysis={model:'gemini-3.5-flash-lite',rpd:500,rpm:15,remainingDay:498,remainingMinute:14};
+  const tts={model:'gemini-3.8-flash-tts',rpd:10,rpm:3,remainingDay:9,remainingMinute:2};
+  const status={managed:true,source:'app_budget_estimate' as const,models:[analysis,tts]};
+  assert.equal(getManagedVideoPreflightFailure(status),undefined);
+  assert.match(getManagedVideoPreflightFailure({...status,models:[analysis,{...tts,remainingDay:0}]})??'',/chưa đủ ngân sách/);
+  const ops={blocked:true,analysisAttempts:2,ttsAttempts:1,userAnalysisAttempts:2,userTtsAttempts:1,userAnalysisLimit:50,userTtsLimit:100};
+  assert.match(getManagedVideoPreflightFailure({...status,ops})??'',/cách ly/);
+  assert.match(getManagedVideoPreflightFailure({...status,ops:{...ops,blocked:false,userTtsAttempts:100}})??'',/ngân sách API riêng/);
+});

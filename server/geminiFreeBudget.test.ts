@@ -39,3 +39,28 @@ test('quota status returns only supplied fingerprints from the same mapped proje
   const result=await getGeminiFreeBudgetStatus(auth,hash,configured,(async()=>json(models)) as typeof fetch,[hash2,other]);
   assert.deepEqual(result.matchingKeySha256,[hash2]);
 });
+
+test('operational controls use shared project block and user quota in reservation RPC',async()=>{
+  const enabled={...env, GEMINI_OPS_CONFIRMED:'1',GEMINI_OPS_USER_ANALYSIS_RPD:'50'};
+  let called='';
+  const result=await reserveGeminiFreeBudget(auth,hash,'gemini-3.5-flash-lite',enabled,(async(url:string|URL|Request,init?:RequestInit)=>{
+    called=String(url);const body=JSON.parse(String(init?.body));assert.equal(body.p_user_limit,50);
+    return json({allowed:true,remainingDay:499});
+  }) as typeof fetch);
+  assert.equal(result.allowed,true);assert.match(called,/reserve_gemini_operational_quota$/);
+  await assert.rejects(()=>reserveGeminiFreeBudget(auth,hash,'gemini-3.5-flash-lite',enabled,(async()=>json({allowed:false,reason:'project_blocked'})) as typeof fetch),(e:unknown)=>e instanceof FreeAiProviderError&&e.code==='GEMINI_PROJECT_SHARED_BLOCK');
+  await assert.rejects(()=>reserveGeminiFreeBudget(auth,hash,'gemini-3.5-flash-lite',enabled,(async()=>json({allowed:false,reason:'user_daily_budget'})) as typeof fetch),(e:unknown)=>e instanceof FreeAiProviderError&&e.code==='GEMINI_USER_DAILY_BUDGET');
+});
+
+test('only admins can change shared project block; slots remain scoped to the registered project/user',async()=>{
+  const {setGeminiProjectOpsBlock,manageGeminiJobSlot}=await import('./geminiFreeBudget.ts');
+  const enabled={...env,GEMINI_OPS_CONFIRMED:'1'};
+  let calls=0;
+  const mock=(async(_url:string|URL|Request,init?:RequestInit)=>{calls++;const b=JSON.parse(String(init?.body));assert.equal(b.p_project,'approved-project');assert.equal(b.p_user_id,'employee');return json(b.p_blocked!==undefined?{blocked:b.p_blocked}:{allowed:false,reason:'waiting',position:2});}) as typeof fetch;
+  await assert.rejects(()=>setGeminiProjectOpsBlock(auth,hash,true,enabled,mock),(e:unknown)=>e instanceof FreeAiProviderError&&e.status===403);
+  assert.equal(calls,0);
+  assert.equal((await setGeminiProjectOpsBlock({...auth,role:'admin'},hash,true,enabled,mock)).blocked,true);
+  const slot=await manageGeminiJobSlot(auth,hash,'batch_test_1','acquire',enabled,mock);
+  assert.equal(slot.position,2);
+  await assert.rejects(()=>manageGeminiJobSlot(auth,'f'.repeat(64),'batch_test_1','acquire',enabled,mock),(e:unknown)=>e instanceof FreeAiProviderError&&e.code==='GEMINI_BUDGET_UNKNOWN_PROJECT');
+});
