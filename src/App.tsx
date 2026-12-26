@@ -6081,7 +6081,7 @@ export default function App() {
       setMediaError(msg);
       setMediaRawError(rawDiag);
       reportApiError('Phân tích Video / Âm thanh thất bại', err, retryAnalyze);
-      return { ok: false, errorMessage: msg, pauseReason: err instanceof StudioApiError && (err.isRateLimit || err.status === 429) ? (err.isQuotaUnallocated ? QUOTA_UNALLOCATED_MESSAGE : 'API bị giới hạn (429). Kiểm tra quota trước khi chạy lại.') : undefined };
+      return { ok: false, errorMessage: msg, pauseReason: err instanceof StudioApiError && (err.isRateLimit || err.status === 429 || err.code === 'GEMINI_BUDGET_UNKNOWN_PROJECT' || err.code === 'GEMINI_BUDGET_UNAVAILABLE') ? (err.code?.startsWith('GEMINI_') ? err.message : err.isQuotaUnallocated ? QUOTA_UNALLOCATED_MESSAGE : 'API bị giới hạn (429). Kiểm tra quota trước khi chạy lại.') : undefined };
     } finally {
       if (analysisAbortRef.current === abortController) {
         analysisAbortRef.current = null;
@@ -8154,7 +8154,7 @@ export default function App() {
       reportApiError('Tạo lồng tiếng & Mix âm thanh thất bại', err, () => {
         void handleRenderMix();
       });
-      return { ok: false, errorMessage: renderErrorMessage, pauseReason: err instanceof StudioApiError && (err.isRateLimit || err.status === 429) ? (err.isQuotaUnallocated ? QUOTA_UNALLOCATED_MESSAGE : 'API bị giới hạn (429). Kiểm tra quota trước khi chạy lại.') : undefined };
+      return { ok: false, errorMessage: renderErrorMessage, pauseReason: err instanceof StudioApiError && (err.isRateLimit || err.status === 429 || err.code === 'GEMINI_BUDGET_UNKNOWN_PROJECT' || err.code === 'GEMINI_BUDGET_UNAVAILABLE') ? (err.code?.startsWith('GEMINI_') ? err.message : err.isQuotaUnallocated ? QUOTA_UNALLOCATED_MESSAGE : 'API bị giới hạn (429). Kiểm tra quota trước khi chạy lại.') : undefined };
     } finally {
       if (ttsRenderAbortRef.current === renderAbortController) {
         ttsRenderAbortRef.current = null;

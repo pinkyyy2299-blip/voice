@@ -4347,3 +4347,72 @@ test('registered project with no daily budget stops before making a Gemini gener
     assert.equal(calls,0);
   }finally{globalThis.fetch=original;setFreeAiProviderAvailability(null);}
 });
+
+test('project-wide regional zero quota pauses immediately and blocks every model on that credential',async()=>{
+  clearAllKeyModelQuotas();
+  const state:ApiKeyState={activeKeyId:'suspended-key',autoRotateOn429:true,systemKeyMeta:{...DEFAULT_SYSTEM_KEY_META},keys:[
+    {id:'suspended-key',label:'Blocked project',key:'test-key',status:'ready',addedAt:'2026-01-01'},
+    {id:'unrelated',label:'Other project',key:'different-key',status:'ready',addedAt:'2026-01-01'},
+  ]};
+  const ctx={getKeyState:()=>state,now:()=>T0};
+  let calls=0;
+  const raw='{"quota_limit_value":"0","quota_limit":"GenerateContentRequestsPerMinutePerProjectPerRegion","consumer":"projects/414020789593"}';
+  try {
+    await assert.rejects(()=>executeWithProPriorityAcrossKeys(async()=>{calls++;throw new StudioApiError({status:429,isRateLimit:true,message:'Google 429',rawError:raw});},
+      {kind:'analysis',purpose:'analyze_short_combined',preferredModel:'auto'},ctx),
+      (e:unknown)=>e instanceof StudioApiError&&e.code==='GEMINI_PROJECT_QUOTA_ZERO');
+    assert.equal(calls,1);
+    assert.equal(isKeyModelAvailable('suspended-key','gemini-3.8-flash-tts',T0+86400000),false);
+    assert.equal(isKeyModelAvailable('unrelated','gemini-3.8-flash-tts',T0),true);
+    await assert.rejects(()=>executeWithProPriorityAcrossKeys(async()=>{calls++;return 'unexpected';},
+      {kind:'analysis',purpose:'translate_khmer',preferredModel:'auto'},ctx),
+      (e:unknown)=>e instanceof StudioApiError&&e.code==='GEMINI_PROJECT_QUOTA_ZERO');
+    assert.equal(calls,1);
+  }finally{clearAllKeyModelQuotas();}
+});
+
+test('managed project uses a ready credential from the same registered project, never an unrelated key',async()=>{
+  clearAllKeyModelQuotas();resetKeyLoadTracker();
+  const state:ApiKeyState={activeKeyId:'bad-active',autoRotateOn429:true,systemKeyMeta:{...DEFAULT_SYSTEM_KEY_META},keys:[
+    {id:'bad-active',label:'Revoked',key:'bad-key',status:'invalid',addedAt:'2026-01-01'},
+    {id:'unrelated',label:'Other project',key:'other-key',status:'ready',addedAt:'2026-01-01'},
+    {id:'same-proj-ready',label:'Same verified project',key:'ready-key',status:'ready',addedAt:'2026-01-01'},
+  ]};
+  const {geminiKeyFingerprint}=await import('./studioApi');
+  const readyHash=await geminiKeyFingerprint('ready-key');
+  const original=globalThis.fetch;
+  setFreeAiProviderAvailability({geminiManagedQuota:true});
+  globalThis.fetch=(async(_url:RequestInfo|URL,init?:RequestInit)=>{
+    const body=JSON.parse(String(init?.body));
+    if(body.task==='gemini-quota-status') {
+      assert.equal(body.keySha256,await geminiKeyFingerprint('bad-key'));
+      return new Response(JSON.stringify({managed:true,source:'app_budget_estimate',matchingKeySha256:[readyHash],models:[
+        {model:'gemini-3.5-flash-lite',rpd:500,rpm:15,remainingDay:498,remainingMinute:14}
+      ]}),{status:200});
+    }
+    assert.equal(body.keySha256,readyHash);
+    return new Response(JSON.stringify({allowed:true,remainingDay:497}),{status:200});
+  }) as typeof fetch;
+  try{
+    const chosen=await executeWithProPriorityAcrossKeys(async(c,m)=>{assert.equal(c.id,'same-proj-ready');return m;},
+      {kind:'analysis',purpose:'translate_khmer',preferredModel:'auto'},
+      {getKeyState:()=>state,canUseServerFreeAi:()=>true,now:()=>T0});
+    assert.equal(chosen,'gemini-3.5-flash-lite');
+  }finally{globalThis.fetch=original;setFreeAiProviderAvailability(null);clearAllKeyModelQuotas();}
+});
+
+test('managed mode does not run an unmapped project or probe alternative projects',async()=>{
+  const state:ApiKeyState={activeKeyId:'unknown',autoRotateOn429:true,systemKeyMeta:{...DEFAULT_SYSTEM_KEY_META},keys:[
+    {id:'unknown',label:'Unknown',key:'test-key',status:'ready',addedAt:'2026-01-01'}
+  ]};
+  const original=globalThis.fetch;let calls=0;
+  setFreeAiProviderAvailability({geminiManagedQuota:true});
+  globalThis.fetch=(async()=>new Response(JSON.stringify({managed:false,source:'unknown'}),{status:200})) as typeof fetch;
+  try{
+    await assert.rejects(()=>executeWithProPriorityAcrossKeys(async()=>{calls++;return 'unexpected';},
+      {kind:'analysis',purpose:'translate_khmer',preferredModel:'auto'},
+      {getKeyState:()=>state,canUseServerFreeAi:()=>true,now:()=>T0}),
+      (e:unknown)=>e instanceof StudioApiError && e.code==='GEMINI_BUDGET_UNKNOWN_PROJECT');
+    assert.equal(calls,0);
+  }finally{globalThis.fetch=original;setFreeAiProviderAvailability(null);}
+});

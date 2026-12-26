@@ -467,7 +467,7 @@ export default async function handler(
       }
       try {
         if (body.task === 'gemini-quota-status') {
-          sendJson(res, 200, await getGeminiFreeBudgetStatus(auth,body.keySha256));
+          sendJson(res, 200, await getGeminiFreeBudgetStatus(auth,body.keySha256,undefined,undefined,body.candidateHashes));
         } else if (body.task === 'gemini-reserve') {
           sendJson(res, 200, await reserveGeminiFreeBudget(auth,body.keySha256,body.model));
         } else if (body.task === 'translate-transcript') {

@@ -1137,6 +1137,34 @@ export function isZeroQuotaFreeTierModelError(err: {
   return ZERO_QUOTA_LIMIT_REGEX.test(combined);
 }
 
+// Google can report a regional quota of zero for the entire consumer project, not just a model.
+export function isProjectWideZeroQuotaError(err: Parameters<typeof isZeroQuotaFreeTierModelError>[0]): boolean {
+  if (!isZeroQuotaFreeTierModelError(err)) return false;
+  const raw = `${err.message ?? ''} ${err.detail ?? ''} ${err.rawErrorMessage ?? ''} ${err.rawError ?? ''}`;
+  return /(?:ApiRequestsPerMinutePerProjectPerRegion|GenerateContentRequestsPerMinutePerProjectPerRegion)\b/i.test(raw);
+}
+
+// Preserve an operator-visible block across reloads; do not assume it lifts at midnight.
+// A manual quota reset after Google has restored access may clear it.
+const PROJECT_QUOTA_BLOCK_MODEL = '__project_quota_block__';
+export const PROJECT_QUOTA_BLOCK_REASON = 'Google cấp quota = 0 ở cấp project/khu vực. Kiểm tra cảnh báo và quyền truy cập project trước khi mở khóa.';
+export function markKeyProjectQuotaBlocked(keyId: string, nowMs = Date.now()): void {
+  const pairId = makeKeyModelPairId(keyId, PROJECT_QUOTA_BLOCK_MODEL);
+  const entry: KeyModelQuotaEntry = {
+    keyId, model: PROJECT_QUOTA_BLOCK_MODEL, status:'unavailable',
+    updatedAt:nowMs, reason:PROJECT_QUOTA_BLOCK_REASON,
+  };
+  keyModelQuotaStore.set(pairId,entry);
+  persistUnavailableEntry(pairId,entry);
+  verifiedTranslationModels.delete(keyId);
+  notifyQuotaListeners();
+}
+export function isKeyProjectQuotaBlocked(keyId: string): boolean {
+  const pairId = makeKeyModelPairId(keyId,PROJECT_QUOTA_BLOCK_MODEL);
+  const entry = keyModelQuotaStore.get(pairId) || readPersistedUnavailableEntry(pairId);
+  return entry?.status === 'unavailable';
+}
+
 /** Number of distinct keys returning `429 limit: 0` on a model before deprioritizing it for this RAM session only. */
 export const ZERO_QUOTA_SESSION_SKIP_THRESHOLD = 3;
 
@@ -1347,7 +1375,7 @@ export function isKeyModelAvailable(
   modelName: string,
   nowMs = Date.now()
 ): boolean {
-  return getKeyModelQuotaStatus(keyId, modelName, nowMs).status === 'ready';
+  return !isKeyProjectQuotaBlocked(keyId) && getKeyModelQuotaStatus(keyId, modelName, nowMs).status === 'ready';
 }
 
 export function clearKeyModelQuotasForKey(keyId: string): void {
@@ -1448,6 +1476,7 @@ export function getKeyTierBadgeStatus(
   globalCooldownUntil?: number,
   nowMs = Date.now()
 ): KeyTierBadgeStatus {
+  if (isKeyProjectQuotaBlocked(keyId)) return {state:'unavailable',remainingMs:0,label:'Project quota = 0',reason:PROJECT_QUOTA_BLOCK_REASON};
   if (globalStatus === 'invalid') {
     return {
       state: 'invalid',

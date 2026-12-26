@@ -31,3 +31,11 @@ test('RPD budget denial is explicit and fails closed if RPC unavailable',async()
   await assert.rejects(()=>reserveGeminiFreeBudget(auth,hash,'gemini-3.5-flash-lite',env,(async()=>json({allowed:false,reason:'daily_budget'})) as typeof fetch),(err:unknown)=>err instanceof FreeAiProviderError&&err.code==='GEMINI_BUDGET_RPD');
   await assert.rejects(()=>reserveGeminiFreeBudget(auth,hash,'gemini-3.5-flash-lite',env,(async()=>json({},500)) as typeof fetch),(err:unknown)=>err instanceof FreeAiProviderError&&err.code==='GEMINI_BUDGET_UNAVAILABLE');
 });
+
+test('quota status returns only supplied fingerprints from the same mapped project',async()=>{
+  const models=[{model:'gemini-3.5-flash-lite',rpd:500,rpm:15,remainingDay:498,remainingMinute:14}];
+  const other='c'.repeat(64);
+  const configured={...env,GEMINI_FREE_QUOTA_PROJECTS_JSON:JSON.stringify([project,{...project,projectId:'other-project',keySha256:[other]}])};
+  const result=await getGeminiFreeBudgetStatus(auth,hash,configured,(async()=>json(models)) as typeof fetch,[hash2,other]);
+  assert.deepEqual(result.matchingKeySha256,[hash2]);
+});

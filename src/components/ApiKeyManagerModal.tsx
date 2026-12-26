@@ -60,6 +60,10 @@ import {
   classifyCooldownSeconds,
   ANALYSIS_SECONDARY_FLASH_MODEL,
   isZeroQuotaFreeTierModelError,
+  isProjectWideZeroQuotaError,
+  isKeyProjectQuotaBlocked,
+  markKeyProjectQuotaBlocked,
+  PROJECT_QUOTA_BLOCK_REASON,
   markKeyModelCooldown,
   markKeyModelReady,
   markKeyModelUnavailable,
@@ -313,8 +317,12 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   }, [open, onClose, confirmDeleteErrors]);
 
   const vaultCounts = useMemo(
-    () => summarizeApiKeyVaultCounts(apiKeyState, hasSystemEnvKey, nowMs),
-    [apiKeyState, hasSystemEnvKey, nowMs]
+    () => {
+      const counts=summarizeApiKeyVaultCounts(apiKeyState,hasSystemEnvKey,nowMs);
+      const blockedReady=apiKeyState.keys.filter(k=>isKeyProjectQuotaBlocked(k.id)&&resolvePoolStatus(k.status,k.cooldownUntil,nowMs)==='ready').length;
+      return {...counts,readyCount:Math.max(0,counts.readyCount-blockedReady),errorCount:counts.errorCount+blockedReady};
+    },
+    [apiKeyState, hasSystemEnvKey, nowMs, quotaVersion]
   );
 
   const capacityEstimate = useMemo(
@@ -324,12 +332,12 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
 
   const filteredCustomKeys = useMemo(
     () =>
-      filterCustomApiKeys(apiKeyState.keys, {
+      filterCustomApiKeys(apiKeyState.keys.map(k=>isKeyProjectQuotaBlocked(k.id)?{...k,status:'invalid' as const}:k), {
         statusFilter,
         searchQuery,
         nowMs,
       }),
-    [apiKeyState.keys, statusFilter, searchQuery, nowMs]
+    [apiKeyState.keys, statusFilter, searchQuery, nowMs, quotaVersion]
   );
 
   const showSystemRow = useMemo(
@@ -657,6 +665,10 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
         return;
       }
 
+      if (rawKey && isKeyProjectQuotaBlocked(keyId)) {
+        onNotify('warning','Project đang bị cách ly',PROJECT_QUOTA_BLOCK_REASON);
+        return;
+      }
       const probeModel = rawKey ? ANALYSIS_SECONDARY_FLASH_MODEL : undefined;
       const res = await testGeminiApiKey(rawKey, undefined, probeModel);
       if (res.ok) {
@@ -674,6 +686,11 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
         );
       } else if (res.isRateLimit) {
         const waitSec = classifyCooldownSeconds(`${res.error ?? ''} ${res.detail ?? ''} ${res.rawError ?? ''}`, res.retryAfterSec);
+        if (isProjectWideZeroQuotaError({isRateLimit:true,message:res.error,detail:res.detail,rawError:res.rawError})) {
+          markKeyProjectQuotaBlocked(keyId);
+          onNotify('warning',`${displayName}: quota toàn project = 0`,PROJECT_QUOTA_BLOCK_REASON);
+          return;
+        }
         const zeroQuota = isZeroQuotaFreeTierModelError({ isRateLimit: true, message: res.error, detail: res.detail, rawError: res.rawError });
         if (probeModel) {
           const reason = res.rawError || res.detail || res.error;
@@ -755,7 +772,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             return 'aborted' as const;
           }
           const existing = target.id === SYSTEM_KEY_ID ? apiKeyState.systemKeyMeta : apiKeyState.keys.find((k) => k.id === target.id);
-          if (stopProbing || (existing?.status === 'cooldown' && existing.cooldownUntil && existing.cooldownUntil > Date.now())) {
+          if (stopProbing || isKeyProjectQuotaBlocked(target.id) || (existing?.status === 'cooldown' && existing.cooldownUntil && existing.cooldownUntil > Date.now())) {
             return 'skipped' as const;
           }
           try {
@@ -989,11 +1006,12 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
         )
       : null;
 
+    const projectBlocked = isKeyProjectQuotaBlocked(params.id);
     const hasErrorDetail =
       !isUnconfiguredSystem &&
-      (visualState === 'invalid' || visualState === 'cooldown');
+      (projectBlocked || visualState === 'invalid' || visualState === 'cooldown');
     const conciseErrorText =
-      visualState === 'cooldown'
+      projectBlocked ? PROJECT_QUOTA_BLOCK_REASON : visualState === 'cooldown'
         ? params.lastError || 'Chạm giới hạn 429 — tự động xoay vòng'
         : visualState === 'invalid'
           ? params.lastError || 'Key không hợp lệ (400/403) — tự động bỏ qua'

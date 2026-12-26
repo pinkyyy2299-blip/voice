@@ -57,12 +57,13 @@ async function budgetRpc(name:string,body:Record<string,unknown>,auth:ActiveUser
   if(!res.ok) throw new FreeAiProviderError(503,'GEMINI_BUDGET_UNAVAILABLE','Cần chạy migration quota Gemini trong Supabase.');
   return res.json().catch(()=>null);
 }
-export async function getGeminiFreeBudgetStatus(auth:ActiveUserAuthSuccess,hash:unknown,env:Env=process.env,fetchImpl:typeof fetch=fetch) {
+export async function getGeminiFreeBudgetStatus(auth:ActiveUserAuthSuccess,hash:unknown,env:Env=process.env,fetchImpl:typeof fetch=fetch,candidateHashes?:unknown) {
   const project=projectForHash(hash,env); if(!project) return {managed:false,source:'unknown'};
   const models=await budgetRpc('gemini_free_quota_status',{p_project:project.projectId,p_models:project.models},auth,env,fetchImpl);
   if(!Array.isArray(models)||!models.every(m=>m&&typeof m.model==='string'&&Number.isInteger(m.remainingDay)&&Number.isInteger(m.remainingMinute)))
     throw new FreeAiProviderError(503,'GEMINI_BUDGET_UNAVAILABLE','Bộ đếm Gemini không trả dữ liệu hợp lệ.');
-  return {managed:true,source:'app_budget_estimate',models};
+  const matchingKeySha256 = Array.isArray(candidateHashes) ? [...new Set(candidateHashes.slice(0,100).filter((h):h is string=>typeof h==='string' && project.keySha256.includes(h.toLowerCase())).map(h=>h.toLowerCase()))] : undefined;
+  return {managed:true,source:'app_budget_estimate',models,matchingKeySha256};
 }
 export async function reserveGeminiFreeBudget(auth:ActiveUserAuthSuccess,hash:unknown,model:unknown,env:Env=process.env,fetchImpl:typeof fetch=fetch) {
   const project=projectForHash(hash,env);

@@ -81,6 +81,10 @@ import {
   isModelSpecificUnavailableError,
   isShortTtsExclamation,
   isZeroQuotaFreeTierModelError,
+  isProjectWideZeroQuotaError,
+  isKeyProjectQuotaBlocked,
+  markKeyProjectQuotaBlocked,
+  PROJECT_QUOTA_BLOCK_REASON,
   markKeyModelCooldown,
   markKeyModelReady,
   markKeyModelUnavailable,
@@ -1273,16 +1277,17 @@ export interface GeminiBudgetStatus {
   managed: boolean;
   source: 'unknown' | 'app_budget_estimate';
   models?: Array<{model:string;rpd:number;rpm:number;remainingDay:number;remainingMinute:number}>;
+  matchingKeySha256?: string[];
 }
 export async function geminiKeyFingerprint(key: string): Promise<string> {
   if (!globalThis.crypto?.subtle) throw new Error('Trình duyệt không hỗ trợ mã nhận diện khóa.');
   const digest=await globalThis.crypto.subtle.digest('SHA-256',new TextEncoder().encode(key.trim()));
   return Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('');
 }
-async function readManagedGeminiBudget(key:string,signal?:AbortSignal):Promise<{keySha256:string;status:GeminiBudgetStatus}> {
+async function readManagedGeminiBudget(key:string,signal?:AbortSignal,candidateHashes?:string[]):Promise<{keySha256:string;status:GeminiBudgetStatus}> {
   const keySha256=await geminiKeyFingerprint(key);
   const status=await withTimeout(
-    sig=>postServerJson<GeminiBudgetStatus>('/api/ai?op=free-provider',{task:'gemini-quota-status',keySha256},null,undefined,sig),
+    sig=>postServerJson<GeminiBudgetStatus>('/api/ai?op=free-provider',{task:'gemini-quota-status',keySha256,candidateHashes},null,undefined,sig),
     TIMEOUT_LIST_TEST_MS,signal,'Gemini quota status'
   );
   if(typeof status?.managed!=='boolean'||(status.managed&&(!Array.isArray(status.models)||status.models.length===0))) {
@@ -2104,16 +2109,55 @@ export async function executeWithProPriorityAcrossKeys<T>(
 
   // Auto-discovery is metadata only and is scoped to the selected personal credential.
   // Never probe every key or confuse a models.list result with remaining RPD.
-  const selectedCandidate = orderedCandidates.find(c => c.id === workingState?.activeKeyId && Boolean(c.apiKey)) || orderedCandidates.find(c => Boolean(c.apiKey));
+  const activePersonal = workingState?.keys.find(k=>k.id===workingState?.activeKeyId && Boolean(k.key?.trim()));
+  const explicitlySelected: KeyCandidate | undefined = activePersonal ? {
+    id:activePersonal.id,label:activePersonal.label,apiKey:activePersonal.key,status:activePersonal.status,
+    cooldownUntil:activePersonal.cooldownUntil,lastError:activePersonal.lastError,
+  } : undefined;
+  const selectedCandidate = explicitlySelected || orderedCandidates.find(c => Boolean(c.apiKey));
   const autoModel = !config.preferredModel || config.preferredModel === 'auto';
-  // Registered projects share one central budget across every credential and employee.
-  // Keep this job on its explicitly selected project; don't rotate to other projects to defeat its budget.
+  // A project-wide block is terminal: don't silently switch accounts or providers to evade it.
+  const projectBlockedError = (err?: StudioApiError) => new StudioApiError({
+    status:429, isRateLimit:true,code:'GEMINI_PROJECT_QUOTA_ZERO',
+    message:PROJECT_QUOTA_BLOCK_REASON,detail:PROJECT_QUOTA_BLOCK_REASON,
+    rawError:err?.rawError || 'quota_limit_value: 0; '+PROJECT_QUOTA_BLOCK_REASON,
+    rawErrorMessage:err?.rawErrorMessage,
+    modelAttempted:err?.modelAttempted,
+  });
+  if (selectedCandidate && isKeyProjectQuotaBlocked(selectedCandidate.id)) throw projectBlockedError();
+  // Every credential in the selected authorized project uses the SAME central budget.
+  // Compare fingerprints in a single status call, never probe unrelated projects for quota.
   let managedGemini: {keySha256:string;status:GeminiBudgetStatus} | undefined;
+  const managedCandidateHashes = new Map<string,string>();
+  let managedProjectCandidates:KeyCandidate[]=[];
+  if (freeAiProviders.geminiManagedQuota && ctx?.canUseServerFreeAi?.() && !explicitlySelected?.apiKey) {
+    throw new StudioApiError({status:403,code:'GEMINI_BUDGET_UNKNOWN_PROJECT',
+      message:'Chọn một key cá nhân thuộc project đã đăng ký trước khi chạy.',detail:'Không tự dùng kho hệ thống hoặc project khác khi đã bật ngân sách.'});
+  }
   if (freeAiProviders.geminiManagedQuota && ctx?.canUseServerFreeAi?.() && selectedCandidate?.apiKey) {
-    managedGemini = await readManagedGeminiBudget(selectedCandidate.apiKey,options?.signal);
+    const allPersonal:KeyCandidate[] = (workingState?.keys ?? []).filter(k=>Boolean(k.key?.trim())).map(k=>({
+      id:k.id,label:k.label,apiKey:k.key,status:k.status,cooldownUntil:k.cooldownUntil,lastError:k.lastError,
+    }));
+    const candidates = [selectedCandidate, ...allPersonal.filter(c=>c.id!==selectedCandidate.id)].slice(0,100);
+    await Promise.all(candidates.map(async c=>managedCandidateHashes.set(c.id,await geminiKeyFingerprint(c.apiKey!))));
+    managedGemini = await readManagedGeminiBudget(selectedCandidate.apiKey,options?.signal,[...managedCandidateHashes.values()]);
     ctx.onGeminiBudgetStatus?.(managedGemini.status);
-    // An unmapped key remains unknown, and cannot rotate into a registered project without admission.
-    orderedCandidates = [selectedCandidate];
+    if (!managedGemini.status.managed) throw new StudioApiError({
+      status:403,code:'GEMINI_BUDGET_UNKNOWN_PROJECT',message:'Project của key chưa được đăng ký ngân sách.',
+      detail:'Chọn key thuộc project được quản trị viên xác minh. Không tự đổi sang project khác.',
+    });
+    const eligibleHashes = new Set([managedGemini.keySha256,...(managedGemini.status.matchingKeySha256 ?? [])]);
+    const sameProject = candidates.filter(c=>eligibleHashes.has(managedCandidateHashes.get(c.id)!));
+    managedProjectCandidates = sameProject;
+    if (sameProject.some(c=>isKeyProjectQuotaBlocked(c.id))) {
+      sameProject.forEach(c=>markKeyProjectQuotaBlocked(c.id,getNow()));
+      throw projectBlockedError();
+    }
+    // Only rotate between ready credentials of the same verified project, never on a project-wide block.
+    orderedCandidates = sameProject.filter(c=>getCandidateEffectiveStatus(c,workingState,nowStart)==='ready');
+    if (!workingState?.autoRotateOn429) orderedCandidates=orderedCandidates.filter(c=>c.id===selectedCandidate.id);
+    if (!orderedCandidates.length) throw new StudioApiError({status:429,isRateLimit:true,code:'GEMINI_NO_READY_CREDENTIAL',
+      message:'Project đã chọn chưa có key sẵn sàng. Tạm dừng thay vì thử các key đang lỗi hoặc đang nghỉ.'});
   }
 
   if (ctx?.autoDiscoverModels && autoModel && selectedCandidate?.apiKey && !getCachedDiscoveredModelsForKey(selectedCandidate.id, nowStart) && nowStart >= nextAutomaticDiscoveryAtMs) {
@@ -2149,7 +2193,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
       return quota.remainingDay>0&&quota.remainingMinute>0&&quota.rpd>0&&quota.rpm>0;
     }));
     tierPlan = tierPlan.map(g=>({...g,models:g.models.filter(m=>usable.has(m))})).filter(g=>g.models.length>0);
-    if (autoModel && config.purpose === 'translate_khmer') {
+    if (autoModel) {
       const ranked = tierPlan.flatMap(g=>g.models).sort((a,b)=>
         (approved.get(b)?.remainingDay??0)-(approved.get(a)?.remainingDay??0));
       tierPlan=ranked.map(model=>({tier:classifyModelTier(model),models:[model]}));
@@ -2277,7 +2321,9 @@ export async function executeWithProPriorityAcrossKeys<T>(
               ]
             : [...passReadyGroup, ...passCoolingGroup]
           : orderedCandidates;
-      const passCandidates = passBaseCandidates;
+      const passCandidates = managedGemini?.status.managed
+        ? [...passBaseCandidates].sort((a,b)=>Number(getVerifiedTranslationModel(b.id,passStartNowMs)===candidateModel)-Number(getVerifiedTranslationModel(a.id,passStartNowMs)===candidateModel))
+        : passBaseCandidates;
       const readyInPassCount = passCandidates.filter(
         (c) =>
           getCandidateEffectiveStatus(c, workingState, passStartNowMs) === 'ready' &&
@@ -2308,6 +2354,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
         if (!isSystemOnlyCandidate && workingState && (isKeyGloballyInvalid(workingState, candidate.id) || getCandidateEffectiveStatus(candidate, workingState, nowMs) === 'cooldown')) {
           continue;
         }
+        if (candidate.apiKey && isKeyProjectQuotaBlocked(candidate.id)) throw projectBlockedError();
         if (ctx?.autoDiscoverModels && autoModel && candidate.apiKey) {
           const cache = getCachedDiscoveredModelsForKey(candidate.id, nowMs);
           const supported = config.kind === 'tts' ? cache?.ttsModels : cache?.analysisModels;
@@ -2439,7 +2486,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
           acquireKeyLease(candidate.id, attemptStartMs);
           try {
             if (managedGemini?.status.managed) {
-              const reservation=await reserveManagedGeminiBudget(managedGemini.keySha256,candidateModel,options?.signal);
+              const reservation=await reserveManagedGeminiBudget(managedCandidateHashes.get(candidate.id) || managedGemini.keySha256,candidateModel,options?.signal);
               if(typeof reservation.remainingDay==='number') {
                 managedGemini.status={...managedGemini.status,models:managedGemini.status.models?.map(m=>m.model===candidateModel?{...m,remainingDay:reservation.remainingDay!}:m)};
                 ctx?.onGeminiBudgetStatus?.(managedGemini.status);
@@ -2508,6 +2555,16 @@ export async function executeWithProPriorityAcrossKeys<T>(
             if (apiErr.status === 413 || apiErr.code === 'GEMINI_BUDGET_UNAVAILABLE') throw apiErr;
             lastError = apiErr;
             const errNowMs = getNow();
+            if (candidate.apiKey && isProjectWideZeroQuotaError(apiErr)) {
+              // Stop immediately; all of the selected project's registered credentials share the same restriction.
+              const affected = managedGemini?.status.managed ? managedProjectCandidates : [candidate];
+              affected.forEach(c=>markKeyProjectQuotaBlocked(c.id,errNowMs));
+              throw projectBlockedError(apiErr);
+            }
+            if (managedGemini?.status.managed && (apiErr.code === 'GEMINI_BUDGET_RPD' || apiErr.code === 'GEMINI_BUDGET_RPM' || apiErr.code === 'GEMINI_MODEL_NOT_IN_FREE_BUDGET')) {
+              // Admission rejection is shared across keys: don't retry the same model on another credential.
+              throw apiErr;
+            }
 
             addDiagnosticLog({
               level: apiErr.isRateLimit || apiErr.isTransientOverload ? 'warn' : 'error',
@@ -3655,8 +3712,23 @@ export async function testGeminiApiKey(
     }
   };
 
-  // Do not substitute a metadata-only server check for a manual generation probe.
-  if (generationModel) return runDirectTest();
+  // Manual generation probes are billable/quota-bearing, so apply the same admission guard.
+  // A metadata-only bulk test never consumes this budget.
+  if (generationModel) {
+    if (freeAiProviders.geminiManagedQuota && keyExecutionContext?.canUseServerFreeAi?.()) {
+      try {
+        const keyBudget=await readManagedGeminiBudget(cleanKey,signal);
+        keyExecutionContext.onGeminiBudgetStatus?.(keyBudget.status);
+        if (!keyBudget.status.managed) return {ok:false,error:'Project chưa đăng ký ngân sách Gemini.',code:'GEMINI_BUDGET_UNKNOWN_PROJECT'};
+        await reserveManagedGeminiBudget(keyBudget.keySha256,generationModel,signal);
+      } catch(e) {
+        if (isAbortError(e)||signal?.aborted) throw e;
+        const err=toStudioApiError(e,'test-key',generationModel);
+        return {ok:false,error:err.message,detail:err.detail,rawError:err.rawError,code:err.code,isRateLimit:err.isRateLimit,retryAfterSec:err.retryAfterSec};
+      }
+    }
+    return runDirectTest();
+  }
   if (isBrowserProxyGenerationBlocked) {
     const proxied = await testGeminiApiKeyViaServerProxy(cleanKey, signal);
     if (proxied.isVercel404) {
