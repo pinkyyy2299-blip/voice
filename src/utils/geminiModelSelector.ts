@@ -10,7 +10,7 @@ import {
   selectRankedTtsModels,
   type RawGeminiModelInfo,
 } from './modelSelector.ts';
-import { dailyQuotaCooldownSeconds, ZERO_QUOTA_REVALIDATION_SEC } from './quotaReset';
+import { dailyQuotaCooldownSeconds, ZERO_QUOTA_REVALIDATION_SEC } from './quotaReset.ts';
 import type { KeyPoolStatus } from '../types';
 
 export { extractSuggestedReplacementModel };
