@@ -69,7 +69,17 @@ async function budgetRpc(name:string,body:Record<string,unknown>,auth:ActiveUser
   return res.json().catch(()=>null);
 }
 export async function getGeminiFreeBudgetStatus(auth:ActiveUserAuthSuccess,hash:unknown,env:Env=process.env,fetchImpl:typeof fetch=fetch,candidateHashes?:unknown) {
-  const project=projectForHash(hash,env); if(!project) return {managed:false,source:'unknown'};
+  // Initial selection: match only the fingerprints supplied by this authenticated user.
+  // Never choose by available quota across separate projects; require an explicit choice if ambiguous.
+  const supplied = Array.isArray(candidateHashes) ? [...new Set(candidateHashes.slice(0,100).filter((h):h is string=>typeof h==='string'&&/^[a-f0-9]{64}$/i.test(h)).map(h=>h.toLowerCase()))] : [];
+  let project=projectForHash(hash,env);
+  if (hash===undefined && supplied.length>0) {
+    if (!canUseFreeAiProviders(auth)) throw new FreeAiProviderError(403,'FREE_PROVIDER_DENIED','Không có quyền truy cập nguồn quota dùng chung.');
+    const matches=parseGeminiFreeBudgets(env).filter(p=>supplied.some(h=>p.keySha256.includes(h)));
+    if(matches.length>1)return {managed:false,source:'unknown',selectionRequired:true};
+    project=matches[0];
+  }
+  if(!project) return {managed:false,source:'unknown'};
   const models=await budgetRpc('gemini_free_quota_status',{p_project:project.projectId,p_models:project.models},auth,env,fetchImpl);
   if(!Array.isArray(models)||!models.every(m=>m&&typeof m.model==='string'&&Number.isInteger(m.remainingDay)&&Number.isInteger(m.remainingMinute)))
     throw new FreeAiProviderError(503,'GEMINI_BUDGET_UNAVAILABLE','Bộ đếm Gemini không trả dữ liệu hợp lệ.');

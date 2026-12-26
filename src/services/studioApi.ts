@@ -1281,6 +1281,7 @@ export interface GeminiBudgetStatus {
   source: 'unknown' | 'app_budget_estimate';
   models?: Array<{model:string;rpd:number;rpm:number;remainingDay:number;remainingMinute:number}>;
   matchingKeySha256?: string[];
+  selectionRequired?: boolean;
   ops?: {blocked:boolean;analysisAttempts:number;ttsAttempts:number;userAnalysisAttempts:number;userTtsAttempts:number;userAnalysisLimit:number;userTtsLimit:number};
 }
 export async function geminiKeyFingerprint(key: string): Promise<string> {
@@ -1299,6 +1300,25 @@ async function readManagedGeminiBudget(key:string,signal?:AbortSignal,candidateH
   }
   return {keySha256,status};
 }
+// Use a registry lookup (not provider generation) for initial selection only.
+async function selectInitialManagedKey(state:ApiKeyState,ctx:ApiKeyExecutionContext,signal?:AbortSignal):Promise<ApiKeyState> {
+  if(state.keys.some(k=>k.id===state.activeKeyId&&Boolean(k.key?.trim())))return state;
+  const candidates=state.keys.filter(k=>Boolean(k.key?.trim())).slice(0,100);
+  if(!candidates.length)throw new StudioApiError({status:403,code:'GEMINI_BUDGET_UNKNOWN_PROJECT',message:'Chưa có key cá nhân thuộc project đã đăng ký.'});
+  const hashes=await Promise.all(candidates.map(k=>geminiKeyFingerprint(k.key)));
+  const status=await withTimeout(sig=>postServerJson<GeminiBudgetStatus>('/api/ai?op=free-provider',{task:'gemini-quota-status',candidateHashes:hashes},null,undefined,sig),TIMEOUT_LIST_TEST_MS,signal,'Gemini project selection');
+  ctx.onGeminiBudgetStatus?.(status);
+  if(!status?.managed)throw new StudioApiError({status:403,code:'GEMINI_BUDGET_UNKNOWN_PROJECT',message:status?.selectionRequired?'Có nhiều project đã đăng ký; chọn một project trước khi chạy.':'Không có key thuộc project đã đăng ký ngân sách.'});
+  const matching=new Set(status.matchingKeySha256??[]);
+  const sameProject=candidates.filter((k,i)=>matching.has(hashes[i]));
+  if(status.ops?.blocked||sameProject.some(k=>isKeyProjectQuotaBlocked(k.id)))throw new StudioApiError({status:429,isRateLimit:true,code:'GEMINI_PROJECT_SHARED_BLOCK',message:'Project Gemini đang bị cách ly; không tự chuyển project.'});
+  const now=ctx.now?.()??Date.now();
+  const key=sameProject.find(k=>resolvePoolStatus(k.status,k.cooldownUntil,now)==='ready');
+  if(!key)throw new StudioApiError({status:429,isRateLimit:true,code:'GEMINI_NO_READY_CREDENTIAL',message:'Project đã đăng ký chưa có key sẵn sàng.'});
+  ctx.onRotateKey?.({fromKeyId:state.activeKeyId,fromLabel:'Key mặc định hệ thống',toKeyId:key.id,toLabel:key.label,reason:'skip_unavailable'});
+  return {...state,activeKeyId:key.id};
+}
+
 export async function refreshManagedGeminiBudget(key:string):Promise<GeminiBudgetStatus>{
   const {status}=await readManagedGeminiBudget(key);
   keyExecutionContext?.onGeminiBudgetStatus?.(status);return status;
@@ -1328,9 +1348,10 @@ async function managedJobSlot(hash:string,jobId:string,action:'acquire'|'release
 export async function beginGeminiManagedVideoJob(jobId:string,isCanceled:()=>boolean=()=>false):Promise<{pauseReason?:string;release?:()=>Promise<void>}> {
   const ctx=keyExecutionContext;
   if(!freeAiProviders.geminiManagedQuota||!ctx?.canUseServerFreeAi?.()) return {};
-  const state=ctx.getKeyState();const key=state.keys.find(k=>k.id===state.activeKeyId);
-  if(!key||isKeyProjectQuotaBlocked(key.id)) return {pauseReason:'Chọn một key thuộc project hợp lệ, không bị cách ly.'};
   try{
+    const state=await selectInitialManagedKey(ctx.getKeyState(),ctx);
+    const key=state.keys.find(k=>k.id===state.activeKeyId);
+    if(!key||isKeyProjectQuotaBlocked(key.id)) return {pauseReason:'Chọn một key thuộc project hợp lệ, không bị cách ly.'};
     const {keySha256,status}=await readManagedGeminiBudget(key.key);
     ctx.onGeminiBudgetStatus?.(status);
     const reason=getManagedVideoPreflightFailure(status);if(reason)return {pauseReason:reason};
@@ -2136,6 +2157,9 @@ export async function executeWithProPriorityAcrossKeys<T>(
   const sleepFn = ctx?.sleep ?? defaultSleep;
 
   let workingState: ApiKeyState | null = ctx ? ctx.getKeyState() : null;
+  if(workingState&&ctx&&freeAiProviders.geminiManagedQuota&&ctx.canUseServerFreeAi?.()){
+    workingState=await selectInitialManagedKey(workingState,ctx,options?.signal);
+  }
   const isPaidByokOnly = Boolean(ctx?.isPaidByokOnly?.());
 
   const nowStart = getNow();
