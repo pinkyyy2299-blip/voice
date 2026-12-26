@@ -618,6 +618,7 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                               <p className="text-[11px] text-emerald-700 dark:text-emerald-300 truncate mt-0.5">
                                 {item.savedToFolder ? 'Đã lưu Auto-Save: ' : 'Đã tải về: '}
                                 {item.outputFileName}
+                                {typeof item.apiCallsUsed==='number' ? ` · ~${item.apiCallsUsed} lượt API${item.apiCallsSaved ? ` (tiết kiệm ${item.apiCallsSaved})` : ''}` : ''}
                                 {typeof item.elapsedMs === 'number'
                                   ? ` (${(item.elapsedMs / 1000).toFixed(1)}s)`
                                   : ''}

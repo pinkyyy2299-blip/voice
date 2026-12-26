@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import aiRouterHandler, { type VercelLikeRequest, type VercelLikeResponse } from './api/ai.ts';
-import { hasConfiguredGeminiFreeBudget } from './server/geminiFreeBudget.ts';
+import { hasConfiguredGeminiFreeBudget, hasGeminiOperationalControls } from './server/geminiFreeBudget.ts';
 import { getFreeAiProviderAvailability } from './server/freeAiProviders.ts';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs/promises';
@@ -248,7 +248,7 @@ app.get('/api/health', async (_req: Request, res: Response) => {
     ok: true,
     hasApiKey,
     hasVocalRemovalApi: hasConfiguredVocalRemovalApi(),
-    freeAiProviders: {...getFreeAiProviderAvailability(), geminiManagedQuota:hasConfiguredGeminiFreeBudget()},
+    freeAiProviders: {...getFreeAiProviderAvailability(), geminiManagedQuota:hasConfiguredGeminiFreeBudget(), geminiOpsEnabled:hasGeminiOperationalControls()},
   });
 });
 

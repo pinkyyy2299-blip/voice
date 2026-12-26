@@ -213,6 +213,7 @@ import {
   setActiveZeroConfigJobId,
   setServerHasSystemApiKey,
   setFreeAiProviderAvailability,
+  beginGeminiManagedVideoJob,
   type FreeAiProviderAvailability,
   type GeminiBudgetStatus,
   StudioApiError,
@@ -685,8 +686,6 @@ export default function App() {
   const [isBatchPaused, setIsBatchPaused] = useState<boolean>(false);
   const isBatchPausedRef = useRef<boolean>(false);
   const batchCancelRef = useRef<boolean>(false);
-  const batchPrewarmAbortRef = useRef<AbortController | null>(null);
-  const batchPrewarmTaskRef = useRef<{ file: File; promise: Promise<void> } | null>(null);
   const batchPauseResolversRef = useRef<Array<() => void>>([]);
   const resolveBatchPauseWaiters = useCallback(() => {
     const waiters = batchPauseResolversRef.current.splice(0);
@@ -1561,6 +1560,7 @@ export default function App() {
         catch{return false;}
       },
       onGeminiBudgetStatus: setGeminiBudgetStatus,
+      isAdmin: () => currentUserRef.current?.role === 'admin',
       canUseServerFreeAi: () => {
         const user = currentUserRef.current;
         return Boolean(user && (user.role === 'admin' || user.plan === 'pro' || user.plan === 'agency'));
@@ -3088,9 +3088,6 @@ export default function App() {
     isRunningAutoPilotRef.current = false;
     setIsRunningAutoPilot(false);
     batchCancelRef.current = true;
-    batchPrewarmAbortRef.current?.abort();
-    batchPrewarmAbortRef.current = null;
-    batchPrewarmTaskRef.current = null;
     isBatchPausedRef.current = false;
     isBatchRunningRef.current = false;
     resolveBatchPauseWaiters();
@@ -5888,7 +5885,7 @@ export default function App() {
 
       // Persist fresh analysis result to IndexedDB for 0ms repeat hits (0 API calls)
       if (!analysisCacheHit && analysisCacheKey && result) {
-        void saveCachedAnalysisToDb(analysisCacheKey, result);
+        await saveCachedAnalysisToDb(analysisCacheKey, result).catch(()=>undefined);
       }
       lastAnalysisApiStatsRef.current = {
         apiCallsUsed: analysisApiCallsUsed,
@@ -8415,9 +8412,6 @@ export default function App() {
   const handleCancelBatchQueue = useCallback(() => {
     if (!isBatchRunningRef.current) return;
     batchCancelRef.current = true;
-    batchPrewarmAbortRef.current?.abort();
-    batchPrewarmAbortRef.current = null;
-    batchPrewarmTaskRef.current = null;
     isBatchPausedRef.current = false;
     setIsBatchPaused(false);
     resolveBatchPauseWaiters();
@@ -8426,157 +8420,6 @@ export default function App() {
     videoExportAbortRef.current?.abort();
     pushToast('info', 'Đang dừng và hủy hàng đợi Batch...');
   }, [pushToast, resolveBatchPauseWaiters]);
-
-  // Safe background Lookahead Cache Pre-warm for Batch N+1: strictly writes ONLY to IndexedDB (zero React setState)
-  const prewarmBatchItemAnalysisCache = useCallback(
-    async (nextFile: File, prewarmSignal: AbortSignal) => {
-      try {
-        if (prewarmSignal.aborted || batchCancelRef.current || isBatchPausedRef.current) return;
-        const poolHealth = summarizePoolHealth(apiKeyStateRef.current, Date.now());
-        if (poolHealth.ready < 4 || poolHealth.cooldown > poolHealth.ready) return;
-
-        const prepared = await prepareMediaPayloadForAnalysis(nextFile, {
-          compactForServerProxy: apiKeyStateRef.current.keys.length === 0,
-        });
-        if (prewarmSignal.aborted || batchCancelRef.current || prepared.transport !== 'inline') {
-          return;
-        }
-        const durationSec = prepared.durationSec ?? 0;
-        if (durationSec > LONG_MEDIA_CHUNK_THRESHOLD_SEC) {
-          // Keep lookahead lightweight: pre-warm short/standard clips (<=40s) cleanly in 1-2 calls
-          return;
-        }
-
-        const activeGlossaryEntries = glossaryRef.current
-          .filter((g) => g.enabled)
-          .map((g) => ({
-            source: g.source.trim(),
-            target: g.target.trim(),
-          }))
-          .filter((g) => g.source.length > 0 && g.target.length > 0)
-          .sort(
-            (a, b) =>
-              a.source.toLowerCase().localeCompare(b.source.toLowerCase()) ||
-              a.target.localeCompare(b.target)
-          );
-        const glossaryFingerprint =
-          activeGlossaryEntries.length > 0
-            ? activeGlossaryEntries.map((g) => `${g.source}=>${g.target}`).join('|')
-            : undefined;
-        const activeQuality = translationQualityRef.current;
-        const prewarmForcedMode = manualModeOverrideForMediaRef.current
-          ? mapVoiceModeToDetectedMode(voiceMode)
-          : undefined;
-        const cacheKey = await buildAnalysisCacheKey(
-          new Uint8Array(base64ToArrayBuffer(prepared.base64)),
-          {
-            context: selectedContext,
-            forcedSpeakerMode: prewarmForcedMode || 'auto',
-            glossaryFingerprint,
-            translationQuality: activeQuality,
-          }
-        );
-        if (prewarmSignal.aborted || batchCancelRef.current) return;
-
-        const existing = await getCachedAnalysisFromDb(cacheKey);
-        if (existing || prewarmSignal.aborted || batchCancelRef.current) return;
-
-        const prewarmRawKeyframes = isVideoMedia(nextFile.name, nextFile.type)
-          ? await getOrExtractVisualKeyframes(nextFile).catch(() => [])
-          : [];
-        if (prewarmSignal.aborted || batchCancelRef.current) return;
-        const prewarmEffectiveKeyframes =
-          activeQuality === 'fast' || prewarmForcedMode === 'single'
-            ? prewarmRawKeyframes.length >= 2
-              ? prewarmRawKeyframes.slice(1, 2)
-              : prewarmRawKeyframes.slice(0, 1)
-            : prewarmRawKeyframes;
-
-        let res: MediaAnalysisApiResponse;
-        if (activeQuality === 'pro') {
-          const transcript = await transcribeMediaAudioInline({
-            mediaBase64: prepared.base64,
-            mimeType: prepared.mimeType,
-            analysisModel: 'auto',
-            forcedSpeakerMode: prewarmForcedMode,
-            mediaDurationSec: durationSec > 0 ? durationSec : undefined,
-            visualKeyframes:
-              prewarmEffectiveKeyframes.length > 0 ? prewarmEffectiveKeyframes : undefined,
-            loadBalance: 'round_robin',
-            signal: prewarmSignal,
-          });
-          if (prewarmSignal.aborted || batchCancelRef.current) return;
-          res = await translateTranscriptToKhmer({
-            transcript,
-            context: selectedContext,
-            analysisModel: 'auto',
-            glossary: glossaryRef.current,
-            loadBalance: 'round_robin',
-            signal: prewarmSignal,
-          });
-        } else {
-          res = await analyzeMediaInline({
-            mediaBase64: prepared.base64,
-            mimeType: prepared.mimeType,
-            context: selectedContext,
-            analysisModel: 'auto',
-            forcedSpeakerMode: prewarmForcedMode,
-            usedAudioExtraction: prepared.extractedAudio,
-            originalFileSizeBytes: prepared.originalSizeBytes,
-            responseFormat: 'json_markdown',
-            purpose: 'analyze_short_combined',
-            mediaDurationSec: durationSec > 0 ? durationSec : undefined,
-            visualKeyframes:
-              prewarmEffectiveKeyframes.length > 0 ? prewarmEffectiveKeyframes : undefined,
-            glossary: glossaryRef.current,
-            loadBalance: 'round_robin',
-            signal: prewarmSignal,
-          });
-        }
-        if (prewarmSignal.aborted || batchCancelRef.current) return;
-
-        let finalRes = res;
-        if (prepared.monoSamples && prepared.sampleRate && prepared.sampleRate > 0) {
-          const snappedSegments =
-            Array.isArray(res.segments) && res.segments.length > 0
-              ? snapSegmentsToSpeechOnset(res.segments, prepared.monoSamples, prepared.sampleRate)
-              : res.segments;
-          const snappedLines =
-            Array.isArray(res.lines) && res.lines.length > 0
-              ? snapSegmentsToSpeechOnset(res.lines, prepared.monoSamples, prepared.sampleRate)
-              : res.lines;
-          finalRes = {
-            ...res,
-            ...(snappedSegments ? { segments: snappedSegments } : {}),
-            ...(snappedLines ? { lines: snappedLines } : {}),
-          };
-        }
-
-        const builtCheck = buildCastAndLinesFromMediaAnalysis(finalRes, {
-          forcedSpeakerMode: prewarmForcedMode,
-        });
-        if (builtCheck.lines.length > 0) {
-          const cachePayload: MediaAnalysisApiResponse =
-            prewarmForcedMode === 'single'
-              ? {
-                  ...finalRes,
-                  detectedMode: 'single',
-                  speakerCount: 1,
-                }
-              : finalRes;
-          await saveCachedAnalysisToDb(cacheKey, cachePayload);
-          addDiagnosticLog({
-            level: 'info',
-            category: 'media',
-            message: `Batch Lookahead: đã nạp trước Cache IndexedDB cho "${nextFile.name}" (${builtCheck.lines.length} câu).`,
-          });
-        }
-      } catch {
-        // Best-effort background lookahead — never disrupt current active video
-      }
-    },
-    [selectedContext, voiceMode]
-  );
 
   const handleStartBatchQueue = async () => {
     if (
@@ -8630,9 +8473,6 @@ export default function App() {
     };
 
     batchCancelRef.current = false;
-    batchPrewarmAbortRef.current?.abort();
-    batchPrewarmAbortRef.current = null;
-    batchPrewarmTaskRef.current = null;
     isBatchPausedRef.current = false;
     setIsBatchPaused(false);
     isBatchRunningRef.current = true;
@@ -8666,20 +8506,12 @@ export default function App() {
           }
           processedBatchItemsCount += 1;
 
+          const admission = await beginGeminiManagedVideoJob(item.id,()=>batchCancelRef.current||isBatchPausedRef.current);
+          if(admission.pauseReason)return {ok:false,pauseReason:admission.pauseReason,errorMessage:admission.pauseReason};
           const tempPreviewUrl = URL.createObjectURL(item.file);
           try {
-            // Stage 1: Analyze & Translate (await in-flight lookahead pre-warm first to avoid duplicate Gemini calls)
+            // Stage 1: Analyze & Translate, reusing the existing on-disk analysis cache.
             setStage('analyzing');
-            if (batchPrewarmTaskRef.current?.file === item.file) {
-              const inFlightPrewarm = batchPrewarmTaskRef.current;
-              await inFlightPrewarm.promise;
-              if (batchPrewarmTaskRef.current === inFlightPrewarm) {
-                batchPrewarmTaskRef.current = null;
-              }
-              if (batchCancelRef.current) {
-                return { ok: false, errorMessage: 'Đã hủy hàng đợi.' };
-              }
-            }
             mediaErrorRef.current = null;
             const analysisOutcome = await handleAnalyzeMedia(item.file, {
               autoTriggered: true,
@@ -8732,30 +8564,7 @@ export default function App() {
             // Stage 3: Export MP4 (or Auto-Save WAV for audio-only)
             setStage('exporting');
 
-            // Safe Lookahead Cache Pre-warm: while Video N is exporting MP4, quietly warm IndexedDB cache for Video N+1
-            if (!batchCancelRef.current && !isBatchPausedRef.current) {
-              const currentQueue = batchItemsRef.current;
-              const currentIdx = currentQueue.findIndex((q) => q.id === item.id);
-              const nextQueuedItem =
-                currentIdx >= 0
-                  ? currentQueue
-                      .slice(currentIdx + 1)
-                      .find((q) => q.status === 'queued')
-                  : undefined;
-              if (nextQueuedItem) {
-                batchPrewarmAbortRef.current?.abort();
-                const prewarmCtrl = new AbortController();
-                batchPrewarmAbortRef.current = prewarmCtrl;
-                const prewarmPromise = prewarmBatchItemAnalysisCache(
-                  nextQueuedItem.file,
-                  prewarmCtrl.signal
-                ).catch(() => undefined);
-                batchPrewarmTaskRef.current = {
-                  file: nextQueuedItem.file,
-                  promise: prewarmPromise,
-                };
-              }
-            }
+            // Do not speculatively consume quota for the next file; its normal pipeline reuses existing cache.
 
             const liveAccess = currentUserRef.current
               ? evaluateCommercialAccess(currentUserRef.current)
@@ -8796,6 +8605,7 @@ export default function App() {
                 outputFileName: exportOutcome.asset.fileName,
                 savedToFolder: exportOutcome.asset.savedMode === 'folder',
                 durationSec: analysisOutcome.durationSec,
+                apiCallsUsed:renderOutcome.apiCallsUsed,apiCallsSaved:renderOutcome.apiCallsSaved,
               };
             }
 
@@ -8813,8 +8623,10 @@ export default function App() {
               outputFileName: wavName,
               savedToFolder: saveOutcome.savedMode === 'folder',
               durationSec: analysisOutcome.durationSec,
+              apiCallsUsed:renderOutcome.apiCallsUsed,apiCallsSaved:renderOutcome.apiCallsSaved,
             };
           } finally {
+            await admission.release?.();
             URL.revokeObjectURL(tempPreviewUrl);
             clearInstrumentalTrackCache(item.file);
             clearDecodedAudioCache(item.file);
@@ -8823,9 +8635,6 @@ export default function App() {
             }
             if (visualKeyframesCacheRef.current?.file === item.file) {
               visualKeyframesCacheRef.current = null;
-            }
-            if (batchPrewarmTaskRef.current?.file === item.file) {
-              batchPrewarmTaskRef.current = null;
             }
           }
         },
@@ -8854,12 +8663,6 @@ export default function App() {
         );
       }
     } finally {
-      const pendingPrewarm = batchPrewarmAbortRef.current as AbortController | null;
-      if (pendingPrewarm) {
-        pendingPrewarm.abort();
-      }
-      batchPrewarmAbortRef.current = null;
-      batchPrewarmTaskRef.current = null;
       isBatchRunningRef.current = false;
       setIsBatchRunning(false);
       isBatchPausedRef.current = false;

@@ -437,6 +437,7 @@ export interface ApiKeyExecutionContext {
   /** Returns true for paid non-admin accounts (pro/agency) that are strictly BYOK-only and must never use System/Admin key pool */
   isPaidByokOnly?: () => boolean;
   canUseServerFreeAi?: () => boolean;
+  isAdmin?: () => boolean;
   allowAzureFallback?: () => boolean;
   autoDiscoverModels?: boolean;
   onGeminiBudgetStatus?: (data: GeminiBudgetStatus) => void;
@@ -466,14 +467,16 @@ export interface FreeAiProviderAvailability {
   azureSpeech: boolean;
   azureSpeechFirst: boolean;
   geminiManagedQuota: boolean;
+  geminiOpsEnabled: boolean;
 }
-let freeAiProviders: FreeAiProviderAvailability = { azureTranslate: false, azureSpeech: false, azureSpeechFirst: false, geminiManagedQuota: false };
+let freeAiProviders: FreeAiProviderAvailability = { azureTranslate: false, azureSpeech: false, azureSpeechFirst: false, geminiManagedQuota: false, geminiOpsEnabled:false };
 export function setFreeAiProviderAvailability(value?: Partial<FreeAiProviderAvailability> | null): void {
   freeAiProviders = {
     azureTranslate: value?.azureTranslate === true,
     azureSpeech: value?.azureSpeech === true,
     azureSpeechFirst: value?.azureSpeech === true && value?.azureSpeechFirst === true,
     geminiManagedQuota: value?.geminiManagedQuota === true,
+    geminiOpsEnabled: value?.geminiOpsEnabled === true,
   };
 }
 
@@ -1278,6 +1281,7 @@ export interface GeminiBudgetStatus {
   source: 'unknown' | 'app_budget_estimate';
   models?: Array<{model:string;rpd:number;rpm:number;remainingDay:number;remainingMinute:number}>;
   matchingKeySha256?: string[];
+  ops?: {blocked:boolean;analysisAttempts:number;ttsAttempts:number;userAnalysisAttempts:number;userTtsAttempts:number;userAnalysisLimit:number;userTtsLimit:number};
 }
 export async function geminiKeyFingerprint(key: string): Promise<string> {
   if (!globalThis.crypto?.subtle) throw new Error('Trình duyệt không hỗ trợ mã nhận diện khóa.');
@@ -1295,6 +1299,61 @@ async function readManagedGeminiBudget(key:string,signal?:AbortSignal,candidateH
   }
   return {keySha256,status};
 }
+export async function refreshManagedGeminiBudget(key:string):Promise<GeminiBudgetStatus>{
+  const {status}=await readManagedGeminiBudget(key);
+  keyExecutionContext?.onGeminiBudgetStatus?.(status);return status;
+}
+export async function setManagedGeminiProjectBlock(key:string,blocked:boolean) {
+  const keySha256=await geminiKeyFingerprint(key);
+  return withTimeout(sig=>postServerJson<{blocked:boolean}>('/api/ai?op=free-provider',{task:'gemini-ops-block',keySha256,blocked},null,undefined,sig),TIMEOUT_LIST_TEST_MS,undefined,'Gemini project block');
+}
+
+export function getManagedVideoPreflightFailure(status:GeminiBudgetStatus):string|undefined {
+  if(!status.managed) return 'Project chưa được đăng ký ngân sách.';
+  if(status.ops?.blocked) return 'Project đang bị quản trị viên cách ly trên toàn hệ thống.';
+  if(status.ops&&(status.ops.userAnalysisAttempts>=status.ops.userAnalysisLimit||status.ops.userTtsAttempts>=status.ops.userTtsLimit)) return 'Tài khoản đã chạm ngân sách API riêng trong ngày.';
+  const models=status.models??[];
+  const ready=(kind:'analysis'|'tts')=>models.some(m=>(m.model.includes('tts')===(kind==='tts'))&&m.rpm>0&&m.rpd>0&&m.remainingDay>0&&m.remainingMinute>0);
+  if(!ready('analysis')||!ready('tts')) return 'Project chưa đủ ngân sách phân tích/dịch hoặc tạo giọng để bắt đầu video; giữ nguyên hàng đợi.';
+  return undefined;
+}
+
+type OperationalJobResult={allowed:boolean;reason?:string;position?:number;retryAfterSec?:number};
+async function managedJobSlot(hash:string,jobId:string,action:'acquire'|'release'):Promise<OperationalJobResult>{
+  return withTimeout(sig=>postServerJson<OperationalJobResult>('/api/ai?op=free-provider',{task:'gemini-ops-job',keySha256:hash,jobId,action},null,undefined,sig),TIMEOUT_LIST_TEST_MS,undefined,'Gemini job slot');
+}
+
+// No media is sent to Supabase. The existing local file queue stays intact while waiting for a shared slot.
+// The admission check is an estimate, not a reservation for all requests in a video.
+export async function beginGeminiManagedVideoJob(jobId:string,isCanceled:()=>boolean=()=>false):Promise<{pauseReason?:string;release?:()=>Promise<void>}> {
+  const ctx=keyExecutionContext;
+  if(!freeAiProviders.geminiManagedQuota||!ctx?.canUseServerFreeAi?.()) return {};
+  const state=ctx.getKeyState();const key=state.keys.find(k=>k.id===state.activeKeyId);
+  if(!key||isKeyProjectQuotaBlocked(key.id)) return {pauseReason:'Chọn một key thuộc project hợp lệ, không bị cách ly.'};
+  try{
+    const {keySha256,status}=await readManagedGeminiBudget(key.key);
+    ctx.onGeminiBudgetStatus?.(status);
+    const reason=getManagedVideoPreflightFailure(status);if(reason)return {pauseReason:reason};
+    if(!freeAiProviders.geminiOpsEnabled)return {};
+    let slot=await managedJobSlot(keySha256,jobId,'acquire');
+    // FIFO waiting ticket is preserved between bounded checks; no video/provider request runs while waiting.
+    for(let n=0;n<3&&!slot.allowed&&slot.reason==='waiting'&&!isCanceled();n++){
+      await defaultSleep(10000);
+      if(isCanceled())break;
+      slot=await managedJobSlot(keySha256,jobId,'acquire');
+    }
+    if(!slot.allowed||isCanceled()){
+      await managedJobSlot(keySha256,jobId,'release').catch(()=>undefined);
+      return {pauseReason:isCanceled()?'Hàng đợi đã dừng.':slot.reason==='project_blocked'?'Project bị cách ly trên toàn hệ thống.':`Hàng đợi dùng chung đang bận (vị trí ${slot.position??1}). Video vẫn chờ xử lý.`};
+    }
+    let stopped=false;
+    const timer=setInterval(()=>{if(!stopped)void managedJobSlot(keySha256,jobId,'acquire').catch(()=>undefined);},45000);
+    return {release:async()=>{stopped=true;clearInterval(timer);await managedJobSlot(keySha256,jobId,'release').catch(()=>undefined);}};
+  }catch(e){
+    return {pauseReason:e instanceof Error?e.message:'Không xác nhận được ngân sách; chưa gọi Gemini.'};
+  }
+}
+
 async function reserveManagedGeminiBudget(keySha256:string,model:string,signal?:AbortSignal) {
   const data=await withTimeout(sig=>postServerJson<{allowed:boolean;remainingDay?:number}>('/api/ai?op=free-provider',{task:'gemini-reserve',keySha256,model},null,model,sig),
     TIMEOUT_LIST_TEST_MS,signal,'Gemini quota reservation');
@@ -2142,6 +2201,8 @@ export async function executeWithProPriorityAcrossKeys<T>(
     await Promise.all(candidates.map(async c=>managedCandidateHashes.set(c.id,await geminiKeyFingerprint(c.apiKey!))));
     managedGemini = await readManagedGeminiBudget(selectedCandidate.apiKey,options?.signal,[...managedCandidateHashes.values()]);
     ctx.onGeminiBudgetStatus?.(managedGemini.status);
+    if (managedGemini.status.ops?.blocked) throw new StudioApiError({
+      status:429,isRateLimit:true,code:'GEMINI_PROJECT_SHARED_BLOCK',message:'Project Gemini đang bị cách ly trên toàn hệ thống.'});
     if (!managedGemini.status.managed) throw new StudioApiError({
       status:403,code:'GEMINI_BUDGET_UNKNOWN_PROJECT',message:'Project của key chưa được đăng ký ngân sách.',
       detail:'Chọn key thuộc project được quản trị viên xác minh. Không tự đổi sang project khác.',
@@ -2559,9 +2620,13 @@ export async function executeWithProPriorityAcrossKeys<T>(
               // Stop immediately; all of the selected project's registered credentials share the same restriction.
               const affected = managedGemini?.status.managed ? managedProjectCandidates : [candidate];
               affected.forEach(c=>markKeyProjectQuotaBlocked(c.id,errNowMs));
+              if (freeAiProviders.geminiOpsEnabled && managedGemini?.status.managed && ctx?.isAdmin?.()) {
+                // Admin-observed error can quarantine globally; a regular client cannot block other users.
+                await setManagedGeminiProjectBlock(candidate.apiKey,true).catch(()=>undefined);
+              }
               throw projectBlockedError(apiErr);
             }
-            if (managedGemini?.status.managed && (apiErr.code === 'GEMINI_BUDGET_RPD' || apiErr.code === 'GEMINI_BUDGET_RPM' || apiErr.code === 'GEMINI_MODEL_NOT_IN_FREE_BUDGET')) {
+            if (managedGemini?.status.managed && (apiErr.code === 'GEMINI_BUDGET_RPD' || apiErr.code === 'GEMINI_BUDGET_RPM' || apiErr.code === 'GEMINI_MODEL_NOT_IN_FREE_BUDGET' || apiErr.code === 'GEMINI_PROJECT_SHARED_BLOCK' || apiErr.code === 'GEMINI_USER_DAILY_BUDGET')) {
               // Admission rejection is shared across keys: don't retry the same model on another credential.
               throw apiErr;
             }

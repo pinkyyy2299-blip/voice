@@ -268,6 +268,7 @@ export async function saveCachedAnalysisToDb(
       tx.objectStore(ANALYSIS_STORE).put(record);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
     } catch {
       resolve();
     }
