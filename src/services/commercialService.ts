@@ -859,6 +859,32 @@ export async function fetchAdminDashboardData(
   };
 }
 
+/**
+ * Best-effort append to `public.admin_audit_logs` via RPC.
+ * Silently no-ops if the hardening migration has not been applied yet so it never blocks admin actions.
+ */
+function recordAdminAuditLogBestEffort(
+  action: string,
+  targetType: string,
+  targetId: string | null,
+  metadata: Record<string, unknown> = {}
+): void {
+  try {
+    const supabase = getSupabaseClient();
+    if (!supabase) return;
+    void supabase
+      .rpc('record_admin_audit_log', {
+        p_action: action,
+        p_target_type: targetType,
+        p_target_id: targetId,
+        p_metadata: metadata,
+      })
+      .then(() => undefined, () => undefined);
+  } catch {
+    // Non-blocking audit hook
+  }
+}
+
 export async function adminExtendUserPlan(
   adminUser: UserProfile,
   targetUser: UserProfile,
@@ -890,6 +916,12 @@ export async function adminExtendUserPlan(
     if (error || !data) {
       return { ok: false, error: error?.message || 'Không thể gia hạn tài khoản.' };
     }
+    recordAdminAuditLogBestEffort('extend_user_plan', 'profile', targetUser.id, {
+      targetEmail: targetUser.email,
+      addDays: safeDays,
+      nextPlan,
+      nextExpiresAt,
+    });
     return {
       ok: true,
       data: mapSupabaseProfileRow(data as Record<string, unknown>),
@@ -946,6 +978,7 @@ export async function adminChangeUserPlan(
     if (error || !data) {
       return { ok: false, error: error?.message || 'Không thể đổi gói cho tài khoản.' };
     }
+    recordAdminAuditLogBestEffort('change_user_plan', 'profile', targetUserId, { nextPlan });
     return {
       ok: true,
       data: mapSupabaseProfileRow(data as Record<string, unknown>),
@@ -997,6 +1030,7 @@ export async function adminToggleUserLock(
     if (error || !data) {
       return { ok: false, error: error?.message || 'Không thể cập nhật trạng thái tài khoản.' };
     }
+    recordAdminAuditLogBestEffort('toggle_user_lock', 'profile', targetUserId, { nextStatus });
     return {
       ok: true,
       data: mapSupabaseProfileRow(data as Record<string, unknown>),
@@ -1048,6 +1082,7 @@ export async function adminForceLogoutUser(
     if (error || !data) {
       return { ok: false, error: error?.message || 'Không thể ép đăng xuất tài khoản.' };
     }
+    recordAdminAuditLogBestEffort('force_logout_user', 'profile', targetUserId);
     return {
       ok: true,
       data: mapSupabaseProfileRow(data as Record<string, unknown>),
@@ -1143,6 +1178,11 @@ export async function adminGenerateLicenseKeys(
       return { ok: false, error: error?.message || 'Không thể lưu mã kích hoạt lên Supabase.' };
     }
     const saved = data.map((r) => mapSupabaseLicenseRow(r as Record<string, unknown>));
+    recordAdminAuditLogBestEffort('generate_license_keys', 'license_keys', null, {
+      plan: cleanPlan,
+      durationDays: safeDays,
+      quantity: saved.length,
+    });
     return {
       ok: true,
       data: saved,
@@ -1180,6 +1220,7 @@ export async function adminDeleteUnusedLicenseKey(
     if (error) {
       return { ok: false, error: error.message || 'Không thể xóa mã kích hoạt.' };
     }
+    recordAdminAuditLogBestEffort('delete_license_key', 'license_keys', keyId);
     return { ok: true, data: null, message: 'Đã xóa mã kích hoạt chưa sử dụng.' };
   }
 

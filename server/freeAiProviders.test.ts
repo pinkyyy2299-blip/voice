@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { azureTranslateTranscript, azureSynthesizeKhmer, buildAzureKhmerSsml, getFreeAiProviderAvailability, FreeAiProviderError } from './freeAiProviders.ts';
+import { azureTranslateTranscript, azureSynthesizeKhmer, buildAzureKhmerSsml, getFreeAiProviderAvailability, getFreeAiQuotaStatus, FreeAiProviderError } from './freeAiProviders.ts';
 import type { ActiveUserAuthSuccess } from './adminAuthGuard.ts';
 import type { TranscribedMediaStageResult } from './geminiEngine.ts';
 
@@ -57,4 +57,49 @@ test('shared provider denied for local/demo and free plan accounts before any ne
     await assert.rejects(()=>azureSynthesizeKhmer(testAuth,[{text:'សួស្តី'}],env,(async()=>{calls++;return json({allowed:true});}) as typeof fetch),(err:unknown)=>err instanceof FreeAiProviderError&&err.status===403);
   }
   assert.equal(calls,0);
+});
+
+test('getFreeAiQuotaStatus returns structured monthly/daily/RPM buckets and fails gracefully when RPC is absent',async()=>{
+  const status = await getFreeAiQuotaStatus(
+    auth,
+    env,
+    (async (url: string | URL | Request) => {
+      assert.match(String(url), /free_ai_quota_status/);
+      return json({
+        configured: true,
+        azureTranslate: {
+          monthlyUsed: 12000,
+          monthlyLimit: 1800000,
+          monthlyRemaining: 1788000,
+          userDailyUsed: 1500,
+          userDailyLimit: 80000,
+          userDailyRemaining: 78500,
+          rpmUsed: 2,
+          rpmLimit: 30,
+        },
+        azureSpeech: {
+          monthlyUsed: 4000,
+          monthlyLimit: 450000,
+          monthlyRemaining: 446000,
+          userDailyUsed: 300,
+          userDailyLimit: 20000,
+          userDailyRemaining: 19700,
+          rpmUsed: 1,
+          rpmLimit: 18,
+        },
+      });
+    }) as typeof fetch
+  );
+  assert.equal(status.configured, true);
+  assert.equal(status.azureTranslate?.monthlyUsed, 12000);
+  assert.equal(status.azureTranslate?.monthlyRemaining, 1788000);
+  assert.equal(status.azureTranslate?.userDailyUsed, 1500);
+  assert.equal(status.azureSpeech?.monthlyUsed, 4000);
+  assert.equal(status.azureSpeech?.rpmUsed, 1);
+
+  const missingRpc = await getFreeAiQuotaStatus(auth, env, (async () => json({}, 404)) as typeof fetch);
+  assert.deepEqual(missingRpc, { configured: false });
+
+  const disabledEnv = await getFreeAiQuotaStatus(auth, { ...env, AZURE_FREE_F0_CONFIRMED: '' });
+  assert.deepEqual(disabledEnv, { configured: false });
 });

@@ -60,6 +60,68 @@ async function reserve(provider: Provider, auth: ActiveUserAuthSuccess, units: n
   throw new FreeAiProviderError(503, 'FREE_PROVIDER_BUDGET_UNAVAILABLE', 'Không xác nhận được hạn mức; đã dừng gọi API.');
 }
 
+export interface AzureProviderQuotaBucket {
+  monthlyUsed: number;
+  monthlyLimit: number;
+  monthlyRemaining: number;
+  userDailyUsed: number;
+  userDailyLimit: number;
+  userDailyRemaining: number;
+  rpmUsed: number;
+  rpmLimit: number;
+}
+
+export interface FreeAiQuotaStatusResponse {
+  configured: boolean;
+  azureTranslate?: AzureProviderQuotaBucket;
+  azureSpeech?: AzureProviderQuotaBucket;
+}
+
+/**
+ * Read-only Azure F0 quota status check (zero external Azure calls).
+ * Gracefully returns `{ configured: false }` if the hardening migration has not been applied yet.
+ */
+export async function getFreeAiQuotaStatus(
+  auth: ActiveUserAuthSuccess,
+  env: Env = process.env,
+  fetchImpl: typeof fetch = fetch
+): Promise<FreeAiQuotaStatusResponse> {
+  const availability = getFreeAiProviderAvailability(env);
+  if (!availability.azureTranslate && !availability.azureSpeech) {
+    return { configured: false };
+  }
+  const { supabaseUrl } = resolveSupabasePublicEnv(env);
+  const secret = cleanEnvString(env.SUPABASE_SERVICE_ROLE_KEY);
+  if (!secret || !supabaseUrl || !canUseFreeAiProviders(auth)) {
+    return { configured: false };
+  }
+  try {
+    const response = await fetchImpl(
+      supabaseUrl.replace(/\/$/, '') + '/rest/v1/rpc/free_ai_quota_status',
+      {
+        method: 'POST',
+        headers: buildSupabaseServiceHeaders(secret, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ p_user_id: auth.userId }),
+        signal: AbortSignal.timeout(6000),
+      }
+    );
+    if (!response.ok) return { configured: false };
+    const value = (await response.json().catch(() => null)) as FreeAiQuotaStatusResponse | null;
+    if (!value || value.configured !== true) return { configured: false };
+    return {
+      configured: true,
+      ...(availability.azureTranslate && value.azureTranslate
+        ? { azureTranslate: value.azureTranslate }
+        : {}),
+      ...(availability.azureSpeech && value.azureSpeech
+        ? { azureSpeech: value.azureSpeech }
+        : {}),
+    };
+  } catch {
+    return { configured: false };
+  }
+}
+
 function ensureAvailable(provider: Provider, env: Env) {
   const available = getFreeAiProviderAvailability(env);
   if (!(provider === 'azure_translate' ? available.azureTranslate : available.azureSpeech))

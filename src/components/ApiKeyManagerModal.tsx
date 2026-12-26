@@ -74,7 +74,24 @@ import {
   subscribeKeyModelQuotas,
   type KeyTierBadgeStatus,
 } from '../utils/geminiModelSelector';
-import { fetchZeroConfigStatus, testGeminiApiKey, geminiKeyFingerprint, refreshManagedGeminiBudget, setManagedGeminiProjectBlock, type FreeAiProviderAvailability, type GeminiBudgetStatus } from '../services/studioApi';
+import {
+  fetchFreeAiQuotaStatus,
+  fetchZeroConfigStatus,
+  geminiKeyFingerprint,
+  getPreferGroqLlmOffload,
+  refreshManagedGeminiBudget,
+  setManagedGeminiProjectBlock,
+  setPreferGroqLlmOffload,
+  testGeminiApiKey,
+  type FreeAiProviderAvailability,
+  type FreeAiQuotaStatus,
+  type GeminiBudgetStatus,
+} from '../services/studioApi';
+import {
+  getDailyQuotaSnapshot,
+  resetDailyQuotaTracker,
+  subscribeDailyQuota,
+} from '../utils/dailyQuotaTracker';
 
 export type ApiKeyModalTab = 'single' | 'bulk';
 
@@ -244,14 +261,44 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   const batchAbortRef = useRef<AbortController | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [quotaVersion, setQuotaVersion] = useState<number>(0);
+  const [dailyQuotaVersion, setDailyQuotaVersion] = useState<number>(0);
+  const [preferGroqLlm, setPreferGroqLlmState] = useState<boolean>(() => getPreferGroqLlmOffload());
+  const [azureQuotaStatus, setAzureQuotaStatus] = useState<FreeAiQuotaStatus | null>(null);
+  const [isLoadingAzureQuota, setIsLoadingAzureQuota] = useState(false);
   const restoreInputRef = useRef<HTMLInputElement | null>(null);
   const wasOpenRef = useRef(false);
+
+  const handleTogglePreferGroqLlm = (enabled: boolean) => {
+    setPreferGroqLlmOffload(enabled);
+    setPreferGroqLlmState(enabled);
+    onNotify(
+      'info',
+      enabled
+        ? 'Đã bật ưu tiên Groq LLM giảm tải dịch khỏi Gemini'
+        : 'Đã tắt ưu tiên Groq LLM (vẫn tự động cứu hộ khi Gemini 429)',
+      enabled
+        ? 'Dịch kịch bản & dịch transcript đã tách vai sẽ chạy qua Groq miễn phí trước để tiết kiệm RPD Gemini.'
+        : 'Hệ thống chạy Gemini trước; khi chạm 429/quá tải sẽ tự động chuyển sang Groq LLM.'
+    );
+  };
+
+  const handleRefreshAzureQuotaStatus = async () => {
+    if (!freeAiStatus.azureTranslate && !freeAiStatus.azureSpeech) return;
+    setIsLoadingAzureQuota(true);
+    try {
+      const status = await fetchFreeAiQuotaStatus();
+      setAzureQuotaStatus(status);
+    } finally {
+      setIsLoadingAzureQuota(false);
+    }
+  };
 
   useEffect(() => {
     if (open && !wasOpenRef.current) {
       wasOpenRef.current = true;
       setActiveTab(initialTab);
       setNowMs(Date.now());
+      setPreferGroqLlmState(getPreferGroqLlmOffload());
       setFormError(null);
       setBulkFeedback(null);
       setGroqError(null);
@@ -263,6 +310,9 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
       setIsAddPanelOpen(
         apiKeyState.keys.length === 0 || initialTab === 'bulk' || expandGuideOnOpen
       );
+      if (freeAiStatus.azureTranslate || freeAiStatus.azureSpeech) {
+        void handleRefreshAzureQuotaStatus();
+      }
     } else if (!open && wasOpenRef.current) {
       wasOpenRef.current = false;
       batchAbortRef.current?.abort();
@@ -270,7 +320,15 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
       setIsBatchTesting(false);
       setConfirmDeleteErrors(false);
     }
-  }, [open, initialTab, expandGuideOnOpen, apiKeyState.keys.length, apiKeyState.groqApiKey]);
+  }, [
+    open,
+    initialTab,
+    expandGuideOnOpen,
+    apiKeyState.keys.length,
+    apiKeyState.groqApiKey,
+    freeAiStatus.azureTranslate,
+    freeAiStatus.azureSpeech,
+  ]);
 
   useEffect(() => {
     if (open) {
@@ -285,11 +343,15 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     };
   }, []);
 
-  // Subscribe to per-(Key + Model) quota changes + tick every second while modal is open
+  // Subscribe to per-(Key + Model) quota changes + daily app quota telemetry + tick every second while open
   useEffect(() => {
     if (!open) return;
     const unsubscribe = subscribeKeyModelQuotas(() => {
       setQuotaVersion((v) => v + 1);
+      setNowMs(Date.now());
+    });
+    const unsubscribeDaily = subscribeDailyQuota(() => {
+      setDailyQuotaVersion((v) => v + 1);
       setNowMs(Date.now());
     });
     const timer = window.setInterval(() => {
@@ -297,9 +359,15 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     }, 1000);
     return () => {
       unsubscribe();
+      unsubscribeDaily();
       window.clearInterval(timer);
     };
   }, [open]);
+
+  const dailyQuotaSnapshot = useMemo(
+    () => getDailyQuotaSnapshot(nowMs),
+    [nowMs, dailyQuotaVersion]
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -1304,6 +1372,31 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             </div>}
 
             <strong>AI miễn phí dự phòng:</strong> Azure Translator {freeAiStatus.azureTranslate ? 'đã cấu hình' : 'chưa cấu hình'} · Azure Speech {freeAiStatus.azureSpeech ? 'đã cấu hình' : 'chưa cấu hình'}.
+            {(freeAiStatus.azureTranslate || freeAiStatus.azureSpeech) && (
+              <button
+                type="button"
+                disabled={isLoadingAzureQuota}
+                className="ml-2 underline disabled:opacity-50"
+                onClick={() => void handleRefreshAzureQuotaStatus()}
+              >
+                {isLoadingAzureQuota ? 'Đang đọc Azure F0...' : 'Đọc hạn mức Azure F0'}
+              </button>
+            )}
+            {azureQuotaStatus?.configured && (azureQuotaStatus.azureTranslate || azureQuotaStatus.azureSpeech) ? (
+              <div className="mt-0.5 text-[11px] font-mono tabular-nums text-cyan-800 dark:text-cyan-300">
+                {azureQuotaStatus.azureTranslate ? (
+                  <span>
+                    Azure Translate F0: còn {azureQuotaStatus.azureTranslate.monthlyRemaining.toLocaleString('vi-VN')}/{azureQuotaStatus.azureTranslate.monthlyLimit.toLocaleString('vi-VN')} ký tự/tháng (hôm nay: {azureQuotaStatus.azureTranslate.userDailyUsed.toLocaleString('vi-VN')}/{azureQuotaStatus.azureTranslate.userDailyLimit.toLocaleString('vi-VN')})
+                  </span>
+                ) : null}
+                {azureQuotaStatus.azureTranslate && azureQuotaStatus.azureSpeech ? ' · ' : null}
+                {azureQuotaStatus.azureSpeech ? (
+                  <span>
+                    Azure Speech F0: còn {azureQuotaStatus.azureSpeech.monthlyRemaining.toLocaleString('vi-VN')}/{azureQuotaStatus.azureSpeech.monthlyLimit.toLocaleString('vi-VN')} ký tự/tháng
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
             {(freeAiStatus.azureTranslate||freeAiStatus.azureSpeech)&&<label className="mt-1 flex items-start gap-2"><input type="checkbox" checked={azureFallbackConsent} onChange={e=>onAzureFallbackConsent?.(e.target.checked)} />Cho phép gửi lời thoại/văn bản sang Azure để xử lý dự phòng. Chỉ bật cho nội dung có quyền xử lý.</label>}
             {isAdmin && <span> Chỉ bật khi tài nguyên Azure là F0 và đã thiết lập ngân sách Supabase. Không tự chuyển sang gói trả phí.</span>}
           </div>
@@ -1972,11 +2065,181 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 </p>
               ) : (
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Được mã hóa AES-256-GCM cùng Kho Key tài khoản. Giúp tách thoại video dài nhanh hơn mà không tốn lượt Gemini.
+                  Được mã hóa AES-256-GCM cùng Kho Key tài khoản. Giúp tách thoại nhanh bằng Groq Whisper và tự động cứu hộ dịch Khmer khi Gemini chạm 429 mà không tốn lượt Gemini.
                 </p>
               )}
+
+              {apiKeyState.groqApiKey ? (
+                <label
+                  data-testid="prefer-groq-llm-offload-toggle"
+                  className="mt-1 flex items-start gap-2 rounded-lg bg-emerald-500/8 border border-emerald-500/20 px-2.5 py-2 text-[11px] text-slate-700 dark:text-slate-200 cursor-pointer"
+                >
+                  <input
+                    type="checkbox"
+                    checked={preferGroqLlm}
+                    onChange={(e) => handleTogglePreferGroqLlm(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-300 dark:border-slate-600 accent-emerald-600"
+                  />
+                  <span>
+                    <strong className="text-emerald-800 dark:text-emerald-300">
+                      Ưu tiên Groq LLM giảm tải dịch văn bản &amp; transcript khỏi Gemini
+                    </strong>{' '}
+                    (tiết kiệm 100% lượt RPD Gemini cho bước dịch; vẫn giữ Gemini + khung hình cho bước nhận diện 1–4 nhân vật. Khi tắt, Groq LLM vẫn tự động cứu hộ lúc Gemini 429).
+                  </span>
+                </label>
+              ) : null}
             </form>
           ) : null}
+
+          {/* Daily Free Quota & Gemini Offloading Telemetry Panel */}
+          <div
+            data-testid="daily-quota-telemetry-panel"
+            className="rounded-xl border border-slate-200 dark:border-white/10 bg-slate-50/80 dark:bg-white/[0.02] p-3 space-y-2.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <Gauge
+                  className="w-4 h-4 text-cyan-600 dark:text-[#22D3EE] shrink-0"
+                  aria-hidden="true"
+                />
+                <span className="text-xs font-extrabold text-slate-900 dark:text-white">
+                  Đo Quota Ngày &amp; Giảm Tải Gemini
+                </span>
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-cyan-500/10 border border-cyan-500/25 text-cyan-800 dark:text-[#22D3EE] text-[10px] font-mono tabular-nums font-semibold">
+                  <Clock className="w-3 h-3" aria-hidden="true" />
+                  Reset 00:00 PT · còn {formatCountdownMs(dailyQuotaSnapshot.msUntilReset)}
+                </span>
+              </div>
+
+              <button
+                type="button"
+                data-testid="reset-daily-quota-button"
+                onClick={() => {
+                  resetDailyQuotaTracker(Date.now());
+                  onNotify('info', 'Đã đặt lại bộ đếm quota ngày cục bộ');
+                }}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-200 dark:border-white/10 hover:bg-slate-200/70 dark:hover:bg-white/10 text-[11px] font-semibold text-slate-600 dark:text-slate-300 transition-colors"
+              >
+                <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                <span>Đặt lại bộ đếm</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              <div className="rounded-lg bg-white dark:bg-[#0B1120] border border-slate-200/80 dark:border-white/10 px-2.5 py-2">
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                  Gemini hôm nay
+                </div>
+                <div className="mt-0.5 text-sm font-extrabold font-mono tabular-nums text-slate-900 dark:text-white">
+                  {dailyQuotaSnapshot.geminiCallsToday}
+                  <span className="ml-1.5 text-[10px] font-semibold text-cyan-700 dark:text-[#22D3EE]">
+                    {dailyQuotaSnapshot.geminiRpmLast60s} RPM
+                  </span>
+                </div>
+                <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                  {dailyQuotaSnapshot.gemini429Today > 0 ? (
+                    <span className="text-amber-700 dark:text-amber-300 font-semibold">
+                      {dailyQuotaSnapshot.gemini429Today} lần 429
+                    </span>
+                  ) : (
+                    '0 lần 429'
+                  )}
+                </div>
+              </div>
+
+              <div className="rounded-lg bg-white dark:bg-[#0B1120] border border-emerald-500/25 px-2.5 py-2">
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-emerald-700 dark:text-emerald-300">
+                  Giảm tải Gemini
+                </div>
+                <div className="mt-0.5 text-sm font-extrabold font-mono tabular-nums text-emerald-700 dark:text-emerald-300">
+                  {dailyQuotaSnapshot.totalSavedFromGemini}
+                  <span className="ml-1.5 text-[10px] font-bold">
+                    ({dailyQuotaSnapshot.offloadRatioPct}%)
+                  </span>
+                </div>
+                <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                  Lượt không tốn RPD Gemini
+                </div>
+              </div>
+
+              <div className="rounded-lg bg-white dark:bg-[#0B1120] border border-slate-200/80 dark:border-white/10 px-2.5 py-2">
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                  Groq miễn phí
+                </div>
+                <div className="mt-0.5 text-sm font-extrabold font-mono tabular-nums text-slate-900 dark:text-white">
+                  {dailyQuotaSnapshot.providers.groqStt.ok + dailyQuotaSnapshot.providers.groqLlm.ok}
+                </div>
+                <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                  {dailyQuotaSnapshot.providers.groqStt.ok} STT · {dailyQuotaSnapshot.providers.groqLlm.ok} LLM
+                </div>
+              </div>
+
+              <div className="rounded-lg bg-white dark:bg-[#0B1120] border border-slate-200/80 dark:border-white/10 px-2.5 py-2">
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                  Cache &amp; Azure F0
+                </div>
+                <div className="mt-0.5 text-sm font-extrabold font-mono tabular-nums text-slate-900 dark:text-white">
+                  {dailyQuotaSnapshot.cacheSavedToday +
+                    dailyQuotaSnapshot.providers.azureTranslate.ok +
+                    dailyQuotaSnapshot.providers.azureSpeech.ok}
+                </div>
+                <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                  {dailyQuotaSnapshot.cacheSavedToday} Cache ·{' '}
+                  {dailyQuotaSnapshot.providers.azureTranslate.ok +
+                    dailyQuotaSnapshot.providers.azureSpeech.ok}{' '}
+                  Azure
+                </div>
+              </div>
+            </div>
+
+            {dailyQuotaSnapshot.models.length > 0 ? (
+              <div className="space-y-1.5 pt-1 border-t border-slate-200/70 dark:border-white/10">
+                <div className="text-[10px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                  Chi tiết theo model Gemini (ước tính RPD tham chiếu / 1 key)
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  {dailyQuotaSnapshot.models.slice(0, 6).map((m) => {
+                    const barColor =
+                      m.usagePct >= 85
+                        ? 'bg-rose-500'
+                        : m.usagePct >= 60
+                          ? 'bg-amber-500'
+                          : 'bg-emerald-500';
+                    return (
+                      <div
+                        key={m.model}
+                        className="rounded-lg bg-white dark:bg-[#0B1120] border border-slate-200/70 dark:border-white/10 px-2.5 py-1.5 space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <span className="font-mono font-semibold text-slate-800 dark:text-slate-200 truncate">
+                            {m.model}
+                          </span>
+                          <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300 shrink-0">
+                            {m.ok}/{m.estimatedRpdCap}
+                            {m.rateLimited429 > 0 ? (
+                              <span className="ml-1 text-amber-700 dark:text-amber-300 font-bold">
+                                ({m.rateLimited429}×429)
+                              </span>
+                            ) : null}
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all ${barColor}`}
+                            style={{ width: `${Math.max(4, Math.min(100, m.usagePct))}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
+
+            <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-relaxed">
+              Số liệu đếm các lượt gọi từ ứng dụng này trong ngày Pacific ({dailyQuotaSnapshot.pacificDate}); mức RPD tham chiếu chỉ mang tính ước lượng vì Google Gemini không trả quota thực tế qua API key.
+            </p>
+          </div>
 
           {/* Compact Capacity + Auto-Rotate Row */}
           <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] gap-2.5">

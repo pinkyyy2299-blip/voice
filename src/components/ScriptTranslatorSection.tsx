@@ -125,6 +125,7 @@ interface ScriptTranslatorSectionProps {
   onRemoveBatchItem?: (id: string) => void;
   onClearBatchQueue?: () => void;
   onStartBatchQueue?: () => void;
+  onRetryFailedBatchItems?: () => void;
   onTogglePauseBatchQueue?: () => void;
   onCancelBatchQueue?: () => void;
   // Workspace view & stepper shortcuts
@@ -225,6 +226,7 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
   onRemoveBatchItem,
   onClearBatchQueue,
   onStartBatchQueue,
+  onRetryFailedBatchItems,
   onTogglePauseBatchQueue,
   onCancelBatchQueue,
   viewMode = 'studio',
@@ -508,6 +510,19 @@ export const ScriptTranslatorSection: React.FC<ScriptTranslatorSectionProps> = (
                   <div className="flex flex-wrap items-center gap-1.5">
                     {!isBatchRunning ? (
                       <>
+                        {onRetryFailedBatchItems && batchSummary.error + batchSummary.canceled > 0 ? (
+                          <button
+                            type="button"
+                            data-testid="batch-retry-failed-button"
+                            onClick={onRetryFailedBatchItems}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-400/50 bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-200 text-xs font-bold transition-colors"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>
+                              Chạy lại lỗi ({batchSummary.error + batchSummary.canceled})
+                            </span>
+                          </button>
+                        ) : null}
                         {batchItems.length < MAX_BATCH_QUEUE_FILES ? (
                           <button
                             type="button"
