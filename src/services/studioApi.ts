@@ -17,6 +17,7 @@ import {
   findNextAvailableKey,
   formatCountdownMs,
   getEarliestCooldownRecoveryMs,
+  getOrderedGroqApiKeys,
   getReadyPoolCandidates,
   pickInitialKeyCandidate,
   pickRoundRobinKeyCandidate,
@@ -24,11 +25,14 @@ import {
   releaseKeyLease,
   resetKeyLoadTracker,
   resolvePoolStatus,
+  sanitizeAzureSpeechKey,
+  sanitizeAzureSpeechRegion,
   SYSTEM_KEY_ID,
   updatePoolKeyStatus,
   type KeyCandidate,
 } from '../utils/apiKeyManager';
 import type { ClientGeminiEngineError } from './clientGeminiEngine';
+import { getReadyOrderedGroqKeys, markGroqKeyCooldown } from './groqSttClient';
 import { recordApiQuotaEvent } from '../utils/dailyQuotaTracker';
 
 type ClientGeminiEngineModule = typeof import('./clientGeminiEngine');
@@ -1470,30 +1474,52 @@ function canTryGroqLlmOffloadForError(error: unknown): boolean {
 }
 
 /**
- * Optional Groq LLM text-translation offload using the user's existing personal Groq API Key (`gsk_...`).
+ * Optional Groq LLM offload using the user's personal Groq API Key pool (1–5 `gsk_...` keys).
+ * - Automatically rotates across non-cooling Groq keys on HTTP 429 / auth / transient errors.
  * - When `preferGroqLlmOffload` is ON: runs Groq LLM first (0 Gemini RPD!) and falls back to Gemini on error.
  * - When OFF (default): runs Gemini first, and automatically rescues with Groq LLM if Gemini hits 429/overload/timeout.
  */
 async function runWithOptionalGroqLlmOffload<T>(
-  taskLabel: 'translate-script' | 'translate-transcript',
+  taskLabel: 'translate-script' | 'translate-transcript' | 'auto-cast',
   runGroq: (groqKey: string) => Promise<T>,
   runGemini: () => Promise<T>,
   signal?: AbortSignal,
   allowProactiveOffload = true
 ): Promise<T> {
-  const groqKey = keyExecutionContext?.getKeyState?.()?.groqApiKey?.trim() || '';
-  if (!groqKey || !/^gsk_\S{16,}$/.test(groqKey)) {
+  const keyState = keyExecutionContext?.getKeyState?.();
+  const validGroqKeys = getReadyOrderedGroqKeys(
+    getOrderedGroqApiKeys(keyState).filter((k) => /^gsk_\S{16,}$/.test(k))
+  );
+  if (validGroqKeys.length === 0) {
     return runGemini();
   }
   if (signal?.aborted) throw createStudioAbortError();
 
+  const tryGroqPool = async (): Promise<T> => {
+    let lastGroqErr: unknown = null;
+    for (const groqKey of validGroqKeys) {
+      if (signal?.aborted) throw createStudioAbortError();
+      try {
+        return await runGroq(groqKey);
+      } catch (err) {
+        if (signal?.aborted || isAbortError(err)) throw err;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('HTTP 429')) {
+          markGroqKeyCooldown(groqKey);
+        }
+        lastGroqErr = err;
+      }
+    }
+    throw lastGroqErr ?? new Error('Groq LLM pool exhausted');
+  };
+
   if (allowProactiveOffload && getPreferGroqLlmOffload()) {
     try {
-      const result = await runGroq(groqKey);
+      const result = await tryGroqPool();
       addDiagnosticLog({
         level: 'info',
         category: 'rotation',
-        message: `Đã dịch giảm tải qua Groq LLM (${taskLabel}) — tiết kiệm 1 lượt Gemini RPD`,
+        message: `Đã xử lý giảm tải qua Groq LLM (${taskLabel}) — tiết kiệm 1 lượt Gemini RPD`,
       });
       return result;
     } catch (groqErr) {
@@ -1520,7 +1546,7 @@ async function runWithOptionalGroqLlmOffload<T>(
       message: `Gemini chạm giới hạn/quá tải (${taskLabel}) -> tự động cứu hộ bằng Groq LLM`,
     });
     try {
-      return await runGroq(groqKey);
+      return await tryGroqPool();
     } catch (groqErr) {
       if (signal?.aborted || isAbortError(groqErr)) throw groqErr;
       addDiagnosticLog({
@@ -1528,6 +1554,114 @@ async function runWithOptionalGroqLlmOffload<T>(
         category: 'rotation',
         message: `Cứu hộ Groq LLM thất bại (${taskLabel})`,
         detail: groqErr instanceof Error ? groqErr.message : String(groqErr),
+      });
+      throw geminiErr;
+    }
+  }
+}
+
+export const PREFER_PERSONAL_AZURE_TTS_STORAGE_KEY = 'khmer_studio_prefer_personal_azure_tts_v1';
+let preferPersonalAzureTtsOverride: boolean | null = null;
+
+export function getPreferPersonalAzureTts(): boolean {
+  if (preferPersonalAzureTtsOverride !== null) {
+    return preferPersonalAzureTtsOverride;
+  }
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      return window.localStorage.getItem(PREFER_PERSONAL_AZURE_TTS_STORAGE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function setPreferPersonalAzureTts(enabled: boolean): void {
+  preferPersonalAzureTtsOverride = Boolean(enabled);
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      window.localStorage.setItem(PREFER_PERSONAL_AZURE_TTS_STORAGE_KEY, enabled ? '1' : '0');
+    } catch {
+      // Ignore storage errors
+    }
+  }
+}
+
+export function resetPreferPersonalAzureTtsForTesting(): void {
+  preferPersonalAzureTtsOverride = null;
+}
+
+/**
+ * Optional personal Azure Speech F0 BYOK TTS offload (`https://<region>.tts.speech.microsoft.com`).
+ * - When `preferPersonalAzureTts` is ON: runs personal Azure Speech first (0 Gemini TTS RPD!) and falls back to Gemini.
+ * - When OFF (default): runs Gemini TTS first, and automatically rescues with personal Azure Speech BYOK on 429/overload/timeout
+ *   before falling back to any shared server Azure F0 budget.
+ */
+async function runWithOptionalPersonalAzureTts(
+  lines: Array<{ text: string; gender?: string }>,
+  runGemini: () => Promise<TtsApiResponse>,
+  signal?: AbortSignal
+): Promise<TtsApiResponse> {
+  const keyState = keyExecutionContext?.getKeyState?.();
+  const azKey = sanitizeAzureSpeechKey(keyState?.azureSpeechKey);
+  const azRegion = sanitizeAzureSpeechRegion(keyState?.azureSpeechRegion);
+  if (!azKey || !azRegion) {
+    return runGemini();
+  }
+  if (signal?.aborted) throw createStudioAbortError();
+
+  const callPersonalAzure = async (): Promise<TtsApiResponse> => {
+    const { synthesizeWithPersonalAzureSpeech } = await import('./azureSpeechClient');
+    return synthesizeWithPersonalAzureSpeech({
+      apiKey: azKey,
+      region: azRegion,
+      lines,
+      signal,
+    });
+  };
+
+  if (getPreferPersonalAzureTts()) {
+    try {
+      const res = await callPersonalAzure();
+      addDiagnosticLog({
+        level: 'info',
+        category: 'rotation',
+        message: `Đã tạo giọng giảm tải qua Azure Speech F0 cá nhân (${azRegion}) — tiết kiệm 1 lượt Gemini TTS`,
+      });
+      return res;
+    } catch (azErr) {
+      if (signal?.aborted || isAbortError(azErr)) throw azErr;
+      addDiagnosticLog({
+        level: 'warn',
+        category: 'rotation',
+        message: 'Azure Speech F0 cá nhân tạm không khả dụng -> chuyển tự động về Gemini TTS',
+        detail: azErr instanceof Error ? azErr.message : String(azErr),
+      });
+      return runGemini();
+    }
+  }
+
+  try {
+    return await runGemini();
+  } catch (geminiErr) {
+    if (signal?.aborted || !canTryGroqLlmOffloadForError(geminiErr)) {
+      throw geminiErr;
+    }
+    addDiagnosticLog({
+      level: 'info',
+      category: 'rotation',
+      message: `Gemini TTS chạm giới hạn/quá tải -> tự động cứu hộ bằng Azure Speech F0 cá nhân (${azRegion})`,
+    });
+    try {
+      return await callPersonalAzure();
+    } catch (azErr) {
+      if (signal?.aborted || isAbortError(azErr)) throw azErr;
+      addDiagnosticLog({
+        level: 'warn',
+        category: 'rotation',
+        message: 'Cứu hộ Azure Speech F0 cá nhân thất bại',
+        detail: azErr instanceof Error ? azErr.message : String(azErr),
       });
       throw geminiErr;
     }
@@ -4231,46 +4365,63 @@ export function autoCastCharacters(
     emotion: l.emotion,
   }));
 
-  return executeWithProPriorityAcrossKeys<AutoCastApiResponse>(
-    (candidate, selectedModel) => {
-      const personalKey = candidate.apiKey?.trim() || null;
-      return runAdaptivePersonalOrServer<AutoCastApiResponse>(
-        personalKey,
-        async (apiKey, sig) =>
-          (await loadClientGeminiEngine()).clientAutoCastCharacters(apiKey, {
-            lines: mappedLines,
-            context,
-            voiceMode,
-            characterNames,
-            analysisModel: selectedModel,
-            strictModel: true,
-            clientManagedOverload: true,
-            signal: sig,
-          }) as Promise<AutoCastApiResponse>,
-        (apiKey, sig) =>
-          postServerJson<AutoCastApiResponse>(
-            '/api/auto-cast',
-            {
-              lines: mappedLines,
-              context,
-              voiceMode,
-              characterNames,
-              analysisModel: selectedModel,
-              strictModel: true,
-            },
-            apiKey,
-            selectedModel,
-            sig
-          ),
-        'auto-cast',
-        TIMEOUT_TEXT_MS,
+  return runWithOptionalGroqLlmOffload<AutoCastApiResponse>(
+    'auto-cast',
+    async (groqKey) => {
+      const { autoCastCharactersWithGroqLlm } = await import('./groqLlmTranslator');
+      return autoCastCharactersWithGroqLlm({
+        apiKey: groqKey,
+        lines: mappedLines,
+        context,
+        voiceMode,
+        characterNames,
         signal,
-        selectedModel
-      );
+      });
     },
-    { kind: 'analysis', purpose: 'general_analysis', preferredModel: analysisModel },
-    undefined,
-    signal ? { signal } : undefined
+    () =>
+      executeWithProPriorityAcrossKeys<AutoCastApiResponse>(
+        (candidate, selectedModel) => {
+          const personalKey = candidate.apiKey?.trim() || null;
+          return runAdaptivePersonalOrServer<AutoCastApiResponse>(
+            personalKey,
+            async (apiKey, sig) =>
+              (await loadClientGeminiEngine()).clientAutoCastCharacters(apiKey, {
+                lines: mappedLines,
+                context,
+                voiceMode,
+                characterNames,
+                analysisModel: selectedModel,
+                strictModel: true,
+                clientManagedOverload: true,
+                signal: sig,
+              }) as Promise<AutoCastApiResponse>,
+            (apiKey, sig) =>
+              postServerJson<AutoCastApiResponse>(
+                '/api/auto-cast',
+                {
+                  lines: mappedLines,
+                  context,
+                  voiceMode,
+                  characterNames,
+                  analysisModel: selectedModel,
+                  strictModel: true,
+                },
+                apiKey,
+                selectedModel,
+                sig
+              ),
+            'auto-cast',
+            TIMEOUT_TEXT_MS,
+            signal,
+            selectedModel
+          );
+        },
+        { kind: 'analysis', purpose: 'general_analysis', preferredModel: analysisModel },
+        undefined,
+        signal ? { signal } : undefined
+      ),
+    signal,
+    true
   );
 }
 
@@ -4291,58 +4442,69 @@ export function synthesizeSingleLineTts(params: {
       ? 'tts_short'
       : 'tts_main';
 
-  return runWithOptionalAzure<TtsApiResponse>('tts-line', {text:payload.text,gender:payload.gender}, () => executeWithProPriorityAcrossKeys<TtsApiResponse>(
-    (candidate, selectedModel, execMeta) => {
-      const personalKey = candidate.apiKey?.trim() || null;
-      const targetModel = selectedModel || PINNED_TTS_MODELS[0];
-      const serverTtsModel =
-        !personalKey && (!payload.ttsModel || payload.ttsModel === 'auto')
-          ? ttsPurpose === 'tts_short'
-            ? 'gemini-3.8-flash-lite-tts'
-            : 'auto'
-          : targetModel;
-      return runAdaptivePersonalOrServer<TtsApiResponse>(
-        personalKey,
-        async (apiKey, sig) =>
-          (await loadClientGeminiEngine()).clientSynthesizeSingleLineTts(apiKey, {
-            text: payload.text,
-            voiceName: payload.voiceName,
-            gender: payload.gender,
-            style: payload.style,
-            expressive: payload.expressive,
-            ttsModel: targetModel,
-            pureTextOnly: execMeta.pureTextOnly,
-            strictModel: true,
-            clientManagedOverload: true,
-            signal: sig,
-          }),
-        (apiKey, sig) =>
-          postServerJson<TtsApiResponse>(
-            '/api/tts/line',
-            {
-              text: payload.text,
-              voiceName: payload.voiceName,
-              gender: payload.gender,
-              style: payload.style,
-              expressive: payload.expressive,
-              ttsModel: serverTtsModel,
-              pureTextOnly: execMeta.pureTextOnly,
-              strictModel: true,
+  return runWithOptionalAzure<TtsApiResponse>(
+    'tts-line',
+    { text: payload.text, gender: payload.gender },
+    () =>
+      runWithOptionalPersonalAzureTts(
+        [{ text: payload.text, gender: payload.gender }],
+        () =>
+          executeWithProPriorityAcrossKeys<TtsApiResponse>(
+            (candidate, selectedModel, execMeta) => {
+              const personalKey = candidate.apiKey?.trim() || null;
+              const targetModel = selectedModel || PINNED_TTS_MODELS[0];
+              const serverTtsModel =
+                !personalKey && (!payload.ttsModel || payload.ttsModel === 'auto')
+                  ? ttsPurpose === 'tts_short'
+                    ? 'gemini-3.8-flash-lite-tts'
+                    : 'auto'
+                  : targetModel;
+              return runAdaptivePersonalOrServer<TtsApiResponse>(
+                personalKey,
+                async (apiKey, sig) =>
+                  (await loadClientGeminiEngine()).clientSynthesizeSingleLineTts(apiKey, {
+                    text: payload.text,
+                    voiceName: payload.voiceName,
+                    gender: payload.gender,
+                    style: payload.style,
+                    expressive: payload.expressive,
+                    ttsModel: targetModel,
+                    pureTextOnly: execMeta.pureTextOnly,
+                    strictModel: true,
+                    clientManagedOverload: true,
+                    signal: sig,
+                  }),
+                (apiKey, sig) =>
+                  postServerJson<TtsApiResponse>(
+                    '/api/tts/line',
+                    {
+                      text: payload.text,
+                      voiceName: payload.voiceName,
+                      gender: payload.gender,
+                      style: payload.style,
+                      expressive: payload.expressive,
+                      ttsModel: serverTtsModel,
+                      pureTextOnly: execMeta.pureTextOnly,
+                      strictModel: true,
+                    },
+                    apiKey,
+                    serverTtsModel,
+                    sig
+                  ),
+                'tts/line',
+                TIMEOUT_TTS_MS,
+                signal,
+                targetModel
+              );
             },
-            apiKey,
-            serverTtsModel,
-            sig
+            { kind: 'tts', purpose: ttsPurpose, preferredModel: payload.ttsModel },
+            undefined,
+            loadBalance || signal ? { loadBalance, signal } : undefined
           ),
-        'tts/line',
-        TIMEOUT_TTS_MS,
-        signal,
-        targetModel
-      );
-    },
-    { kind: 'tts', purpose: ttsPurpose, preferredModel: payload.ttsModel },
-    undefined,
-    loadBalance || signal ? { loadBalance, signal } : undefined
-  ), signal);
+        signal
+      ),
+    signal
+  );
 }
 
 export function synthesizeMultiSpeakerTts(params: {
@@ -4351,50 +4513,66 @@ export function synthesizeMultiSpeakerTts(params: {
   ttsModel?: TtsModelId;
   signal?: AbortSignal;
 }): Promise<TtsApiResponse> {
-  return runWithOptionalAzure<TtsApiResponse>('tts-multispeaker', {lines:params.lines,speakers:params.speakers}, () => executeWithProPriorityAcrossKeys<TtsApiResponse>(
-    (candidate, selectedModel, execMeta) => {
-      const personalKey = candidate.apiKey?.trim() || null;
-      const targetModel = selectedModel || PINNED_TTS_MODELS[0];
-      const serverTtsModel =
-        !personalKey && (!params.ttsModel || params.ttsModel === 'auto')
-          ? 'auto'
-          : targetModel;
-      return runAdaptivePersonalOrServer<TtsApiResponse>(
-        personalKey,
-        async (apiKey, sig) =>
-          (await loadClientGeminiEngine()).clientSynthesizeMultiSpeakerTts(apiKey, {
-            lines: params.lines,
-            speakers: params.speakers,
-            ttsModel: targetModel,
-            pureTextOnly: execMeta.pureTextOnly,
-            strictModel: true,
-            clientManagedOverload: true,
-            signal: sig,
-          }),
-        (apiKey, sig) =>
-          postServerJson<TtsApiResponse>(
-            '/api/tts/multispeaker',
-            {
-              lines: params.lines,
-              speakers: params.speakers,
-              ttsModel: serverTtsModel,
-              pureTextOnly: execMeta.pureTextOnly,
-              strictModel: true,
+  const personalAzureLines = params.lines.map((line) => ({
+    text: line.text,
+    gender: params.speakers.find((s) => s.speaker === line.speaker)?.gender,
+  }));
+
+  return runWithOptionalAzure<TtsApiResponse>(
+    'tts-multispeaker',
+    { lines: params.lines, speakers: params.speakers },
+    () =>
+      runWithOptionalPersonalAzureTts(
+        personalAzureLines,
+        () =>
+          executeWithProPriorityAcrossKeys<TtsApiResponse>(
+            (candidate, selectedModel, execMeta) => {
+              const personalKey = candidate.apiKey?.trim() || null;
+              const targetModel = selectedModel || PINNED_TTS_MODELS[0];
+              const serverTtsModel =
+                !personalKey && (!params.ttsModel || params.ttsModel === 'auto')
+                  ? 'auto'
+                  : targetModel;
+              return runAdaptivePersonalOrServer<TtsApiResponse>(
+                personalKey,
+                async (apiKey, sig) =>
+                  (await loadClientGeminiEngine()).clientSynthesizeMultiSpeakerTts(apiKey, {
+                    lines: params.lines,
+                    speakers: params.speakers,
+                    ttsModel: targetModel,
+                    pureTextOnly: execMeta.pureTextOnly,
+                    strictModel: true,
+                    clientManagedOverload: true,
+                    signal: sig,
+                  }),
+                (apiKey, sig) =>
+                  postServerJson<TtsApiResponse>(
+                    '/api/tts/multispeaker',
+                    {
+                      lines: params.lines,
+                      speakers: params.speakers,
+                      ttsModel: serverTtsModel,
+                      pureTextOnly: execMeta.pureTextOnly,
+                      strictModel: true,
+                    },
+                    apiKey,
+                    serverTtsModel,
+                    sig
+                  ),
+                'tts/multispeaker',
+                TIMEOUT_TTS_MS,
+                params.signal,
+                targetModel
+              );
             },
-            apiKey,
-            serverTtsModel,
-            sig
+            { kind: 'tts', purpose: 'tts_main', preferredModel: params.ttsModel },
+            undefined,
+            params.signal ? { signal: params.signal } : undefined
           ),
-        'tts/multispeaker',
-        TIMEOUT_TTS_MS,
-        params.signal,
-        targetModel
-      );
-    },
-    { kind: 'tts', purpose: 'tts_main', preferredModel: params.ttsModel },
-    undefined,
-    params.signal ? { signal: params.signal } : undefined
-  ), params.signal);
+        params.signal
+      ),
+    params.signal
+  );
 }
 
 export function analyzeMediaInline(params: {

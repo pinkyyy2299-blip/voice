@@ -159,10 +159,35 @@ export function sanitizeAccountApiKeyState(raw: unknown): ApiKeyState {
     obj.activeKeyId === SYSTEM_KEY_ID || validKeys.some((k) => k.id === obj.activeKeyId);
 
   let groqApiKey: string | undefined;
-  if (typeof obj.groqApiKey === 'string') {
-    const cleanGroq = obj.groqApiKey.trim();
-    if (cleanGroq.length > 0 && cleanGroq.length <= 256 && !/[\s\r\n]/.test(cleanGroq)) {
-      groqApiKey = cleanGroq;
+  const groqKeySet = new Set<string>();
+  const addCleanGroq = (candidate: unknown) => {
+    if (groqKeySet.size >= 5 || typeof candidate !== 'string') return;
+    const clean = candidate.trim();
+    if (clean.length > 0 && clean.length <= 256 && !/[\s\r\n]/.test(clean)) {
+      groqKeySet.add(clean);
+    }
+  };
+  addCleanGroq(obj.groqApiKey);
+  if (Array.isArray(obj.groqApiKeys)) {
+    for (const k of obj.groqApiKeys) addCleanGroq(k);
+  }
+  const groqList = Array.from(groqKeySet);
+  if (groqList.length > 0) {
+    groqApiKey = groqList[0];
+  }
+
+  let azureSpeechKey: string | undefined;
+  if (typeof obj.azureSpeechKey === 'string') {
+    const cleanAzKey = obj.azureSpeechKey.trim();
+    if (cleanAzKey.length >= 16 && cleanAzKey.length <= 256 && !/[\s\r\n]/.test(cleanAzKey)) {
+      azureSpeechKey = cleanAzKey;
+    }
+  }
+  let azureSpeechRegion: string | undefined;
+  if (typeof obj.azureSpeechRegion === 'string') {
+    const cleanAzRegion = obj.azureSpeechRegion.trim().toLowerCase();
+    if (/^[a-z0-9]{2,32}$/.test(cleanAzRegion)) {
+      azureSpeechRegion = cleanAzRegion;
     }
   }
 
@@ -173,6 +198,9 @@ export function sanitizeAccountApiKeyState(raw: unknown): ApiKeyState {
     autoRotateOn429: typeof obj.autoRotateOn429 === 'boolean' ? obj.autoRotateOn429 : true,
     systemKeyMeta,
     ...(groqApiKey ? { groqApiKey } : {}),
+    ...(groqList.length > 1 ? { groqApiKeys: groqList } : {}),
+    ...(azureSpeechKey ? { azureSpeechKey } : {}),
+    ...(azureSpeechRegion ? { azureSpeechRegion } : {}),
   };
 }
 
@@ -194,6 +222,12 @@ function sanitizeSettingsSnapshot(raw: unknown): AccountSettingsSnapshot {
   }
   if (Array.isArray(obj.glossary)) {
     settings.glossary = sanitizeGlossaryEntries(obj.glossary);
+  }
+  if (typeof obj.preferGroqLlmOffload === 'boolean') {
+    settings.preferGroqLlmOffload = obj.preferGroqLlmOffload;
+  }
+  if (typeof obj.preferPersonalAzureTts === 'boolean') {
+    settings.preferPersonalAzureTts = obj.preferPersonalAzureTts;
   }
   return settings;
 }

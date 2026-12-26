@@ -13,6 +13,7 @@ import {
 import {
   analyzeMediaFileUpload,
   analyzeMediaInline,
+  autoCastCharacters,
   buildAllModelsOverloadedMessage,
   clearTranslateScriptCacheForTesting,
   createStudioAbortError,
@@ -28,9 +29,11 @@ import {
   registerApiKeyExecutionContext,
   resetBrowserProxyFallbackForTesting,
   resetPreferGroqLlmOffloadForTesting,
+  resetPreferPersonalAzureTtsForTesting,
   resetRoundRobinKeyCursor,
   resetSystemKeyCooldownGateForTesting,
   setPreferGroqLlmOffload,
+  setPreferPersonalAzureTts,
   setServerHasSystemApiKey,
   setFreeAiProviderAvailability,
   testGeminiApiKey,
@@ -38,6 +41,7 @@ import {
   SYSTEM_TRIAL_DAILY_QUOTA_EXHAUSTED_MESSAGE,
   SYSTEM_TRIAL_MAX_SHORT_429_RETRIES,
   SYSTEM_TRIAL_OVERLOAD_MESSAGE,
+  synthesizeMultiSpeakerTts,
   synthesizeSingleLineTts,
   TIMEOUT_LIST_TEST_MS,
   TIMEOUT_MEDIA_ANALYSIS_MS,
@@ -55,6 +59,7 @@ import {
   type TierDowngradeEvent,
   type TransientStatusEvent,
 } from './studioApi';
+import { resetGroqKeyCooldownsForTesting } from './groqSttClient';
 import {
   getDailyQuotaSnapshot,
   resetDailyQuotaTracker,
@@ -4710,6 +4715,7 @@ test('translateVietnameseToKhmer offloads to Groq LLM when preferGroqLlmOffload 
   registerApiKeyExecutionContext({
     getKeyState: () => state,
     onRotateKey: () => {},
+    sleep: async () => {},
   });
 
   try {
@@ -4885,3 +4891,288 @@ test('translateTranscriptToKhmer keeps Gemini first when inferCharactersFromTran
     resetPreferGroqLlmOffloadForTesting();
   }
 });
+
+test('autoCastCharacters & translateVietnameseToKhmer rotate across Groq Key Pool on 429 and rescue Gemini 429', async () => {
+  clearAllKeyModelQuotas();
+  clearDiscoveredModelsCache();
+  clearTranslateScriptCacheForTesting();
+  resetPreferGroqLlmOffloadForTesting();
+  resetGroqKeyCooldownsForTesting();
+  resetDailyQuotaTracker();
+  resetKeyLoadTracker();
+  resetRoundRobinKeyCursor();
+  setServerHasSystemApiKey(false);
+
+  const groqKey1 = 'gsk_StudioPoolGroqKeyOne111111111';
+  const groqKey2 = 'gsk_StudioPoolGroqKeyTwo222222222';
+  const state: ApiKeyState = {
+    activeKeyId: 'k-groq-pool',
+    autoRotateOn429: true,
+    groqApiKey: groqKey1,
+    groqApiKeys: [groqKey1, groqKey2],
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [
+      {
+        id: 'k-groq-pool',
+        label: 'Gemini 1',
+        key: 'AIzaSyGroqPoolGeminiKey00001',
+        addedAt: '2026-01-01',
+        status: 'ready',
+      },
+    ],
+  };
+
+  let geminiCalls = 0;
+  const groqAuthHeaders: string[] = [];
+  const origFetch = globalThis.fetch;
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes('api.groq.com/openai/v1/chat/completions')) {
+      const auth = (init?.headers as Record<string, string>)?.Authorization ?? '';
+      groqAuthHeaders.push(auth);
+      if (auth.includes(groqKey1)) {
+        return new Response(JSON.stringify({ error: { message: 'rate limit' } }), { status: 429 });
+      }
+      const bodyStr = String(init?.body || '');
+      if (bodyStr.includes('characterNames') || bodyStr.includes('castingRationale')) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    castingRationale: 'Groq Pool Cast',
+                    relationship: 'Bán hàng',
+                    characters: [
+                      { name: 'Anh A', socialRole: 'MC', gender: 'Nam', ageGroup: 'Trung niên', voiceId: 'Puck', actingDirection: 'Ấm áp' },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  title: 'Pool Rotation OK',
+                  contextSummary: 'Test',
+                  detectedVoiceMode: 'single',
+                  characters: [{ name: 'MC', role: 'MC', gender: 'female', ageGroup: 'adult', voiceName: 'Kore', actingNote: 'Vui' }],
+                  lines: [{ characterName: 'MC', khmerText: 'សួស្តីបងប្អូន', vietnameseMeaning: 'Xin chào', emotion: 'vui', voiceSpeed: 1 }],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return origFetch(input, init);
+  }) as typeof fetch;
+
+  setClientGeminiFactoryForTesting((() => ({
+    models: {
+      generateContent: async () => {
+        geminiCalls += 1;
+        const err = new Error('RESOURCE_EXHAUSTED: 429 quota exceeded');
+        (err as unknown as { status: number }).status = 429;
+        throw err;
+      },
+      list: async () => ({ page: [] }),
+    },
+  })) as unknown as ClientGeminiFactory);
+
+  registerApiKeyExecutionContext({
+    getKeyState: () => state,
+    onRotateKey: () => {},
+    sleep: async () => {},
+  });
+
+  try {
+    // 1. translateVietnameseToKhmer with preferGroqLlmOffload=true rotates Groq Key #1 (429) -> Key #2 (200) with 0 Gemini calls
+    setPreferGroqLlmOffload(true);
+    const transRes = await translateVietnameseToKhmer('Xin chào từ pool', 'market_sales', 'single');
+    assert.equal(geminiCalls, 0);
+    assert.match(transRes.modelUsed || '', /^groq\//);
+    assert.ok(groqAuthHeaders.some((h) => h.includes(groqKey1)));
+    assert.ok(groqAuthHeaders.some((h) => h.includes(groqKey2)));
+
+    // 2. autoCastCharacters with preferGroqLlmOffload=true uses cooled-aware Groq Key #2 directly (0 Gemini calls)
+    const castOffload = await autoCastCharacters(
+      [
+        {
+          id: 'l1',
+          characterId: 'c1',
+          characterName: 'Anh A',
+          khmerText: 'សួស្តីបងប្អូន',
+          vietnameseMeaning: 'Xin chào',
+          emotion: 'Vui vẻ',
+          actingNote: 'Ấm áp',
+        },
+      ],
+      'market_sales',
+      'single',
+      ['Anh A']
+    );
+    assert.equal(geminiCalls, 0);
+    assert.equal(castOffload.characters[0].voiceId, 'Puck');
+
+    // 3. autoCastCharacters with preferGroqLlmOffload=false tries Gemini first, then rescues via Groq LLM on 429
+    setPreferGroqLlmOffload(false);
+    const castRescue = await autoCastCharacters(
+      [
+        {
+          id: 'l1',
+          characterId: 'c1',
+          characterName: 'Anh A',
+          khmerText: 'សួស្តីបងប្អូន',
+          vietnameseMeaning: 'Xin chào',
+          emotion: 'Vui vẻ',
+          actingNote: 'Ấm áp',
+        },
+      ],
+      'market_sales',
+      'single',
+      ['Anh A']
+    );
+    assert.ok(geminiCalls >= 1);
+    assert.equal(castRescue.characters[0].voiceId, 'Puck');
+  } finally {
+    globalThis.fetch = origFetch;
+    setClientGeminiFactoryForTesting(null);
+    registerApiKeyExecutionContext({
+      getKeyState: () => ({
+        activeKeyId: SYSTEM_KEY_ID,
+        autoRotateOn429: true,
+        systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+        keys: [],
+      }),
+    });
+    clearTranslateScriptCacheForTesting();
+    resetPreferGroqLlmOffloadForTesting();
+    resetGroqKeyCooldownsForTesting();
+  }
+});
+
+test('synthesizeSingleLineTts & synthesizeMultiSpeakerTts offload to Personal Azure Speech F0 BYOK when preferred and rescue on Gemini 429 when off', async () => {
+  clearAllKeyModelQuotas();
+  clearDiscoveredModelsCache();
+  resetPreferPersonalAzureTtsForTesting();
+  resetDailyQuotaTracker();
+  resetKeyLoadTracker();
+  resetRoundRobinKeyCursor();
+  setServerHasSystemApiKey(false);
+  setFreeAiProviderAvailability({ azureSpeech: false, azureTranslate: false });
+
+  const state: ApiKeyState = {
+    activeKeyId: 'k-azure-byok',
+    autoRotateOn429: true,
+    azureSpeechKey: 'abcdef1234567890abcdef1234567890',
+    azureSpeechRegion: 'southeastasia',
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [
+      {
+        id: 'k-azure-byok',
+        label: 'Gemini Key',
+        key: 'AIzaSyAzureByokGeminiKey00001',
+        addedAt: '2026-01-01',
+        status: 'ready',
+      },
+    ],
+  };
+
+  let geminiCalls = 0;
+  let azureCalls = 0;
+  const origFetch = globalThis.fetch;
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes('southeastasia.tts.speech.microsoft.com/cognitiveservices/v1')) {
+      azureCalls += 1;
+      const headers = init?.headers as Record<string, string>;
+      assert.equal(headers['Ocp-Apim-Subscription-Key'], state.azureSpeechKey);
+      const fakePcm = new Uint8Array([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
+      return new Response(fakePcm, { status: 200, headers: { 'Content-Type': 'audio/pcm' } });
+    }
+    return origFetch(input, init);
+  }) as typeof fetch;
+
+  setClientGeminiFactoryForTesting((() => ({
+    models: {
+      generateContent: async () => {
+        geminiCalls += 1;
+        const err = new Error('RESOURCE_EXHAUSTED: 429 quota exceeded');
+        (err as unknown as { status: number }).status = 429;
+        throw err;
+      },
+      list: async () => ({ page: [] }),
+    },
+  })) as unknown as ClientGeminiFactory);
+
+  registerApiKeyExecutionContext({
+    getKeyState: () => state,
+    onRotateKey: () => {},
+    sleep: async () => {},
+  });
+
+  try {
+    // 1. preferPersonalAzureTts=true -> Single-line TTS runs directly on personal Azure (0 Gemini calls)
+    setPreferPersonalAzureTts(true);
+    const singleOffload = await synthesizeSingleLineTts({
+      text: 'សួស្តីបងប្អូនទាំងអស់គ្នា',
+      voiceName: 'Kore',
+      gender: 'female',
+    });
+    assert.equal(geminiCalls, 0, 'Proactive personal Azure TTS must spend 0 Gemini TTS RPD');
+    assert.equal(azureCalls, 1);
+    assert.equal(singleOffload.mimeType, 'audio/pcm;rate=24000');
+    assert.match(singleOffload.modelUsed || '', /azure-speech-byok/);
+
+    // 2. preferPersonalAzureTts=true -> Multi-speaker TTS runs directly on personal Azure (0 Gemini calls)
+    const multiOffload = await synthesizeMultiSpeakerTts({
+      lines: [
+        { speaker: 'A', text: 'សួស្តី!' },
+        { speaker: 'B', text: 'បាទ សួស្តី!' },
+      ],
+      speakers: [
+        { speaker: 'A', voiceName: 'Kore', gender: 'female' },
+        { speaker: 'B', voiceName: 'Puck', gender: 'male' },
+      ],
+    });
+    assert.equal(geminiCalls, 0);
+    assert.equal(azureCalls, 2);
+    assert.ok(multiOffload.audioBase64.length > 0);
+
+    // 3. preferPersonalAzureTts=false -> Gemini TTS runs first, then personal Azure rescues on Gemini 429!
+    setPreferPersonalAzureTts(false);
+    const singleRescue = await synthesizeSingleLineTts({
+      text: 'អរគុណច្រើនណាស់',
+      voiceName: 'Puck',
+      gender: 'male',
+    });
+    assert.ok(geminiCalls >= 1, 'Default mode must attempt Gemini TTS first');
+    assert.equal(azureCalls, 3, 'Personal Azure BYOK must rescue after Gemini TTS 429');
+    assert.match(singleRescue.modelUsed || '', /azure-speech-byok/);
+  } finally {
+    globalThis.fetch = origFetch;
+    setClientGeminiFactoryForTesting(null);
+    registerApiKeyExecutionContext({
+      getKeyState: () => ({
+        activeKeyId: SYSTEM_KEY_ID,
+        autoRotateOn429: true,
+        systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+        keys: [],
+      }),
+    });
+    resetPreferPersonalAzureTtsForTesting();
+    resetDailyQuotaTracker();
+  }
+});
+

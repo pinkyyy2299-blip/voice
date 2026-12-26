@@ -1,6 +1,7 @@
 import type {
   AccountPlan,
   AccountStatus,
+  AdminAuditLogEntry,
   AnnouncementTone,
   AuthBackendMode,
   LicenseKeyRecord,
@@ -60,11 +61,22 @@ export interface AdminActionResult<T = null> {
   message?: string;
 }
 
+export interface AdminProfilesPageResult {
+  profiles: UserProfile[];
+  total: number;
+  limit: number;
+  offset: number;
+  usedPaginatedRpc: boolean;
+}
+
 export interface AdminDashboardBundle {
   profiles: UserProfile[];
+  totalProfiles?: number;
+  usedPaginatedRpc?: boolean;
   licenseKeys: LicenseKeyRecord[];
   announcement: SystemAnnouncement;
   usageLogs: UsageLogEntry[];
+  auditLogs?: AdminAuditLogEntry[];
 }
 
 function getStorages(adapters?: AuthStorageAdapters): {
@@ -256,7 +268,7 @@ function writeLocalUsageLogs(storage: StorageLike | null, logs: UsageLogEntry[])
 }
 
 function mapSupabaseProfileRow(row: Record<string, unknown>): UserProfile {
-  return normalizeUserProfileFields({
+  const normalized = normalizeUserProfileFields({
     id: String(row.id ?? row.user_id ?? ''),
     email: String(row.email ?? ''),
     fullName: typeof row.full_name === 'string' ? row.full_name : null,
@@ -268,6 +280,30 @@ function mapSupabaseProfileRow(row: Record<string, unknown>): UserProfile {
     authMode: 'supabase',
     activeSessionToken: row.active_session_token,
   });
+  const hasActiveSession =
+    typeof row.has_active_session === 'boolean'
+      ? row.has_active_session
+      : Boolean(normalized.activeSessionToken);
+  return {
+    ...normalized,
+    hasActiveSession,
+  };
+}
+
+function mapSupabaseAuditLogRow(row: Record<string, unknown>): AdminAuditLogEntry {
+  return {
+    id: String(row.id ?? ''),
+    adminId: typeof row.admin_id === 'string' ? row.admin_id : null,
+    adminEmail: typeof row.admin_email === 'string' ? row.admin_email : 'admin',
+    action: typeof row.action === 'string' ? row.action : 'unknown',
+    targetType: typeof row.target_type === 'string' ? row.target_type : 'system',
+    targetId: typeof row.target_id === 'string' ? row.target_id : null,
+    metadata:
+      row.metadata && typeof row.metadata === 'object' && !Array.isArray(row.metadata)
+        ? (row.metadata as Record<string, unknown>)
+        : {},
+    createdAt: typeof row.created_at === 'string' ? row.created_at : new Date().toISOString(),
+  };
 }
 
 function mapSupabaseLicenseRow(row: Record<string, unknown>): LicenseKeyRecord {
@@ -778,6 +814,160 @@ export async function logUsageEvent(
 // 5. ADMIN DASHBOARD DATA & 1-CLICK CUSTOMER OPERATIONS (ROLE === 'admin')
 // ============================================================================
 
+export async function fetchAdminProfilesPage(
+  adminUser: UserProfile,
+  params: {
+    search?: string;
+    plan?: AccountPlan | null;
+    status?: AccountStatus | null;
+    limit?: number;
+    offset?: number;
+  } = {},
+  adapters?: AuthStorageAdapters
+): Promise<AdminActionResult<AdminProfilesPageResult>> {
+  if (adminUser.role !== 'admin') {
+    return { ok: false, error: 'Truy cập bị từ chối: yêu cầu quyền Quản trị viên.' };
+  }
+
+  const limit = Math.max(1, Math.min(250, Math.floor(params.limit ?? 100)));
+  const offset = Math.max(0, Math.floor(params.offset ?? 0));
+  const search = typeof params.search === 'string' && params.search.trim() ? params.search.trim() : null;
+  const plan = params.plan ?? null;
+  const status = params.status ?? null;
+
+  const mode = adapters?.forceMode ?? adminUser.authMode ?? resolveActiveAuthMode(adapters);
+  if (mode === 'supabase') {
+    const supabase = getSupabaseClient();
+    if (!supabase) return { ok: false, error: 'Chưa kết nối được Supabase.' };
+
+    try {
+      const rpcRes = await supabase.rpc('admin_list_profiles_paginated', {
+        p_search: search,
+        p_plan: plan,
+        p_status: status,
+        p_limit: limit,
+        p_offset: offset,
+      });
+
+      const payload = rpcRes.data as
+        | {
+            ok?: boolean;
+            total?: number;
+            limit?: number;
+            offset?: number;
+            rows?: Array<Record<string, unknown>>;
+            error?: string;
+          }
+        | null;
+
+      if (!rpcRes.error && payload && payload.ok === true && Array.isArray(payload.rows)) {
+        return {
+          ok: true,
+          data: {
+            profiles: payload.rows.map((r) => mapSupabaseProfileRow(r)),
+            total: typeof payload.total === 'number' ? payload.total : payload.rows.length,
+            limit: typeof payload.limit === 'number' ? payload.limit : limit,
+            offset: typeof payload.offset === 'number' ? payload.offset : offset,
+            usedPaginatedRpc: true,
+          },
+        };
+      }
+
+      // Graceful fallback when migration 20261226_commercial_hardening.sql is not yet applied:
+      // intentionally omits raw `active_session_token` from Admin browser payload.
+      let query = supabase
+        .from('profiles')
+        .select('id, email, full_name, role, plan, expires_at, status, created_at', {
+          count: 'exact',
+        })
+        .order('created_at', { ascending: false })
+        .range(offset, offset + limit - 1);
+
+      if (plan) query = query.eq('plan', plan);
+      if (status) query = query.eq('status', status);
+      if (search) {
+        const escaped = search.replace(/[%_,]/g, '');
+        if (escaped) {
+          query = query.or(`email.ilike.%${escaped}%,full_name.ilike.%${escaped}%`);
+        }
+      }
+
+      const fallbackRes = await query;
+      if (fallbackRes.error) {
+        return { ok: false, error: fallbackRes.error.message };
+      }
+      const rows = Array.isArray(fallbackRes.data)
+        ? fallbackRes.data.map((r) => mapSupabaseProfileRow(r as Record<string, unknown>))
+        : [];
+      return {
+        ok: true,
+        data: {
+          profiles: rows,
+          total: typeof fallbackRes.count === 'number' ? fallbackRes.count : rows.length,
+          limit,
+          offset,
+          usedPaginatedRpc: false,
+        },
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Không thể tải danh sách tài khoản.',
+      };
+    }
+  }
+
+  // Local Mode
+  const { local } = getStorages(adapters);
+  let profiles = readLocalAccounts(local)
+    .map(mapLocalAccountToProfile)
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  if (plan) profiles = profiles.filter((p) => p.plan === plan);
+  if (status) profiles = profiles.filter((p) => p.status === status);
+  if (search) {
+    const q = search.toLowerCase();
+    profiles = profiles.filter(
+      (p) => p.email.toLowerCase().includes(q) || p.fullName.toLowerCase().includes(q)
+    );
+  }
+  const total = profiles.length;
+  return {
+    ok: true,
+    data: {
+      profiles: profiles.slice(offset, offset + limit),
+      total,
+      limit,
+      offset,
+      usedPaginatedRpc: false,
+    },
+  };
+}
+
+export async function fetchAdminAuditLogs(
+  adminUser: UserProfile,
+  limit = 80,
+  adapters?: AuthStorageAdapters
+): Promise<AdminAuditLogEntry[]> {
+  if (adminUser.role !== 'admin') return [];
+  const mode = adapters?.forceMode ?? adminUser.authMode ?? resolveActiveAuthMode(adapters);
+  if (mode !== 'supabase') return [];
+
+  const supabase = getSupabaseClient();
+  if (!supabase) return [];
+
+  try {
+    const res = await supabase
+      .from('admin_audit_logs')
+      .select('id, admin_id, admin_email, action, target_type, target_id, metadata, created_at')
+      .order('created_at', { ascending: false })
+      .limit(Math.max(1, Math.min(200, Math.floor(limit))));
+    if (res.error || !Array.isArray(res.data)) return [];
+    return res.data.map((r) => mapSupabaseAuditLogRow(r as Record<string, unknown>));
+  } catch {
+    return [];
+  }
+}
+
 export async function fetchAdminDashboardData(
   adminUser: UserProfile,
   adapters?: AuthStorageAdapters
@@ -792,11 +982,8 @@ export async function fetchAdminDashboardData(
     if (!supabase) return { ok: false, error: 'Chưa kết nối được Supabase.' };
 
     try {
-      const [profilesRes, keysRes, annRes, logsRes] = await Promise.all([
-        supabase
-          .from('profiles')
-          .select('id, email, full_name, role, plan, expires_at, status, active_session_token, created_at')
-          .order('created_at', { ascending: false }),
+      const [profilesPageRes, keysRes, annRes, logsRes, auditLogs] = await Promise.all([
+        fetchAdminProfilesPage(adminUser, { limit: 100, offset: 0 }, adapters),
         supabase
           .from('license_keys')
           .select('*')
@@ -808,11 +995,16 @@ export async function fetchAdminDashboardData(
           .select('*')
           .order('created_at', { ascending: false })
           .limit(50),
+        fetchAdminAuditLogs(adminUser, 80, adapters),
       ]);
 
-      const profiles = Array.isArray(profilesRes.data)
-        ? profilesRes.data.map((r) => mapSupabaseProfileRow(r as Record<string, unknown>))
-        : [];
+      const profiles = profilesPageRes.ok && profilesPageRes.data ? profilesPageRes.data.profiles : [];
+      const totalProfiles =
+        profilesPageRes.ok && profilesPageRes.data ? profilesPageRes.data.total : profiles.length;
+      const usedPaginatedRpc =
+        profilesPageRes.ok && profilesPageRes.data
+          ? profilesPageRes.data.usedPaginatedRpc
+          : false;
       const licenseKeys = Array.isArray(keysRes.data)
         ? keysRes.data.map((r) => mapSupabaseLicenseRow(r as Record<string, unknown>))
         : [];
@@ -824,9 +1016,12 @@ export async function fetchAdminDashboardData(
         ok: true,
         data: {
           profiles,
+          totalProfiles,
+          usedPaginatedRpc,
           licenseKeys,
           announcement: annRes,
           usageLogs,
+          auditLogs,
         },
       };
     } catch (err) {
@@ -852,9 +1047,12 @@ export async function fetchAdminDashboardData(
     ok: true,
     data: {
       profiles,
+      totalProfiles: profiles.length,
+      usedPaginatedRpc: false,
       licenseKeys,
       announcement,
       usageLogs,
+      auditLogs: [],
     },
   };
 }

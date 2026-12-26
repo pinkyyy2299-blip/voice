@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import type {
   AccountPlan,
+  AdminAuditLogEntry,
   AnnouncementTone,
   LicenseKeyRecord,
   LicensePlanType,
@@ -53,7 +54,9 @@ import {
   adminForceLogoutUser,
   adminGenerateLicenseKeys,
   adminToggleUserLock,
+  fetchAdminAuditLogs,
   fetchAdminDashboardData,
+  fetchAdminProfilesPage,
   saveSystemAnnouncement,
 } from '../services/commercialService';
 import {
@@ -121,8 +124,14 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
 
   // Dashboard data
   const [profiles, setProfiles] = useState<UserProfile[]>([]);
+  const [totalProfiles, setTotalProfiles] = useState<number>(0);
+  const [usedPaginatedRpc, setUsedPaginatedRpc] = useState<boolean>(false);
+  const [accountPageOffset, setAccountPageOffset] = useState<number>(0);
+  const [isLoadingAccountPage, setIsLoadingAccountPage] = useState<boolean>(false);
   const [licenseKeys, setLicenseKeys] = useState<LicenseKeyRecord[]>([]);
   const [usageLogs, setUsageLogs] = useState<UsageLogEntry[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AdminAuditLogEntry[]>([]);
+  const [logsSubTab, setLogsSubTab] = useState<'usage' | 'audit'>('usage');
   const [paymentSettings, setPaymentSettings] = useState<PaymentSettings>(() =>
     getDefaultPaymentSettings()
   );
@@ -182,6 +191,34 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
   const detailTargetUserRef = useRef(detailTargetUser);
   detailTargetUserRef.current = detailTargetUser;
 
+  const ADMIN_ACCOUNTS_PAGE_SIZE = 100;
+
+  const loadAccountPage = useCallback(
+    async (opts: { offset: number; search?: string; filter?: AdminAccountFilter }) => {
+      setIsLoadingAccountPage(true);
+      try {
+        const statusParam = opts.filter === 'locked' ? ('locked' as const) : null;
+        const res = await fetchAdminProfilesPage(adminUserRef.current, {
+          search: opts.search?.trim() || undefined,
+          status: statusParam,
+          limit: ADMIN_ACCOUNTS_PAGE_SIZE,
+          offset: opts.offset,
+        });
+        if (!res.ok || !res.data) {
+          onNotifyRef.current('error', 'Không tải được trang tài khoản', res.error);
+          return;
+        }
+        setProfiles(res.data.profiles);
+        setTotalProfiles(res.data.total);
+        setUsedPaginatedRpc(res.data.usedPaginatedRpc);
+        setAccountPageOffset(res.data.offset);
+      } finally {
+        setIsLoadingAccountPage(false);
+      }
+    },
+    []
+  );
+
   const loadData = useCallback(async () => {
     setIsLoading(true);
     try {
@@ -197,8 +234,12 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
         return;
       }
       setProfiles(res.data.profiles);
+      setTotalProfiles(res.data.totalProfiles ?? res.data.profiles.length);
+      setUsedPaginatedRpc(Boolean(res.data.usedPaginatedRpc));
+      setAccountPageOffset(0);
       setLicenseKeys(res.data.licenseKeys);
       setUsageLogs(res.data.usageLogs);
+      setAuditLogs(res.data.auditLogs ?? []);
       setAnnMessage(res.data.announcement.message);
       setAnnTone(res.data.announcement.tone);
       setAnnActive(res.data.announcement.isActive);
@@ -624,9 +665,9 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
     Icon: React.ComponentType<{ className?: string; 'aria-hidden'?: boolean }>;
   }> = [
     { id: 'overview', label: 'Tổng quan & Thông báo', Icon: LayoutDashboard },
-    { id: 'accounts', label: `Tài khoản (${profiles.length})`, Icon: Users },
+    { id: 'accounts', label: `Tài khoản (${totalProfiles || profiles.length})`, Icon: Users },
     { id: 'licenses', label: `Mã kích hoạt (${overviewStats.unusedLicenseKeys})`, Icon: KeyRound },
-    { id: 'logs', label: `Nhật ký (${usageLogs.length})`, Icon: Activity },
+    { id: 'logs', label: `Nhật ký (${usageLogs.length + auditLogs.length})`, Icon: Activity },
     { id: 'payments', label: `Thanh toán VietQR (${paymentOrders.length})`, Icon: QrCode },
     { id: 'replicate', label: 'Chi phí Replicate', Icon: Cpu },
   ];
@@ -1390,20 +1431,45 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
           {activeTab === 'accounts' ? (
             <div className="space-y-4" data-testid="admin-panel-accounts">
               <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-                <div className="relative flex-1 max-w-md">
-                  <Search
-                    className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2"
-                    aria-hidden="true"
-                  />
-                  <input
-                    type="search"
-                    data-testid="admin-account-search"
-                    value={accountQuery}
-                    onChange={(e) => setAccountQuery(e.target.value)}
-                    placeholder="Tìm theo Email hoặc tên tài khoản..."
-                    className="w-full rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-white/10 pl-9 pr-3 py-2 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-cyan-500"
-                  />
-                </div>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (adminUser.authMode === 'supabase') {
+                      void loadAccountPage({
+                        offset: 0,
+                        search: accountQuery,
+                        filter: accountFilter,
+                      });
+                    }
+                  }}
+                  className="flex items-center gap-1.5 flex-1 max-w-md"
+                >
+                  <div className="relative flex-1">
+                    <Search
+                      className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2"
+                      aria-hidden="true"
+                    />
+                    <input
+                      type="search"
+                      data-testid="admin-account-search"
+                      value={accountQuery}
+                      onChange={(e) => setAccountQuery(e.target.value)}
+                      placeholder="Tìm theo Email hoặc tên tài khoản..."
+                      className="w-full rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-white/10 pl-9 pr-3 py-2 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-cyan-500"
+                    />
+                  </div>
+                  {adminUser.authMode === 'supabase' ? (
+                    <button
+                      type="submit"
+                      disabled={isLoadingAccountPage}
+                      data-testid="admin-account-server-search-button"
+                      title="Tìm kiếm trực tiếp trên toàn bộ cơ sở dữ liệu (hỗ trợ > 1.000 tài khoản)"
+                      className="px-3 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold transition-colors disabled:opacity-50 whitespace-nowrap"
+                    >
+                      {isLoadingAccountPage ? 'Đang tìm...' : 'Tìm DB'}
+                    </button>
+                  ) : null}
+                </form>
 
                 <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-white/10">
                   {ACCOUNT_FILTER_OPTIONS.map((opt) => (
@@ -1423,6 +1489,55 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
                   ))}
                 </div>
               </div>
+
+              {adminUser.authMode === 'supabase' && totalProfiles > 0 ? (
+                <div
+                  data-testid="admin-accounts-pagination-bar"
+                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-50/80 dark:bg-slate-950/60 border border-slate-200/80 dark:border-white/10 text-[11px] text-slate-600 dark:text-slate-300"
+                >
+                  <span className="font-mono tabular-nums">
+                    Hiển thị {profiles.length > 0 ? accountPageOffset + 1 : 0}–
+                    {Math.min(totalProfiles, accountPageOffset + profiles.length)} /{' '}
+                    <strong>{totalProfiles.toLocaleString('vi-VN')}</strong> tài khoản
+                    {usedPaginatedRpc ? ' · RPC phân trang an toàn (ẩn token phiên)' : ''}
+                  </span>
+                  {totalProfiles > ADMIN_ACCOUNTS_PAGE_SIZE ? (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={isLoadingAccountPage || accountPageOffset <= 0}
+                        onClick={() =>
+                          void loadAccountPage({
+                            offset: Math.max(0, accountPageOffset - ADMIN_ACCOUNTS_PAGE_SIZE),
+                            search: accountQuery,
+                            filter: accountFilter,
+                          })
+                        }
+                        className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-white/10 hover:bg-slate-200/70 dark:hover:bg-white/10 font-semibold disabled:opacity-40"
+                      >
+                        ← Trang trước
+                      </button>
+                      <button
+                        type="button"
+                        disabled={
+                          isLoadingAccountPage ||
+                          accountPageOffset + ADMIN_ACCOUNTS_PAGE_SIZE >= totalProfiles
+                        }
+                        onClick={() =>
+                          void loadAccountPage({
+                            offset: accountPageOffset + ADMIN_ACCOUNTS_PAGE_SIZE,
+                            search: accountQuery,
+                            filter: accountFilter,
+                          })
+                        }
+                        className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-white/10 hover:bg-slate-200/70 dark:hover:bg-white/10 font-semibold disabled:opacity-40"
+                      >
+                        Trang sau →
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
 
               <div className="rounded-xl border border-slate-200 dark:border-white/10 overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
@@ -1951,62 +2066,163 @@ export const AdminDashboardModal: React.FC<AdminDashboardModalProps> = ({
             </div>
           ) : null}
 
-          {/* ================= TAB 4: RECENT USAGE LOGS (LAST 50) ================= */}
+          {/* ================= TAB 4: RECENT USAGE LOGS & ADMIN AUDIT LOGS ================= */}
           {activeTab === 'logs' ? (
             <div className="space-y-3" data-testid="admin-panel-logs">
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Hiển thị tối đa 50 thao tác gần nhất toàn hệ thống để giám sát hành vi bất thường.
-                </p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-white/10">
+                  <button
+                    type="button"
+                    data-testid="admin-logs-subtab-usage"
+                    onClick={() => setLogsSubTab('usage')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                      logsSubTab === 'usage'
+                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-50 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    Nhật ký sử dụng ({usageLogs.length})
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="admin-logs-subtab-audit"
+                    onClick={() => setLogsSubTab('audit')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                      logsSubTab === 'audit'
+                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-50 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    Nhật ký Quản trị ({auditLogs.length})
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {logsSubTab === 'usage'
+                      ? 'Hiển thị tối đa 50 thao tác người dùng gần nhất toàn hệ thống.'
+                      : 'Nhật ký bất biến các thao tác gia hạn, đổi gói, khóa tài khoản, tạo/xóa License Key.'}
+                  </p>
+                  {logsSubTab === 'audit' && adminUser.authMode === 'supabase' ? (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const fresh = await fetchAdminAuditLogs(adminUserRef.current, 80);
+                        setAuditLogs(fresh);
+                        onNotify('info', `Đã làm mới ${fresh.length} bản ghi nhật ký quản trị`);
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-white/10 hover:bg-slate-100 dark:hover:bg-white/10 text-xs font-semibold text-slate-600 dark:text-slate-300 whitespace-nowrap"
+                    >
+                      <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                      Làm mới
+                    </button>
+                  ) : null}
+                </div>
               </div>
 
-              <div className="rounded-xl border border-slate-200 dark:border-white/10 overflow-x-auto">
-                <table className="w-full text-left border-collapse text-xs">
-                  <thead>
-                    <tr className="bg-slate-50 dark:bg-slate-950/70 border-b border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-400">
-                      <th className="py-2.5 px-3.5 font-semibold">Thời gian</th>
-                      <th className="py-2.5 px-3.5 font-semibold">Người dùng</th>
-                      <th className="py-2.5 px-3.5 font-semibold">Hành động</th>
-                      <th className="py-2.5 px-3.5 font-semibold text-right">Thời lượng Video</th>
-                      <th className="py-2.5 px-3.5 font-semibold">Chi tiết</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200/80 dark:divide-white/5">
-                    {usageLogs.length === 0 ? (
-                      <tr>
-                        <td colSpan={5} className="py-10 text-center text-slate-500 dark:text-slate-400">
-                          Chưa ghi nhận thao tác nào. Khi người dùng dịch kịch bản, phân tích video, tạo giọng TTS hoặc xuất video, nhật ký sẽ tự động xuất hiện tại đây.
-                        </td>
+              {logsSubTab === 'usage' ? (
+                <div className="rounded-xl border border-slate-200 dark:border-white/10 overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 dark:bg-slate-950/70 border-b border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-400">
+                        <th className="py-2.5 px-3.5 font-semibold">Thời gian</th>
+                        <th className="py-2.5 px-3.5 font-semibold">Người dùng</th>
+                        <th className="py-2.5 px-3.5 font-semibold">Hành động</th>
+                        <th className="py-2.5 px-3.5 font-semibold text-right">Thời lượng Video</th>
+                        <th className="py-2.5 px-3.5 font-semibold">Chi tiết</th>
                       </tr>
-                    ) : (
-                      usageLogs.map((entry) => (
-                        <tr
-                          key={entry.id}
-                          className="hover:bg-slate-50/70 dark:hover:bg-slate-800/35 transition-colors"
-                        >
-                          <td className="py-2.5 px-3.5 font-mono tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                            {formatDateTimeVN(entry.createdAt)}
-                          </td>
-                          <td className="py-2.5 px-3.5 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                            {entry.userEmail}
-                          </td>
-                          <td className="py-2.5 px-3.5 font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap">
-                            {ACTION_LABELS[entry.action] || entry.action}
-                          </td>
-                          <td className="py-2.5 px-3.5 font-mono tabular-nums text-right text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                            {typeof entry.videoDurationSec === 'number'
-                              ? `${entry.videoDurationSec.toFixed(1)}s`
-                              : '—'}
-                          </td>
-                          <td className="py-2.5 px-3.5 text-slate-500 dark:text-slate-400 max-w-[260px] truncate">
-                            {entry.detail || '—'}
+                    </thead>
+                    <tbody className="divide-y divide-slate-200/80 dark:divide-white/5">
+                      {usageLogs.length === 0 ? (
+                        <tr>
+                          <td colSpan={5} className="py-10 text-center text-slate-500 dark:text-slate-400">
+                            Chưa ghi nhận thao tác nào. Khi người dùng dịch kịch bản, phân tích video, tạo giọng TTS hoặc xuất video, nhật ký sẽ tự động xuất hiện tại đây.
                           </td>
                         </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
+                      ) : (
+                        usageLogs.map((entry) => (
+                          <tr
+                            key={entry.id}
+                            className="hover:bg-slate-50/70 dark:hover:bg-slate-800/35 transition-colors"
+                          >
+                            <td className="py-2.5 px-3.5 font-mono tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                              {formatDateTimeVN(entry.createdAt)}
+                            </td>
+                            <td className="py-2.5 px-3.5 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                              {entry.userEmail}
+                            </td>
+                            <td className="py-2.5 px-3.5 font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                              {ACTION_LABELS[entry.action] || entry.action}
+                            </td>
+                            <td className="py-2.5 px-3.5 font-mono tabular-nums text-right text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                              {typeof entry.videoDurationSec === 'number'
+                                ? `${entry.videoDurationSec.toFixed(1)}s`
+                                : '—'}
+                            </td>
+                            <td className="py-2.5 px-3.5 text-slate-500 dark:text-slate-400 max-w-[260px] truncate">
+                              {entry.detail || '—'}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <div
+                  data-testid="admin-audit-logs-table"
+                  className="rounded-xl border border-slate-200 dark:border-white/10 overflow-x-auto"
+                >
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 dark:bg-slate-950/70 border-b border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-400">
+                        <th className="py-2.5 px-3.5 font-semibold">Thời gian</th>
+                        <th className="py-2.5 px-3.5 font-semibold">Quản trị viên</th>
+                        <th className="py-2.5 px-3.5 font-semibold">Hành động</th>
+                        <th className="py-2.5 px-3.5 font-semibold">Đối tượng</th>
+                        <th className="py-2.5 px-3.5 font-semibold">Thông tin chi tiết</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200/80 dark:divide-white/5">
+                      {auditLogs.length === 0 ? (
+                        <tr>
+                          <td colSpan={5} className="py-10 text-center text-slate-500 dark:text-slate-400">
+                            Chưa có bản ghi Nhật ký Quản trị nào (hoặc chưa chạy migration <code className="font-mono">20261226_commercial_hardening.sql</code> trên Supabase).
+                          </td>
+                        </tr>
+                      ) : (
+                        auditLogs.map((entry) => (
+                          <tr
+                            key={entry.id}
+                            className="hover:bg-slate-50/70 dark:hover:bg-slate-800/35 transition-colors"
+                          >
+                            <td className="py-2.5 px-3.5 font-mono tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                              {formatDateTimeVN(entry.createdAt)}
+                            </td>
+                            <td className="py-2.5 px-3.5 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                              {entry.adminEmail}
+                            </td>
+                            <td className="py-2.5 px-3.5 whitespace-nowrap">
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-cyan-500/12 border border-cyan-500/25 text-cyan-800 dark:text-[#22D3EE] font-mono text-[11px] font-semibold">
+                                {entry.action}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-3.5 font-mono text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                              {entry.targetType}
+                              {entry.targetId ? `:${entry.targetId.slice(0, 12)}` : ''}
+                            </td>
+                            <td className="py-2.5 px-3.5 font-mono text-[11px] text-slate-500 dark:text-slate-400 max-w-[300px] truncate">
+                              {Object.keys(entry.metadata).length > 0
+                                ? JSON.stringify(entry.metadata)
+                                : '—'}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
           ) : null}
 
