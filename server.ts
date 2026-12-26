@@ -2,6 +2,7 @@ import 'dotenv/config';
 import aiRouterHandler, { type VercelLikeRequest, type VercelLikeResponse } from './api/ai.ts';
 import { hasConfiguredGeminiFreeBudget, hasGeminiOperationalControls } from './server/geminiFreeBudget.ts';
 import { getFreeAiProviderAvailability } from './server/freeAiProviders.ts';
+import { randomUUID } from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs/promises';
 import path from 'path';
@@ -119,13 +120,24 @@ function sendEngineError(
 const app = express();
 app.disable('x-powered-by');
 
-// Global HTTP security headers for API & SPA responses (X-Frame-Options only in prod so dev preview iframe works)
-app.use((_req: Request, res: Response, next: NextFunction) => {
+const PROD_CSP_HEADER =
+  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https://img.vietqr.io https://*.supabase.co; media-src 'self' data: blob:; connect-src 'self' data: blob: https://*.supabase.co wss://*.supabase.co https://generativelanguage.googleapis.com https://api.groq.com https://replicate.delivery https://*.replicate.delivery; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+
+// Global HTTP security headers & X-Request-Id correlation for API & SPA responses
+app.use((req: Request, res: Response, next: NextFunction) => {
+  const incomingId = req.header('x-request-id')?.trim();
+  const requestId =
+    incomingId && /^[a-zA-Z0-9._:-]{6,64}$/.test(incomingId) ? incomingId : randomUUID();
+  res.locals.requestId = requestId;
+  res.setHeader('X-Request-Id', requestId);
   res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   if (IS_PROD) {
     res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    res.setHeader('Content-Security-Policy', PROD_CSP_HEADER);
   }
-  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   next();
 });
 
@@ -1388,6 +1400,7 @@ app.use('/api', (err: unknown, req: Request, res: Response, next: NextFunction) 
       : String(err);
   const rawStack = err instanceof Error && typeof err.stack === 'string' ? err.stack : undefined;
   console.error('[API_ERROR]', {
+    requestId: res.locals.requestId,
     method: req.method,
     path: req.originalUrl?.split('?')[0] || req.path,
     status,

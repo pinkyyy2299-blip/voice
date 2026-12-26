@@ -30,7 +30,7 @@ import {
   type TranscribedMediaStageResult,
 } from '../server/geminiEngine.ts';
 import { getGeminiFreeBudgetStatus, reserveGeminiFreeBudget, setGeminiProjectOpsBlock, manageGeminiJobSlot } from '../server/geminiFreeBudget.ts';
-import { azureTranslateTranscript, azureSynthesizeKhmer, canUseFreeAiProviders, FreeAiProviderError } from '../server/freeAiProviders.ts';
+import { azureTranslateTranscript, azureSynthesizeKhmer, canUseFreeAiProviders, getFreeAiQuotaStatus, FreeAiProviderError } from '../server/freeAiProviders.ts';
 import { enforceZeroConfigTrialAccess } from '../server/zeroConfigTrialGuard.ts';
 import type { GlossaryEntry, SpeakerDetectionMode, VisualKeyframe } from '../src/types.ts';
 import type { ModelTaskPurpose } from '../src/utils/geminiModelSelector.ts';
@@ -474,6 +474,8 @@ export default async function handler(
           sendJson(res,200,await setGeminiProjectOpsBlock(auth,body.keySha256,body.blocked));
         } else if (body.task === 'gemini-ops-job') {
           sendJson(res,200,await manageGeminiJobSlot(auth,body.keySha256,body.jobId,body.action));
+        } else if (body.task === 'free-provider-budget-status') {
+          sendJson(res, 200, await getFreeAiQuotaStatus(auth));
         } else if (body.task === 'translate-transcript') {
           const result = await azureTranslateTranscript(auth, body.transcript as TranscribedMediaStageResult);
           sendJson(res, 200, result);
