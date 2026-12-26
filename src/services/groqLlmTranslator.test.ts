@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  autoCastCharactersWithGroqLlm,
   translateTranscriptWithGroqLlm,
   translateVietnameseScriptWithGroqLlm,
 } from './groqLlmTranslator.ts';
@@ -162,3 +163,55 @@ test('translateVietnameseScriptWithGroqLlm produces structured Khmer lines and c
   assert.match(out.lines[0].khmerText, /[\u1780-\u17FF]/u);
   resetDailyQuotaTracker();
 });
+
+test('autoCastCharactersWithGroqLlm enforces hard gender-locked Gemini voices and avoids duplicate voices across characters', async () => {
+  resetDailyQuotaTracker();
+  const mockFetch = (async () =>
+    new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                castingRationale: 'Phân giọng theo giới tính & vai diễn',
+                relationship: 'Anh em bán hàng',
+                characters: [
+                  // Deliberately hallucinated wrong-gender voice ("Kore" for male) + duplicate "Kore" for two females
+                  { name: 'Anh Nam', socialRole: 'Chủ shop', gender: 'Nam', ageGroup: 'Trung niên', voiceId: 'Kore', actingDirection: 'Trầm ấm' },
+                  { name: 'Chị Lan', socialRole: 'Khách hàng', gender: 'Nữ', ageGroup: 'Trẻ', voiceId: 'Puck', actingDirection: 'Tươi vui' },
+                  { name: 'Cô Mai', socialRole: 'Nhân viên', gender: 'Nữ', ageGroup: 'Trung niên', voiceId: 'Kore', actingDirection: 'Nhẹ nhàng' },
+                ],
+              }),
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    )) as typeof fetch;
+
+  const res = await autoCastCharactersWithGroqLlm({
+    apiKey: 'gsk_autocast_test_key_123456789',
+    context: 'market_sales',
+    voiceMode: 'dual',
+    characterNames: ['Anh Nam', 'Chị Lan', 'Cô Mai'],
+    lines: [
+      { characterName: 'Anh Nam', khmerText: 'សួស្តីបង', vietnameseMeaning: 'Chào anh chị', emotion: 'vui vẻ' },
+      { characterName: 'Chị Lan', khmerText: 'តម្លៃប៉ុន្មាន?', vietnameseMeaning: 'Giá bao nhiêu?', emotion: 'tò mò' },
+      { characterName: 'Cô Mai', khmerText: 'តម្លៃពិសេសថ្ងៃនេះ!', vietnameseMeaning: 'Giá ưu đãi hôm nay!', emotion: 'hào hứng' },
+    ],
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(res.characters.length, 3);
+  const maleVoice = res.characters[0].voiceId;
+  const femaleVoice1 = res.characters[1].voiceId;
+  const femaleVoice2 = res.characters[2].voiceId;
+
+  assert.ok(['Puck', 'Charon', 'Fenrir', 'Orus'].includes(maleVoice), `Expected male voice, got ${maleVoice}`);
+  assert.ok(['Kore', 'Aoede', 'Zephyr', 'Leda'].includes(femaleVoice1), `Expected female voice, got ${femaleVoice1}`);
+  assert.ok(['Kore', 'Aoede', 'Zephyr', 'Leda'].includes(femaleVoice2), `Expected female voice, got ${femaleVoice2}`);
+  assert.notEqual(femaleVoice1, femaleVoice2, 'Two female characters must receive distinct Gemini voices');
+  assert.equal(res.modelUsed, 'groq/llama-3.3-70b-versatile');
+  resetDailyQuotaTracker();
+});
+

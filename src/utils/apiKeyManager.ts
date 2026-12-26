@@ -114,7 +114,15 @@ export function loadApiKeyState(): ApiKeyState {
       parsed.activeKeyId === SYSTEM_KEY_ID ||
       validKeys.some((k) => k.id === parsed.activeKeyId);
 
-    const groqApiKey = sanitizeGroqApiKey(parsed.groqApiKey);
+    const groqList = getOrderedGroqApiKeys({
+      groqApiKey: sanitizeGroqApiKey(parsed.groqApiKey),
+      groqApiKeys: Array.isArray(parsed.groqApiKeys)
+        ? parsed.groqApiKeys.filter((v): v is string => typeof v === 'string')
+        : undefined,
+    });
+    const groqApiKey = groqList[0];
+    const azureSpeechKey = sanitizeAzureSpeechKey(parsed.azureSpeechKey);
+    const azureSpeechRegion = sanitizeAzureSpeechRegion(parsed.azureSpeechRegion);
 
     return {
       keys: validKeys,
@@ -126,11 +134,16 @@ export function loadApiKeyState(): ApiKeyState {
         typeof parsed.autoRotateOn429 === 'boolean' ? parsed.autoRotateOn429 : true,
       systemKeyMeta,
       ...(groqApiKey ? { groqApiKey } : {}),
+      ...(groqList.length > 1 ? { groqApiKeys: groqList } : {}),
+      ...(azureSpeechKey ? { azureSpeechKey } : {}),
+      ...(azureSpeechRegion ? { azureSpeechRegion } : {}),
     };
   } catch {
     return DEFAULT_API_KEY_STATE;
   }
 }
+
+export const MAX_GROQ_POOL_KEYS = 5;
 
 /**
  * Sanitizes an optional personal Groq API key for storage (trim, <= 256 chars, no whitespace/newlines).
@@ -155,6 +168,104 @@ export function isValidGroqApiKeyFormat(raw: string): boolean {
     !/[\s\r\n]/.test(trimmed) &&
     trimmed.startsWith('gsk_')
   );
+}
+
+/**
+ * Parses 1–5 personal Groq API keys pasted on separate lines, commas, or spaces.
+ */
+export function parseGroqApiKeysInput(rawInput: string): {
+  keys: string[];
+  invalidCount: number;
+  duplicateCount: number;
+  overflowCount: number;
+} {
+  const tokens = (rawInput || '')
+    .split(/[\r\n,;]+/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  const seen = new Set<string>();
+  const keys: string[] = [];
+  let invalidCount = 0;
+  let duplicateCount = 0;
+  let overflowCount = 0;
+
+  for (const token of tokens) {
+    // Allow optional label prefixes like "Groq 1: gsk_..."
+    const gskMatch = token.match(/\bgsk_[A-Za-z0-9_-]{16,}\b/);
+    const candidate = gskMatch ? gskMatch[0] : token;
+    if (!isValidGroqApiKeyFormat(candidate)) {
+      invalidCount += 1;
+      continue;
+    }
+    if (seen.has(candidate)) {
+      duplicateCount += 1;
+      continue;
+    }
+    if (keys.length >= MAX_GROQ_POOL_KEYS) {
+      overflowCount += 1;
+      continue;
+    }
+    seen.add(candidate);
+    keys.push(candidate);
+  }
+
+  return { keys, invalidCount, duplicateCount, overflowCount };
+}
+
+/**
+ * Returns up to 5 deduplicated personal Groq API keys ordered with primary `groqApiKey` first.
+ */
+export function getOrderedGroqApiKeys(
+  state?: Pick<ApiKeyState, 'groqApiKey' | 'groqApiKeys'> | null
+): string[] {
+  if (!state) return [];
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  const pushValid = (candidate: unknown) => {
+    if (ordered.length >= MAX_GROQ_POOL_KEYS) return;
+    const clean = sanitizeGroqApiKey(candidate);
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    ordered.push(clean);
+  };
+  pushValid(state.groqApiKey);
+  if (Array.isArray(state.groqApiKeys)) {
+    for (const k of state.groqApiKeys) pushValid(k);
+  }
+  return ordered;
+}
+
+/**
+ * Sanitizes an optional personal Azure Speech F0 subscription key (16..256 chars, no whitespace).
+ */
+export function sanitizeAzureSpeechKey(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length < 16 || trimmed.length > 256 || /[\s\r\n]/.test(trimmed)) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+export function isValidAzureSpeechKeyFormat(raw: string): boolean {
+  return Boolean(sanitizeAzureSpeechKey(raw));
+}
+
+/**
+ * Sanitizes an Azure Speech region slug (e.g. 'southeastasia', 'eastus', 'eastasia').
+ */
+export function sanitizeAzureSpeechRegion(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const normalized = raw.trim().toLowerCase();
+  if (!/^[a-z0-9]{2,32}$/.test(normalized)) {
+    return undefined;
+  }
+  return normalized;
+}
+
+export function isValidAzureSpeechRegion(raw: string): boolean {
+  return Boolean(sanitizeAzureSpeechRegion(raw));
 }
 
 export function saveApiKeyState(state: ApiKeyState): void {
@@ -634,13 +745,19 @@ export interface ApiKeyBackupPayload {
     key: string;
   }>;
   groqApiKey?: string;
+  groqApiKeys?: string[];
+  azureSpeechKey?: string;
+  azureSpeechRegion?: string;
 }
 
 /**
  * Serializes ONLY user BYOK keys (never server environment secrets) into a portable JSON backup.
  */
 export function buildApiKeysBackupJson(state: ApiKeyState): string {
-  const cleanGroqKey = sanitizeGroqApiKey(state.groqApiKey);
+  const groqList = getOrderedGroqApiKeys(state);
+  const cleanGroqKey = groqList[0];
+  const cleanAzKey = sanitizeAzureSpeechKey(state.azureSpeechKey);
+  const cleanAzRegion = sanitizeAzureSpeechRegion(state.azureSpeechRegion);
   const payload: ApiKeyBackupPayload = {
     schemaVersion: 1,
     app: 'khmer-ai-voice-studio-pro',
@@ -651,6 +768,9 @@ export function buildApiKeysBackupJson(state: ApiKeyState): string {
       key: k.key,
     })),
     ...(cleanGroqKey ? { groqApiKey: cleanGroqKey } : {}),
+    ...(groqList.length > 1 ? { groqApiKeys: groqList } : {}),
+    ...(cleanAzKey ? { azureSpeechKey: cleanAzKey } : {}),
+    ...(cleanAzRegion ? { azureSpeechRegion: cleanAzRegion } : {}),
   };
   return JSON.stringify(payload, null, 2);
 }
@@ -662,6 +782,9 @@ export interface BackupRestoreResult {
   invalidCount: number;
   autoRotateOn429?: boolean;
   groqApiKey?: string;
+  groqApiKeys?: string[];
+  azureSpeechKey?: string;
+  azureSpeechRegion?: string;
 }
 
 export interface BackupRestoreError {
@@ -699,6 +822,9 @@ export function parseApiKeysBackupJson(
   let rawEntries: unknown[];
   let autoRotateOn429: boolean | undefined;
   let groqApiKey: string | undefined;
+  let groqApiKeys: string[] | undefined;
+  let azureSpeechKey: string | undefined;
+  let azureSpeechRegion: string | undefined;
 
   if (Array.isArray(parsed)) {
     rawEntries = parsed;
@@ -708,7 +834,18 @@ export function parseApiKeysBackupJson(
     if (typeof obj.autoRotateOn429 === 'boolean') {
       autoRotateOn429 = obj.autoRotateOn429;
     }
-    groqApiKey = sanitizeGroqApiKey(obj.groqApiKey);
+    const mergedGroq = getOrderedGroqApiKeys({
+      groqApiKey: sanitizeGroqApiKey(obj.groqApiKey),
+      groqApiKeys: Array.isArray(obj.groqApiKeys)
+        ? obj.groqApiKeys.filter((v): v is string => typeof v === 'string')
+        : undefined,
+    });
+    if (mergedGroq.length > 0) {
+      groqApiKey = mergedGroq[0];
+      if (mergedGroq.length > 1) groqApiKeys = mergedGroq;
+    }
+    azureSpeechKey = sanitizeAzureSpeechKey(obj.azureSpeechKey);
+    azureSpeechRegion = sanitizeAzureSpeechRegion(obj.azureSpeechRegion);
   } else {
     return {
       ok: false,
@@ -764,6 +901,9 @@ export function parseApiKeysBackupJson(
     invalidCount,
     autoRotateOn429,
     ...(groqApiKey ? { groqApiKey } : {}),
+    ...(groqApiKeys ? { groqApiKeys } : {}),
+    ...(azureSpeechKey ? { azureSpeechKey } : {}),
+    ...(azureSpeechRegion ? { azureSpeechRegion } : {}),
   };
 }
 

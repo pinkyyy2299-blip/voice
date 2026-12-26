@@ -476,3 +476,153 @@ export async function translateVietnameseScriptWithGroqLlm(params: {
     autoFallbackUsed: true,
   };
 }
+
+const GROQ_CAST_MALE_VOICES = ['Puck', 'Charon', 'Fenrir', 'Orus'] as const;
+const GROQ_CAST_FEMALE_VOICES = ['Kore', 'Aoede', 'Zephyr', 'Leda'] as const;
+
+function pickGenderSafeVoice(
+  rawVoice: unknown,
+  isFemale: boolean,
+  usedVoices: Set<string>
+): string {
+  const allowed: readonly string[] = isFemale ? GROQ_CAST_FEMALE_VOICES : GROQ_CAST_MALE_VOICES;
+  const normalized = typeof rawVoice === 'string' ? rawVoice.trim() : '';
+  const exact = allowed.find((v) => v.toLowerCase() === normalized.toLowerCase());
+  if (exact && !usedVoices.has(exact)) {
+    usedVoices.add(exact);
+    return exact;
+  }
+  const unused = allowed.find((v) => !usedVoices.has(v));
+  const chosen = unused ?? exact ?? allowed[0];
+  usedVoices.add(chosen);
+  return chosen;
+}
+
+/**
+ * Offloads Step 2 character voice auto-casting (`autoCastCharacters`) to Groq LLM
+ * while strictly enforcing gender-locked Gemini voice IDs and anti-collision.
+ */
+export async function autoCastCharactersWithGroqLlm(params: {
+  apiKey: string;
+  lines: Array<{
+    characterName: string;
+    khmerText: string;
+    vietnameseMeaning: string;
+    emotion: string;
+  }>;
+  context: ScriptContextId;
+  voiceMode: 'single' | 'dual';
+  characterNames: string[];
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+}): Promise<{
+  castingRationale: string;
+  relationship?: string;
+  characters: Array<{
+    name: string;
+    voiceId: string;
+    gender: string;
+    ageGroup: string;
+    ageRange?: string;
+    socialRole?: string;
+    relationship?: string;
+    toneStyle?: string;
+    analysisReason?: string;
+    defaultTone?: string;
+    actingDirection?: string;
+  }>;
+  modelUsed: string;
+  autoFallbackUsed: boolean;
+}> {
+  const names =
+    Array.isArray(params.characterNames) && params.characterNames.length > 0
+      ? params.characterNames.map((n) => n.trim()).filter(Boolean).slice(0, 4)
+      : [...new Set(params.lines.map((l) => l.characterName?.trim()).filter(Boolean))].slice(0, 4);
+
+  if (names.length === 0) {
+    throw new Error('Không có nhân vật nào để tự động phân vai.');
+  }
+
+  const systemPrompt = [
+    'You are a Cambodian Khmer voice-over casting director.',
+    'Assign each character a natural gender, ageGroup, acting direction, and one Gemini TTS voiceId.',
+    'MALE voices ONLY: Puck, Charon, Fenrir, Orus. FEMALE voices ONLY: Kore, Aoede, Zephyr, Leda.',
+    'Never assign a female voice to a male character or vice versa. Give distinct characters distinct voices when possible.',
+    'Return ONLY a strict JSON object:',
+    '{"castingRationale":"...","relationship":"...","characters":[{"name":"...","voiceId":"Puck|Charon|Fenrir|Orus|Kore|Aoede|Zephyr|Leda","gender":"Nam|Nữ","ageGroup":"Trẻ|Trung niên|Lớn tuổi","socialRole":"...","toneStyle":"...","defaultTone":"...","actingDirection":"...","analysisReason":"..."}]}',
+  ].join('\n');
+
+  const userPrompt = JSON.stringify({
+    context: params.context,
+    voiceMode: params.voiceMode,
+    characterNames: names,
+    sampleLines: params.lines.slice(0, 24),
+  });
+
+  const { data, modelUsed } = await callGroqChatJson({
+    apiKey: params.apiKey,
+    systemPrompt,
+    userPrompt,
+    signal: params.signal,
+    fetchImpl: params.fetchImpl,
+  });
+
+  const rawChars = Array.isArray(data.characters) ? data.characters : [];
+  const usedVoices = new Set<string>();
+  const resolved = names.map((targetName, idx) => {
+    const matched = rawChars.find(
+      (c): c is Record<string, unknown> =>
+        Boolean(c && typeof c === 'object') &&
+        typeof (c as Record<string, unknown>).name === 'string' &&
+        ((c as Record<string, unknown>).name as string).trim().toLowerCase() ===
+          targetName.toLowerCase()
+    ) ?? (rawChars[idx] && typeof rawChars[idx] === 'object' ? (rawChars[idx] as Record<string, unknown>) : {});
+
+    const rawGender = typeof matched.gender === 'string' ? matched.gender.trim() : '';
+    const isFemale = /nữ|female|woman|girl|chị|cô|bà|em gái/i.test(rawGender) || (!rawGender && idx % 2 === 1);
+    const voiceId = pickGenderSafeVoice(matched.voiceId, isFemale, usedVoices);
+
+    return {
+      name: targetName,
+      voiceId,
+      gender: isFemale ? 'Nữ' : 'Nam',
+      ageGroup:
+        typeof matched.ageGroup === 'string' && matched.ageGroup.trim()
+          ? matched.ageGroup.trim()
+          : 'Trung niên',
+      ...(typeof matched.ageRange === 'string' && matched.ageRange.trim()
+        ? { ageRange: matched.ageRange.trim() }
+        : {}),
+      ...(typeof matched.socialRole === 'string' && matched.socialRole.trim()
+        ? { socialRole: matched.socialRole.trim() }
+        : {}),
+      ...(typeof matched.toneStyle === 'string' && matched.toneStyle.trim()
+        ? { toneStyle: matched.toneStyle.trim() }
+        : {}),
+      ...(typeof matched.analysisReason === 'string' && matched.analysisReason.trim()
+        ? { analysisReason: matched.analysisReason.trim() }
+        : {}),
+      defaultTone:
+        typeof matched.defaultTone === 'string' && matched.defaultTone.trim()
+          ? matched.defaultTone.trim()
+          : 'Tự nhiên, rõ ràng',
+      actingDirection:
+        typeof matched.actingDirection === 'string' && matched.actingDirection.trim()
+          ? matched.actingDirection.trim()
+          : 'Nhịp thoại tự nhiên, nhấn nhá rõ ý',
+    };
+  });
+
+  return {
+    castingRationale:
+      typeof data.castingRationale === 'string' && data.castingRationale.trim()
+        ? data.castingRationale.trim()
+        : `Đã phân vai tự động bằng Groq LLM (${modelUsed}) để giảm tải Gemini.`,
+    ...(typeof data.relationship === 'string' && data.relationship.trim()
+      ? { relationship: data.relationship.trim() }
+      : {}),
+    characters: resolved,
+    modelUsed,
+    autoFallbackUsed: true,
+  };
+}

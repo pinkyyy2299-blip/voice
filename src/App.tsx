@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   AudioLines,
   Crown,
+  Gauge,
   History,
   Loader2,
   Menu,
@@ -92,7 +93,11 @@ import {
   requeueFailedBatchItems,
   type BatchQueueItem,
 } from './utils/batchQueue';
-import { recordApiQuotaEvent } from './utils/dailyQuotaTracker';
+import {
+  getDailyQuotaSnapshot,
+  recordApiQuotaEvent,
+  subscribeDailyQuota,
+} from './utils/dailyQuotaTracker';
 import {
   cloneLineTimingMetrics,
   cloneScriptSnapshot,
@@ -150,7 +155,10 @@ import {
   formatCountdownMs,
   getActiveKeyCandidate,
   getEarliestCooldownRecoveryMs,
+  getOrderedGroqApiKeys,
   resolvePoolStatus,
+  sanitizeAzureSpeechKey,
+  sanitizeAzureSpeechRegion,
   summarizeApiKeyVaultCounts,
   summarizePoolHealth,
   SYSTEM_KEY_ID,
@@ -209,10 +217,14 @@ import {
   detectMediaSpeakersInline,
   fetchAvailableAnalysisModels,
   fetchZeroConfigStatus,
+  getPreferGroqLlmOffload,
+  getPreferPersonalAzureTts,
   isAbortError,
   isZeroConfigTerminalError,
   registerApiKeyExecutionContext,
   setActiveZeroConfigJobId,
+  setPreferGroqLlmOffload,
+  setPreferPersonalAzureTts,
   setServerHasSystemApiKey,
   setFreeAiProviderAvailability,
   beginGeminiManagedVideoJob,
@@ -235,7 +247,7 @@ import {
   buildGroqTranscriptForGeminiStep1B,
   GROQ_MAX_AUDIO_BYTES,
   scrubGroqErrorText,
-  transcribeAudioWithGroqWhisper,
+  transcribeAudioWithGroqKeyPool,
 } from './services/groqSttClient';
 import {
   buildInitialModelQueue,
@@ -672,6 +684,19 @@ export default function App() {
   const [autoPilotEnabled, setAutoPilotEnabled] = useState<boolean>(loadInitialAutoPilot);
   const autoPilotEnabledRef = useRef<boolean>(autoPilotEnabled);
   autoPilotEnabledRef.current = autoPilotEnabled;
+  const [preferGroqLlmOffload, setPreferGroqLlmOffloadState] = useState<boolean>(() =>
+    getPreferGroqLlmOffload()
+  );
+  const [preferPersonalAzureTts, setPreferPersonalAzureTtsState] = useState<boolean>(() =>
+    getPreferPersonalAzureTts()
+  );
+  const [topBarQuotaSnapshot, setTopBarQuotaSnapshot] = useState(() => getDailyQuotaSnapshot());
+
+  useEffect(() => {
+    const syncQuota = () => setTopBarQuotaSnapshot(getDailyQuotaSnapshot());
+    const unsub = subscribeDailyQuota(syncQuota);
+    return () => unsub();
+  }, []);
   const [translationQuality, setTranslationQuality] = useState<TranslationQualityMode>(
     loadInitialTranslationQuality
   );
@@ -1320,12 +1345,28 @@ export default function App() {
         const resolvedGlossary = Array.isArray(vault.settings.glossary)
           ? sanitizeGlossaryEntries(vault.settings.glossary)
           : [];
+        const resolvedPreferGroqLlm =
+          typeof vault.settings.preferGroqLlmOffload === 'boolean'
+            ? vault.settings.preferGroqLlmOffload
+            : getPreferGroqLlmOffload();
+        const resolvedPreferPersonalAzure =
+          typeof vault.settings.preferPersonalAzureTts === 'boolean'
+            ? vault.settings.preferPersonalAzureTts
+            : getPreferPersonalAzureTts();
 
         if (typeof vault.settings.autoAnalyzeOnDrop === 'boolean') {
           setAutoAnalyzeOnDrop(resolvedAutoAnalyze);
         }
         if (typeof vault.settings.autoSaveVideoEnabled === 'boolean') {
           setAutoSaveVideoEnabled(resolvedAutoSave);
+        }
+        if (typeof vault.settings.preferGroqLlmOffload === 'boolean') {
+          setPreferGroqLlmOffload(resolvedPreferGroqLlm);
+          setPreferGroqLlmOffloadState(resolvedPreferGroqLlm);
+        }
+        if (typeof vault.settings.preferPersonalAzureTts === 'boolean') {
+          setPreferPersonalAzureTts(resolvedPreferPersonalAzure);
+          setPreferPersonalAzureTtsState(resolvedPreferPersonalAzure);
         }
         glossaryRef.current = resolvedGlossary;
         setGlossary(resolvedGlossary);
@@ -1336,9 +1377,13 @@ export default function App() {
           userId: targetUserId,
           autoRotateOn429: vault.apiKeyState.autoRotateOn429,
           keys: vault.apiKeyState.keys.map((k) => [k.id, k.label, k.key]),
-          groqApiKey: vault.apiKeyState.groqApiKey || '',
+          groqApiKeys: getOrderedGroqApiKeys(vault.apiKeyState),
+          azureSpeechKey: vault.apiKeyState.azureSpeechKey || '',
+          azureSpeechRegion: vault.apiKeyState.azureSpeechRegion || '',
           autoAnalyzeOnDrop: resolvedAutoAnalyze,
           autoSaveVideoEnabled: resolvedAutoSave,
+          preferGroqLlmOffload: resolvedPreferGroqLlm,
+          preferPersonalAzureTts: resolvedPreferPersonalAzure,
           theme,
           glossary: resolvedGlossary,
         });
@@ -1393,9 +1438,13 @@ export default function App() {
       userId,
       autoRotateOn429: apiKeyState.autoRotateOn429,
       keys: apiKeyState.keys.map((k) => [k.id, k.label, k.key]),
-      groqApiKey: apiKeyState.groqApiKey || '',
+      groqApiKeys: getOrderedGroqApiKeys(apiKeyState),
+      azureSpeechKey: apiKeyState.azureSpeechKey || '',
+      azureSpeechRegion: apiKeyState.azureSpeechRegion || '',
       autoAnalyzeOnDrop,
       autoSaveVideoEnabled,
+      preferGroqLlmOffload,
+      preferPersonalAzureTts,
       theme,
       glossary,
     });
@@ -1417,6 +1466,8 @@ export default function App() {
       void syncAccountVault(userId, apiKeyStateRef.current, {
         autoAnalyzeOnDrop,
         autoSaveVideoEnabled,
+        preferGroqLlmOffload,
+        preferPersonalAzureTts,
         theme,
         glossary: glossaryRef.current,
       }).then((res) => {
@@ -1442,6 +1493,8 @@ export default function App() {
     apiKeyState,
     autoAnalyzeOnDrop,
     autoSaveVideoEnabled,
+    preferGroqLlmOffload,
+    preferPersonalAzureTts,
     theme,
     glossary,
   ]);
@@ -2988,14 +3041,67 @@ export default function App() {
         const next = { ...prev };
         if (cleaned) {
           next.groqApiKey = cleaned;
+          delete next.groqApiKeys;
         } else {
           delete next.groqApiKey;
+          delete next.groqApiKeys;
         }
         return next;
       });
     },
     [updateApiKeyStateSync]
   );
+
+  const handleUpdateGroqApiKeys = useCallback(
+    (keys: string[]) => {
+      const cleanList = getOrderedGroqApiKeys({ groqApiKey: keys[0], groqApiKeys: keys });
+      updateApiKeyStateSync((prev) => {
+        const next = { ...prev };
+        if (cleanList.length > 0) {
+          next.groqApiKey = cleanList[0];
+          if (cleanList.length > 1) {
+            next.groqApiKeys = cleanList;
+          } else {
+            delete next.groqApiKeys;
+          }
+        } else {
+          delete next.groqApiKey;
+          delete next.groqApiKeys;
+        }
+        return next;
+      });
+    },
+    [updateApiKeyStateSync]
+  );
+
+  const handleUpdateAzureSpeechConfig = useCallback(
+    (rawKey: string, rawRegion: string) => {
+      const cleanKey = sanitizeAzureSpeechKey(rawKey);
+      const cleanRegion = sanitizeAzureSpeechRegion(rawRegion);
+      updateApiKeyStateSync((prev) => {
+        const next = { ...prev };
+        if (cleanKey && cleanRegion) {
+          next.azureSpeechKey = cleanKey;
+          next.azureSpeechRegion = cleanRegion;
+        } else {
+          delete next.azureSpeechKey;
+          delete next.azureSpeechRegion;
+        }
+        return next;
+      });
+    },
+    [updateApiKeyStateSync]
+  );
+
+  const handleTogglePreferGroqLlmOffload = useCallback((enabled: boolean) => {
+    setPreferGroqLlmOffload(enabled);
+    setPreferGroqLlmOffloadState(enabled);
+  }, []);
+
+  const handleTogglePreferPersonalAzureTts = useCallback((enabled: boolean) => {
+    setPreferPersonalAzureTts(enabled);
+    setPreferPersonalAzureTtsState(enabled);
+  }, []);
 
   const handleDeleteApiKeys = (keyIds: string[]) => {
     if (keyIds.length === 0) return;
@@ -3047,6 +3153,8 @@ export default function App() {
     const res = await syncAccountVault(userId, apiKeyStateRef.current, {
       autoAnalyzeOnDrop,
       autoSaveVideoEnabled,
+      preferGroqLlmOffload,
+      preferPersonalAzureTts,
       theme,
       glossary: glossaryRef.current,
     });
@@ -3064,7 +3172,15 @@ export default function App() {
       setAccountSyncState('error');
       pushToast('error', 'Đồng bộ API Key thất bại', res.error);
     }
-  }, [autoAnalyzeOnDrop, autoSaveVideoEnabled, currentUser?.id, pushToast, theme]);
+  }, [
+    autoAnalyzeOnDrop,
+    autoSaveVideoEnabled,
+    currentUser?.id,
+    preferGroqLlmOffload,
+    preferPersonalAzureTts,
+    pushToast,
+    theme,
+  ]);
 
   const handleSignOut = useCallback(async () => {
     // 1. Cancel any pending debounced sync & prevent stray writes during teardown
@@ -4486,13 +4602,16 @@ export default function App() {
       // whenever user has saved a personal Groq API key.
       // Step 1A and Step 1B have strictly separated try/catch blocks so terminal Gemini 1B errors NEVER fall back into heavy Gemini Audio retries.
       if (!built) {
-        const personalGroqKey = apiKeyStateRef.current.groqApiKey?.trim() || '';
+        const personalGroqKeys = getOrderedGroqApiKeys(apiKeyStateRef.current).filter(
+          (k) => k.length >= 20
+        );
+        const personalGroqKey = personalGroqKeys[0] || '';
         const hasAudioSourceForGroq =
           Boolean(prepared.monoSamples && prepared.sampleRate) ||
           (prepared.transport === 'inline' && Boolean(prepared.base64)) ||
           (prepared.transport === 'files_api' && Boolean(prepared.blob));
 
-        if (personalGroqKey.length >= 20 && hasAudioSourceForGroq) {
+        if (personalGroqKeys.length > 0 && hasAudioSourceForGroq) {
           if (signal.aborted) return { ok: false };
           const groqTotalStartedAt = performance.now();
           let groqSttMs = 0;
@@ -4602,8 +4721,8 @@ export default function App() {
 
             if (groqAudioAsset) {
               const groqSttStartedAt = performance.now();
-              const groqRes = await transcribeAudioWithGroqWhisper({
-                apiKey: personalGroqKey,
+              const groqRes = await transcribeAudioWithGroqKeyPool({
+                apiKeys: personalGroqKeys,
                 audioBlob: groqAudioAsset.blob,
                 fileName: groqAudioAsset.fileName,
                 signal,
@@ -9266,8 +9385,50 @@ export default function App() {
               />
             </div>
 
-            {/* RIGHT: Auto-Pilot (1 chạm) Switch + Account Menu (with Theme & Cache inside) */}
+            {/* RIGHT: Live Quota Pill + Auto-Pilot (1 chạm) Switch + Account Menu (with Theme & Cache inside) */}
             <div className="flex items-center gap-2 min-w-0 shrink-0">
+              {topBarQuotaSnapshot.geminiCallsToday > 0 ||
+              topBarQuotaSnapshot.totalSavedFromGemini > 0 ? (
+                (() => {
+                  const hasHighQuotaWarning =
+                    topBarQuotaSnapshot.gemini429Today >= 3 ||
+                    topBarQuotaSnapshot.models.some((m) => m.usagePct >= 80);
+                  return (
+                    <button
+                      type="button"
+                      data-testid="topbar-quota-pill"
+                      onClick={() => openApiKeyModal('single')}
+                      title={`Đo Quota Ngày (reset 00:00 PT): ${topBarQuotaSnapshot.geminiCallsToday} lượt Gemini (${topBarQuotaSnapshot.gemini429Today} lần 429) · Giảm tải ${topBarQuotaSnapshot.totalSavedFromGemini} lượt (${topBarQuotaSnapshot.offloadRatioPct}%). Bấm để xem chi tiết.`}
+                      className={`hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-[11px] font-mono tabular-nums font-bold transition-colors whitespace-nowrap shrink-0 ${
+                        hasHighQuotaWarning
+                          ? 'bg-amber-500/15 border-amber-500/50 text-amber-800 dark:text-amber-200 hover:bg-amber-500/25'
+                          : 'bg-slate-100 hover:bg-slate-200 dark:bg-[#16213A] dark:hover:bg-[#1e2d4f] border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200'
+                      }`}
+                    >
+                      <Gauge
+                        className={`w-3.5 h-3.5 shrink-0 ${
+                          hasHighQuotaWarning
+                            ? 'text-amber-600 dark:text-amber-300'
+                            : 'text-cyan-600 dark:text-[#22D3EE]'
+                        }`}
+                        aria-hidden="true"
+                      />
+                      <span>{topBarQuotaSnapshot.geminiCallsToday} API</span>
+                      {topBarQuotaSnapshot.offloadRatioPct > 0 ? (
+                        <span className="text-emerald-700 dark:text-emerald-300">
+                          · -{topBarQuotaSnapshot.offloadRatioPct}%
+                        </span>
+                      ) : null}
+                      {topBarQuotaSnapshot.gemini429Today > 0 ? (
+                        <span className="text-amber-700 dark:text-amber-300">
+                          · {topBarQuotaSnapshot.gemini429Today}×429
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })()
+              ) : null}
+
               <button
                 type="button"
                 role="switch"
@@ -10029,6 +10190,12 @@ export default function App() {
             isPaidByokRequired={isPaidByokOnly}
             guideVideoUrl={zeroConfigStatus?.guideVideoUrl ?? null}
             onUpdateGroqApiKey={handleUpdateGroqApiKey}
+            onUpdateGroqApiKeys={handleUpdateGroqApiKeys}
+            onUpdateAzureSpeechConfig={handleUpdateAzureSpeechConfig}
+            preferGroqLlmOffload={preferGroqLlmOffload}
+            onTogglePreferGroqLlmOffload={handleTogglePreferGroqLlmOffload}
+            preferPersonalAzureTts={preferPersonalAzureTts}
+            onTogglePreferPersonalAzureTts={handleTogglePreferPersonalAzureTts}
             onAddKey={handleAddApiKey}
             onBulkAddKeys={handleBulkAddKeys}
             onSelectActiveKey={handleSelectActiveKey}

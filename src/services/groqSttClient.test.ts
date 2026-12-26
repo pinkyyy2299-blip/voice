@@ -3,11 +3,16 @@ import assert from 'node:assert/strict';
 import {
   buildGroqTranscriptForGeminiStep1B,
   formatGroqTimecode,
+  getReadyOrderedGroqKeys,
   GROQ_MAX_AUDIO_BYTES,
+  GROQ_MODELS_API_URL,
   GROQ_WHISPER_API_URL,
   GROQ_WHISPER_DEFAULT_MODEL,
   parseGroqVerboseJsonResponse,
+  resetGroqKeyCooldownsForTesting,
   scrubGroqErrorText,
+  testGroqApiKey,
+  transcribeAudioWithGroqKeyPool,
   transcribeAudioWithGroqWhisper,
 } from './groqSttClient.ts';
 
@@ -194,3 +199,74 @@ test('transcribeAudioWithGroqWhisper rejects oversized blob > 24MB and respects 
     (err: unknown) => err instanceof Error && err.name === 'AbortError'
   );
 });
+
+test('testGroqApiKey probes /openai/v1/models with 0 tokens, detects Whisper/Llama, and never leaks secrets on 401', async () => {
+  const badFormat = await testGroqApiKey('AIzaNotGroq');
+  assert.equal(badFormat.ok, false);
+
+  const goodKey = 'gsk_ZeroTokenModelsProbeKey123456';
+  let calledUrl = '';
+  let calledMethod = '';
+  const okRes = await testGroqApiKey(goodKey, undefined, (async (url, init) => {
+    calledUrl = String(url);
+    calledMethod = String(init?.method || '');
+    return new Response(
+      JSON.stringify({
+        data: [{ id: 'whisper-large-v3-turbo' }, { id: 'llama-3.3-70b-versatile' }],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch);
+
+  assert.equal(calledUrl, GROQ_MODELS_API_URL);
+  assert.equal(calledMethod, 'GET');
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.modelCount, 2);
+  assert.equal(okRes.hasWhisper, true);
+  assert.equal(okRes.hasLlama, true);
+
+  const badKey = 'gsk_RevokedGroqKeyMustNotLeak9999';
+  const failRes = await testGroqApiKey(badKey, undefined, (async () =>
+    new Response(`Unauthorized key ${badKey}`, { status: 401 })) as typeof fetch);
+  assert.equal(failRes.ok, false);
+  assert.equal(failRes.error?.includes(badKey), false);
+});
+
+test('transcribeAudioWithGroqKeyPool rotates from 429 Key #1 to ready Key #2 and cools Key #1 for subsequent calls', async () => {
+  resetGroqKeyCooldownsForTesting();
+  const k1 = 'gsk_PoolSttKeyOne11111111111111';
+  const k2 = 'gsk_PoolSttKeyTwo22222222222222';
+  const attemptedAuthHeaders: string[] = [];
+
+  const mockFetch: typeof fetch = async (_url, init) => {
+    const auth = (init?.headers as Record<string, string>)?.Authorization ?? '';
+    attemptedAuthHeaders.push(auth);
+    if (auth.includes(k1)) {
+      return new Response(JSON.stringify({ error: { message: 'rate limit' } }), { status: 429 });
+    }
+    return new Response(
+      JSON.stringify({
+        language: 'Vietnamese',
+        duration: 2.0,
+        segments: [{ start: 0, end: 1.8, text: 'Xin chào từ key hai', no_speech_prob: 0.05 }],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  try {
+    const res = await transcribeAudioWithGroqKeyPool({
+      apiKeys: [k1, k2],
+      audioBlob: new Blob([new Uint8Array(64)], { type: 'audio/wav' }),
+      fetchImpl: mockFetch,
+    });
+
+    assert.equal(res.segments[0].text, 'Xin chào từ key hai');
+    assert.deepEqual(attemptedAuthHeaders, [`Bearer ${k1}`, `Bearer ${k2}`]);
+    // Key #1 is now cooling so Key #2 must be prioritized first on the next request
+    assert.deepEqual(getReadyOrderedGroqKeys([k1, k2]), [k2, k1]);
+  } finally {
+    resetGroqKeyCooldownsForTesting();
+  }
+});
+

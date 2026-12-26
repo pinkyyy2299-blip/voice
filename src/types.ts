@@ -95,8 +95,14 @@ export interface ApiKeyState {
   activeKeyId: string; // 'system' | StoredApiKey.id
   autoRotateOn429: boolean;
   systemKeyMeta: SystemKeyMeta;
-  /** Optional personal Groq API key (gsk_...) for fast Whisper transcription, encrypted inside Vault */
+  /** Optional primary personal Groq API key (gsk_...) for Whisper STT & LLM Khmer offload, encrypted inside Vault */
   groqApiKey?: string;
+  /** Optional additional personal Groq API keys (up to 5 total including groqApiKey) for automatic 429 rotation */
+  groqApiKeys?: string[];
+  /** Optional personal Azure Speech F0 subscription key (BYOK) for Khmer TTS offloading, encrypted inside Vault */
+  azureSpeechKey?: string;
+  /** Optional personal Azure Speech F0 region slug (e.g. 'southeastasia', 'eastus'), encrypted inside Vault */
+  azureSpeechRegion?: string;
 }
 
 export interface CharacterProfile {
@@ -421,6 +427,8 @@ export interface UserProfile {
   createdAt: string;
   authMode: AuthBackendMode;
   activeSessionToken?: string | null;
+  /** Safe boolean session indicator returned by admin_list_profiles_paginated RPC (never exposes raw token). */
+  hasActiveSession?: boolean;
   /** True when synthesized from local cache or auth metadata due to a transient DB error. */
   isFallbackProfile?: boolean;
 }
@@ -458,6 +466,8 @@ export interface AccountSettingsSnapshot {
   autoSaveVideoEnabled?: boolean;
   theme?: ThemeMode;
   glossary?: GlossaryEntry[];
+  preferGroqLlmOffload?: boolean;
+  preferPersonalAzureTts?: boolean;
 }
 
 export type AnnouncementTone = 'info' | 'warning' | 'success';
@@ -500,6 +510,17 @@ export interface UsageLogEntry {
   action: UsageActionType;
   videoDurationSec?: number | null;
   detail?: string;
+  createdAt: string;
+}
+
+export interface AdminAuditLogEntry {
+  id: string;
+  adminId: string | null;
+  adminEmail: string;
+  action: string;
+  targetType: string;
+  targetId: string | null;
+  metadata: Record<string, unknown>;
   createdAt: string;
 }
 

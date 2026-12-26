@@ -352,3 +352,159 @@ export async function transcribeAudioWithGroqWhisper(
     params.signal?.removeEventListener('abort', onExternalAbort);
   }
 }
+
+export const GROQ_MODELS_API_URL = 'https://api.groq.com/openai/v1/models';
+const GROQ_KEY_429_COOLDOWN_MS = 60_000;
+const groqKeyCooldownMap = new Map<string, number>();
+
+export function resetGroqKeyCooldownsForTesting(): void {
+  groqKeyCooldownMap.clear();
+}
+
+export function markGroqKeyCooldown(apiKey: string, cooldownMs = GROQ_KEY_429_COOLDOWN_MS, nowMs = Date.now()): void {
+  const clean = apiKey.trim();
+  if (!clean) return;
+  groqKeyCooldownMap.set(clean, nowMs + Math.max(5_000, cooldownMs));
+}
+
+/**
+ * Orders a list of Groq API keys with non-cooling keys first and cooling keys last (earliest expiry first).
+ */
+export function getReadyOrderedGroqKeys(apiKeys: string[], nowMs = Date.now()): string[] {
+  const unique = Array.from(new Set(apiKeys.map((k) => k.trim()).filter(Boolean)));
+  const ready: string[] = [];
+  const cooling: Array<{ key: string; until: number }> = [];
+  for (const key of unique) {
+    const until = groqKeyCooldownMap.get(key) ?? 0;
+    if (until > nowMs) {
+      cooling.push({ key, until });
+    } else {
+      if (until > 0) groqKeyCooldownMap.delete(key);
+      ready.push(key);
+    }
+  }
+  cooling.sort((a, b) => a.until - b.until);
+  return [...ready, ...cooling.map((c) => c.key)];
+}
+
+/**
+ * Runs Groq Whisper transcription across a pool of 1–5 personal Groq API keys,
+ * automatically rotating to the next key on HTTP 429 / auth failure / transient 5xx.
+ */
+export async function transcribeAudioWithGroqKeyPool(
+  params: Omit<TranscribeWithGroqWhisperParams, 'apiKey'> & { apiKeys: string[] }
+): Promise<GroqWhisperTranscriptResult> {
+  const ordered = getReadyOrderedGroqKeys(params.apiKeys);
+  if (ordered.length === 0) {
+    throw new Error('Thiếu Groq API Key hợp lệ.');
+  }
+
+  let lastErr: Error | null = null;
+  for (const apiKey of ordered) {
+    if (params.signal?.aborted) {
+      throw createAbortError();
+    }
+    try {
+      return await transcribeAudioWithGroqWhisper({
+        ...params,
+        apiKey,
+      });
+    } catch (err) {
+      if (params.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        throw err;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('HTTP 429')) {
+        markGroqKeyCooldown(apiKey);
+      }
+      lastErr = err instanceof Error ? err : new Error(msg);
+    }
+  }
+
+  throw lastErr ?? new Error('Tất cả Groq API Key đều tạm không khả dụng.');
+}
+
+export interface TestGroqKeyResult {
+  ok: boolean;
+  modelCount?: number;
+  hasWhisper?: boolean;
+  hasLlama?: boolean;
+  message?: string;
+  error?: string;
+}
+
+/**
+ * Zero-token metadata probe (`GET /openai/v1/models`) verifying a personal Groq API key.
+ */
+export async function testGroqApiKey(
+  apiKey: string,
+  signal?: AbortSignal,
+  fetchImpl?: typeof fetch
+): Promise<TestGroqKeyResult> {
+  const cleanKey = (apiKey || '').trim();
+  if (!cleanKey || !cleanKey.startsWith('gsk_') || cleanKey.length < 20 || /[\s\r\n]/.test(cleanKey)) {
+    return { ok: false, error: 'Groq API Key phải bắt đầu bằng "gsk_" và không chứa khoảng trắng.' };
+  }
+
+  const fetchFn = fetchImpl ?? globalThis.fetch;
+  const controller = new AbortController();
+  let timedOut = false;
+  const onAbort = () => controller.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, 10_000);
+
+  try {
+    const res = await fetchFn(GROQ_MODELS_API_URL, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${cleanKey}`,
+      },
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      const bodyText = await res.text().catch(() => '');
+      const safe = scrubGroqErrorText(bodyText || `HTTP ${res.status}`, cleanKey);
+      if (res.status === 401 || res.status === 403) {
+        return { ok: false, error: `Groq Key không hợp lệ hoặc đã bị thu hồi (HTTP ${res.status}).` };
+      }
+      if (res.status === 429) {
+        return { ok: false, error: 'Groq tạm chạm giới hạn tốc độ (HTTP 429). Vui lòng thử lại sau ít giây.' };
+      }
+      return { ok: false, error: `Kiểm tra Groq Key thất bại (HTTP ${res.status}): ${safe}` };
+    }
+
+    const payload = (await res.json().catch(() => ({}))) as {
+      data?: Array<{ id?: string }>;
+    };
+    const ids = Array.isArray(payload.data)
+      ? payload.data.map((m) => String(m?.id || '').toLowerCase()).filter(Boolean)
+      : [];
+    const hasWhisper = ids.some((id) => id.includes('whisper'));
+    const hasLlama = ids.some((id) => id.includes('llama'));
+    return {
+      ok: true,
+      modelCount: ids.length,
+      hasWhisper,
+      hasLlama,
+      message: `Groq Key hoạt động tốt (${ids.length} model · ${hasWhisper ? 'Whisper ✓' : 'Whisper —'} · ${hasLlama ? 'Llama LLM ✓' : 'LLM —'} · 0 token tiêu thụ).`,
+    };
+  } catch (err) {
+    if (signal?.aborted) {
+      return { ok: false, error: 'Đã hủy kiểm tra Groq Key.' };
+    }
+    if (timedOut) {
+      return { ok: false, error: 'Kiểm tra Groq Key quá thời gian chờ (10s).' };
+    }
+    return {
+      ok: false,
+      error: scrubGroqErrorText(err instanceof Error ? err.message : String(err), cleanKey),
+    };
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}

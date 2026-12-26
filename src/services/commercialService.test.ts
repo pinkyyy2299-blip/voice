@@ -18,7 +18,9 @@ import {
   adminGenerateLicenseKeys,
   adminToggleUserLock,
   fetchActiveAnnouncement,
+  fetchAdminAuditLogs,
   fetchAdminDashboardData,
+  fetchAdminProfilesPage,
   getStoredSessionToken,
   logUsageEvent,
   redeemLicenseKey,
@@ -305,3 +307,73 @@ test('same-browser 2 tabs share active_session_token via localStorage so Tab 2 n
   });
   assert.equal(tokenInTab1, 'token-browser-tab2');
 });
+
+test('fetchAdminProfilesPage supports server-style pagination, plan/status/search filters, and admin-only authorization', async () => {
+  const local = createMemoryStorage();
+  const session = createMemoryStorage();
+  const adapters = { local, session, forceMode: 'local' as const };
+
+  const adminReg = await signUpAccount(
+    { email: 'admin.page@studio.vn', password: 'Password123', confirmPassword: 'Password123' },
+    adapters
+  );
+  const admin = promoteLocalAdminFixture(local, adminReg.data!.id);
+
+  const u1 = (
+    await signUpAccount(
+      { email: 'alpha@studio.vn', password: 'Password123', confirmPassword: 'Password123' },
+      adapters
+    )
+  ).data!;
+  const u2 = (
+    await signUpAccount(
+      { email: 'beta@studio.vn', password: 'Password123', confirmPassword: 'Password123' },
+      adapters
+    )
+  ).data!;
+  const u3 = (
+    await signUpAccount(
+      { email: 'gamma@studio.vn', password: 'Password123', confirmPassword: 'Password123' },
+      adapters
+    )
+  ).data!;
+
+  await adminChangeUserPlan(admin, u1.id, 'agency', adapters);
+  await adminToggleUserLock(admin, u3.id, 'locked', adapters);
+
+  // Non-admin must be denied
+  const denied = await fetchAdminProfilesPage(u2, { limit: 10, offset: 0 }, adapters);
+  assert.equal(denied.ok, false);
+
+  // Page 1 (limit 2, offset 0) and Page 2 (limit 2, offset 2) across 4 accounts
+  const page1 = await fetchAdminProfilesPage(admin, { limit: 2, offset: 0 }, adapters);
+  assert.equal(page1.ok, true);
+  assert.equal(page1.data?.total, 4);
+  assert.equal(page1.data?.profiles.length, 2);
+
+  const page2 = await fetchAdminProfilesPage(admin, { limit: 2, offset: 2 }, adapters);
+  assert.equal(page2.ok, true);
+  assert.equal(page2.data?.total, 4);
+  assert.equal(page2.data?.profiles.length, 2);
+
+  // Search filter + plan filter + status filter
+  const agencyOnly = await fetchAdminProfilesPage(admin, { plan: 'agency' }, adapters);
+  assert.equal(agencyOnly.ok, true);
+  assert.equal(agencyOnly.data?.total, 1);
+  assert.equal(agencyOnly.data?.profiles[0].email, 'alpha@studio.vn');
+
+  const lockedOnly = await fetchAdminProfilesPage(admin, { status: 'locked' }, adapters);
+  assert.equal(lockedOnly.ok, true);
+  assert.equal(lockedOnly.data?.total, 1);
+  assert.equal(lockedOnly.data?.profiles[0].email, 'gamma@studio.vn');
+
+  const searchRes = await fetchAdminProfilesPage(admin, { search: 'beta' }, adapters);
+  assert.equal(searchRes.ok, true);
+  assert.equal(searchRes.data?.total, 1);
+  assert.equal(searchRes.data?.profiles[0].email, 'beta@studio.vn');
+
+  // Audit logs safely return [] in Local Mode and for non-admins
+  assert.deepEqual(await fetchAdminAuditLogs(admin, 50, adapters), []);
+  assert.deepEqual(await fetchAdminAuditLogs(u2, 50, adapters), []);
+});
+

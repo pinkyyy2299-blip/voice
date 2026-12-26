@@ -14,18 +14,25 @@ import {
   getActiveKeyCandidate,
   getEarliestCooldownRecoveryMs,
   getKeyVisualState,
+  getOrderedGroqApiKeys,
   isPoolKeyInErrorState,
+  isValidAzureSpeechKeyFormat,
+  isValidAzureSpeechRegion,
   isValidGroqApiKeyFormat,
   loadApiKeyState,
   maskApiKey,
   MAX_CONCURRENT_KEY_TESTS,
+  MAX_GROQ_POOL_KEYS,
   parseApiKeysBackupJson,
   parseBulkApiKeys,
+  parseGroqApiKeysInput,
   parseRetryAfterSeconds,
   partitionProblemCustomKeyIds,
   resolvePoolStatus,
   resolveSystemKeyDisplayStatus,
   runConcurrentKeyTests,
+  sanitizeAzureSpeechKey,
+  sanitizeAzureSpeechRegion,
   shouldShowSystemKeyInFilter,
   summarizeApiKeyVaultCounts,
   summarizePoolHealth,
@@ -547,6 +554,80 @@ test('isValidGroqApiKeyFormat validates gsk_ keys and JSON backup/restore preser
     assert.equal(legacyRestored.groqApiKey, undefined);
   }
 });
+
+test('parseGroqApiKeysInput & getOrderedGroqApiKeys parse 1-5 keys with labels, deduplicate, and enforce MAX_GROQ_POOL_KEYS', () => {
+  assert.equal(MAX_GROQ_POOL_KEYS, 5);
+  const k1 = 'gsk_PoolKeyOne1111111111111111';
+  const k2 = 'gsk_PoolKeyTwo2222222222222222';
+  const k3 = 'gsk_PoolKeyThree33333333333333';
+  const k4 = 'gsk_PoolKeyFour444444444444444';
+  const k5 = 'gsk_PoolKeyFive555555555555555';
+  const k6 = 'gsk_PoolKeySix6666666666666666';
+
+  const parsed = parseGroqApiKeysInput(
+    [
+      `Groq 1: ${k1}`,
+      `${k2}, ${k1}`, // duplicate k1
+      'not-a-valid-key',
+      `${k3}; ${k4}`,
+      k5,
+      k6, // overflow beyond 5
+    ].join('\n')
+  );
+
+  assert.deepEqual(parsed.keys, [k1, k2, k3, k4, k5]);
+  assert.equal(parsed.duplicateCount, 1);
+  assert.equal(parsed.invalidCount, 1);
+  assert.equal(parsed.overflowCount, 1);
+
+  const ordered = getOrderedGroqApiKeys({
+    groqApiKey: k2,
+    groqApiKeys: [k1, k2, k3],
+  });
+  assert.deepEqual(ordered, [k2, k1, k3]);
+});
+
+test('Azure Speech key/region sanitizers validate cleanly and JSON backup/restore preserves groqApiKeys + azureSpeechKey/Region', () => {
+  const validAzureKey = '1234567890abcdef1234567890abcdef';
+  assert.equal(sanitizeAzureSpeechKey(`  ${validAzureKey}  `), validAzureKey);
+  assert.equal(sanitizeAzureSpeechKey('short'), undefined);
+  assert.equal(sanitizeAzureSpeechKey('has space inside 1234567890'), undefined);
+  assert.equal(isValidAzureSpeechKeyFormat(validAzureKey), true);
+
+  assert.equal(sanitizeAzureSpeechRegion('  SouthEastAsia '), 'southeastasia');
+  assert.equal(sanitizeAzureSpeechRegion('bad region!'), undefined);
+  assert.equal(isValidAzureSpeechRegion('eastus'), true);
+  assert.equal(isValidAzureSpeechRegion('bad/path'), false);
+
+  const k1 = 'gsk_BackupPoolOne1111111111111';
+  const k2 = 'gsk_BackupPoolTwo2222222222222';
+  const backupJson = buildApiKeysBackupJson({
+    ...DEFAULT_API_KEY_STATE,
+    keys: [
+      {
+        id: 'k1',
+        label: 'Primary',
+        key: 'AIzaSyBackupGeminiKey333333333333',
+        addedAt: '2026-01-01T00:00:00Z',
+        status: 'ready',
+      },
+    ],
+    groqApiKey: k1,
+    groqApiKeys: [k1, k2],
+    azureSpeechKey: validAzureKey,
+    azureSpeechRegion: 'southeastasia',
+  });
+
+  const restored = parseApiKeysBackupJson(backupJson, []);
+  assert.equal(restored.ok, true);
+  if (restored.ok) {
+    assert.equal(restored.groqApiKey, k1);
+    assert.deepEqual(restored.groqApiKeys, [k1, k2]);
+    assert.equal(restored.azureSpeechKey, validAzureKey);
+    assert.equal(restored.azureSpeechRegion, 'southeastasia');
+  }
+});
+
 
 
 
