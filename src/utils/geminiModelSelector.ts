@@ -10,6 +10,7 @@ import {
   selectRankedTtsModels,
   type RawGeminiModelInfo,
 } from './modelSelector.ts';
+import { dailyQuotaCooldownSeconds, ZERO_QUOTA_REVALIDATION_SEC } from './quotaReset.ts';
 import type { KeyPoolStatus } from '../types';
 
 export { extractSuggestedReplacementModel };
@@ -101,7 +102,7 @@ export const ZERO_QUOTA_LIMIT_REGEX =
 
 /**
  * Models prone to >35–60s hanging timeouts on audio/video media analysis.
- * Strictly excludes `gemini-3.8-flash` now that thinkingLevel='MINIMAL' is enforced everywhere.
+ * Gemini 3.8 Flash uses LOW; MINIMAL is not supported by that model.
  */
 export const MEDIA_TIMEOUT_PRONE_MODELS = new Set<string>([
   'gemini-3.7-flash',
@@ -143,7 +144,7 @@ export const TTS_FLASH_MODEL = 'gemini-2.5-flash-preview-tts';
 /** Cache & Cooldown Durations */
 export const MODEL_DISCOVERY_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours per API Key hash in localStorage
 export const RPM_COOLDOWN_SEC = 65; // Standard RPM/TPM 429 cooldown
-export const DAILY_COOLDOWN_SEC = 15 * 60; // 15 minutes for daily/RPD quota exhaustion
+export const DAILY_COOLDOWN_SEC = 15 * 60; // 15-minute circuit break for repeated unknown 429; explicit RPD uses Pacific midnight
 export const MODEL_UNAVAILABLE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours (permanent for session/cache until Refresh Model)
 export const SHORT_TTS_WORD_THRESHOLD = 4; // <= 4 words routes directly to fast Flash TTS
 
@@ -314,7 +315,7 @@ export function buildSafeThinkingConfig(
   }
 
   if (lower.startsWith('gemini-3') && lower.includes('flash')) {
-    return { thinkingLevel: 'MINIMAL' };
+    return { thinkingLevel: lower === 'gemini-3.8-flash' ? 'LOW' : 'MINIMAL' };
   }
 
   if (lower.startsWith('gemini-2.5-') && lower.includes('flash')) {
@@ -375,7 +376,7 @@ export function resolveCandidateThinkingConfig(
     FAST_MINIMAL_THINKING_FLASH_MODELS.has(candLower) ||
     (candLower.startsWith('gemini-3') && candLower.includes('flash'))
   ) {
-    return { thinkingLevel: 'MINIMAL' };
+    return buildSafeThinkingConfig(candidateModel, purpose);
   }
 
   if (candLower.startsWith('gemini-2.5-') && candLower.includes('flash')) {
@@ -846,6 +847,16 @@ export function buildTieredModelPlan(
 // =============================================================================
 
 const keyModelQuotaStore = new Map<string, KeyModelQuotaEntry>();
+
+// A successful user-initiated generation probe is evidence for this key/model only.
+const verifiedTranslationModels = new Map<string, {model: string; checkedAt: number}>();
+export function rememberVerifiedTranslationModel(keyId: string, model: string, nowMs = Date.now()): void {
+  verifiedTranslationModels.set(keyId, { model, checkedAt: nowMs });
+}
+export function getVerifiedTranslationModel(keyId: string, nowMs = Date.now()): string | undefined {
+  const item = verifiedTranslationModels.get(keyId);
+  return item && nowMs - item.checkedAt < 10 * 60 * 1000 && isKeyModelAvailable(keyId, item.model, nowMs) ? item.model : undefined;
+}
 const quotaListeners = new Set<() => void>();
 let quotaStoreVersion = 0;
 
@@ -967,13 +978,14 @@ export function makeKeyModelPairId(keyId: string, modelName: string): string {
 
 /**
  * Determines cooldown duration for a 429 error:
- * - 15 minutes (900s) when Gemini reports daily / per-day / RPD quota exhaustion
+ * - Until the next Pacific midnight when Gemini explicitly reports RPD exhaustion
  * - Explicit retryAfterSec if provided by Gemini (clamped 15s..3600s)
  * - 65 seconds default for standard RPM/TPM rate limits
  */
 export function classifyCooldownSeconds(
   errorMessage: string | undefined,
-  retryAfterSec?: number
+  retryAfterSec?: number,
+  nowMs = Date.now()
 ): number {
   const msg = errorMessage ?? '';
   const isExplicitPerMinuteOrShortRetry =
@@ -982,8 +994,9 @@ export function classifyCooldownSeconds(
       Number.isFinite(retryAfterSec) &&
       retryAfterSec >= 1 &&
       retryAfterSec <= 60);
+  const isZeroLimit = ZERO_QUOTA_LIMIT_REGEX.test(msg);
   const isStrictDailyOrZeroLimit =
-    ZERO_QUOTA_LIMIT_REGEX.test(msg) ||
+    isZeroLimit ||
     /PerDay|GenerateRequestsPerDay|requests[\s_-]*per[\s_-]*day|\brpd\b/i.test(msg);
 
   if (isExplicitPerMinuteOrShortRetry && !isStrictDailyOrZeroLimit) {
@@ -998,16 +1011,8 @@ export function classifyCooldownSeconds(
     /per[\s_-]*day|daily[\s_-]*quota|requests[\s_-]*per[\s_-]*day|\brpd\b|day[\s_-]*limit|hạn mức ngày|quota.*day/i.test(
       msg
     );
-  if (isDailyQuota) {
-    if (
-      typeof retryAfterSec === 'number' &&
-      Number.isFinite(retryAfterSec) &&
-      retryAfterSec > DAILY_COOLDOWN_SEC
-    ) {
-      return Math.min(3600, Math.round(retryAfterSec));
-    }
-    return DAILY_COOLDOWN_SEC;
-  }
+  if (isZeroLimit) return ZERO_QUOTA_REVALIDATION_SEC;
+  if (isDailyQuota) return dailyQuotaCooldownSeconds(nowMs);
 
   if (typeof retryAfterSec === 'number' && Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
     return Math.max(15, Math.min(3600, Math.round(retryAfterSec)));
@@ -1130,6 +1135,34 @@ export function isZeroQuotaFreeTierModelError(err: {
   if (!(err.status === 429 || err.isRateLimit)) return false;
   const combined = `${err.message ?? ''} ${err.detail ?? ''} ${err.rawErrorMessage ?? ''} ${err.rawError ?? ''}`;
   return ZERO_QUOTA_LIMIT_REGEX.test(combined);
+}
+
+// Google can report a regional quota of zero for the entire consumer project, not just a model.
+export function isProjectWideZeroQuotaError(err: Parameters<typeof isZeroQuotaFreeTierModelError>[0]): boolean {
+  if (!isZeroQuotaFreeTierModelError(err)) return false;
+  const raw = `${err.message ?? ''} ${err.detail ?? ''} ${err.rawErrorMessage ?? ''} ${err.rawError ?? ''}`;
+  return /(?:ApiRequestsPerMinutePerProjectPerRegion|GenerateContentRequestsPerMinutePerProjectPerRegion)\b/i.test(raw);
+}
+
+// Preserve an operator-visible block across reloads; do not assume it lifts at midnight.
+// A manual quota reset after Google has restored access may clear it.
+const PROJECT_QUOTA_BLOCK_MODEL = '__project_quota_block__';
+export const PROJECT_QUOTA_BLOCK_REASON = 'Google cấp quota = 0 ở cấp project/khu vực. Kiểm tra cảnh báo và quyền truy cập project trước khi mở khóa.';
+export function markKeyProjectQuotaBlocked(keyId: string, nowMs = Date.now()): void {
+  const pairId = makeKeyModelPairId(keyId, PROJECT_QUOTA_BLOCK_MODEL);
+  const entry: KeyModelQuotaEntry = {
+    keyId, model: PROJECT_QUOTA_BLOCK_MODEL, status:'unavailable',
+    updatedAt:nowMs, reason:PROJECT_QUOTA_BLOCK_REASON,
+  };
+  keyModelQuotaStore.set(pairId,entry);
+  persistUnavailableEntry(pairId,entry);
+  verifiedTranslationModels.delete(keyId);
+  notifyQuotaListeners();
+}
+export function isKeyProjectQuotaBlocked(keyId: string): boolean {
+  const pairId = makeKeyModelPairId(keyId,PROJECT_QUOTA_BLOCK_MODEL);
+  const entry = keyModelQuotaStore.get(pairId) || readPersistedUnavailableEntry(pairId);
+  return entry?.status === 'unavailable';
 }
 
 /** Number of distinct keys returning `429 limit: 0` on a model before deprioritizing it for this RAM session only. */
@@ -1342,10 +1375,11 @@ export function isKeyModelAvailable(
   modelName: string,
   nowMs = Date.now()
 ): boolean {
-  return getKeyModelQuotaStatus(keyId, modelName, nowMs).status === 'ready';
+  return !isKeyProjectQuotaBlocked(keyId) && getKeyModelQuotaStatus(keyId, modelName, nowMs).status === 'ready';
 }
 
 export function clearKeyModelQuotasForKey(keyId: string): void {
+  verifiedTranslationModels.delete(keyId);
   let changed = false;
   const prefix = `${keyId}::`;
   for (const key of Array.from(consecutive429ByPair.keys())) {
@@ -1367,6 +1401,7 @@ export function clearKeyModelQuotasForKey(keyId: string): void {
 }
 
 export function clearAllKeyModelQuotas(): void {
+  verifiedTranslationModels.clear();
   clearAllPersistedUnavailableEntries();
   clearSessionZeroQuotaDeprioritizedModels();
   clearSessionTimeoutDeprioritizedModels();
@@ -1441,6 +1476,7 @@ export function getKeyTierBadgeStatus(
   globalCooldownUntil?: number,
   nowMs = Date.now()
 ): KeyTierBadgeStatus {
+  if (isKeyProjectQuotaBlocked(keyId)) return {state:'unavailable',remainingMs:0,label:'Project quota = 0',reason:PROJECT_QUOTA_BLOCK_REASON};
   if (globalStatus === 'invalid') {
     return {
       state: 'invalid',

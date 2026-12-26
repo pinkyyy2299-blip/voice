@@ -1,5 +1,6 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { dailyQuotaCooldownSeconds } from '../src/utils/quotaReset.ts';
 import {
   DEFAULT_429_COOLDOWN_MS,
   DEFAULT_TRIAL_KEY_POOL_CONFIG,
@@ -8,7 +9,7 @@ import {
   DEFAULT_TRIAL_MAX_VIDEOS_PER_DAY,
   LARGE_POOL_MAX_ATTEMPTS,
   MAX_POOL_KEYS_PER_REQUEST,
-  PER_DAY_OR_LIMIT_ZERO_429_COOLDOWN_MS,
+  ZERO_LIMIT_COOLDOWN_MS,
   TRIAL_POOL_SETTING_ID,
   countReadySystemPoolKeys,
   decryptSystemPoolKeysBundle,
@@ -240,7 +241,7 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
     );
   });
 
-  it('rotates across healthy keys, cools down 429 and blocks invalid keys, caps attempts at 6, and does not rotate on non-key errors', async () => {
+  it('rotates across healthy keys, cools down 429 and blocks invalid keys, caps attempts at 3, and does not rotate on non-key errors', async () => {
     const env = {
       GEMINI_API_KEYS: [
         'AIzaSyRotKey111111111111',
@@ -253,7 +254,7 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
       ].join(','),
     };
     const t0 = 1_750_000_000_000;
-    assert.equal(MAX_POOL_KEYS_PER_REQUEST, 6);
+    assert.equal(MAX_POOL_KEYS_PER_REQUEST, 3);
 
     // 1. Key #1 hits 429, Key #2 hits 400 API_KEY_INVALID, Key #3 succeeds
     const attempted: string[] = [];
@@ -346,6 +347,9 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
         { env, nowMs: t0 + 31_000, random: () => 0, sleep: async () => {} }
       )
     );
+    await assert.rejects(() => executeWithSystemKeyPool(async () => {
+      throw Object.assign(new Error('429 RESOURCE_EXHAUSTED retry in 30s'), { status: 429, retryAfterSec: 30 });
+    }, { env, nowMs: t0 + 31_500, random: () => 0, sleep: async () => {} }));
     await assert.rejects(
       () =>
         executeWithSystemKeyPool(async () => 'never', {
@@ -410,33 +414,16 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
     resetSystemKeyPoolStateForTesting();
     const sleeps: number[] = [];
     let shortRpmCalls = 0;
-    const recoveredAfterBackoff = await executeWithSystemKeyPool(
-      async (apiKey) => {
+    await assert.rejects(() => executeWithSystemKeyPool(
+      async () => {
         shortRpmCalls += 1;
-        if (shortRpmCalls <= 4) {
-          const e = new Error('429 RESOURCE_EXHAUSTED retry in 5s') as Error & {
-            status?: number;
-            retryAfterSec?: number;
-          };
-          e.status = 429;
-          e.retryAfterSec = 5;
-          throw e;
-        }
-        return `recovered-after-backoff:${apiKey}`;
+        throw Object.assign(new Error('429 RESOURCE_EXHAUSTED retry in 5s'), {status: 429, retryAfterSec: 5});
       },
-      {
-        env,
-        nowMs: t0 + 5000,
-        random: () => 0.25,
-        sleep: async (ms) => {
-          sleeps.push(ms);
-        },
-      }
-    );
-    assert.equal(shortRpmCalls, 5);
-    assert.equal(sleeps.length, 1);
-    assert.ok(sleeps[0] >= 1500 && sleeps[0] <= 3000, `Expected 1500-3000ms sleep, got ${sleeps[0]}`);
-    assert.ok(recoveredAfterBackoff.startsWith('recovered-after-backoff:AIzaSyRandKey'));
+      {env, nowMs:t0 + 5000, random: () => 0.25, sleep: async (ms) => { sleeps.push(ms); }}
+    ));
+    assert.equal(shortRpmCalls, 3);
+    assert.equal(sleeps.length, 0, 'No extra probe after exhausting attempts');
+
   });
 
   it('handleAdminTrialPoolRequest rejects non-admins and NEVER leaks plaintext or encrypted keys on GET/POST', async () => {
@@ -745,20 +732,20 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
         }
       )
     );
-    assert.deepEqual(triedKeys, [sharedKey, admin2Key, sysBackupKey, envBackupKey]);
+    assert.deepEqual(triedKeys, [sharedKey, admin2Key, sysBackupKey]);
   });
 
-  it('scales max attempts for large pools (>10 keys -> up to 15), isolates per-model healthScope with 2h RPD/limit:0 cooldown, prioritizes vaultStatus ready before cooldown, and enforces deadlineMs', async () => {
+  it('caps attempts at three even for large pools, isolates per-model daily/zero quota cooldown, prioritizes vaultStatus ready before cooldown, and enforces deadlineMs', async () => {
     // 1. Constant and attempt scaling check
-    assert.equal(MAX_POOL_KEYS_PER_REQUEST, 6);
-    assert.equal(LARGE_POOL_MAX_ATTEMPTS, 15);
-    assert.equal(PER_DAY_OR_LIMIT_ZERO_429_COOLDOWN_MS, 2 * 60 * 60 * 1000);
-    assert.equal(resolveEffectivePoolMaxAttempts(4), 4);
-    assert.equal(resolveEffectivePoolMaxAttempts(7), 6);
-    assert.equal(resolveEffectivePoolMaxAttempts(10), 6);
-    assert.equal(resolveEffectivePoolMaxAttempts(12), 12);
-    assert.equal(resolveEffectivePoolMaxAttempts(60), 15);
-    assert.equal(resolveEffectivePoolMaxAttempts(60, 4), 4);
+    assert.equal(MAX_POOL_KEYS_PER_REQUEST, 3);
+    assert.equal(LARGE_POOL_MAX_ATTEMPTS, 3);
+    assert.equal(ZERO_LIMIT_COOLDOWN_MS, 24 * 60 * 60 * 1000);
+    assert.equal(resolveEffectivePoolMaxAttempts(4), 3);
+    assert.equal(resolveEffectivePoolMaxAttempts(7), 3);
+    assert.equal(resolveEffectivePoolMaxAttempts(10), 3);
+    assert.equal(resolveEffectivePoolMaxAttempts(12), 3);
+    assert.equal(resolveEffectivePoolMaxAttempts(60), 3);
+    assert.equal(resolveEffectivePoolMaxAttempts(60, 4), 3);
 
     // 2. Large pool (18 keys) tries up to 15 keys and attaches redacted poolDiag (zero plaintext AIza...)
     const largeKeys = Array.from({ length: 18 }, (_, i) =>
@@ -791,7 +778,7 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
         return true;
       }
     );
-    assert.equal(largeAttempts, 15);
+    assert.equal(largeAttempts, 3);
     const largeRec = largeError as {
       poolDiag?: PoolExecutionDiagnostics;
       retryAfterSec?: number;
@@ -799,8 +786,8 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
     };
     assert.ok(largeRec.poolDiag);
     assert.equal(largeRec.poolDiag.totalKeys, 18);
-    assert.equal(largeRec.poolDiag.attemptedKeys, 15);
-    assert.equal(largeRec.poolDiag.rateLimitPerDayCount, 15);
+    assert.equal(largeRec.poolDiag.attemptedKeys, 3);
+    assert.equal(largeRec.poolDiag.rateLimitPerDayCount, 3);
     assert.equal(largeRec.poolDiag.rateLimitPerMinuteCount, 0);
     assert.equal(largeRec.poolDiag.scope, 'gemini-2.5-flash-lite');
     // Pure per-day 429 MUST NOT attach a fake short retryAfterSec
@@ -814,10 +801,10 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
     assert.equal(
       countReadySystemPoolKeys(
         largeKeys.map((key) => ({ key })),
-        t0 + 60 * 60 * 1000, // +1 hour (< 2h)
+        t0 + 1000, // still within daily quota window
         'gemini-2.5-flash-lite'
       ).ready,
-      3
+      15
     );
     assert.equal(
       countReadySystemPoolKeys(
@@ -831,7 +818,7 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
     assert.equal(
       countReadySystemPoolKeys(
         largeKeys.map((key) => ({ key })),
-        t0 + PER_DAY_OR_LIMIT_ZERO_429_COOLDOWN_MS + 1000,
+        t0 + dailyQuotaCooldownSeconds(t0) * 1000 + 1000,
         'gemini-2.5-flash-lite'
       ).ready,
       18
@@ -1184,7 +1171,7 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
           }
         )
       );
-      assert.deepEqual(deterministicTried, healthyKeys.slice(3, 8));
+      assert.deepEqual(deterministicTried, healthyKeys.slice(3, 6));
 
       // 2. Without options.random (real production default) -> Fisher-Yates shuffles healthy keys diversely
       //    and strictly keeps healthy keys ahead of vault-cooldown keys!
@@ -1209,16 +1196,16 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
             }
           )
         );
-        assert.equal(attempted.length, 16);
+        assert.equal(attempted.length, 3);
         // First 14 MUST all be healthyKeys (ready strictly before vault-cooldown)
-        const first14 = attempted.slice(0, 14);
-        const last2 = attempted.slice(14);
+        const first14 = attempted.slice(0, 3);
+        const last2 = attempted.slice(3);
         assert.equal(
           first14.every((k) => healthyKeys.includes(k)),
           true,
           'Healthy keys must always precede vault-cooldown keys after Fisher-Yates shuffle'
         );
-        assert.deepEqual(last2, cooldownKeys);
+        assert.deepEqual(last2, []);
         firstKeysSeen.add(first14[0]);
 
         // Check whether this ordering is NOT a pure circular shift of healthyKeys
@@ -1672,11 +1659,11 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
     assert.equal(afterAllTtsLocked.availableKeyCount, 2);
     assert.equal(afterAllTtsLocked.readyKeyCount, 1);
 
-    // After the 2-hour RPD cooldown expires, keyExhaustedTts becomes ready again
+    // After the Pacific daily quota reset, keyExhaustedTts becomes ready again
     const afterRecovery = await getTrialPoolPublicPolicy(
       env,
       fetch,
-      nowMs + PER_DAY_OR_LIMIT_ZERO_429_COOLDOWN_MS + 1000
+      nowMs + dailyQuotaCooldownSeconds(nowMs) * 1000 + 1000
     );
     assert.equal(afterRecovery.readyKeyCount, 2);
   });
@@ -1731,7 +1718,7 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
     assert.equal(redacted.includes('[REDACTED]'), true);
   });
 
-  it('classifies JSON quota_limit_value:"0" (even alongside PerMinute metric) as per-day/limit_zero with 2h cooldown on model_scope and skips immediately to next key', async () => {
+  it('classifies JSON quota_limit_value:"0" (even alongside PerMinute metric) as per-day/limit_zero with 24h quarantine on model_scope and skips immediately to next key', async () => {
     const keyZeroQuota = 'AIzaSyZeroQuotaJsonKey000001';
     const keyHealthy = 'AIzaSyZeroQuotaHealthy000002';
     const env = { GEMINI_API_KEYS: `${keyZeroQuota}\n${keyHealthy}` };
@@ -1761,7 +1748,7 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
     assert.equal(res, `ok:${keyHealthy}`);
     assert.deepEqual(triedKeys, [keyZeroQuota, keyHealthy]);
 
-    // Key #1 is cooled down for the full 2h PER_DAY_OR_LIMIT_ZERO_429_COOLDOWN_MS on gemini-2.5-flash,
+    // Key #1 is cooled down for the full zero-allocation quarantine on gemini-2.5-flash,
     // while remaining READY on gemini-3.8-flash!
     assert.equal(
       countReadySystemPoolKeys(
@@ -1782,7 +1769,7 @@ describe('systemKeyPool & adminTrialPoolEngine', () => {
     assert.equal(
       countReadySystemPoolKeys(
         [{ key: keyZeroQuota }, { key: keyHealthy }],
-        nowMs + PER_DAY_OR_LIMIT_ZERO_429_COOLDOWN_MS + 1000,
+        nowMs + ZERO_LIMIT_COOLDOWN_MS + 1000,
         'gemini-2.5-flash'
       ).ready,
       2

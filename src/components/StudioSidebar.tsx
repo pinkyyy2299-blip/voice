@@ -93,9 +93,9 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
       : 'text-amber-700 dark:text-amber-400';
 
   const keyStatusTitle = hasReadyKeys
-    ? `${poolReadyCount}/${poolTotalCount} Key Sẵn sàng`
+    ? `${poolReadyCount}/${poolTotalCount} Key chưa bị tạm khóa (không xác nhận quota)`
     : poolTotalCount > 0
-      ? `0/${poolTotalCount} Key Sẵn sàng (cần kiểm tra)`
+      ? `0/${poolTotalCount} Key chưa bị tạm khóa (cần kiểm tra)`
       : 'Chưa có Key cá nhân';
 
   const sidebarContent = (
@@ -268,7 +268,7 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
                   aria-hidden="true"
                 />
                 <span className="truncate">
-                  {poolReadyCount}/{poolTotalCount} Key Sẵn sàng
+                  {poolReadyCount}/{poolTotalCount} Key chưa khóa
                 </span>
               </span>
             </span>

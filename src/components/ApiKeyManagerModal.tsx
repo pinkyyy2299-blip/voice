@@ -47,7 +47,6 @@ import {
   formatCountdownMs,
   getKeyVisualState,
   isValidGroqApiKeyFormat,
-  MAX_CONCURRENT_KEY_TESTS,
   parseApiKeysBackupJson,
   parseBulkApiKeys,
   partitionProblemCustomKeyIds,
@@ -56,16 +55,26 @@ import {
   shouldShowSystemKeyInFilter,
   summarizeApiKeyVaultCounts,
   SYSTEM_KEY_ID,
-  TEST_KEY_429_COOLDOWN_SEC,
 } from '../utils/apiKeyManager';
 import {
+  classifyCooldownSeconds,
+  ANALYSIS_SECONDARY_FLASH_MODEL,
+  isZeroQuotaFreeTierModelError,
+  isProjectWideZeroQuotaError,
+  isKeyProjectQuotaBlocked,
+  markKeyProjectQuotaBlocked,
+  PROJECT_QUOTA_BLOCK_REASON,
+  markKeyModelCooldown,
+  markKeyModelReady,
+  markKeyModelUnavailable,
+  rememberVerifiedTranslationModel,
   clearAllKeyModelQuotas,
   clearKeyModelQuotasForKey,
   getKeyTierBadgeStatus,
   subscribeKeyModelQuotas,
   type KeyTierBadgeStatus,
 } from '../utils/geminiModelSelector';
-import { fetchZeroConfigStatus, testGeminiApiKey } from '../services/studioApi';
+import { fetchZeroConfigStatus, testGeminiApiKey, geminiKeyFingerprint, type FreeAiProviderAvailability, type GeminiBudgetStatus } from '../services/studioApi';
 
 export type ApiKeyModalTab = 'single' | 'bulk';
 
@@ -99,6 +108,10 @@ interface ApiKeyManagerModalProps {
   onResetAllStatuses: () => void;
   syncState?: AccountSyncState;
   authMode?: AuthBackendMode;
+  freeAiStatus?: Partial<FreeAiProviderAvailability>;
+  geminiBudgetStatus?: GeminiBudgetStatus;
+  azureFallbackConsent?: boolean;
+  onAzureFallbackConsent?: (enabled:boolean)=>void;
   onNotify: (
     tone: 'success' | 'error' | 'info' | 'warning',
     title: string,
@@ -172,6 +185,10 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   onResetAllStatuses,
   syncState = 'synced',
   authMode = 'local',
+  freeAiStatus = {},
+  geminiBudgetStatus,
+  azureFallbackConsent = false,
+  onAzureFallbackConsent,
   onNotify,
 }) => {
   const [activeTab, setActiveTab] = useState<ApiKeyModalTab>(initialTab);
@@ -215,7 +232,6 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   const [testingKeyId, setTestingKeyId] = useState<string | null>(null);
   const [isBatchTesting, setIsBatchTesting] = useState(false);
   const [batchTestModeLabel, setBatchTestModeLabel] = useState<'all' | 'errors'>('all');
-  const [batchTestIsSequential, setBatchTestIsSequential] = useState(false);
   const [lastBatch429Count, setLastBatch429Count] = useState(0);
   const [batchProgress, setBatchProgress] = useState<{
     completed: number;
@@ -301,8 +317,12 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   }, [open, onClose, confirmDeleteErrors]);
 
   const vaultCounts = useMemo(
-    () => summarizeApiKeyVaultCounts(apiKeyState, hasSystemEnvKey, nowMs),
-    [apiKeyState, hasSystemEnvKey, nowMs]
+    () => {
+      const counts=summarizeApiKeyVaultCounts(apiKeyState,hasSystemEnvKey,nowMs);
+      const blockedReady=apiKeyState.keys.filter(k=>isKeyProjectQuotaBlocked(k.id)&&resolvePoolStatus(k.status,k.cooldownUntil,nowMs)==='ready').length;
+      return {...counts,readyCount:Math.max(0,counts.readyCount-blockedReady),errorCount:counts.errorCount+blockedReady};
+    },
+    [apiKeyState, hasSystemEnvKey, nowMs, quotaVersion]
   );
 
   const capacityEstimate = useMemo(
@@ -312,12 +332,12 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
 
   const filteredCustomKeys = useMemo(
     () =>
-      filterCustomApiKeys(apiKeyState.keys, {
+      filterCustomApiKeys(apiKeyState.keys.map(k=>isKeyProjectQuotaBlocked(k.id)?{...k,status:'invalid' as const}:k), {
         statusFilter,
         searchQuery,
         nowMs,
       }),
-    [apiKeyState.keys, statusFilter, searchQuery, nowMs]
+    [apiKeyState.keys, statusFilter, searchQuery, nowMs, quotaVersion]
   );
 
   const showSystemRow = useMemo(
@@ -343,7 +363,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   const includeSystemInBulkTest =
     hasSystemEnvKey && apiKeyState.keys.length === 0 && Boolean(isAdmin);
   const testableKeyCount = apiKeyState.keys.length + (includeSystemInBulkTest ? 1 : 0);
-  const showSharedQuotaWarning = lastBatch429Count >= 5;
+  const showSharedQuotaWarning = lastBatch429Count >= 1;
 
   const hasAnyPerModelCooldown = useMemo(() => {
     void quotaVersion;
@@ -598,11 +618,25 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     });
   };
 
+  const lastGenerationProbeRef = useRef(new Map<string, number>());
   const handleTestKey = async (
     keyId: string,
     rawKey: string | null,
     displayName: string
   ) => {
+    const existing = keyId === SYSTEM_KEY_ID ? apiKeyState.systemKeyMeta : apiKeyState.keys.find((k) => k.id === keyId);
+    if (existing?.status === 'cooldown' && existing.cooldownUntil && existing.cooldownUntil > Date.now()) {
+      onNotify('info', 'Key đang trong thời gian chờ hạn mức', 'Đợi hết thời gian chờ để không tăng lỗi 429.');
+      return;
+    }
+    if (rawKey) {
+      const last = lastGenerationProbeRef.current.get(keyId);
+      if (last !== undefined && Date.now() - last < 65_000) {
+        onNotify('info', 'Đã kiểm tra quota gần đây', 'Chờ ít nhất 65 giây trước khi kiểm tra lại.');
+        return;
+      }
+      lastGenerationProbeRef.current.set(keyId, Date.now());
+    }
     setTestingKeyId(keyId);
     try {
       if (keyId === SYSTEM_KEY_ID && !isAdmin) {
@@ -631,10 +665,19 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
         return;
       }
 
-      const res = await testGeminiApiKey(rawKey);
+      if (rawKey && isKeyProjectQuotaBlocked(keyId)) {
+        onNotify('warning','Project đang bị cách ly',PROJECT_QUOTA_BLOCK_REASON);
+        return;
+      }
+      const probeModel = rawKey ? ANALYSIS_SECONDARY_FLASH_MODEL : undefined;
+      const res = await testGeminiApiKey(rawKey, undefined, probeModel);
       if (res.ok) {
+        if (probeModel) {
+          markKeyModelReady(keyId, probeModel);
+          rememberVerifiedTranslationModel(keyId, probeModel);
+        }
         onUpdateKeyStatus(keyId, 'ready');
-        onNotify('success', `${displayName} sẵn sàng hoạt động`, res.message);
+        onNotify('success', probeModel ? `${displayName}: quota dịch đã được kiểm tra` : `${displayName}: kết nối hợp lệ`, res.message);
       } else if (res.code === 'KEY_CHECK_RATE_LIMITED') {
         onNotify(
           'warning',
@@ -642,17 +685,21 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
           res.error || 'Vui lòng chờ vài giây rồi thử lại — trạng thái Key được giữ nguyên.'
         );
       } else if (res.isRateLimit) {
-        const waitSec = res.retryAfterSec ?? TEST_KEY_429_COOLDOWN_SEC;
-        onUpdateKeyStatus(keyId, 'cooldown', {
-          cooldownUntil: Date.now() + waitSec * 1000,
-          lastError: res.error,
-        });
-        onNotify(
-          'warning',
-          `${displayName} đang hết lượt (429)`,
-          `Tạm nghỉ ${formatCountdownMs(waitSec * 1000)} trước khi xoay lại.`
-        );
-      } else if (res.isInvalidKey) {
+        const waitSec = classifyCooldownSeconds(`${res.error ?? ''} ${res.detail ?? ''} ${res.rawError ?? ''}`, res.retryAfterSec);
+        if (isProjectWideZeroQuotaError({isRateLimit:true,message:res.error,detail:res.detail,rawError:res.rawError})) {
+          markKeyProjectQuotaBlocked(keyId);
+          onNotify('warning',`${displayName}: quota toàn project = 0`,PROJECT_QUOTA_BLOCK_REASON);
+          return;
+        }
+        const zeroQuota = isZeroQuotaFreeTierModelError({ isRateLimit: true, message: res.error, detail: res.detail, rawError: res.rawError });
+        if (probeModel) {
+          const reason = res.rawError || res.detail || res.error;
+          if (zeroQuota) markKeyModelUnavailable(keyId, probeModel, Date.now(), reason);
+          else markKeyModelCooldown(keyId, probeModel, waitSec, Date.now(), reason);
+        }
+        onNotify('warning', zeroQuota ? `${displayName}: project/model có quota = 0` : `${displayName}: bị giới hạn yêu cầu (429)`,
+          zeroQuota ? 'Kiểm tra hạn mức đúng project/model và vùng. Không phải hết lượt ngày.' : 'Không kết luận các model khác hết quota. Kiểm tra RPM, TPM và RPD.');
+      } else if (res.isInvalidKey && (!probeModel || /API_KEY_INVALID|API key not valid|API_KEY_REVOKED|UNAUTHENTICATED/i.test(`${res.error} ${res.detail} ${res.rawError}`))) {
         onUpdateKeyStatus(keyId, 'invalid', {
           lastError: res.error || 'Key không hợp lệ (400/403)',
         });
@@ -693,25 +740,14 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     batchAbortRef.current?.abort();
     const controller = new AbortController();
     batchAbortRef.current = controller;
-    const isLargeBatch = targets.length > 10;
-    const effectiveConcurrency = isLargeBatch ? 3 : MAX_CONCURRENT_KEY_TESTS;
-    const effectiveDelayMs = isLargeBatch ? 150 : 0;
-
-    // Interleave test order by stride 8 when >10 keys so adjacent keys from the same Gmail are never hit back-to-back
-    const orderedTargets = (() => {
-      if (!isLargeBatch) return targets;
-      const stride = 8;
-      const interleaved: typeof targets = [];
-      for (let offset = 0; offset < stride; offset++) {
-        for (let idx = offset; idx < targets.length; idx += stride) {
-          interleaved.push(targets[idx]);
-        }
-      }
-      return interleaved;
-    })();
+    // Credential metadata is not generation quota. Do not spray probes or infer
+    // independent quota from the number/order of API keys.
+    const effectiveConcurrency = 1;
+    const effectiveDelayMs = 2000;
+    const orderedTargets = targets;
+    let stopProbing = false;
 
     setBatchTestModeLabel(mode);
-    setBatchTestIsSequential(isLargeBatch);
     setIsBatchTesting(true);
     let readyCount = 0;
     let cooldownCount = 0;
@@ -735,8 +771,12 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
           if (controller.signal.aborted) {
             return 'aborted' as const;
           }
+          const existing = target.id === SYSTEM_KEY_ID ? apiKeyState.systemKeyMeta : apiKeyState.keys.find((k) => k.id === target.id);
+          if (stopProbing || isKeyProjectQuotaBlocked(target.id) || (existing?.status === 'cooldown' && existing.cooldownUntil && existing.cooldownUntil > Date.now())) {
+            return 'skipped' as const;
+          }
           try {
-            const res = await testGeminiApiKey(target.rawKey);
+            const res = await testGeminiApiKey(target.rawKey, controller.signal);
             if (controller.signal.aborted) return 'aborted' as const;
             if (res.ok) {
               onUpdateKeyStatus(target.id, 'ready');
@@ -745,15 +785,14 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             if (res.code === 'KEY_CHECK_RATE_LIMITED') {
               // Proxy rate limit on /api/test-key: NEVER mark the real API Key as cooldown; keep its true status untouched
               proxyRateLimitSkippedCount += 1;
+              stopProbing = true;
               return 'skipped' as const;
             }
             if (res.isRateLimit) {
-              const waitSec = res.retryAfterSec ?? TEST_KEY_429_COOLDOWN_SEC;
-              onUpdateKeyStatus(target.id, 'cooldown', {
-                cooldownUntil: Date.now() + waitSec * 1000,
-                lastError: res.error,
-              });
-              return 'cooldown' as const;
+              stopProbing = true;
+              // Bulk checks query metadata, not GenerateContent quota.
+              // Preserve existing key/model quota evidence and stop after this limit.
+              return 'skipped' as const;
             }
             if (res.isInvalidKey) {
               onUpdateKeyStatus(target.id, 'invalid', {
@@ -772,10 +811,10 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
         {
           concurrency: effectiveConcurrency,
           delayBetweenStartsMs: effectiveDelayMs,
+          shouldPace: () => !stopProbing,
           signal: controller.signal,
           onItemComplete: (completed, total, outcome) => {
             if (outcome === 'ready') readyCount += 1;
-            else if (outcome === 'cooldown') cooldownCount += 1;
             else if (outcome === 'invalid') invalidCount += 1;
             else if (outcome === 'skipped') skippedCount += 1;
             setLastBatch429Count(cooldownCount);
@@ -800,7 +839,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
         onNotify(
           readyCount > 0 ? 'success' : 'warning',
           `Đã kiểm tra xong ${orderedTargets.length} Key`,
-          `Sẵn sàng: ${readyCount} · Đang nghỉ 429: ${cooldownCount} · Key hỏng: ${invalidCount}${skippedSuffix}${rateLimitHint}`
+          `Xác minh truy cập: ${readyCount} · Đang nghỉ 429: ${cooldownCount} · Key hỏng: ${invalidCount}${skippedSuffix}${rateLimitHint}`
         );
       }
     } finally {
@@ -967,11 +1006,12 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
         )
       : null;
 
+    const projectBlocked = isKeyProjectQuotaBlocked(params.id);
     const hasErrorDetail =
       !isUnconfiguredSystem &&
-      (visualState === 'invalid' || visualState === 'cooldown');
+      (projectBlocked || visualState === 'invalid' || visualState === 'cooldown');
     const conciseErrorText =
-      visualState === 'cooldown'
+      projectBlocked ? PROJECT_QUOTA_BLOCK_REASON : visualState === 'cooldown'
         ? params.lastError || 'Chạm giới hạn 429 — tự động xoay vòng'
         : visualState === 'invalid'
           ? params.lastError || 'Key không hợp lệ (400/403) — tự động bỏ qua'
@@ -1113,13 +1153,13 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
               type="button"
               disabled={isTesting || isBatchTesting}
               onClick={() => void handleTestKey(params.id, params.rawKey, params.label)}
-              title="Kiểm tra kết nối API Key này"
+              title={params.rawKey ? 'Kiểm tra quota thật 3.5 Flash Lite (tốn 1 lượt gọi từ trình duyệt)' : 'Kiểm tra kết nối API Key này'}
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/80 dark:hover:bg-slate-700 border border-slate-200 dark:border-white/10 text-[11px] font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-50 transition-colors whitespace-nowrap"
             >
               {isTesting ? (
                 <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
               ) : null}
-              <span>{isTesting ? 'Đang thử...' : 'Kiểm tra'}</span>
+              <span>{isTesting ? 'Đang thử...' : params.rawKey ? 'Kiểm tra quota dịch' : 'Kiểm tra kết nối'}</span>
             </button>
 
             <button
@@ -1225,6 +1265,22 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
       <div className="w-full max-w-4xl max-h-[90vh] flex flex-col rounded-2xl bg-white dark:bg-[#111A2E] border border-slate-200 dark:border-white/10 shadow-2xl overflow-hidden">
         {/* ================= STICKY TOP HEADER + FILTER PILLS + SUB-TOOLBAR ================= */}
         <div className="shrink-0 border-b border-slate-200 dark:border-white/10 bg-white dark:bg-[#111A2E] z-10">
+          <div className="mx-3 mt-3 rounded-lg border border-cyan-500/25 p-2 text-xs text-slate-700 dark:text-slate-300">
+            <div><strong>Gemini Auto:</strong> nhận diện model hỗ trợ yêu cầu, ưu tiên Flash-Lite cho dịch và bỏ qua quota đã biết đang hết. Số RPD chưa có dữ liệu từ Google được ghi là chưa xác minh.</div>
+            <div>Ngân sách theo project: {freeAiStatus.geminiManagedQuota ? 'đã cấu hình' : 'chưa cấu hình'}.
+              {geminiBudgetStatus?.managed && <span> Ước tính lượt ngày còn lại (tính các lượt qua web): {geminiBudgetStatus.models?.map(m=>m.model+': '+m.remainingDay+'/'+m.rpd).join(' · ')}</span>}
+              {freeAiStatus.geminiManagedQuota && !geminiBudgetStatus?.managed && <span> Project hiện tại chưa xác minh.</span>}
+              {isAdmin && <button type="button" className="ml-2 underline" onClick={async ()=>{
+                const active=apiKeyState.keys.find(k=>k.id===apiKeyState.activeKeyId);
+                if(!active){onNotify('info','Chọn một key cá nhân trước');return;}
+                try{const hash=await geminiKeyFingerprint(active.key);await navigator.clipboard.writeText(hash);onNotify('success','Đã sao chép mã SHA-256 của key','Dùng mã này khi đăng ký project, không phải API key gốc.');}
+                catch{onNotify('warning','Không thể sao chép mã nhận diện');}
+              }}>Sao chép mã nhận diện key</button>}
+            </div>
+            <strong>AI miễn phí dự phòng:</strong> Azure Translator {freeAiStatus.azureTranslate ? 'đã cấu hình' : 'chưa cấu hình'} · Azure Speech {freeAiStatus.azureSpeech ? 'đã cấu hình' : 'chưa cấu hình'}.
+            {(freeAiStatus.azureTranslate||freeAiStatus.azureSpeech)&&<label className="mt-1 flex items-start gap-2"><input type="checkbox" checked={azureFallbackConsent} onChange={e=>onAzureFallbackConsent?.(e.target.checked)} />Cho phép gửi lời thoại/văn bản sang Azure để xử lý dự phòng. Chỉ bật cho nội dung có quyền xử lý.</label>}
+            {isAdmin && <span> Chỉ bật khi tài nguyên Azure là F0 và đã thiết lập ngân sách Supabase. Không tự chuyển sang gói trả phí.</span>}
+          </div>
           {/* Header Row: Title + 3 Clickable Filter Pills + Backup/Close */}
           <div className="px-4 sm:px-5 pt-4 pb-3 flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -1270,6 +1326,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                   type="button"
                   data-testid="api-key-filter-ready"
                   aria-pressed={statusFilter === 'ready'}
+                  title="Trạng thái cục bộ; không xác nhận quota thực tế của project/model"
                   onClick={() => toggleStatusFilter('ready')}
                   className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all whitespace-nowrap ${
                     statusFilter === 'ready'
@@ -1277,7 +1334,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                       : 'bg-emerald-500/12 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-400 border-emerald-500/35'
                   }`}
                 >
-                  Sẵn sàng: {vaultCounts.readyCount}
+                  Chưa khóa: {vaultCounts.readyCount}
                 </button>
 
                 <button
@@ -1434,7 +1491,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                       onNotify(
                         'info',
                         'Đã reset toàn bộ trạng thái kho Key',
-                        'Cả hạn mức Pro & Flash của tất cả Key đã trở về trạng thái Sẵn sàng.'
+                        'Đã xóa trạng thái cục bộ; quota Google không thay đổi.'
                       );
                     }}
                     className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/80 dark:hover:bg-slate-700 border border-slate-200 dark:border-white/10 text-[11px] font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-50 transition-colors whitespace-nowrap"
@@ -1449,7 +1506,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                   data-testid="test-all-api-keys-button"
                   disabled={isBatchTesting || testingKeyId !== null || testableKeyCount === 0}
                   onClick={() => void handleTestAllKeys()}
-                  title="Kiểm tra song song tối đa 3 luồng để tự phân loại Sẵn sàng / Đang nghỉ 429 / Key lỗi"
+                  title="Chỉ kiểm tra kết nối thông tin model, không xác minh quota tạo nội dung"
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-gradient-to-r from-[#06B6D4] to-[#22D3EE] hover:from-cyan-500 hover:to-cyan-300 text-slate-950 text-[11px] font-extrabold disabled:opacity-50 transition-all whitespace-nowrap shadow-xs"
                 >
                   {isBatchTesting ? (
@@ -1460,7 +1517,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                   <span>
                     {isBatchTesting
                       ? `Đang kiểm tra (${batchProgress?.completed ?? 0}/${batchProgress?.total ?? testableKeyCount})`
-                      : 'Kiểm tra tất cả Key'}
+                      : 'Kiểm tra kết nối tất cả Key'}
                   </span>
                 </button>
               </div>
@@ -1928,7 +1985,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             </label>
           </div>
 
-          {/* Soft non-blocking advisory when >= 5 keys hit 429 in batch test */}
+          {/* Show a quota advisory when a batch is stopped by 429 */}
           {showSharedQuotaWarning ? (
             <div
               data-testid="api-key-shared-quota-warning"
@@ -1940,7 +1997,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
               />
               <div className="space-y-0.5 leading-snug">
                 <p>
-                  Nhiều Key vừa chạm 429 khi kiểm tra nhanh — nếu các Project tạo chung trong 1 tài khoản Gmail hoặc vừa kiểm tra liên tiếp từ 1 IP, hãy chờ 1 phút rồi bấm Reset tất cả.
+                  Có lỗi 429 khi kiểm tra. Hạn mức Gemini tính theo project và model; không reset trạng thái để thử lại liên tục. Kiểm tra quota thực tế trong Google AI Studio.
                 </p>
               </div>
             </div>
@@ -1955,7 +2012,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                 <span className="font-semibold text-slate-700 dark:text-slate-200">
                   {isBatchTesting
-                    ? `Đang kiểm tra ${batchTestModeLabel === 'errors' ? 'Key lỗi' : batchTestIsSequential ? 'song song giãn nhịp (3 luồng · chống 429)' : `song song (tối đa ${MAX_CONCURRENT_KEY_TESTS} luồng)`}: ${batchProgress.completed}/${batchProgress.total} Key`
+                    ? `Đang kiểm tra ${batchTestModeLabel === 'errors' ? 'Key lỗi' : 'tuần tự giãn nhịp (dừng khi 429)'}: ${batchProgress.completed}/${batchProgress.total} Key`
                     : `Kết quả kiểm tra (${batchProgress.completed}/${batchProgress.total} Key):`}
                 </span>
                 <div className="flex items-center gap-2 font-mono tabular-nums">

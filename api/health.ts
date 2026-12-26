@@ -1,5 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'http';
 import { hasConfiguredVocalRemovalApi } from '../server/vocalRemovalEngine.ts';
+import { hasConfiguredGeminiFreeBudget } from '../server/geminiFreeBudget.ts';
+import { getFreeAiProviderAvailability } from '../server/freeAiProviders.ts';
 import { hasAvailableSystemPoolKey } from '../server/systemKeyPool.ts';
 
 interface VercelLikeResponse extends ServerResponse {
@@ -45,5 +47,6 @@ export default async function handler(
     ok: true,
     hasApiKey,
     hasVocalRemovalApi: hasConfiguredVocalRemovalApi(process.env),
+    freeAiProviders: {...getFreeAiProviderAvailability(process.env), geminiManagedQuota:hasConfiguredGeminiFreeBudget(process.env)},
   });
 }

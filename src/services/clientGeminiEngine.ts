@@ -715,7 +715,8 @@ export function sanitizeConfigForModel(
       const rawTc = thinkingConfig as Record<string, unknown>;
       if (typeof rawTc.thinkingLevel === 'string' && rawTc.thinkingLevel.trim()) {
         rest.thinkingConfig = {
-          thinkingLevel: rawTc.thinkingLevel.trim().toUpperCase(),
+          thinkingLevel: lower === 'gemini-3.8-flash' && rawTc.thinkingLevel.trim().toUpperCase() === 'MINIMAL'
+            ? 'LOW' : rawTc.thinkingLevel.trim().toUpperCase(),
         };
       }
     }
@@ -1983,7 +1984,8 @@ async function executeClientMediaAnalysisPipeline(params: {
 
 export async function clientTestGeminiApiKey(
   apiKey: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  generationModel?: string
 ): Promise<{
   ok: boolean;
   status: number;
@@ -1997,10 +1999,19 @@ export async function clientTestGeminiApiKey(
   modelAttempted?: string;
   retryAfterSec?: number;
 }> {
-  const probeModel = ANALYSIS_FLASH_MODEL;
+  const probeModel = generationModel || ANALYSIS_FLASH_MODEL;
   try {
     throwIfAborted(signal);
     const client = getClient(apiKey, 'text', 'testGeminiApiKey');
+    if (generationModel) {
+      // One manual, tiny real generation. Never used by the bulk metadata check.
+      const thinkingConfig = buildSafeThinkingConfig(probeModel, 'translate_khmer');
+      await client.models.generateContent({
+        model: probeModel, contents: 'Reply only OK.',
+        config: sanitizeConfigForModel(probeModel, { maxOutputTokens: 32, ...(thinkingConfig ? { thinkingConfig } : {}), ...(signal ? { abortSignal: signal } : {}) }),
+      });
+      return { ok: true, status: 200, modelAttempted: probeModel, message: `Google chấp nhận 1 lượt tạo nội dung trên ${probeModel} từ trình duyệt. Không đảm bảo quota cho model khác hoặc lần gọi sau.` };
+    }
     try {
       await client.models.get({
         model: probeModel,
@@ -2022,7 +2033,7 @@ export async function clientTestGeminiApiKey(
     return {
       ok: true,
       status: 200,
-      message: 'API Key hợp lệ và kết nối thành công trực tiếp tới Google Gemini.',
+      message: 'Xác minh truy cập thông tin model thành công; chưa kiểm tra quota tạo nội dung.',
     };
   } catch (err) {
     if (isClientAbortError(err)) throw err;

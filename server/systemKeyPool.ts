@@ -14,7 +14,7 @@
  *   3) Environment fallback: `GEMINI_API_KEYS` (comma/newline separated) and `GEMINI_API_KEY`.
  * - In-RAM 3-minute cache with explicit `invalidateSystemKeyPoolCache()` on Admin saves.
  * - Round-robin rotation across healthy keys with automatic cooldown (429) and temporary
- *   invalidation (400/401/403 key revoked), capped at 5 key attempts per request.
+ *   invalidation (400/401/403 key revoked), capped at three key attempts per request.
  */
 
 import { createHash } from 'node:crypto';
@@ -25,6 +25,7 @@ import {
 } from '../src/utils/supabaseEnv.ts';
 import { decryptVaultPayload } from '../src/utils/authCrypto.ts';
 import { maskApiKey, parseRetryAfterSeconds } from '../src/utils/apiKeyManager.ts';
+import { dailyQuotaCooldownSeconds, ZERO_QUOTA_REVALIDATION_SEC } from '../src/utils/quotaReset.ts';
 import { ZERO_QUOTA_LIMIT_REGEX } from '../src/utils/geminiModelSelector.ts';
 import {
   decryptServerVaultPayload,
@@ -38,7 +39,7 @@ export const TRIAL_POOL_SETTING_ID = 'trial_key_pool';
 export const SYSTEM_TRIAL_POOL_VAULT_SCOPE = 'system_trial_pool';
 export const SYSTEM_POOL_CACHE_TTL_MS = 60 * 1000; // 60 seconds (syncs cross-container RPD cooldowns)
 export const DEFAULT_429_COOLDOWN_MS = 60 * 1000; // 60 seconds (never poison healthy keys for 15 minutes)
-export const PER_DAY_OR_LIMIT_ZERO_429_COOLDOWN_MS = 2 * 60 * 60 * 1000; // 2 hours for RPD / limit: 0
+export const ZERO_LIMIT_COOLDOWN_MS = ZERO_QUOTA_REVALIDATION_SEC * 1000;
 export const LONG_TERM_COOLDOWN_PERSIST_MIN_MS = 15 * 60 * 1000; // Only persist cooldowns >= 15 min to Supabase
 export const COOLDOWN_DB_READ_TIMEOUT_MS = 2_000;
 export const COOLDOWN_DB_WRITE_TIMEOUT_MS = 800;
@@ -49,9 +50,9 @@ export const SHORT_COOLDOWN_WAIT_THRESHOLD_MS = 8 * 1000; // auto-wait on server
 export const SHORT_COOLDOWN_WAIT_BUFFER_MS = 300;
 export const DEFAULT_FORBIDDEN_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes
 export const DEFAULT_INVALID_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes
-export const MAX_POOL_KEYS_PER_REQUEST = 6;
+export const MAX_POOL_KEYS_PER_REQUEST = 3;
 export const LARGE_POOL_KEY_THRESHOLD = 10;
-export const LARGE_POOL_MAX_ATTEMPTS = 15;
+export const LARGE_POOL_MAX_ATTEMPTS = 3;
 export const DEFAULT_POOL_DEADLINE_MS = 36 * 1000; // Stay safely under Vercel's 60s maxDuration
 export const SHORT_RPM_BACKOFF_MAX_RETRY_AFTER_SEC = 8;
 export const SHORT_RPM_BACKOFF_MIN_MS = 1500;
@@ -219,7 +220,7 @@ export function resolveEffectivePoolMaxAttempts(
     Number.isFinite(explicitMaxAttempts) &&
     explicitMaxAttempts > 0
   ) {
-    return Math.max(1, Math.min(Math.floor(explicitMaxAttempts), safeReady));
+    return Math.max(1, Math.min(Math.floor(explicitMaxAttempts), MAX_POOL_KEYS_PER_REQUEST, safeReady));
   }
   const cap =
     safeReady > LARGE_POOL_KEY_THRESHOLD ? LARGE_POOL_MAX_ATTEMPTS : MAX_POOL_KEYS_PER_REQUEST;
@@ -1229,11 +1230,11 @@ function markKeyCooldown(
   scope: string,
   nowMs: number,
   retryAfterSec?: number,
-  options?: { isPerDayOrLimitZero?: boolean }
+  options?: { isPerDayOrLimitZero?: boolean; isLimitZero?: boolean }
 ): void {
   const isPerDay = Boolean(options?.isPerDayOrLimitZero);
   const waitMs = isPerDay
-    ? PER_DAY_OR_LIMIT_ZERO_429_COOLDOWN_MS
+    ? (options?.isLimitZero ? ZERO_LIMIT_COOLDOWN_MS : dailyQuotaCooldownSeconds(nowMs) * 1000)
     : typeof retryAfterSec === 'number' && Number.isFinite(retryAfterSec) && retryAfterSec > 0
       ? Math.max(MIN_429_COOLDOWN_MS, Math.min(MAX_429_COOLDOWN_MS, Math.ceil(retryAfterSec * 1000)))
       : DEFAULT_429_COOLDOWN_MS;
@@ -1443,7 +1444,7 @@ function defaultPoolSleep(ms: number): Promise<void> {
 /**
  * Executes an async Gemini operation using the server-side System/Admin API Key Pool
  * with per-scope (`healthScope` / `bucket`) cooldown isolation, randomized starting index,
- * per-day vs RPM 429 classification, dynamic large-pool failover (up to 15 keys when pool > 10),
+ * per-day vs RPM 429 classification, bounded failover (up to three attempts, even with a large pool),
  * 36s wall-clock deadline budget, short-cooldown wait-and-retry, and redacted `poolDiag`.
  */
 export async function executeWithSystemKeyPool<T>(
@@ -1591,12 +1592,13 @@ export async function executeWithSystemKeyPool<T>(
             if (!skipCooldownRecord) {
               markKeyCooldown(recovered.fingerprint, scope, effectiveNowMs, retryClass.retryAfterSec, {
                 isPerDayOrLimitZero: retryClass.isPerDayOrLimitZero,
+                isLimitZero: retryClass.isLimitZero,
               });
               if (retryClass.isPerDayOrLimitZero) {
                 scheduleLongTermCooldownPersist({
                   apiKey: recovered.apiKey,
                   modelScope: scope,
-                  durationMs: PER_DAY_OR_LIMIT_ZERO_429_COOLDOWN_MS,
+                  durationMs: retryClass.isLimitZero ? ZERO_LIMIT_COOLDOWN_MS : dailyQuotaCooldownSeconds(effectiveNowMs) * 1000,
                   reason: retryClass.isLimitZero ? 'limit_zero' : 'rpd_429',
                   nowMs: effectiveNowMs,
                 });
@@ -1733,13 +1735,13 @@ export async function executeWithSystemKeyPool<T>(
             scope,
             effectiveNowMs,
             classification.retryAfterSec,
-            { isPerDayOrLimitZero: classification.isPerDayOrLimitZero }
+            { isPerDayOrLimitZero: classification.isPerDayOrLimitZero, isLimitZero: classification.isLimitZero }
           );
           if (classification.isPerDayOrLimitZero) {
             scheduleLongTermCooldownPersist({
               apiKey: candidate.apiKey,
               modelScope: scope,
-              durationMs: PER_DAY_OR_LIMIT_ZERO_429_COOLDOWN_MS,
+              durationMs: classification.isLimitZero ? ZERO_LIMIT_COOLDOWN_MS : dailyQuotaCooldownSeconds(effectiveNowMs) * 1000,
               reason: classification.isLimitZero ? 'limit_zero' : 'rpd_429',
               nowMs: effectiveNowMs,
             });
@@ -1782,21 +1784,23 @@ export async function executeWithSystemKeyPool<T>(
     }
   }
 
-  // Gentle 1-beat RPM backoff (1.5-3.0s) if every tried key hit a short RPM 429 (`retryAfterSec <= 8`):
-  // pause briefly then try 1 more key before returning 429 to the client.
+  // A bounded RPM recovery probe, after the provider retry delay plus jitter (`retryAfterSec <= 8`):
+  // Probe a ready key only if the retry budget and deadline permit.
   // Never run backoff for pure per-day / limit: 0 exhaustion or when wall-clock budget is nearly spent.
   if (
     allTriedWereRateLimit &&
+    diag.attemptedKeys < MAX_POOL_KEYS_PER_REQUEST &&
+    diag.rateLimitPerDayCount === 0 &&
     diag.rateLimitPerMinuteCount > 0 &&
     typeof minShortRetryAfterSec === 'number' &&
     minShortRetryAfterSec > 0 &&
     minShortRetryAfterSec <= SHORT_RPM_BACKOFF_MAX_RETRY_AFTER_SEC &&
-    clockNowMs() - loopStartRealMs + SHORT_RPM_BACKOFF_MAX_MS < deadlineMs
+    clockNowMs() - loopStartRealMs + minShortRetryAfterSec * 1000 + SHORT_RPM_BACKOFF_MAX_MS < deadlineMs
   ) {
     const jitterRand = randomFn();
     const safeJitter = Number.isFinite(jitterRand) && jitterRand >= 0 ? jitterRand % 1 : 0.5;
     const backoffMs =
-      SHORT_RPM_BACKOFF_MIN_MS +
+      Math.max(SHORT_RPM_BACKOFF_MIN_MS, minShortRetryAfterSec * 1000) +
       Math.floor(safeJitter * (SHORT_RPM_BACKOFF_MAX_MS - SHORT_RPM_BACKOFF_MIN_MS));
     await sleepFn(backoffMs);
 
@@ -1804,10 +1808,10 @@ export async function executeWithSystemKeyPool<T>(
     const untriedCandidate = allKeys.find(
       (entry) =>
         !triedFingerprints.has(entry.fingerprint) &&
-        !isKeyInvalidNow(entry.fingerprint, scope, backoffNowMs)
+        isKeyReady(entry.fingerprint, scope, backoffNowMs)
     );
     const nonInvalidPool = allKeys.filter(
-      (entry) => !isKeyInvalidNow(entry.fingerprint, scope, backoffNowMs)
+      (entry) => isKeyReady(entry.fingerprint, scope, backoffNowMs)
     );
     const fallbackCandidate =
       untriedCandidate ??
@@ -1836,13 +1840,13 @@ export async function executeWithSystemKeyPool<T>(
               scope,
               backoffNowMs,
               retryClass.retryAfterSec,
-              { isPerDayOrLimitZero: retryClass.isPerDayOrLimitZero }
+              { isPerDayOrLimitZero: retryClass.isPerDayOrLimitZero, isLimitZero: retryClass.isLimitZero }
             );
             if (retryClass.isPerDayOrLimitZero) {
               scheduleLongTermCooldownPersist({
                 apiKey: fallbackCandidate.apiKey,
                 modelScope: scope,
-                durationMs: PER_DAY_OR_LIMIT_ZERO_429_COOLDOWN_MS,
+                durationMs: retryClass.isLimitZero ? ZERO_LIMIT_COOLDOWN_MS : dailyQuotaCooldownSeconds(backoffNowMs) * 1000,
                 reason: retryClass.isLimitZero ? 'limit_zero' : 'rpd_429',
                 nowMs: backoffNowMs,
               });

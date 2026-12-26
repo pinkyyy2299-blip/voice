@@ -29,6 +29,8 @@ import {
   serverTranslateVietnameseToKhmer,
   type TranscribedMediaStageResult,
 } from '../server/geminiEngine.ts';
+import { getGeminiFreeBudgetStatus, reserveGeminiFreeBudget } from '../server/geminiFreeBudget.ts';
+import { azureTranslateTranscript, azureSynthesizeKhmer, canUseFreeAiProviders, FreeAiProviderError } from '../server/freeAiProviders.ts';
 import { enforceZeroConfigTrialAccess } from '../server/zeroConfigTrialGuard.ts';
 import type { GlossaryEntry, SpeakerDetectionMode, VisualKeyframe } from '../src/types.ts';
 import type { ModelTaskPurpose } from '../src/utils/geminiModelSelector.ts';
@@ -52,7 +54,8 @@ export type AiRouterOperation =
   | 'detect-speakers'
   | 'auto-cast'
   | 'tts-line'
-  | 'tts-multispeaker';
+  | 'tts-multispeaker'
+  | 'free-provider';
 
 const ALLOWED_OPERATIONS = new Set<AiRouterOperation>([
   'test-key',
@@ -65,6 +68,7 @@ const ALLOWED_OPERATIONS = new Set<AiRouterOperation>([
   'auto-cast',
   'tts-line',
   'tts-multispeaker',
+  'free-provider',
 ]);
 
 export interface VercelLikeRequest extends IncomingMessage {
@@ -456,6 +460,48 @@ export default async function handler(
   }
 
   switch (op) {
+    case 'free-provider': {
+      if (!canUseFreeAiProviders(auth)) {
+        sendJson(res, 403, { error: 'Nguồn API dự phòng dành cho tài khoản Pro/Agency hoặc Admin đang hoạt động.', code: 'FREE_PROVIDER_DENIED' });
+        return;
+      }
+      try {
+        if (body.task === 'gemini-quota-status') {
+          sendJson(res, 200, await getGeminiFreeBudgetStatus(auth,body.keySha256,undefined,undefined,body.candidateHashes));
+        } else if (body.task === 'gemini-reserve') {
+          sendJson(res, 200, await reserveGeminiFreeBudget(auth,body.keySha256,body.model));
+        } else if (body.task === 'translate-transcript') {
+          const result = await azureTranslateTranscript(auth, body.transcript as TranscribedMediaStageResult);
+          sendJson(res, 200, result);
+        } else if (body.task === 'tts-line') {
+          const result = await azureSynthesizeKhmer(auth, [{
+            text: typeof body.text === 'string' ? body.text : '',
+            gender: typeof body.gender === 'string' ? body.gender : undefined,
+          }]);
+          sendJson(res, 200, result);
+        } else if (body.task === 'tts-multispeaker') {
+          const rows = Array.isArray(body.lines) ? body.lines : [];
+          const speakers = Array.isArray(body.speakers) ? body.speakers : [];
+          const lines = rows.map(row => ({
+            text: typeof row?.text === 'string' ? row.text : '',
+            gender: speakers.find(speaker => speaker?.speaker === row?.speaker)?.gender,
+          }));
+          const result = await azureSynthesizeKhmer(auth, lines);
+          sendJson(res, 200, result);
+        } else {
+          sendJson(res, 400, {error:'Tác vụ Azure không hợp lệ.',code:'INVALID_OPERATION'});
+        }
+      } catch (err) {
+        if (err instanceof FreeAiProviderError) {
+          sendJson(res, err.status, {error:err.message,code:err.code,isRateLimit:err.status===429,retryAfterSec:err.retryAfterSec});
+        } else {
+          // Do not return Azure/Supabase credentials or raw upstream payloads.
+          sendJson(res, 503, {error:'Nguồn Azure tạm thời không phản hồi.',code:'FREE_PROVIDER_UPSTREAM'});
+        }
+      }
+      return;
+    }
+
     case 'test-key': {
       const result = await serverTestGeminiApiKey(customApiKey);
       if (result.ok) {

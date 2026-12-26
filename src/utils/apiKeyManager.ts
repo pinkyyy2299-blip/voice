@@ -771,12 +771,12 @@ export function parseApiKeysBackupJson(
 // Key Pool Daily Capacity Estimator & Concurrent Batch Key Tester (Max 3)
 // =============================================================================
 
-export const ESTIMATED_SHORT_VIDEOS_PER_READY_KEY_PER_DAY = 15;
+// Capacity cannot be computed from key count; quota is shared by project/model.
 export const MAX_CONCURRENT_KEY_TESTS = 3;
 
 export interface KeyPoolCapacityEstimate {
   readyKeys: number;
-  estimatedShortVideosPerDay: number;
+  estimatedShortVideosPerDay: number | null;
   summaryText: string;
 }
 
@@ -789,22 +789,21 @@ export function estimateKeyPoolDailyCapacity(
   const safeReady = Number.isFinite(readyKeyCount)
     ? Math.max(0, Math.floor(readyKeyCount))
     : 0;
-  const estimatedShortVideosPerDay =
-    safeReady * ESTIMATED_SHORT_VIDEOS_PER_READY_KEY_PER_DAY;
+  const estimatedShortVideosPerDay = null;
 
   if (safeReady === 0) {
     return {
       readyKeys: 0,
-      estimatedShortVideosPerDay: 0,
+      estimatedShortVideosPerDay: null,
       summaryText:
-        'Chưa có Key nào sẵn sàng — thêm ít nhất 1 Gemini API Key miễn phí để xử lý mượt.',
+        'Chưa có Key sẵn sàng — kiểm tra hạn mức và cấu hình project trong Google AI Studio.',
     };
   }
 
   return {
     readyKeys: safeReady,
     estimatedShortVideosPerDay,
-    summaryText: `Kho hiện có ${safeReady} Key sẵn sàng — ước tính xử lý mượt ~${estimatedShortVideosPerDay} video ngắn/ngày`,
+    summaryText: `Có ${safeReady} Key chưa bị đánh dấu lỗi. Công suất thực tế phụ thuộc quota project/model và số lượt gọi mỗi video.`,
   };
 }
 
@@ -812,6 +811,8 @@ export interface ConcurrentKeyTestOptions<TItem, TResult> {
   concurrency?: number;
   /** Optional minimum pacing delay in milliseconds between consecutive test starts (default 0). */
   delayBetweenStartsMs?: number;
+  /** Allow skipped tasks to complete immediately after a rate-limit circuit opens. */
+  shouldPace?: () => boolean;
   /** Optional sleep implementation for deterministic unit testing. */
   sleep?: (ms: number) => Promise<void>;
   signal?: AbortSignal;
@@ -857,7 +858,7 @@ export async function runConcurrentKeyTests<TItem, TResult>(
 
   const acquireStartSlot = async (itemIndex: number): Promise<boolean> => {
     if (options?.signal?.aborted) return false;
-    if (delayBetweenStartsMs <= 0 || itemIndex === 0) return true;
+    if (delayBetweenStartsMs <= 0 || itemIndex === 0 || options?.shouldPace?.() === false) return true;
     let releaseNext!: () => void;
     const prevGate = startGate;
     startGate = new Promise<void>((resolve) => {

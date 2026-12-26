@@ -212,8 +212,13 @@ import {
   registerApiKeyExecutionContext,
   setActiveZeroConfigJobId,
   setServerHasSystemApiKey,
+  setFreeAiProviderAvailability,
+  type FreeAiProviderAvailability,
+  type GeminiBudgetStatus,
   StudioApiError,
   SYSTEM_TRIAL_OVERLOAD_MESSAGE,
+  QUOTA_UNALLOCATED_MESSAGE,
+  QUOTA_UNALLOCATED_DETAIL,
   synthesizeMultiSpeakerTts,
   synthesizeSingleLineTts,
   TIMEOUT_MEDIA_CHUNK_MS,
@@ -241,7 +246,6 @@ import {
 import {
   computeTrialAwareConcurrency,
   computeTrialAwareLaunchStaggerMs,
-  computeTtsLaunchStaggerMs,
   runAdaptiveParallelPool,
 } from './utils/parallelPool';
 import {
@@ -511,8 +515,15 @@ export default function App() {
     useState<SupabaseConnectionDiagnostics>(() => getSupabaseConnectionDiagnostics());
   const [authLoading, setAuthLoading] = useState<boolean>(true);
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
+  const [azureFallbackConsent, setAzureFallbackConsent] = useState(false);
   const currentUserRef = useRef<UserProfile | null>(currentUser);
   currentUserRef.current = currentUser;
+  useEffect(() => {
+    try { setAzureFallbackConsent(Boolean(currentUser?.id && localStorage.getItem('khmer_azure_consent_'+currentUser.id)==='1')); }
+    catch { setAzureFallbackConsent(false); }
+    setGeminiBudgetStatus(undefined);
+  }, [currentUser?.id]);
+
   const [isPasswordRecoveryMode, setIsPasswordRecoveryMode] = useState<boolean>(false);
   const [forcedLogoutNotice, setForcedLogoutNotice] = useState<string | null>(null);
   const [isLicenseModalOpen, setIsLicenseModalOpen] = useState<boolean>(false);
@@ -545,6 +556,8 @@ export default function App() {
   const [hasSystemEnvKey, setHasSystemEnvKey] = useState(false);
   const hasSystemEnvKeyRef = useRef(false);
   hasSystemEnvKeyRef.current = hasSystemEnvKey;
+  const [geminiBudgetStatus, setGeminiBudgetStatus] = useState<GeminiBudgetStatus | undefined>(undefined);
+  const [freeAiStatus, setFreeAiStatus] = useState<Partial<FreeAiProviderAvailability>>({});
   const [hasVocalRemovalApi, setHasVocalRemovalApi] = useState<boolean | undefined>(undefined);
   const [zeroConfigStatus, setZeroConfigStatus] = useState<ZeroConfigTrialStatus | null>(null);
   const zeroConfigStatusRef = useRef<ZeroConfigTrialStatus | null>(null);
@@ -1490,15 +1503,19 @@ export default function App() {
     let cancelled = false;
     fetch('/api/health', { cache: 'no-store' })
       .then((res) => (res.status === 200 ? res.json() : null))
-      .then((data: { hasApiKey?: boolean; hasVocalRemovalApi?: boolean } | null) => {
+      .then((data: { hasApiKey?: boolean; hasVocalRemovalApi?: boolean; freeAiProviders?: Partial<FreeAiProviderAvailability> } | null) => {
         if (cancelled) return;
         if (!data || typeof data !== 'object') {
           setHasSystemEnvKey(false);
           setServerHasSystemApiKey(false);
+          setFreeAiProviderAvailability(null);
+          setFreeAiStatus({});
           // Keep hasVocalRemovalApi as undefined so extractInstrumentalTrack still probes /api/remove-vocals
           return;
         }
         const available = Boolean(data.hasApiKey);
+        setFreeAiProviderAvailability(data.freeAiProviders);
+        setFreeAiStatus(data.freeAiProviders || {});
         setHasSystemEnvKey(available);
         setServerHasSystemApiKey(available);
         if (typeof data.hasVocalRemovalApi === 'boolean') {
@@ -1509,6 +1526,8 @@ export default function App() {
         if (cancelled) return;
         setHasSystemEnvKey(false);
         setServerHasSystemApiKey(false);
+        setFreeAiProviderAvailability(null);
+        setFreeAiStatus({});
         // Keep hasVocalRemovalApi as undefined on network/404 errors so Tier 1 is not prematurely skipped
       });
     return () => {
@@ -1536,6 +1555,16 @@ export default function App() {
   useEffect(() => {
     registerApiKeyExecutionContext({
       getKeyState: () => apiKeyStateRef.current,
+      autoDiscoverModels: true,
+      allowAzureFallback: () => {
+        try {const id=currentUserRef.current?.id;return Boolean(id&&localStorage.getItem('khmer_azure_consent_'+id)==='1');}
+        catch{return false;}
+      },
+      onGeminiBudgetStatus: setGeminiBudgetStatus,
+      canUseServerFreeAi: () => {
+        const user = currentUserRef.current;
+        return Boolean(user && (user.role === 'admin' || user.plan === 'pro' || user.plan === 'agency'));
+      },
       isPaidByokOnly: () => {
         const user = currentUserRef.current;
         return Boolean(
@@ -2631,6 +2660,20 @@ export default function App() {
           }
           return;
         }
+        if (err.isQuotaUnallocated) {
+          setProgress({
+            stage: 'error',
+            message: QUOTA_UNALLOCATED_MESSAGE,
+            detail: QUOTA_UNALLOCATED_DETAIL,
+            rawError: isAdminUser ? err.rawError || err.rawErrorMessage : undefined,
+            isRateLimit: true,
+            isQuotaUnallocated: true,
+            statusCode: isAdminUser ? 429 : undefined,
+            triedKeyCount: err.triedKeyCount,
+          });
+          pushToast('error', 'Google chưa cấp quota API', QUOTA_UNALLOCATED_DETAIL);
+          return;
+        }
         if (err.isTimeout) {
           setProgress({
             stage: 'error',
@@ -2733,7 +2776,7 @@ export default function App() {
           message: err.exhaustedPool
             ? isAdminUser
               ? err.message
-              : 'Tất cả API Key hiện tại đều đang tạm hết lượt. Vui lòng thêm API Key mới hoặc đợi hồi lại.'
+              : 'Các lượt thử API bị giới hạn. Vui lòng kiểm tra quota của project.'
             : err.isRateLimit
               ? isAdminUser
                 ? `${fallbackTitle} — Giới hạn lượt gọi (429)`
@@ -2757,7 +2800,7 @@ export default function App() {
 
         if (err.exhaustedPool || err.isRateLimit) {
           const waitText = err.earliestRecoveryMs
-            ? `Key sớm nhất hồi lại sau ${formatCountdownMs(
+            ? `Thời gian kiểm tra lại dự kiến sau ${formatCountdownMs(
                 Math.max(0, err.earliestRecoveryMs - Date.now())
               )}.`
             : err.retryAfterSec
@@ -2768,7 +2811,7 @@ export default function App() {
           pushToast(
             'error',
             err.exhaustedPool
-              ? `Toàn bộ ${err.triedKeyCount ?? 1} API Key đều hết lượt`
+              ? `Đã dừng sau ${err.triedKeyCount ?? 1} Key gặp giới hạn API`
               : isAdminUser
                 ? 'Chạm giới hạn API (429)'
                 : 'API Key đang chạm giới hạn lượt dùng',
@@ -3341,9 +3384,7 @@ export default function App() {
     status: KeyPoolStatus,
     options?: { cooldownUntil?: number; lastError?: string }
   ) => {
-    if (status === 'ready') {
-      clearKeyModelQuotasForKey(keyId);
-    }
+    // Metadata-only key checks must not erase model-specific quota evidence.
     updateApiKeyStateSync((prev) => updatePoolKeyStatus(prev, keyId, status, options));
   };
 
@@ -3920,7 +3961,7 @@ export default function App() {
         apiCallsUsed: number;
         analysisCacheHit: boolean;
       }
-    | { ok: false; errorMessage?: string }
+    | { ok: false; errorMessage?: string; pauseReason?: string }
   > => {
     if (isAnalyzingMediaRef.current) {
       return { ok: false, errorMessage: 'Đang có tiến trình phân tích khác đang chạy.' };
@@ -4767,25 +4808,8 @@ export default function App() {
             const effectiveChunkReady = isSystemTrialPool
               ? Math.max(1, zeroConfigStatusRef.current?.poolKeyCount ?? livePool.ready)
               : livePool.ready;
-            const maxChunkWorkers = isSystemTrialPool
-              ? computeTrialAwareConcurrency(effectiveChunkReady, true)
-              : livePool.ready >= 15
-                ? 5
-                : livePool.ready >= 4
-                  ? 4
-                  : Math.max(1, livePool.ready);
-            const chunkConcurrency = Math.min(
-              maxChunkWorkers,
-              chunks.length - 1,
-              Math.max(1, effectiveChunkReady)
-            );
-            const chunkStaggerMs = computeTrialAwareLaunchStaggerMs(
-              effectiveChunkReady,
-              isSystemTrialPool,
-              livePool.ready >= 10
-                ? 200
-                : Math.max(350, computeTtsLaunchStaggerMs(livePool.ready))
-            );
+            const chunkConcurrency = 1; // conservatively pace one request until actual project quota is configured
+            const chunkStaggerMs = Math.max(2000, computeTrialAwareLaunchStaggerMs(effectiveChunkReady, isSystemTrialPool));
 
             setMediaStepLabel(
               isAdminUser
@@ -6057,7 +6081,7 @@ export default function App() {
       setMediaError(msg);
       setMediaRawError(rawDiag);
       reportApiError('Phân tích Video / Âm thanh thất bại', err, retryAnalyze);
-      return { ok: false, errorMessage: msg };
+      return { ok: false, errorMessage: msg, pauseReason: err instanceof StudioApiError && (err.isRateLimit || err.status === 429 || err.code === 'GEMINI_BUDGET_UNKNOWN_PROJECT' || err.code === 'GEMINI_BUDGET_UNAVAILABLE') ? (err.code?.startsWith('GEMINI_') ? err.message : err.isQuotaUnallocated ? QUOTA_UNALLOCATED_MESSAGE : 'API bị giới hạn (429). Kiểm tra quota trước khi chạy lại.') : undefined };
     } finally {
       if (analysisAbortRef.current === abortController) {
         analysisAbortRef.current = null;
@@ -6829,7 +6853,7 @@ export default function App() {
         mergedTtsGroups: number;
         lineTimingMetrics: Record<string, LineTimingMetrics>;
       }
-    | { ok: false; errorMessage?: string }
+    | { ok: false; errorMessage?: string; pauseReason?: string }
   > => {
     if (!(await ensureActionAllowed())) {
       return {
@@ -7416,11 +7440,8 @@ export default function App() {
           const effectiveReadyCount = isSystemTrialPool
             ? Math.max(1, zeroConfigStatusRef.current?.poolKeyCount ?? liveHealth.ready)
             : liveHealth.ready;
-          const concurrency = computeTrialAwareConcurrency(effectiveReadyCount, isSystemTrialPool);
-          const launchStaggerMs = computeTrialAwareLaunchStaggerMs(
-            effectiveReadyCount,
-            isSystemTrialPool
-          );
+          const concurrency = 1; // quotas are per project/model; key count is not capacity
+          const launchStaggerMs = Math.max(2000, computeTrialAwareLaunchStaggerMs(effectiveReadyCount, isSystemTrialPool));
           concurrencyUsed = concurrency;
           sawRateLimitInRenderRef.current = false;
           let completedLines = reusedFromCache;
@@ -8133,7 +8154,7 @@ export default function App() {
       reportApiError('Tạo lồng tiếng & Mix âm thanh thất bại', err, () => {
         void handleRenderMix();
       });
-      return { ok: false, errorMessage: renderErrorMessage };
+      return { ok: false, errorMessage: renderErrorMessage, pauseReason: err instanceof StudioApiError && (err.isRateLimit || err.status === 429 || err.code === 'GEMINI_BUDGET_UNKNOWN_PROJECT' || err.code === 'GEMINI_BUDGET_UNAVAILABLE') ? (err.code?.startsWith('GEMINI_') ? err.message : err.isQuotaUnallocated ? QUOTA_UNALLOCATED_MESSAGE : 'API bị giới hạn (429). Kiểm tra quota trước khi chạy lại.') : undefined };
     } finally {
       if (ttsRenderAbortRef.current === renderAbortController) {
         ttsRenderAbortRef.current = null;
@@ -8667,6 +8688,7 @@ export default function App() {
             if (!analysisOutcome.ok) {
               return {
                 ok: false,
+                pauseReason: analysisOutcome.pauseReason,
                 errorMessage:
                   analysisOutcome.errorMessage ||
                   mediaErrorRef.current ||
@@ -8697,6 +8719,7 @@ export default function App() {
             if (!renderOutcome.ok) {
               return {
                 ok: false,
+                pauseReason: renderOutcome.pauseReason,
                 errorMessage:
                   renderOutcome.errorMessage ||
                   'Tạo giọng đọc lồng tiếng & mix âm thanh thất bại.',
@@ -8808,7 +8831,9 @@ export default function App() {
         },
       });
 
-      if (summary.canceled) {
+      if (summary.pauseReason) {
+        pushToast('warning', 'Đã tạm dừng Batch vì giới hạn API', summary.pauseReason + ' Các file chưa hoàn tất vẫn ở hàng đợi.');
+      } else if (summary.canceled) {
         pushToast(
           'info',
           `Đã dừng hàng đợi Batch (${summary.succeeded} hoàn tất, ${summary.failed} lỗi).`
@@ -10182,6 +10207,13 @@ export default function App() {
             onRenameKey={handleRenameApiKey}
             onMoveKey={handleMoveApiKey}
             onToggleAutoRotate={handleToggleAutoRotate}
+            freeAiStatus={freeAiStatus}
+            geminiBudgetStatus={geminiBudgetStatus}
+            azureFallbackConsent={azureFallbackConsent}
+            onAzureFallbackConsent={(enabled)=>{
+              const id=currentUserRef.current?.id; if(!id)return;
+              try{localStorage.setItem('khmer_azure_consent_'+id,enabled?'1':'0');setAzureFallbackConsent(enabled);}catch{setAzureFallbackConsent(false);}
+            }}
             onUpdateKeyStatus={handleUpdateKeyStatus}
             onResetAllStatuses={handleResetAllStatuses}
             syncState={accountSyncState}

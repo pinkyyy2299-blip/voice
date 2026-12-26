@@ -11,11 +11,9 @@ import type {
   TtsModelId,
   VisualKeyframe,
 } from '../types';
-import { serializeGlossaryHeaderValue } from '../utils/glossary';
 import type { RawTranslatedLine } from '../utils/scriptHelpers';
 import {
   acquireKeyLease,
-  DEFAULT_COOLDOWN_SEC,
   findNextAvailableKey,
   formatCountdownMs,
   getEarliestCooldownRecoveryMs,
@@ -72,16 +70,21 @@ import {
   clearKeyModelQuotasForKey,
   DAILY_COOLDOWN_SEC,
   getEarliestTierRecoveryMs,
+  getCachedDiscoveredModelsForKey,
   getKeyModelQuotaStatus,
   isAccountInvalidKeyError,
   isGlobalModelEndpointUnsupportedError,
   isKeyModelAvailable,
   isMediaTimeoutProneModel,
   isModelDeprioritizedForTimeoutSession,
-  isModelDeprioritizedForZeroQuotaSession,
+  getVerifiedTranslationModel,
   isModelSpecificUnavailableError,
   isShortTtsExclamation,
   isZeroQuotaFreeTierModelError,
+  isProjectWideZeroQuotaError,
+  isKeyProjectQuotaBlocked,
+  markKeyProjectQuotaBlocked,
+  PROJECT_QUOTA_BLOCK_REASON,
   markKeyModelCooldown,
   markKeyModelReady,
   markKeyModelUnavailable,
@@ -213,6 +216,9 @@ export const SYSTEM_TRIAL_OVERLOAD_MESSAGE =
 export const SYSTEM_TRIAL_DAILY_QUOTA_EXHAUSTED_MESSAGE =
   'Kho API dùng thử đã hết hạn mức ngày (RPD / limit: 0). Vui lòng thêm Gemini API Key cá nhân miễn phí (60 giây) để chạy tốc độ cao.';
 
+export const QUOTA_UNALLOCATED_MESSAGE = 'Google chưa cấp hạn mức API (quota = 0) cho ít nhất một project/model đã thử.';
+export const QUOTA_UNALLOCATED_DETAIL = 'Kiểm tra Rate Limits, Billing và xác minh project trong Google AI Studio. Chờ hết bộ đếm không đảm bảo có quota.';
+
 export interface PoolExecutionDiagnosticsDto {
   totalKeys: number;
   attemptedKeys: number;
@@ -245,6 +251,10 @@ function isPureSystemPoolPerDayExhausted(err: StudioApiError): boolean {
 }
 
 export class StudioApiError extends Error {
+  get isQuotaUnallocated(): boolean {
+    return isZeroQuotaFreeTierModelError(this);
+  }
+
   status: number;
   code?: string;
   trialUsed?: number;
@@ -426,6 +436,10 @@ export interface ApiKeyExecutionContext {
   getKeyState: () => ApiKeyState;
   /** Returns true for paid non-admin accounts (pro/agency) that are strictly BYOK-only and must never use System/Admin key pool */
   isPaidByokOnly?: () => boolean;
+  canUseServerFreeAi?: () => boolean;
+  allowAzureFallback?: () => boolean;
+  autoDiscoverModels?: boolean;
+  onGeminiBudgetStatus?: (data: GeminiBudgetStatus) => void;
   getAnalysisModelQueue?: (preferredModel?: string) => string[];
   getDiscoveredModels?: () => string[];
   onActiveExecution?: (event: ActiveExecutionEvent) => void;
@@ -444,8 +458,25 @@ export interface ApiKeyExecutionContext {
 
 let keyExecutionContext: ApiKeyExecutionContext | null = null;
 let roundRobinKeyCursor = 0;
+let nextAutomaticDiscoveryAtMs = 0;
 let serverHasSystemApiKey = false;
 let serverHealthChecked = false;
+export interface FreeAiProviderAvailability {
+  azureTranslate: boolean;
+  azureSpeech: boolean;
+  azureSpeechFirst: boolean;
+  geminiManagedQuota: boolean;
+}
+let freeAiProviders: FreeAiProviderAvailability = { azureTranslate: false, azureSpeech: false, azureSpeechFirst: false, geminiManagedQuota: false };
+export function setFreeAiProviderAvailability(value?: Partial<FreeAiProviderAvailability> | null): void {
+  freeAiProviders = {
+    azureTranslate: value?.azureTranslate === true,
+    azureSpeech: value?.azureSpeech === true,
+    azureSpeechFirst: value?.azureSpeech === true && value?.azureSpeechFirst === true,
+    geminiManagedQuota: value?.geminiManagedQuota === true,
+  };
+}
+
 /**
  * Session-scoped adaptive transport flag:
  * - Default `false`: Personal API Keys call `@google/genai` directly in the browser (0 `/api/*` 404s on Vercel).
@@ -1223,13 +1254,17 @@ async function postServerJson<T>(
   fallbackModel?: string,
   signal?: AbortSignal
 ): Promise<T> {
+  const requestBody = JSON.stringify(payload);
+  if (new TextEncoder().encode(requestBody).byteLength > 4.2 * 1024 * 1024) {
+    throw new StudioApiError({ status: 413, code: 'MEDIA_PAYLOAD_TOO_LARGE', message: 'Dữ liệu vượt 4.2 MB. Hãy chia âm thanh thành đoạn nhỏ hơn hoặc sử dụng đường dẫn lưu trữ bảo mật.' });
+  }
   const headers = await buildAuthenticatedServerApiHeaders(customApiKey, {
     'Content-Type': 'application/json',
   });
   const res = await fetch(endpoint, {
     method: 'POST',
     headers,
-    body: JSON.stringify(payload),
+    body: requestBody,
     ...(signal ? { signal } : {}),
   });
   if (!res.ok) {
@@ -1238,25 +1273,90 @@ async function postServerJson<T>(
   return (await res.json()) as T;
 }
 
-async function postServerBinary<T>(
-  endpoint: string,
-  blob: Blob,
-  extraHeaders: Record<string, string>,
-  customApiKey: string | null,
-  fallbackModel?: string,
-  signal?: AbortSignal
-): Promise<T> {
-  const headers = await buildAuthenticatedServerApiHeaders(customApiKey, extraHeaders);
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers,
-    body: blob,
-    ...(signal ? { signal } : {}),
-  });
-  if (!res.ok) {
-    throw await parseServerApiError(res, endpoint, fallbackModel);
+export interface GeminiBudgetStatus {
+  managed: boolean;
+  source: 'unknown' | 'app_budget_estimate';
+  models?: Array<{model:string;rpd:number;rpm:number;remainingDay:number;remainingMinute:number}>;
+  matchingKeySha256?: string[];
+}
+export async function geminiKeyFingerprint(key: string): Promise<string> {
+  if (!globalThis.crypto?.subtle) throw new Error('Trình duyệt không hỗ trợ mã nhận diện khóa.');
+  const digest=await globalThis.crypto.subtle.digest('SHA-256',new TextEncoder().encode(key.trim()));
+  return Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('');
+}
+async function readManagedGeminiBudget(key:string,signal?:AbortSignal,candidateHashes?:string[]):Promise<{keySha256:string;status:GeminiBudgetStatus}> {
+  const keySha256=await geminiKeyFingerprint(key);
+  const status=await withTimeout(
+    sig=>postServerJson<GeminiBudgetStatus>('/api/ai?op=free-provider',{task:'gemini-quota-status',keySha256,candidateHashes},null,undefined,sig),
+    TIMEOUT_LIST_TEST_MS,signal,'Gemini quota status'
+  );
+  if(typeof status?.managed!=='boolean'||(status.managed&&(!Array.isArray(status.models)||status.models.length===0))) {
+    throw new StudioApiError({status:503,code:'GEMINI_BUDGET_UNAVAILABLE',message:'Không xác nhận được dữ liệu ngân sách Gemini.'});
   }
-  return (await res.json()) as T;
+  return {keySha256,status};
+}
+async function reserveManagedGeminiBudget(keySha256:string,model:string,signal?:AbortSignal) {
+  const data=await withTimeout(sig=>postServerJson<{allowed:boolean;remainingDay?:number}>('/api/ai?op=free-provider',{task:'gemini-reserve',keySha256,model},null,model,sig),
+    TIMEOUT_LIST_TEST_MS,signal,'Gemini quota reservation');
+  if(data?.allowed!==true) throw new StudioApiError({status:503,code:'GEMINI_BUDGET_UNAVAILABLE',message:'Không giữ được chỗ quota; chưa gọi Gemini.'});
+  return data;
+}
+
+function canTryAzureForError(error: unknown): boolean {
+  return error instanceof StudioApiError && !isAbortError(error) &&
+    !isZeroConfigTerminalError(error) && !error.isInvalidKey &&
+    (error.status === 429 || error.isTransientOverload || error.isTimeout);
+}
+
+export async function runWithOptionalAzure<T>(
+  task: 'translate-transcript' | 'tts-line' | 'tts-multispeaker',
+  payload: Record<string, unknown>,
+  runGemini: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  const allowed = keyExecutionContext?.canUseServerFreeAi?.() === true && keyExecutionContext?.allowAzureFallback?.() !== false &&
+    (task === 'translate-transcript' ? freeAiProviders.azureTranslate : freeAiProviders.azureSpeech);
+  if (!allowed) return runGemini();
+  const callAzure = () => withTimeout(
+    (sig) => postServerJson<T>('/api/ai?op=free-provider', {task,...payload}, null, 'azure-f0', sig),
+    40000, signal, 'Azure F0 fallback'
+  );
+  const firstAzure = task !== 'translate-transcript' && freeAiProviders.azureSpeechFirst;
+  if (signal?.aborted) throw createStudioAbortError();
+  if (firstAzure) {
+    try { return await callAzure(); }
+    catch (error) {
+      if (signal?.aborted || isAbortError(error)) throw error;
+      // No repeat Azure request after rejection; use the existing Gemini path once.
+      addDiagnosticLog({level:'warn',category:'rotation',message:'Azure F0 không khả dụng; thử nguồn Gemini.'});
+      return runGemini();
+    }
+  }
+  try { return await runGemini(); }
+  catch (originalError) {
+    if (signal?.aborted || !canTryAzureForError(originalError)) throw originalError;
+    addDiagnosticLog({level:'info',category:'rotation',message:'Gemini bị giới hạn hoặc quá tải; thử nguồn Azure F0 đã cấu hình.'});
+    try { return await callAzure(); }
+    catch (azureError) {
+      if (signal?.aborted || isAbortError(azureError)) throw azureError;
+      addDiagnosticLog({level:'warn',category:'rotation',message:'Azure F0 cũng không thể xử lý tác vụ.'});
+      if (azureError instanceof StudioApiError && azureError.status === 429) throw azureError;
+      throw originalError;
+    }
+  }
+}
+
+async function encodeProxyMediaBlob(blob: Blob): Promise<string> {
+  if (blob.size > 2.6 * 1024 * 1024) {
+    throw new StudioApiError({ status: 413, code: 'MEDIA_PAYLOAD_TOO_LARGE',
+      message: 'Tệp quá lớn cho API Vercel. Hãy chia audio thành đoạn nhỏ hoặc dùng Files API với tài khoản cá nhân hợp lệ.' });
+  }
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let data = '';
+  for (let i = 0; i < bytes.length; i += 8192) {
+    data += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  }
+  return btoa(data);
 }
 
 function buildModelQueueForTask(
@@ -1395,7 +1495,7 @@ export async function executeWithKeyFailover<T>(
   }
   const keyCap = workingState ? workingState.keys.length + 2 : 1;
   const modelCap = Math.max(1, modelQueue.length * 2 + 3);
-  const maxAttempts = keyCap * modelCap + 4 + SYSTEM_TRIAL_MAX_SHORT_429_RETRIES;
+  const maxAttempts = Math.min(8, keyCap * modelCap + 4 + SYSTEM_TRIAL_MAX_SHORT_429_RETRIES);
   let systemTrial429Retries = 0;
   let systemTrialTotalWaitedSec = 0;
   let localSystemGateSatisfiedUntilMs = 0;
@@ -1706,7 +1806,7 @@ export async function executeWithKeyFailover<T>(
           });
         }
 
-        const cooldownSec = apiErr.retryAfterSec ?? DEFAULT_COOLDOWN_SEC;
+        const cooldownSec = classifyCooldownSeconds(`${apiErr.message} ${apiErr.detail} ${apiErr.rawError ?? ''}`, apiErr.retryAfterSec, getNow());
         const cooldownUntil = nowMs + cooldownSec * 1000;
 
         workingState = updatePoolKeyStatus(latestPoolState, currentCandidate.id, 'cooldown', {
@@ -1808,7 +1908,7 @@ export async function executeWithKeyFailover<T>(
   }
 
   throw new StudioApiError({
-    message: 'Không còn API Key hợp lệ để thực hiện yêu cầu.',
+    message: 'Không có cặp API Key/model phù hợp trong phạm vi đã kiểm tra. Không thể xác nhận hạn mức ngày của các model chưa kiểm tra.',
     status: 429,
     isRateLimit: true,
     exhaustedPool: true,
@@ -1980,7 +2080,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
   const isPaidByokOnly = Boolean(ctx?.isPaidByokOnly?.());
 
   const nowStart = getNow();
-  const orderedCandidates: KeyCandidate[] = workingState
+  let orderedCandidates: KeyCandidate[] = workingState
     ? buildOrderedPoolCandidates(workingState, options, nowStart, isPaidByokOnly)
     : isPaidByokOnly
       ? []
@@ -2007,13 +2107,106 @@ export async function executeWithProPriorityAcrossKeys<T>(
     throw createStudioAbortError();
   }
 
-  // Zero-latency startup: run directly against the pinned 2-model plan without proactive models.list().
-  // models.list() is invoked ONLY passively if every pinned model fails with 404/unavailable.
-  const tierPlan = buildTieredModelPlan(config.kind, {
+  // Auto-discovery is metadata only and is scoped to the selected personal credential.
+  // Never probe every key or confuse a models.list result with remaining RPD.
+  const activePersonal = workingState?.keys.find(k=>k.id===workingState?.activeKeyId && Boolean(k.key?.trim()));
+  const explicitlySelected: KeyCandidate | undefined = activePersonal ? {
+    id:activePersonal.id,label:activePersonal.label,apiKey:activePersonal.key,status:activePersonal.status,
+    cooldownUntil:activePersonal.cooldownUntil,lastError:activePersonal.lastError,
+  } : undefined;
+  const selectedCandidate = explicitlySelected || orderedCandidates.find(c => Boolean(c.apiKey));
+  const autoModel = !config.preferredModel || config.preferredModel === 'auto';
+  // A project-wide block is terminal: don't silently switch accounts or providers to evade it.
+  const projectBlockedError = (err?: StudioApiError) => new StudioApiError({
+    status:429, isRateLimit:true,code:'GEMINI_PROJECT_QUOTA_ZERO',
+    message:PROJECT_QUOTA_BLOCK_REASON,detail:PROJECT_QUOTA_BLOCK_REASON,
+    rawError:err?.rawError || 'quota_limit_value: 0; '+PROJECT_QUOTA_BLOCK_REASON,
+    rawErrorMessage:err?.rawErrorMessage,
+    modelAttempted:err?.modelAttempted,
+  });
+  if (selectedCandidate && isKeyProjectQuotaBlocked(selectedCandidate.id)) throw projectBlockedError();
+  // Every credential in the selected authorized project uses the SAME central budget.
+  // Compare fingerprints in a single status call, never probe unrelated projects for quota.
+  let managedGemini: {keySha256:string;status:GeminiBudgetStatus} | undefined;
+  const managedCandidateHashes = new Map<string,string>();
+  let managedProjectCandidates:KeyCandidate[]=[];
+  if (freeAiProviders.geminiManagedQuota && ctx?.canUseServerFreeAi?.() && !explicitlySelected?.apiKey) {
+    throw new StudioApiError({status:403,code:'GEMINI_BUDGET_UNKNOWN_PROJECT',
+      message:'Chọn một key cá nhân thuộc project đã đăng ký trước khi chạy.',detail:'Không tự dùng kho hệ thống hoặc project khác khi đã bật ngân sách.'});
+  }
+  if (freeAiProviders.geminiManagedQuota && ctx?.canUseServerFreeAi?.() && selectedCandidate?.apiKey) {
+    const allPersonal:KeyCandidate[] = (workingState?.keys ?? []).filter(k=>Boolean(k.key?.trim())).map(k=>({
+      id:k.id,label:k.label,apiKey:k.key,status:k.status,cooldownUntil:k.cooldownUntil,lastError:k.lastError,
+    }));
+    const candidates = [selectedCandidate, ...allPersonal.filter(c=>c.id!==selectedCandidate.id)].slice(0,100);
+    await Promise.all(candidates.map(async c=>managedCandidateHashes.set(c.id,await geminiKeyFingerprint(c.apiKey!))));
+    managedGemini = await readManagedGeminiBudget(selectedCandidate.apiKey,options?.signal,[...managedCandidateHashes.values()]);
+    ctx.onGeminiBudgetStatus?.(managedGemini.status);
+    if (!managedGemini.status.managed) throw new StudioApiError({
+      status:403,code:'GEMINI_BUDGET_UNKNOWN_PROJECT',message:'Project của key chưa được đăng ký ngân sách.',
+      detail:'Chọn key thuộc project được quản trị viên xác minh. Không tự đổi sang project khác.',
+    });
+    const eligibleHashes = new Set([managedGemini.keySha256,...(managedGemini.status.matchingKeySha256 ?? [])]);
+    const sameProject = candidates.filter(c=>eligibleHashes.has(managedCandidateHashes.get(c.id)!));
+    managedProjectCandidates = sameProject;
+    if (sameProject.some(c=>isKeyProjectQuotaBlocked(c.id))) {
+      sameProject.forEach(c=>markKeyProjectQuotaBlocked(c.id,getNow()));
+      throw projectBlockedError();
+    }
+    // Only rotate between ready credentials of the same verified project, never on a project-wide block.
+    orderedCandidates = sameProject.filter(c=>getCandidateEffectiveStatus(c,workingState,nowStart)==='ready');
+    if (!workingState?.autoRotateOn429) orderedCandidates=orderedCandidates.filter(c=>c.id===selectedCandidate.id);
+    if (!orderedCandidates.length) throw new StudioApiError({status:429,isRateLimit:true,code:'GEMINI_NO_READY_CREDENTIAL',
+      message:'Project đã chọn chưa có key sẵn sàng. Tạm dừng thay vì thử các key đang lỗi hoặc đang nghỉ.'});
+  }
+
+  if (ctx?.autoDiscoverModels && autoModel && selectedCandidate?.apiKey && !getCachedDiscoveredModelsForKey(selectedCandidate.id, nowStart) && nowStart >= nextAutomaticDiscoveryAtMs) {
+    nextAutomaticDiscoveryAtMs = nowStart + 60_000;
+    const raw = await discoverRawModelsForKey(selectedCandidate.apiKey, options?.signal);
+    if (raw.length) setCachedDiscoveredModelsForKey(selectedCandidate.id, rankProPriorityAnalysisModels(raw), rankProPriorityTtsModels(raw), getNow());
+  }
+  const preferredForAuto = ctx?.autoDiscoverModels && autoModel && config.purpose === 'translate_khmer' && selectedCandidate
+    ? [
+      getVerifiedTranslationModel(selectedCandidate.id, getNow()),
+      'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.8-flash'
+    ].find(model => {
+      if (!model || !isKeyModelAvailable(selectedCandidate.id, model, getNow())) return false;
+      const discovered = getCachedDiscoveredModelsForKey(selectedCandidate.id, getNow());
+      return !discovered?.analysisModels.length || discovered.analysisModels.includes(model);
+    }) : undefined;
+  // Use the existing bounded plan; only add evidence-based preference.
+
+  const verifiedPreferredTranslationModel = config.purpose === 'translate_khmer' && (!config.preferredModel || config.preferredModel === 'auto') && orderedCandidates.length === 1
+    ? getVerifiedTranslationModel(orderedCandidates[0].id, nowStart)
+    : undefined;
+  let tierPlan = buildTieredModelPlan(config.kind, {
     purpose: config.purpose,
-    preferredModel: config.preferredModel,
+    preferredModel: verifiedPreferredTranslationModel || preferredForAuto || config.preferredModel,
     excludeModels: config.excludeModels,
   });
+  if (managedGemini?.status.managed) {
+    const approved = new Map(managedGemini.status.models?.map(m=>[m.model,m]));
+    const relevant = tierPlan.flatMap(g=>g.models).filter(m=>approved.has(m));
+    const hasDayBudget = relevant.some(m=>(approved.get(m)?.remainingDay??0)>0);
+    const usable = new Set(relevant.filter(m=>{
+      const quota=approved.get(m)!;
+      return quota.remainingDay>0&&quota.remainingMinute>0&&quota.rpd>0&&quota.rpm>0;
+    }));
+    tierPlan = tierPlan.map(g=>({...g,models:g.models.filter(m=>usable.has(m))})).filter(g=>g.models.length>0);
+    if (autoModel) {
+      const ranked = tierPlan.flatMap(g=>g.models).sort((a,b)=>
+        (approved.get(b)?.remainingDay??0)-(approved.get(a)?.remainingDay??0));
+      tierPlan=ranked.map(model=>({tier:classifyModelTier(model),models:[model]}));
+    }
+    if (!tierPlan.length) {
+      throw new StudioApiError({
+        status:429,isRateLimit:true,code:hasDayBudget?'GEMINI_BUDGET_RPM':'GEMINI_BUDGET_RPD',
+        message:hasDayBudget?'Các model được cấp ngân sách đang chạm RPM.':'Không còn model phù hợp có ngân sách RPD trong cấu hình project.',
+        detail:'Ngân sách do ứng dụng theo dõi, không phải số dư trực tiếp của Google. Kiểm tra Google AI Studio.',
+        retryAfterSec:hasDayBudget?65:undefined,
+      });
+    }
+  }
 
   if (tierPlan.length === 0) {
     throw new StudioApiError({
@@ -2039,9 +2232,9 @@ export async function executeWithProPriorityAcrossKeys<T>(
   let pureTextOnly = false;
   let lastTierName: ModelTier | null = null;
   const orchestratorStartedAt = getNow();
-  // Overall hard ceiling sized for large multi-key pools (68+ keys) without prematurely halting mid-pool
-  const maxTotalAttempts = Math.max(60, Math.min(orderedCandidates.length, 35) * 3);
-  const maxRateLimitKeysPerModel = Math.max(1, Math.min(orderedCandidates.length, 30));
+  // Bounded attempts prevent retry amplification when many keys share quota
+  let maxTotalAttempts = 8; // safety budget across all models and credentials
+  const maxRateLimitKeysPerModel = Math.max(1, Math.min(orderedCandidates.length, 3));
   let totalAttempts = 0;
 
   const allFlattenedPlannedModels = tierPlan.flatMap((g) => g.models);
@@ -2057,8 +2250,8 @@ export async function executeWithProPriorityAcrossKeys<T>(
     ];
     return remaining.some(
       (m) =>
-        !isModelDeprioritizedForZeroQuotaSession(m) &&
-        !isModelDeprioritizedForTimeoutSession(m)
+        !isModelDeprioritizedForTimeoutSession(m) &&
+        orderedCandidates.some((candidate) => isKeyModelAvailable(candidate.id, m, getNow()))
     );
   };
 
@@ -2078,20 +2271,8 @@ export async function executeWithProPriorityAcrossKeys<T>(
       }
       const candidateModel = tierGroup.models[modelIdx];
 
-      // RAM session fast-skip: if >=3 distinct keys already hit `429 limit: 0` on this model in this session
-      // (and another viable fallback model exists), skip straight to the next model without wasting 35+ 429 calls.
-      if (
-        isModelDeprioritizedForZeroQuotaSession(candidateModel) &&
-        hasViableRemainingModelsAfter(tierIdx, modelIdx)
-      ) {
-        sawRateLimit = true;
-        addDiagnosticLog({
-          level: 'info',
-          category: 'rotation',
-          message: `Bỏ qua nhanh ${candidateModel} trong phiên (đã phát hiện 429 limit: 0 trên nhiều Key)`,
-        });
-        continue modelLoop;
-      }
+      // Never infer a model-wide quota restriction from errors on unrelated keys.
+      // Individual unavailable pairs are still skipped below and retry budgets remain bounded.
 
       // RAM session fast-skip for models that already timed out earlier in this session
       if (
@@ -2140,7 +2321,9 @@ export async function executeWithProPriorityAcrossKeys<T>(
               ]
             : [...passReadyGroup, ...passCoolingGroup]
           : orderedCandidates;
-      const passCandidates = passBaseCandidates;
+      const passCandidates = managedGemini?.status.managed
+        ? [...passBaseCandidates].sort((a,b)=>Number(getVerifiedTranslationModel(b.id,passStartNowMs)===candidateModel)-Number(getVerifiedTranslationModel(a.id,passStartNowMs)===candidateModel))
+        : passBaseCandidates;
       const readyInPassCount = passCandidates.filter(
         (c) =>
           getCandidateEffectiveStatus(c, workingState, passStartNowMs) === 'ready' &&
@@ -2168,15 +2351,28 @@ export async function executeWithProPriorityAcrossKeys<T>(
         }
         const isSystemOnlyCandidate =
           candidate.id === SYSTEM_KEY_ID && (!workingState || workingState.keys.length === 0);
-        if (!isSystemOnlyCandidate && workingState && isKeyGloballyInvalid(workingState, candidate.id)) {
+        if (!isSystemOnlyCandidate && workingState && (isKeyGloballyInvalid(workingState, candidate.id) || getCandidateEffectiveStatus(candidate, workingState, nowMs) === 'cooldown')) {
           continue;
+        }
+        if (candidate.apiKey && isKeyProjectQuotaBlocked(candidate.id)) throw projectBlockedError();
+        if (ctx?.autoDiscoverModels && autoModel && candidate.apiKey) {
+          const cache = getCachedDiscoveredModelsForKey(candidate.id, nowMs);
+          const supported = config.kind === 'tts' ? cache?.ttsModels : cache?.analysisModels;
+          if (supported?.length && !supported.includes(candidateModel)) {
+            sawModelUnavailable = true;
+            continue;
+          }
         }
         if (!isSystemOnlyCandidate && !isKeyModelAvailable(candidate.id, candidateModel, nowMs)) {
           const pairStatus = getKeyModelQuotaStatus(candidate.id, candidateModel, nowMs);
-          if (pairStatus.status === 'unavailable') {
+          const zero = isZeroQuotaFreeTierModelError({ status:429, rawError:pairStatus.reason });
+          if (pairStatus.status === 'unavailable' && !zero) {
             sawModelUnavailable = true;
           } else {
             sawRateLimit = true;
+            if (zero && !lastRateLimitError) {
+              lastRateLimitError = new StudioApiError({message:QUOTA_UNALLOCATED_MESSAGE, status:429, isRateLimit:true, rawError:pairStatus.reason,modelAttempted:candidateModel});
+            }
           }
           continue;
         }
@@ -2289,6 +2485,13 @@ export async function executeWithProPriorityAcrossKeys<T>(
           const attemptStartMs = getNow();
           acquireKeyLease(candidate.id, attemptStartMs);
           try {
+            if (managedGemini?.status.managed) {
+              const reservation=await reserveManagedGeminiBudget(managedCandidateHashes.get(candidate.id) || managedGemini.keySha256,candidateModel,options?.signal);
+              if(typeof reservation.remainingDay==='number') {
+                managedGemini.status={...managedGemini.status,models:managedGemini.status.models?.map(m=>m.model===candidateModel?{...m,remainingDay:reservation.remainingDay!}:m)};
+                ctx?.onGeminiBudgetStatus?.(managedGemini.status);
+              }
+            }
             const result = await apiTask(candidate, candidateModel, {
               tier: tierGroup.tier,
               pureTextOnly,
@@ -2349,8 +2552,19 @@ export async function executeWithProPriorityAcrossKeys<T>(
             if (isNonRetryablePolicyError(apiErr)) {
               throw apiErr;
             }
+            if (apiErr.status === 413 || apiErr.code === 'GEMINI_BUDGET_UNAVAILABLE') throw apiErr;
             lastError = apiErr;
             const errNowMs = getNow();
+            if (candidate.apiKey && isProjectWideZeroQuotaError(apiErr)) {
+              // Stop immediately; all of the selected project's registered credentials share the same restriction.
+              const affected = managedGemini?.status.managed ? managedProjectCandidates : [candidate];
+              affected.forEach(c=>markKeyProjectQuotaBlocked(c.id,errNowMs));
+              throw projectBlockedError(apiErr);
+            }
+            if (managedGemini?.status.managed && (apiErr.code === 'GEMINI_BUDGET_RPD' || apiErr.code === 'GEMINI_BUDGET_RPM' || apiErr.code === 'GEMINI_MODEL_NOT_IN_FREE_BUDGET')) {
+              // Admission rejection is shared across keys: don't retry the same model on another credential.
+              throw apiErr;
+            }
 
             addDiagnosticLog({
               level: apiErr.isRateLimit || apiErr.isTransientOverload ? 'warn' : 'error',
@@ -2384,7 +2598,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
               break;
             }
 
-            // 2. 429 Rate Limit -> fast key rotation (up to min(pool, 15) keys) separated from slow-error cap
+            // 2. 429 Rate Limit -> limited failover (up to three key attempts/model) before deferring
             if (apiErr.isRateLimit || apiErr.status === 429) {
               sawRateLimit = true;
               lastRateLimitError = apiErr;
@@ -2506,25 +2720,12 @@ export async function executeWithProPriorityAcrossKeys<T>(
 
               if (isZeroQuotaFreeTierModelError(apiErr)) {
                 consecutiveRapid429Count = 0;
-                const zq = recordZeroQuotaHitForModel(
+                recordZeroQuotaHitForModel(
                   candidate.id,
                   candidateModel,
                   errNowMs,
-                  apiErr.rawErrorMessage || apiErr.message
+                  apiErr.rawErrorMessage || apiErr.rawError || apiErr.message
                 );
-                if (
-                  zq.deprioritizedForSession &&
-                  hasViableRemainingModelsAfter(tierIdx, modelIdx)
-                ) {
-                  addDiagnosticLog({
-                    level: 'warn',
-                    category: 'rotation',
-                    message: `Bỏ qua nhanh ${candidateModel} cho cả phiên (${zq.distinctKeyCount} Key liên tiếp trả 429 limit: 0) → chuyển thẳng tầng dự phòng`,
-                    detail: apiErr.rawErrorMessage || apiErr.message,
-                  });
-                  pendingRotation = null;
-                  continue modelLoop;
-                }
                 pendingRotation = {
                   fromCandidate: candidate,
                   reason: 'skip_unavailable',
@@ -2544,15 +2745,14 @@ export async function executeWithProPriorityAcrossKeys<T>(
               const raw429Text = `${apiErr.message} ${apiErr.detail} ${apiErr.rawError ?? ''}`;
               let cooldownSec = classifyCooldownSeconds(
                 raw429Text,
-                apiErr.retryAfterSec
+                apiErr.retryAfterSec, errNowMs
               );
               const isExplicitPerDay429 =
                 /PerDay|GenerateRequestsPerDay|requests[\s_-]*per[\s_-]*day|\brpd\b/i.test(
                   raw429Text
                 );
               if (
-                isExplicitPerDay429 ||
-                (pair429Count >= 3 && (!apiErr.retryAfterSec || apiErr.retryAfterSec > 90))
+                !isExplicitPerDay429 && pair429Count >= 3 && (!apiErr.retryAfterSec || apiErr.retryAfterSec > 90)
               ) {
                 cooldownSec = Math.max(cooldownSec, DAILY_COOLDOWN_SEC);
               }
@@ -2561,7 +2761,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
                 candidateModel,
                 cooldownSec,
                 errNowMs,
-                apiErr.message
+                raw429Text.slice(0, 1200)
               );
 
               const wasReadyCandidate =
@@ -2951,11 +3151,8 @@ export async function executeWithProPriorityAcrossKeys<T>(
       .filter((c) => !workingState || !isKeyGloballyInvalid(workingState, c.id))
       .map((c) => c.id);
     const allPlannedModelsNow = tierPlan.flatMap((g) => g.models);
-    const allPlannedDeprioritizedZeroQuota =
-      allPlannedModelsNow.length > 0 &&
-      allPlannedModelsNow.every((m) => isModelDeprioritizedForZeroQuotaSession(m));
     const canTriggerPassive404Rescue =
-      ((sawModelUnavailable && !sawRateLimit) || allPlannedDeprioritizedZeroQuota) &&
+      !managedGemini?.status.managed && sawModelUnavailable && !sawRateLimit &&
       !sawTransientOverload &&
       timedOutModels.size === 0 &&
       !passive404Rescued;
@@ -3113,7 +3310,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
 
           waitCycle += 1;
           startTierIdx = 0;
-          totalAttempts = 0;
+          if (totalAttempts >= maxTotalAttempts) maxTotalAttempts = totalAttempts + 1; // one recovery probe after actual cooldown
           sawRateLimit = false;
           sawTransientOverload = false;
           sawModelUnavailable = false;
@@ -3137,7 +3334,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
   addDiagnosticLog({
     level: 'error',
     category: 'rotation',
-    message: `Đã thử hết ${triedKeyIds.size || orderedCandidates.length} Key & ${triedModels.length} Model (${config.kind})`,
+    message: `Đã dừng sau ${triedKeyIds.size || orderedCandidates.length} Key & ${triedModels.length} Model (${config.kind})`,
     durationMs: Math.max(0, endNowMs - orchestratorStartedAt),
     detail: (lastRateLimitError ?? lastError)?.rawError || (lastRateLimitError ?? lastError)?.message,
   });
@@ -3169,6 +3366,20 @@ export async function executeWithProPriorityAcrossKeys<T>(
 
   if (sawRateLimit) {
     const primaryRateErr = lastRateLimitError ?? lastError;
+    if (primaryRateErr?.isQuotaUnallocated) {
+      throw new StudioApiError({
+        message: QUOTA_UNALLOCATED_MESSAGE,
+        detail: QUOTA_UNALLOCATED_DETAIL,
+        rawError: primaryRateErr.rawError,
+        rawErrorMessage: primaryRateErr.rawErrorMessage || primaryRateErr.detail,
+        status: 429,
+        isRateLimit: true,
+        exhaustedPool: true,
+        triedKeyCount: triedKeyIds.size,
+        triedModels,
+        modelAttempted: primaryRateErr.modelAttempted || allPlannedModels[0],
+      });
+    }
     const isSystemOnlyPool =
       (!workingState || workingState.keys.length === 0) &&
       orderedCandidates.every((c) => c.id === SYSTEM_KEY_ID);
@@ -3206,11 +3417,11 @@ export async function executeWithProPriorityAcrossKeys<T>(
 
     throw new StudioApiError({
       message:
-        keyCount > 1
-          ? `Tất cả ${keyCount} API Key đã hết hạn mức trên mọi tầng Model (${triedModels.join(' → ')}).`
-          : `${lastExecutedCandidate?.label || 'API Key'} đã hết hạn mức (429) trên các tầng Model khả dụng.`,
+        totalAttempts >= maxTotalAttempts
+          ? 'Đã dừng thử API để tránh khuếch đại lỗi 429. Hãy kiểm tra quota project/model.'
+          : `Các lượt thử API đã gặp giới hạn 429 (${triedModels.join(' → ')}).`,
       status: 429,
-      detail: `Key sớm nhất sẽ hồi lại sau ${waitLabel}. Bạn có thể thêm API Key mới vào Kho để tiếp tục ngay.`,
+      detail: `Thời gian chờ dự kiến: ${waitLabel}. Kiểm tra quota và billing theo project/model trong Google AI Studio.`,
       rawError: primaryRateErr?.rawError,
       isRateLimit: true,
       retryAfterSec: waitSec,
@@ -3456,7 +3667,8 @@ async function testGeminiApiKeyViaServerProxy(
 
 export async function testGeminiApiKey(
   customApiKey: string | null,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  generationModel?: string
 ): Promise<TestKeyApiResponse> {
   const cleanKey = customApiKey?.trim() || null;
   if (!cleanKey) {
@@ -3466,7 +3678,7 @@ export async function testGeminiApiKey(
   const runDirectTest = async (): Promise<TestKeyApiResponse> => {
     try {
       const direct = await withTimeout(
-        (sig) => clientTestGeminiApiKey(cleanKey, sig),
+        (sig) => clientTestGeminiApiKey(cleanKey, sig, generationModel),
         TIMEOUT_LIST_TEST_MS,
         signal,
         'test-key'
@@ -3500,6 +3712,23 @@ export async function testGeminiApiKey(
     }
   };
 
+  // Manual generation probes are billable/quota-bearing, so apply the same admission guard.
+  // A metadata-only bulk test never consumes this budget.
+  if (generationModel) {
+    if (freeAiProviders.geminiManagedQuota && keyExecutionContext?.canUseServerFreeAi?.()) {
+      try {
+        const keyBudget=await readManagedGeminiBudget(cleanKey,signal);
+        keyExecutionContext.onGeminiBudgetStatus?.(keyBudget.status);
+        if (!keyBudget.status.managed) return {ok:false,error:'Project chưa đăng ký ngân sách Gemini.',code:'GEMINI_BUDGET_UNKNOWN_PROJECT'};
+        await reserveManagedGeminiBudget(keyBudget.keySha256,generationModel,signal);
+      } catch(e) {
+        if (isAbortError(e)||signal?.aborted) throw e;
+        const err=toStudioApiError(e,'test-key',generationModel);
+        return {ok:false,error:err.message,detail:err.detail,rawError:err.rawError,code:err.code,isRateLimit:err.isRateLimit,retryAfterSec:err.retryAfterSec};
+      }
+    }
+    return runDirectTest();
+  }
   if (isBrowserProxyGenerationBlocked) {
     const proxied = await testGeminiApiKeyViaServerProxy(cleanKey, signal);
     if (proxied.isVercel404) {
@@ -3533,7 +3762,6 @@ export function fetchAvailableAnalysisModels(options?: {
     async (candidate) => {
       if (options?.forceRefresh) {
         clearDiscoveredModelsCache(candidate.id);
-        clearKeyModelQuotasForKey(candidate.id);
       }
       const personalKey = candidate.apiKey?.trim() || null;
       const res = await runAdaptivePersonalOrServer<AvailableModelsApiResponse>(
@@ -3690,7 +3918,7 @@ export function synthesizeSingleLineTts(params: {
       ? 'tts_short'
       : 'tts_main';
 
-  return executeWithProPriorityAcrossKeys<TtsApiResponse>(
+  return runWithOptionalAzure<TtsApiResponse>('tts-line', {text:payload.text,gender:payload.gender}, () => executeWithProPriorityAcrossKeys<TtsApiResponse>(
     (candidate, selectedModel, execMeta) => {
       const personalKey = candidate.apiKey?.trim() || null;
       const targetModel = selectedModel || PINNED_TTS_MODELS[0];
@@ -3741,7 +3969,7 @@ export function synthesizeSingleLineTts(params: {
     { kind: 'tts', purpose: ttsPurpose, preferredModel: payload.ttsModel },
     undefined,
     loadBalance || signal ? { loadBalance, signal } : undefined
-  );
+  ), signal);
 }
 
 export function synthesizeMultiSpeakerTts(params: {
@@ -3750,7 +3978,7 @@ export function synthesizeMultiSpeakerTts(params: {
   ttsModel?: TtsModelId;
   signal?: AbortSignal;
 }): Promise<TtsApiResponse> {
-  return executeWithProPriorityAcrossKeys<TtsApiResponse>(
+  return runWithOptionalAzure<TtsApiResponse>('tts-multispeaker', {lines:params.lines,speakers:params.speakers}, () => executeWithProPriorityAcrossKeys<TtsApiResponse>(
     (candidate, selectedModel, execMeta) => {
       const personalKey = candidate.apiKey?.trim() || null;
       const targetModel = selectedModel || PINNED_TTS_MODELS[0];
@@ -3793,7 +4021,7 @@ export function synthesizeMultiSpeakerTts(params: {
     { kind: 'tts', purpose: 'tts_main', preferredModel: params.ttsModel },
     undefined,
     params.signal ? { signal: params.signal } : undefined
-  );
+  ), params.signal);
 }
 
 export function analyzeMediaInline(params: {
@@ -3936,55 +4164,29 @@ export function analyzeMediaFileUpload(params: {
             clientManagedOverload: true,
             signal: sig,
           }),
-        (apiKey, sig) => {
-          const headers: Record<string, string> = {
-            'Content-Type': params.mimeType || 'application/octet-stream',
-            'x-media-mime-type': params.mimeType,
-            'x-media-filename': encodeURIComponent(params.fileName || 'media.bin'),
-            'x-media-context': params.context,
-            'x-analysis-model': selectedModel,
-            'x-task-purpose': params.purpose ?? 'analyze_short_combined',
-          };
-          if (params.forcedSpeakerMode) {
-            headers['x-forced-speaker-mode'] = params.forcedSpeakerMode;
-          }
-          if (params.usedAudioExtraction) {
-            headers['x-used-audio-extraction'] = '1';
-          }
-          if (typeof params.originalFileSizeBytes === 'number' && params.originalFileSizeBytes > 0) {
-            headers['x-original-file-size'] = String(params.originalFileSizeBytes);
-          }
-          if (typeof params.mediaDurationSec === 'number' && params.mediaDurationSec > 0) {
-            headers['x-media-duration-sec'] = String(Math.round(params.mediaDurationSec * 10) / 10);
-          }
-          if (params.responseFormat === 'plain_text') {
-            headers['x-response-format'] = 'plain_text';
-          }
-          if (params.clientManagedRescue) {
-            headers['x-client-managed-rescue'] = '1';
-          }
-          if (params.excludeModels && params.excludeModels.length > 0) {
-            headers['x-exclude-models'] = params.excludeModels.join(',');
-          }
-          if (params.preferStableFallbackModel) {
-            headers['x-prefer-stable-model'] = '1';
-          }
-          if (params.speakerContextHint) {
-            headers['x-speaker-context-hint'] = encodeURIComponent(params.speakerContextHint);
-          }
-          const glossaryHeader = serializeGlossaryHeaderValue(params.glossary);
-          if (glossaryHeader) {
-            headers['x-glossary-json'] = glossaryHeader;
-          }
-          return postServerBinary<MediaAnalysisApiResponse>(
-            '/api/analyze-media/upload',
-            params.blob,
-            headers,
-            apiKey,
-            selectedModel,
-            sig
-          );
-        },
+        async (apiKey, sig) => postServerJson<MediaAnalysisApiResponse>(
+          '/api/analyze-media',
+          {
+            mediaBase64: await encodeProxyMediaBlob(params.blob),
+            mimeType: params.mimeType,
+            context: params.context,
+            analysisModel: selectedModel,
+            forcedSpeakerMode: params.forcedSpeakerMode,
+            usedAudioExtraction: params.usedAudioExtraction,
+            originalFileSizeBytes: params.originalFileSizeBytes,
+            responseFormat: params.responseFormat,
+            clientManagedRescue: params.clientManagedRescue,
+            excludeModels: params.excludeModels,
+            preferStableFallbackModel: params.preferStableFallbackModel,
+            purpose: params.purpose ?? 'analyze_short_combined',
+            speakerContextHint: params.speakerContextHint,
+            visualKeyframes: params.visualKeyframes,
+            mediaDurationSec: params.mediaDurationSec,
+            glossary: params.glossary,
+            strictModel: true,
+          },
+          apiKey, selectedModel, sig
+        ),
         'analyze-media/upload',
         TIMEOUT_MEDIA_ANALYSIS_MS,
         params.signal,
@@ -4084,7 +4286,7 @@ export function translateTranscriptToKhmer(params: {
   loadBalance?: 'round_robin';
   signal?: AbortSignal;
 }): Promise<MediaAnalysisApiResponse> {
-  return executeWithProPriorityAcrossKeys<MediaAnalysisApiResponse>(
+  return runWithOptionalAzure<MediaAnalysisApiResponse>('translate-transcript', {transcript:params.transcript}, () => executeWithProPriorityAcrossKeys<MediaAnalysisApiResponse>(
     (candidate, selectedModel) => {
       const personalKey = candidate.apiKey?.trim() || null;
       return runAdaptivePersonalOrServer<MediaAnalysisApiResponse>(
@@ -4136,7 +4338,7 @@ export function translateTranscriptToKhmer(params: {
     params.loadBalance || params.signal
       ? { loadBalance: params.loadBalance, signal: params.signal }
       : undefined
-  );
+  ), params.signal);
 }
 
 export function detectMediaSpeakersInline(params: {
@@ -4210,19 +4412,12 @@ export function detectMediaSpeakersFileUpload(params: {
             clientManagedOverload: true,
             signal: sig,
           }),
-        (apiKey, sig) =>
-          postServerBinary<SpeakerDetectionApiResponse>(
-            '/api/detect-speakers/upload',
-            params.blob,
-            {
-              'Content-Type': params.mimeType || 'application/octet-stream',
-              'x-media-mime-type': params.mimeType,
-              'x-media-filename': encodeURIComponent(params.fileName || 'media.bin'),
-              'x-analysis-model': selectedModel,
-            },
-            apiKey,
-            selectedModel,
-            sig
+        async (apiKey, sig) =>
+          postServerJson<SpeakerDetectionApiResponse>(
+            '/api/detect-speakers',
+            { mediaBase64: await encodeProxyMediaBlob(params.blob), mimeType: params.mimeType,
+              analysisModel: selectedModel, visualKeyframes: params.visualKeyframes, strictModel: true },
+            apiKey, selectedModel, sig
           ),
         'detect-speakers/upload',
         TIMEOUT_MEDIA_ANALYSIS_MS,

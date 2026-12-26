@@ -186,12 +186,12 @@ export const PipelineStatusBar: React.FC<PipelineStatusBarProps> = ({
                     {progress.triedKeyCount && progress.triedKeyCount > 0 ? (
                       <span>Đã thử: {progress.triedKeyCount} Key</span>
                     ) : null}
-                    {remainingRecoveryMs > 0 ? (
+                    {!progress.isQuotaUnallocated && remainingRecoveryMs > 0 ? (
                       <span className="inline-flex items-center gap-1 font-mono tabular-nums">
                         <Clock className="w-3 h-3" aria-hidden="true" />
-                        Key sớm nhất hồi sau {formatCountdownMs(remainingRecoveryMs)}
+                        Kiểm tra lại sau {formatCountdownMs(remainingRecoveryMs)}
                       </span>
-                    ) : progress.retryAfterSec ? (
+                    ) : !progress.isQuotaUnallocated && progress.retryAfterSec ? (
                       <span className="inline-flex items-center gap-1 font-mono tabular-nums">
                         <Clock className="w-3 h-3" aria-hidden="true" />
                         Chờ ~{progress.retryAfterSec}s
@@ -224,10 +224,13 @@ export const PipelineStatusBar: React.FC<PipelineStatusBarProps> = ({
                 }`}
               >
                 <RotateCcw className="w-3 h-3" aria-hidden="true" />
-                Thử lại ngay
+                {progress.isQuotaUnallocated ? 'Thử lại sau khi khắc phục quota' : 'Thử lại ngay'}
               </button>
             ) : null}
 
+            {progress.isQuotaUnallocated && (
+              <a href="https://aistudio.google.com/rate-limit?timeRange=last-28-days" target="_blank" rel="noopener noreferrer" className="text-red-700 dark:text-red-200 underline font-semibold">Kiểm tra quota Google AI Studio</a>
+            )}
             <button
               type="button"
               onClick={() => onOpenApiKeyModal(progress.exhaustedPool ? 'bulk' : 'single')}

@@ -29,6 +29,8 @@ import {
   resetRoundRobinKeyCursor,
   resetSystemKeyCooldownGateForTesting,
   setServerHasSystemApiKey,
+  setFreeAiProviderAvailability,
+  testGeminiApiKey,
   StudioApiError,
   SYSTEM_TRIAL_DAILY_QUOTA_EXHAUSTED_MESSAGE,
   SYSTEM_TRIAL_MAX_SHORT_429_RETRIES,
@@ -62,6 +64,7 @@ import {
   isKeyModelAvailable,
   isModelDeprioritizedForZeroQuotaSession,
   markKeyModelUnavailable,
+  rememberVerifiedTranslationModel,
   RPM_COOLDOWN_SEC,
 } from '../utils/geminiModelSelector';
 
@@ -232,7 +235,7 @@ test('executeWithKeyFailover marks 429 key in cooldown, skips invalid key, rotat
   assert.equal(state.activeKeyId, 'k3');
 });
 
-test('executeWithKeyFailover applies 15-minute default cooldown when 429 has no retryDelay and handles 403 invalid key failover', async () => {
+test('executeWithKeyFailover applies conservative short cooldown when 429 has no retryDelay and handles 403 invalid key failover', async () => {
   let state = makePoolState();
   state.keys[1].status = 'ready'; // Make k2 ready initially so it hits 403 at runtime
 
@@ -267,7 +270,7 @@ test('executeWithKeyFailover applies 15-minute default cooldown when 429 has no 
   );
 
   assert.equal(result, 'recovered-k3');
-  assert.equal(state.keys.find((k) => k.id === 'k1')?.cooldownUntil, T0 + DEFAULT_COOLDOWN_SEC * 1000);
+  assert.equal(state.keys.find((k) => k.id === 'k1')?.cooldownUntil, T0 + RPM_COOLDOWN_SEC * 1000);
   assert.equal(state.keys.find((k) => k.id === 'k2')?.status, 'invalid');
 });
 
@@ -2506,7 +2509,7 @@ test('executeWithProPriorityAcrossKeys caps isTimeout failover at 2 distinct mod
   }
 });
 
-test('executeWithProPriorityAcrossKeys fast-skips 429 limit:0 Free-Tier model after 3 distinct keys for the rest of the RAM session without locking untested keys', async () => {
+test('executeWithProPriorityAcrossKeys does not block an explicitly selected untested key after 3 other keys return quota zero', async () => {
   clearAllKeyModelQuotas();
   clearDiscoveredModelsCache();
   clearSessionZeroQuotaDeprioritizedModels();
@@ -2559,18 +2562,18 @@ test('executeWithProPriorityAcrossKeys fast-skips 429 limit:0 Free-Tier model af
     // Untested key k4 must NOT be marked unavailable in quota store!
     assert.equal(isKeyModelAvailable('k4', 'gemini-2.5-pro-preview-tts', T0 + 1000), true);
 
-    // Call 2 in same session: skips gemini-2.5-pro-preview-tts with ZERO API calls straight to gemini-3.8-flash-tts!
+    // Explicitly selected key in same session must not inherit quota errors from other keys.
     const res2 = await executeWithProPriorityAcrossKeys(
       async (candidate, model) => {
         secondTrace.push(`${candidate.id}::${model}`);
         return { keyId: candidate.id, model };
       },
       { kind: 'tts', purpose: 'tts_main', preferredModel: 'gemini-2.5-pro-preview-tts' },
-      { getKeyState: () => state, now: () => T0 + 5000 }
+      { getKeyState: () => ({ ...state, activeKeyId: 'k4', autoRotateOn429: false }), now: () => T0 + 5000 }
     );
 
-    assert.equal(res2.model, 'gemini-3.8-flash-tts');
-    assert.deepEqual(secondTrace, ['k1::gemini-3.8-flash-tts']);
+    assert.equal(res2.model, 'gemini-2.5-pro-preview-tts');
+    assert.deepEqual(secondTrace, ['k4::gemini-2.5-pro-preview-tts']);
   } finally {
     clearSessionZeroQuotaDeprioritizedModels();
     setClientGeminiFactoryForTesting(null);
@@ -2790,7 +2793,7 @@ test('executeWithProPriorityAcrossKeys Auto-Wait & Resume waits across 60s minut
   }
 });
 
-test('executeWithProPriorityAcrossKeys preserves lastRateLimitError rawError (not trailing 404), jumps model after 12 rapid 429s across ready keys in <5s, and still throws 429 cleanly under fixed mock clock', async () => {
+test('executeWithProPriorityAcrossKeys preserves lastRateLimitError rawError (not trailing 404), caps initial model at 3 rapid 429s across ready keys in <5s, and still throws 429 cleanly under fixed mock clock', async () => {
   clearAllKeyModelQuotas();
   clearDiscoveredModelsCache();
   resetKeyLoadTracker();
@@ -2855,7 +2858,7 @@ test('executeWithProPriorityAcrossKeys preserves lastRateLimitError rawError (no
 
     // 12 consecutive rapid 429s across ready keys on gemini-3.8-flash in <5s switched immediately instead of scanning all 16 keys!
     const flashCalls = trace.filter((t) => t.endsWith('::gemini-3.8-flash'));
-    assert.equal(flashCalls.length, 12);
+    assert.equal(flashCalls.length, 3);
   } finally {
     clearAllKeyModelQuotas();
     setClientGeminiFactoryForTesting(null);
@@ -3503,7 +3506,6 @@ test('executeWithProPriorityAcrossKeys preserves 502 / isEmptyModelResponse inst
           'gemini-3.1-flash-lite',
           'gemini-3.6-flash',
           'gemini-2.5-flash-lite',
-          'gemini-2.5-flash',
         ]);
         return true;
       }
@@ -4047,7 +4049,7 @@ test('isPaidByokOnly strictly blocks SYSTEM_KEY_ID fallback in both executeWithP
   }
 });
 
-test('Passive models.list() Rescue triggers when all planned models hit Zero-Quota (quota_limit_value:"0") and rescues via live discovered model', async () => {
+test('Stops repeated zero-quota attempts within budget instead of probing all models', async () => {
   clearAllKeyModelQuotas();
   clearDiscoveredModelsCache();
   clearSessionZeroQuotaDeprioritizedModels();
@@ -4080,8 +4082,10 @@ test('Passive models.list() Rescue triggers when all planned models hit Zero-Quo
     '{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"metadata":{"quota_limit":"GenerateContentRequestsPerMinutePerProjectPerRegion","quota_limit_value":"0"}}]}}';
 
   try {
-    const res = await executeWithProPriorityAcrossKeys(
+    let attempts = 0;
+    await assert.rejects(() => executeWithProPriorityAcrossKeys(
       async (_candidate, model) => {
+        attempts += 1;
         if (model !== 'gemini-3.9-flash') {
           throw new StudioApiError({
             message: '429 RESOURCE_EXHAUSTED',
@@ -4095,11 +4099,17 @@ test('Passive models.list() Rescue triggers when all planned models hit Zero-Quo
       },
       { kind: 'analysis', purpose: 'translate_khmer', preferredModel: 'auto' },
       { getKeyState: () => state, now: () => T0, sleep: async () => {} }
-    );
-
-    assert.equal(listCalls.length, 1);
-    assert.equal(res.rescuedFromZeroQuota, true);
-    assert.equal(res.model, 'gemini-3.9-flash');
+    ), (error: unknown) => {
+      assert.ok(error instanceof StudioApiError);
+      assert.equal(error.status, 429);
+      assert.equal(error.isQuotaUnallocated, true);
+      assert.match(error.message, /quota = 0/);
+      assert.equal(error.earliestRecoveryMs, undefined);
+      assert.equal(error.retryAfterSec, undefined);
+      return true;
+    });
+    assert.ok(attempts <= 8);
+    assert.equal(listCalls.length, 0);
   } finally {
     clearAllKeyModelQuotas();
     clearSessionZeroQuotaDeprioritizedModels();
@@ -4215,3 +4225,194 @@ test('executeWithProPriorityAcrossKeys strictly prioritizes ready keys ahead of 
 
 
 
+
+test('system file-upload fallback uses the deployed inline JSON routes, rejects oversized bodies before fetching', async () => {
+  clearAllKeyModelQuotas();
+  resetKeyLoadTracker();
+  resetSystemKeyCooldownGateForTesting();
+  setServerHasSystemApiKey(true);
+  const state: ApiKeyState = { activeKeyId: 'system', keys: [], autoRotateOn429: true, systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META } };
+  registerApiKeyExecutionContext({ getKeyState: () => state, now: () => T0, sleep: async () => {} });
+  const originalFetch = globalThis.fetch;
+  const requests: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    requests.push(url);
+    assert.equal(url, '/api/analyze-media');
+    assert.equal(JSON.parse(String(init?.body)).mediaBase64, Buffer.from('test wav').toString('base64'));
+    return jsonResponse({ title: 'Mock upload', modelUsed: 'gemini-3.8-flash', segments: [] });
+  }) as typeof fetch;
+  try {
+    const result = await analyzeMediaFileUpload({ blob: new Blob(['test wav'], {type:'audio/wav'}), mimeType:'audio/wav', fileName:'test.wav', context:'daily_family' });
+    assert.equal(result.title, 'Mock upload');
+    assert.deepEqual(requests, ['/api/analyze-media']);
+    requests.length = 0;
+    await assert.rejects(() => analyzeMediaFileUpload({blob: new Blob([new Uint8Array(3 * 1024 * 1024)], {type:'audio/wav'}), mimeType:'audio/wav', fileName:'large.wav', context:'daily_family'}), (err: unknown) => err instanceof StudioApiError && err.status === 413);
+    assert.deepEqual(requests, []);
+  } finally {
+    globalThis.fetch = originalFetch;
+    setServerHasSystemApiKey(false);
+    clearAllKeyModelQuotas();
+    resetSystemKeyCooldownGateForTesting();
+  }
+});
+
+test('StudioApiError distinguishes regional project zero allocation from temporary RPM exhaustion', () => {
+  const providerError = JSON.stringify({error: {code: 429, status: 'RESOURCE_EXHAUSTED', details: [{metadata: {
+    quota_limit: 'GenerateContentRequestsPerMinutePerProjectPerRegion', quota_location: 'asia-east1',
+    quota_limit_value: '0'
+  }}]}});
+  const wrapped = JSON.stringify({error: {message: providerError}});
+  const failure = new StudioApiError({message: 'Quota exceeded', status: 429, isRateLimit: true, rawError: wrapped});
+  assert.equal(failure.isQuotaUnallocated, true);
+  assert.equal(new StudioApiError({message: 'Quota exceeded', status: 429, rawError: providerError.replace('"0"', '"15"')}).isQuotaUnallocated, false);
+});
+
+test('manual quota probe generates once; bulk metadata test does not generate or claim quota', async () => {
+  const calls: string[] = [];
+  resetBrowserProxyFallbackForTesting();
+  setClientGeminiFactoryForTesting((() => ({
+    models: {
+      get: async () => { calls.push('metadata'); return {}; },
+      generateContent: async (request: {model: string}) => { calls.push(request.model); return {text: 'OK'}; },
+    },
+  })) as unknown as ClientGeminiFactory);
+  try {
+    const metadata = await testGeminiApiKey('test-key');
+    assert.equal(metadata.ok, true);
+    assert.match(metadata.message || '', /chưa kiểm tra quota/);
+    const quota = await testGeminiApiKey('test-key', undefined, 'gemini-3.5-flash-lite');
+    assert.equal(quota.ok, true);
+    assert.deepEqual(calls, ['metadata', 'gemini-3.5-flash-lite']);
+  } finally { setClientGeminiFactoryForTesting(null); }
+});
+
+test('translation uses the recent verified model of a deliberately pinned key', async () => {
+  clearAllKeyModelQuotas();
+  const state: ApiKeyState = {
+    activeKeyId: 'verified-key', autoRotateOn429: false,
+    systemKeyMeta: {...DEFAULT_SYSTEM_KEY_META},
+    keys: [{ id: 'verified-key', label: 'Test', key: 'test-key', status: 'ready', addedAt: '2026-01-01' }],
+  };
+  rememberVerifiedTranslationModel('verified-key', 'gemini-3.5-flash-lite', T0);
+  try {
+    const trace: string[] = [];
+    const result = await executeWithProPriorityAcrossKeys(async (candidate, model) => {
+      trace.push(candidate.id + '::' + model);
+      return model;
+    }, { kind: 'analysis', purpose: 'translate_khmer', preferredModel: 'auto' },
+    { getKeyState: () => state, now: () => T0 + 1000 });
+    assert.equal(result, 'gemini-3.5-flash-lite');
+    assert.deepEqual(trace, ['verified-key::gemini-3.5-flash-lite']);
+  } finally { clearAllKeyModelQuotas(); }
+});
+
+
+test('registered Gemini project automatically selects a model with remaining RPD and reserves before the provider call',async()=>{
+  clearAllKeyModelQuotas();resetKeyLoadTracker();
+  const state:ApiKeyState={activeKeyId:'managed-pinned',autoRotateOn429:true,systemKeyMeta:{...DEFAULT_SYSTEM_KEY_META},keys:[
+    {id:'managed-pinned',label:'Approved project',key:'test-key',status:'ready',addedAt:'2026-01-01'},
+    {id:'other-project',label:'Other project',key:'another-test-key',status:'ready',addedAt:'2026-01-01'},
+  ]};
+  const original=globalThis.fetch;const trace:string[]=[];
+  setFreeAiProviderAvailability({geminiManagedQuota:true});
+  globalThis.fetch=(async(_url:RequestInfo|URL,init?:RequestInit)=>{
+    const body=JSON.parse(String(init?.body));trace.push(body.task);
+    if(body.task==='gemini-quota-status')return new Response(JSON.stringify({managed:true,source:'app_budget_estimate',models:[
+      {model:'gemini-3.8-flash',rpd:20,rpm:5,remainingDay:0,remainingMinute:5},
+      {model:'gemini-3.5-flash-lite',rpd:500,rpm:15,remainingDay:498,remainingMinute:14}
+    ]}),{status:200});
+    assert.equal(body.model,'gemini-3.5-flash-lite');
+    return new Response(JSON.stringify({allowed:true,remainingDay:497}),{status:200});
+  }) as typeof fetch;
+  try {
+    let observed=0;
+    const chosen=await executeWithProPriorityAcrossKeys(async(candidate,model)=>{
+      trace.push('generate');assert.equal(candidate.id,'managed-pinned');return model;
+    },{kind:'analysis',purpose:'translate_khmer',preferredModel:'auto'},
+    {getKeyState:()=>state,canUseServerFreeAi:()=>true,now:()=>T0,onGeminiBudgetStatus:s=>{observed=s.models?.find(m=>m.model==='gemini-3.5-flash-lite')?.remainingDay??0;}});
+    assert.equal(chosen,'gemini-3.5-flash-lite');assert.equal(observed,497);
+    assert.deepEqual(trace,['gemini-quota-status','gemini-reserve','generate']);
+  }finally{globalThis.fetch=original;setFreeAiProviderAvailability(null);clearAllKeyModelQuotas();}
+});
+
+test('registered project with no daily budget stops before making a Gemini generation call',async()=>{
+  const state:ApiKeyState={activeKeyId:'blocked-project',autoRotateOn429:true,systemKeyMeta:{...DEFAULT_SYSTEM_KEY_META},keys:[{id:'blocked-project',label:'Blocked',key:'test-key',status:'ready',addedAt:'2026-01-01'}]};
+  const original=globalThis.fetch;let calls=0;
+  setFreeAiProviderAvailability({geminiManagedQuota:true});
+  globalThis.fetch=(async()=>new Response(JSON.stringify({managed:true,source:'app_budget_estimate',models:[{model:'gemini-3.5-flash-lite',rpd:500,rpm:15,remainingDay:0,remainingMinute:15}]}),{status:200})) as typeof fetch;
+  try{
+    await assert.rejects(()=>executeWithProPriorityAcrossKeys(async()=>{calls++;return 'unexpected';},{kind:'analysis',purpose:'translate_khmer',preferredModel:'auto'},
+    {getKeyState:()=>state,canUseServerFreeAi:()=>true,now:()=>T0}), (error:unknown)=>error instanceof StudioApiError&&error.code==='GEMINI_BUDGET_RPD');
+    assert.equal(calls,0);
+  }finally{globalThis.fetch=original;setFreeAiProviderAvailability(null);}
+});
+
+test('project-wide regional zero quota pauses immediately and blocks every model on that credential',async()=>{
+  clearAllKeyModelQuotas();
+  const state:ApiKeyState={activeKeyId:'suspended-key',autoRotateOn429:true,systemKeyMeta:{...DEFAULT_SYSTEM_KEY_META},keys:[
+    {id:'suspended-key',label:'Blocked project',key:'test-key',status:'ready',addedAt:'2026-01-01'},
+    {id:'unrelated',label:'Other project',key:'different-key',status:'ready',addedAt:'2026-01-01'},
+  ]};
+  const ctx={getKeyState:()=>state,now:()=>T0};
+  let calls=0;
+  const raw='{"quota_limit_value":"0","quota_limit":"GenerateContentRequestsPerMinutePerProjectPerRegion","consumer":"projects/414020789593"}';
+  try {
+    await assert.rejects(()=>executeWithProPriorityAcrossKeys(async()=>{calls++;throw new StudioApiError({status:429,isRateLimit:true,message:'Google 429',rawError:raw});},
+      {kind:'analysis',purpose:'analyze_short_combined',preferredModel:'auto'},ctx),
+      (e:unknown)=>e instanceof StudioApiError&&e.code==='GEMINI_PROJECT_QUOTA_ZERO');
+    assert.equal(calls,1);
+    assert.equal(isKeyModelAvailable('suspended-key','gemini-3.8-flash-tts',T0+86400000),false);
+    assert.equal(isKeyModelAvailable('unrelated','gemini-3.8-flash-tts',T0),true);
+    await assert.rejects(()=>executeWithProPriorityAcrossKeys(async()=>{calls++;return 'unexpected';},
+      {kind:'analysis',purpose:'translate_khmer',preferredModel:'auto'},ctx),
+      (e:unknown)=>e instanceof StudioApiError&&e.code==='GEMINI_PROJECT_QUOTA_ZERO');
+    assert.equal(calls,1);
+  }finally{clearAllKeyModelQuotas();}
+});
+
+test('managed project uses a ready credential from the same registered project, never an unrelated key',async()=>{
+  clearAllKeyModelQuotas();resetKeyLoadTracker();
+  const state:ApiKeyState={activeKeyId:'bad-active',autoRotateOn429:true,systemKeyMeta:{...DEFAULT_SYSTEM_KEY_META},keys:[
+    {id:'bad-active',label:'Revoked',key:'bad-key',status:'invalid',addedAt:'2026-01-01'},
+    {id:'unrelated',label:'Other project',key:'other-key',status:'ready',addedAt:'2026-01-01'},
+    {id:'same-proj-ready',label:'Same verified project',key:'ready-key',status:'ready',addedAt:'2026-01-01'},
+  ]};
+  const {geminiKeyFingerprint}=await import('./studioApi');
+  const readyHash=await geminiKeyFingerprint('ready-key');
+  const original=globalThis.fetch;
+  setFreeAiProviderAvailability({geminiManagedQuota:true});
+  globalThis.fetch=(async(_url:RequestInfo|URL,init?:RequestInit)=>{
+    const body=JSON.parse(String(init?.body));
+    if(body.task==='gemini-quota-status') {
+      assert.equal(body.keySha256,await geminiKeyFingerprint('bad-key'));
+      return new Response(JSON.stringify({managed:true,source:'app_budget_estimate',matchingKeySha256:[readyHash],models:[
+        {model:'gemini-3.5-flash-lite',rpd:500,rpm:15,remainingDay:498,remainingMinute:14}
+      ]}),{status:200});
+    }
+    assert.equal(body.keySha256,readyHash);
+    return new Response(JSON.stringify({allowed:true,remainingDay:497}),{status:200});
+  }) as typeof fetch;
+  try{
+    const chosen=await executeWithProPriorityAcrossKeys(async(c,m)=>{assert.equal(c.id,'same-proj-ready');return m;},
+      {kind:'analysis',purpose:'translate_khmer',preferredModel:'auto'},
+      {getKeyState:()=>state,canUseServerFreeAi:()=>true,now:()=>T0});
+    assert.equal(chosen,'gemini-3.5-flash-lite');
+  }finally{globalThis.fetch=original;setFreeAiProviderAvailability(null);clearAllKeyModelQuotas();}
+});
+
+test('managed mode does not run an unmapped project or probe alternative projects',async()=>{
+  const state:ApiKeyState={activeKeyId:'unknown',autoRotateOn429:true,systemKeyMeta:{...DEFAULT_SYSTEM_KEY_META},keys:[
+    {id:'unknown',label:'Unknown',key:'test-key',status:'ready',addedAt:'2026-01-01'}
+  ]};
+  const original=globalThis.fetch;let calls=0;
+  setFreeAiProviderAvailability({geminiManagedQuota:true});
+  globalThis.fetch=(async()=>new Response(JSON.stringify({managed:false,source:'unknown'}),{status:200})) as typeof fetch;
+  try{
+    await assert.rejects(()=>executeWithProPriorityAcrossKeys(async()=>{calls++;return 'unexpected';},
+      {kind:'analysis',purpose:'translate_khmer',preferredModel:'auto'},
+      {getKeyState:()=>state,canUseServerFreeAi:()=>true,now:()=>T0}),
+      (e:unknown)=>e instanceof StudioApiError && e.code==='GEMINI_BUDGET_UNKNOWN_PROJECT');
+    assert.equal(calls,0);
+  }finally{globalThis.fetch=original;setFreeAiProviderAvailability(null);}
+});

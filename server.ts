@@ -1,4 +1,7 @@
 import 'dotenv/config';
+import aiRouterHandler, { type VercelLikeRequest, type VercelLikeResponse } from './api/ai.ts';
+import { hasConfiguredGeminiFreeBudget } from './server/geminiFreeBudget.ts';
+import { getFreeAiProviderAvailability } from './server/freeAiProviders.ts';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs/promises';
 import path from 'path';
@@ -245,7 +248,12 @@ app.get('/api/health', async (_req: Request, res: Response) => {
     ok: true,
     hasApiKey,
     hasVocalRemovalApi: hasConfiguredVocalRemovalApi(),
+    freeAiProviders: {...getFreeAiProviderAvailability(), geminiManagedQuota:hasConfiguredGeminiFreeBudget()},
   });
+});
+
+app.post('/api/ai', (req: Request, res: Response) => {
+  void aiRouterHandler(req as unknown as VercelLikeRequest, res as unknown as VercelLikeResponse);
 });
 
 // 0-Config Trial Status (backend-authoritative count of free <=60s videos remaining)

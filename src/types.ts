@@ -326,6 +326,7 @@ export interface PipelineProgress {
   currentStep?: number;
   totalSteps?: number;
   isRateLimit?: boolean;
+  isQuotaUnallocated?: boolean;
   isTransientOverload?: boolean;
   triedModels?: string[];
   retryAfterSec?: number;
