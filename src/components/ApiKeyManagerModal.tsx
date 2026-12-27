@@ -50,6 +50,7 @@ import {
   isValidAzureSpeechKeyFormat,
   isValidAzureSpeechRegion,
   maskApiKey,
+  MAX_CONCURRENT_KEY_TESTS,
   MAX_GROQ_POOL_KEYS,
   parseApiKeysBackupJson,
   parseBulkApiKeys,
@@ -60,6 +61,7 @@ import {
   shouldShowSystemKeyInFilter,
   summarizeApiKeyVaultCounts,
   SYSTEM_KEY_ID,
+  TEST_KEY_429_COOLDOWN_SEC,
 } from '../utils/apiKeyManager';
 import {
   classifyCooldownSeconds,
@@ -75,6 +77,7 @@ import {
   rememberVerifiedTranslationModel,
   clearAllKeyModelQuotas,
   clearKeyModelQuotasForKey,
+  getKeyDailyCooldownSummary,
   getKeyTierBadgeStatus,
   subscribeKeyModelQuotas,
   type KeyTierBadgeStatus,
@@ -85,10 +88,12 @@ import {
   geminiKeyFingerprint,
   getPreferGroqLlmOffload,
   getPreferPersonalAzureTts,
+  getStrictManagedProjectLock,
   refreshManagedGeminiBudget,
   setManagedGeminiProjectBlock,
   setPreferGroqLlmOffload,
   setPreferPersonalAzureTts,
+  setStrictManagedProjectLock,
   testGeminiApiKey,
   type FreeAiProviderAvailability,
   type FreeAiQuotaStatus,
@@ -144,7 +149,7 @@ interface ApiKeyManagerModalProps {
   onUpdateKeyStatus: (
     keyId: string,
     status: KeyPoolStatus,
-    options?: { cooldownUntil?: number; lastError?: string }
+    options?: { cooldownUntil?: number; lastError?: string; clearModelCooldowns?: boolean }
   ) => void;
   onResetAllStatuses: () => void;
   syncState?: AccountSyncState;
@@ -308,6 +313,9 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
 
   // Testing & ticking clock for live cooldown countdowns
   const [testingKeyId, setTestingKeyId] = useState<string | null>(null);
+  const [strictManagedLock, setStrictManagedLock] = useState<boolean>(() =>
+    getStrictManagedProjectLock()
+  );
   const [isBatchTesting, setIsBatchTesting] = useState(false);
   const [batchTestModeLabel, setBatchTestModeLabel] = useState<'all' | 'errors'>('all');
   const [lastBatch429Count, setLastBatch429Count] = useState(0);
@@ -1145,10 +1153,10 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     batchAbortRef.current?.abort();
     const controller = new AbortController();
     batchAbortRef.current = controller;
-    // Credential metadata is not generation quota. Do not spray probes or infer
-    // independent quota from the number/order of API keys.
-    const effectiveConcurrency = 1;
-    const effectiveDelayMs = 2000;
+    // Metadata-only checks (0 generation tokens). Pace across up to 3 workers so a
+    // 70–100 key Vault finishes cleanly in ~15s without halting on one key's 429.
+    const effectiveConcurrency = MAX_CONCURRENT_KEY_TESTS;
+    const effectiveDelayMs = 200;
     const orderedTargets = targets;
     let stopProbing = false;
 
@@ -1176,14 +1184,16 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
           if (controller.signal.aborted) {
             return 'aborted' as const;
           }
-          const existing = target.id === SYSTEM_KEY_ID ? apiKeyState.systemKeyMeta : apiKeyState.keys.find((k) => k.id === target.id);
-          if (stopProbing || isKeyProjectQuotaBlocked(target.id) || (existing?.status === 'cooldown' && existing.cooldownUntil && existing.cooldownUntil > Date.now())) {
+          if (stopProbing) {
             return 'skipped' as const;
           }
           try {
             const res = await testGeminiApiKey(target.rawKey, controller.signal);
             if (controller.signal.aborted) return 'aborted' as const;
             if (res.ok) {
+              if (isKeyProjectQuotaBlocked(target.id)) {
+                clearKeyModelQuotasForKey(target.id);
+              }
               onUpdateKeyStatus(target.id, 'ready');
               return 'ready' as const;
             }
@@ -1194,10 +1204,33 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
               return 'skipped' as const;
             }
             if (res.isRateLimit) {
-              stopProbing = true;
-              // Bulk checks query metadata, not GenerateContent quota.
-              // Preserve existing key/model quota evidence and stop after this limit.
-              return 'skipped' as const;
+              // Individual key hit 429: record its cooldown status and CONTINUE testing remaining keys!
+              const combined = `${res.error ?? ''} ${res.detail ?? ''} ${res.rawError ?? ''}`;
+              if (
+                target.rawKey &&
+                isProjectWideZeroQuotaError({
+                  isRateLimit: true,
+                  message: res.error,
+                  detail: res.detail,
+                  rawError: res.rawError,
+                })
+              ) {
+                markKeyProjectQuotaBlocked(target.id);
+                onUpdateKeyStatus(target.id, 'cooldown', {
+                  cooldownUntil: Date.now() + 24 * 60 * 60 * 1000,
+                  lastError: PROJECT_QUOTA_BLOCK_REASON,
+                });
+              } else {
+                const waitSec = Math.max(
+                  TEST_KEY_429_COOLDOWN_SEC,
+                  classifyCooldownSeconds(combined, res.retryAfterSec)
+                );
+                onUpdateKeyStatus(target.id, 'cooldown', {
+                  cooldownUntil: Date.now() + waitSec * 1000,
+                  lastError: res.error || 'Chạm giới hạn 429',
+                });
+              }
+              return 'cooldown' as const;
             }
             if (res.isInvalidKey) {
               onUpdateKeyStatus(target.id, 'invalid', {
@@ -1220,6 +1253,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
           signal: controller.signal,
           onItemComplete: (completed, total, outcome) => {
             if (outcome === 'ready') readyCount += 1;
+            else if (outcome === 'cooldown') cooldownCount += 1;
             else if (outcome === 'invalid') invalidCount += 1;
             else if (outcome === 'skipped') skippedCount += 1;
             setLastBatch429Count(cooldownCount);
@@ -1289,7 +1323,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     }
     for (const k of apiKeyState.keys) {
       const eff = resolvePoolStatus(k.status, k.cooldownUntil, nowMs);
-      if (eff === 'cooldown' || eff === 'invalid') {
+      if (eff === 'cooldown' || eff === 'invalid' || isKeyProjectQuotaBlocked(k.id)) {
         targets.push({ id: k.id, rawKey: k.key, label: k.label });
       }
     }
@@ -1357,6 +1391,18 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     );
   };
 
+  const formatLocalResetClock = (epochMs: number): string => {
+    try {
+      return new Intl.DateTimeFormat('vi-VN', {
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }).format(new Date(epochMs));
+    } catch {
+      return '';
+    }
+  };
+
   const renderCompactRow = (params: {
     id: string;
     label: string;
@@ -1366,6 +1412,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     poolStatus: KeyPoolStatus;
     cooldownUntil?: number;
     lastError?: string;
+    modelCooldowns?: Record<string, number>;
     isSystem?: boolean;
     customIndex?: number;
     customTotal?: number;
@@ -1410,6 +1457,20 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
           nowMs
         )
       : null;
+    const dailyCooldownSummary =
+      !isUnconfiguredSystem && !(params.isSystem && !isAdmin)
+        ? getKeyDailyCooldownSummary(params.id, nowMs, params.modelCooldowns)
+        : null;
+    const dailyResetMs = dailyCooldownSummary?.longestResetUntilMs
+      ? Math.max(0, dailyCooldownSummary.longestResetUntilMs - nowMs)
+      : 0;
+    const dailyResetClock = dailyCooldownSummary?.longestResetUntilMs
+      ? formatLocalResetClock(dailyCooldownSummary.longestResetUntilMs)
+      : '';
+    const wholeKeyResetClock =
+      visualState === 'cooldown' && remainingMs >= 300_000 && params.cooldownUntil
+        ? formatLocalResetClock(params.cooldownUntil)
+        : '';
 
     const projectBlocked = isKeyProjectQuotaBlocked(params.id);
     const hasErrorDetail =
@@ -1517,11 +1578,35 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 )}
                 <span>
                   {visualState === 'cooldown' && remainingMs > 0
-                    ? `Lỗi 429 • ${formatCountdownMs(remainingMs)}`
+                    ? `Nghỉ 429 • ${formatCountdownMs(remainingMs)}${wholeKeyResetClock ? ` (mở ${wholeKeyResetClock})` : ''}`
                     : style.badgeLabel}
                 </span>
               </span>
             )}
+
+            {/* Persistent Daily RPD Cooldown Badge (visible across all screen sizes, synced via Cloud Vault until 00:00 Pacific) */}
+            {dailyCooldownSummary?.anyDailyCooldown &&
+            dailyResetMs > 0 &&
+            visualState !== 'cooldown' &&
+            visualState !== 'invalid' ? (
+              <span
+                data-testid={`api-key-daily-cooldown-${params.id}`}
+                title="Đã lưu lên hệ thống để bỏ qua các model hết lượt ngày cho tới mốc reset 00:00 giờ Thái Bình Dương (tự mở lại)"
+                className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/35 whitespace-nowrap shrink-0"
+              >
+                <Clock className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                <span>
+                  {dailyCooldownSummary.ttsExhausted
+                    ? 'Hết lượt ngày TTS'
+                    : dailyCooldownSummary.analysisExhausted
+                      ? 'Hết lượt ngày Dịch'
+                      : `Nghỉ ${dailyCooldownSummary.coolingModelCount} model`}
+                  {' • '}
+                  {formatCountdownMs(dailyResetMs)}
+                  {dailyResetClock ? ` (mở ${dailyResetClock})` : ''}
+                </span>
+              </span>
+            ) : null}
 
             {/* Compact Pro / Flash Indicators (Hidden when system key is unconfigured or for non-admin trial pool row) */}
             {!isUnconfiguredSystem && !(params.isSystem && !isAdmin) && proBadge && flashBadge ? (
@@ -1559,13 +1644,14 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             {!isUnconfiguredSystem &&
             (visualState === 'cooldown' ||
               visualState === 'invalid' ||
+              Boolean(dailyCooldownSummary?.anyDailyCooldown) ||
               (proBadge && proBadge.state !== 'ready') ||
               (flashBadge && flashBadge.state !== 'ready')) ? (
               <button
                 type="button"
                 onClick={() => {
                   clearKeyModelQuotasForKey(params.id);
-                  onUpdateKeyStatus(params.id, 'ready');
+                  onUpdateKeyStatus(params.id, 'ready', { clearModelCooldowns: true });
                   onNotify('info', `Đã mở lại ${params.label}`);
                 }}
                 title="Đưa Key trở lại trạng thái Sẵn sàng"
@@ -1710,6 +1796,31 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 catch(e){onNotify('warning','Không đọc được ngân sách',e instanceof Error?e.message:String(e));}
               }}>Đọc ngân sách (không gọi model)</button>}
             </div>
+            {freeAiStatus.geminiManagedQuota && (
+              <label className="mt-1 flex items-start gap-2 cursor-pointer text-[11px] text-slate-600 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={strictManagedLock}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setStrictManagedLock(next);
+                    setStrictManagedProjectLock(next);
+                    onNotify(
+                      'info',
+                      next
+                        ? 'Đã bật khóa chặt 1 Project ngân sách'
+                        : 'Đã bật xoay vòng linh hoạt toàn Kho Key cá nhân',
+                      next
+                        ? 'Ứng dụng sẽ tạm dừng ngay khi Project đăng ký hết lượt.'
+                        : 'Khi Project ngân sách hết lượt TTS/dịch, ứng dụng sẽ tự nhảy sang các Key cá nhân sẵn sàng khác trong Kho.'
+                    );
+                  }}
+                />
+                <span>
+                  Khóa chặt 1 Project ngân sách (tắt = mặc định tự động nhảy sang các Key cá nhân khác trong Kho khi Project hết lượt TTS/dịch).
+                </span>
+              </label>
+            )}
             {freeAiStatus.geminiOpsEnabled && <div className="mt-1">
               <strong>Điều phối dùng chung:</strong> {geminiBudgetStatus?.ops?.blocked?'Project đang cách ly':'Xem trạng thái bằng nút Đọc ngân sách'}.
               {geminiBudgetStatus?.ops && <span> Tổng hôm nay (lượt giữ chỗ): dịch {geminiBudgetStatus.ops.analysisAttempts}, TTS {geminiBudgetStatus.ops.ttsAttempts}. Tài khoản: dịch {geminiBudgetStatus.ops.userAnalysisAttempts}/{geminiBudgetStatus.ops.userAnalysisLimit}, TTS {geminiBudgetStatus.ops.userTtsAttempts}/{geminiBudgetStatus.ops.userTtsLimit}.</span>}
@@ -3100,6 +3211,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 poolStatus: entry.item.status,
                 cooldownUntil: entry.item.cooldownUntil,
                 lastError: entry.item.lastError,
+                modelCooldowns: entry.item.modelCooldowns,
                 customIndex: entry.index,
                 customTotal: apiKeyState.keys.length,
               })

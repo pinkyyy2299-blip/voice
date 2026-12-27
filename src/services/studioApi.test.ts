@@ -14,6 +14,7 @@ import {
   analyzeMediaFileUpload,
   analyzeMediaInline,
   autoCastCharacters,
+  beginGeminiManagedVideoJob,
   buildAllModelsOverloadedMessage,
   clearTranslateScriptCacheForTesting,
   createStudioAbortError,
@@ -31,10 +32,12 @@ import {
   resetPreferGroqLlmOffloadForTesting,
   resetPreferPersonalAzureTtsForTesting,
   resetRoundRobinKeyCursor,
+  resetStrictManagedProjectLockForTesting,
   resetSystemKeyCooldownGateForTesting,
   setPreferGroqLlmOffload,
   setPreferPersonalAzureTts,
   setServerHasSystemApiKey,
+  setStrictManagedProjectLock,
   setFreeAiProviderAvailability,
   testGeminiApiKey,
   StudioApiError,
@@ -4364,6 +4367,7 @@ test('registered project with no daily budget stops before making a Gemini gener
 
 test('project-wide regional zero quota pauses immediately and blocks every model on that credential',async()=>{
   clearAllKeyModelQuotas();
+  setStrictManagedProjectLock(true);
   const state:ApiKeyState={activeKeyId:'suspended-key',autoRotateOn429:true,systemKeyMeta:{...DEFAULT_SYSTEM_KEY_META},keys:[
     {id:'suspended-key',label:'Blocked project',key:'test-key',status:'ready',addedAt:'2026-01-01'},
     {id:'unrelated',label:'Other project',key:'different-key',status:'ready',addedAt:'2026-01-01'},
@@ -4382,7 +4386,7 @@ test('project-wide regional zero quota pauses immediately and blocks every model
       {kind:'analysis',purpose:'translate_khmer',preferredModel:'auto'},ctx),
       (e:unknown)=>e instanceof StudioApiError&&e.code==='GEMINI_PROJECT_QUOTA_ZERO');
     assert.equal(calls,1);
-  }finally{clearAllKeyModelQuotas();}
+  }finally{resetStrictManagedProjectLockForTesting();clearAllKeyModelQuotas();}
 });
 
 test('managed project uses a ready credential from the same registered project, never an unrelated key',async()=>{
@@ -4416,6 +4420,7 @@ test('managed project uses a ready credential from the same registered project, 
 });
 
 test('managed mode does not run an unmapped project or probe alternative projects',async()=>{
+  setStrictManagedProjectLock(true);
   const state:ApiKeyState={activeKeyId:'unknown',autoRotateOn429:true,systemKeyMeta:{...DEFAULT_SYSTEM_KEY_META},keys:[
     {id:'unknown',label:'Unknown',key:'test-key',status:'ready',addedAt:'2026-01-01'}
   ]};
@@ -4428,7 +4433,7 @@ test('managed mode does not run an unmapped project or probe alternative project
       {getKeyState:()=>state,canUseServerFreeAi:()=>true,now:()=>T0}),
       (e:unknown)=>e instanceof StudioApiError && e.code==='GEMINI_BUDGET_UNKNOWN_PROJECT');
     assert.equal(calls,0);
-  }finally{globalThis.fetch=original;setFreeAiProviderAvailability(null);}
+  }finally{resetStrictManagedProjectLockForTesting();globalThis.fetch=original;setFreeAiProviderAvailability(null);}
 });
 
 test('preflight checks both analysis and TTS budgets, project quarantine, and per-user limits',async()=>{
@@ -4474,6 +4479,7 @@ test('initial managed selection uses only the registered key when system is sele
 });
 
 test('initial managed selection never chooses a project automatically when multiple projects are registered',async()=>{
+  setStrictManagedProjectLock(true);
   const state:ApiKeyState={activeKeyId:SYSTEM_KEY_ID,autoRotateOn429:true,systemKeyMeta:{...DEFAULT_SYSTEM_KEY_META},keys:[{id:'one',label:'One',key:'key-one',status:'ready',addedAt:'2026-01-01'}]};
   const original=globalThis.fetch;let calls=0;
   setFreeAiProviderAvailability({geminiManagedQuota:true});
@@ -4482,7 +4488,7 @@ test('initial managed selection never chooses a project automatically when multi
     await assert.rejects(()=>executeWithProPriorityAcrossKeys(async()=>{calls++;return '';},{kind:'analysis',purpose:'translate_khmer'},
       {getKeyState:()=>state,canUseServerFreeAi:()=>true,now:()=>T0}),(e:unknown)=>e instanceof StudioApiError&&e.code==='GEMINI_BUDGET_UNKNOWN_PROJECT');
     assert.equal(calls,0);
-  }finally{globalThis.fetch=original;setFreeAiProviderAvailability(null);}
+  }finally{resetStrictManagedProjectLockForTesting();globalThis.fetch=original;setFreeAiProviderAvailability(null);}
 });
 
 test('executeWithProPriorityAcrossKeys jumps straight to a ready key when the first 10 keys are still cooling down, and promotes it to activeKeyId', async () => {
@@ -5345,5 +5351,451 @@ test('synthesizeMultiSpeakerTts selects gemini-2.5-flash-preview-tts first (no s
     clearAllKeyModelQuotas();
   }
 });
+
+test('Batch preflight (beginGeminiManagedVideoJob) rotates to outside ready personal key instead of pausing when registered project exhausts TTS RPD', async () => {
+  clearAllKeyModelQuotas();
+  resetKeyLoadTracker();
+  resetStrictManagedProjectLockForTesting();
+  const { geminiKeyFingerprint } = await import('./studioApi');
+  const managedHash = await geminiKeyFingerprint('AIzaSyManagedExhausted0001');
+
+  let state: ApiKeyState = {
+    activeKeyId: 'managed-1',
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [
+      { id: 'managed-1', label: 'Project 1 (0/10 TTS)', key: 'AIzaSyManagedExhausted0001', status: 'ready', addedAt: '2026-01-01' },
+      { id: 'personal-2', label: 'Personal Key #2', key: 'AIzaSyPersonalBackup000002', status: 'ready', addedAt: '2026-01-02' },
+    ],
+  };
+
+  const originalFetch = globalThis.fetch;
+  setFreeAiProviderAvailability({ geminiManagedQuota: true });
+  globalThis.fetch = (async () =>
+    jsonResponse({
+      managed: true,
+      source: 'app_budget_estimate',
+      matchingKeySha256: [managedHash],
+      models: [
+        { model: 'gemini-3.5-flash-lite', rpd: 500, rpm: 15, remainingDay: 499, remainingMinute: 15 },
+        { model: 'gemini-3.8-flash-tts', rpd: 10, rpm: 3, remainingDay: 0, remainingMinute: 3 },
+        { model: 'gemini-3.8-flash-lite-tts', rpd: 10, rpm: 3, remainingDay: 0, remainingMinute: 3 },
+      ],
+    })) as typeof fetch;
+
+  const rotatedTo: string[] = [];
+  registerApiKeyExecutionContext({
+    getKeyState: () => state,
+    canUseServerFreeAi: () => true,
+    onRotateKey: (ev) => {
+      rotatedTo.push(ev.toKeyId);
+      state = { ...state, activeKeyId: ev.toKeyId };
+    },
+    now: () => T0,
+    sleep: async () => {},
+  });
+
+  try {
+    const admission = await beginGeminiManagedVideoJob('batch-job-1');
+    assert.equal(admission.pauseReason, undefined, 'Batch must NOT pause when outside ready personal keys exist');
+    assert.equal(state.activeKeyId, 'personal-2');
+    assert.deepEqual(rotatedTo, ['personal-2']);
+  } finally {
+    globalThis.fetch = originalFetch;
+    setFreeAiProviderAvailability(null);
+    resetStrictManagedProjectLockForTesting();
+    registerApiKeyExecutionContext({
+      getKeyState: () => ({
+        activeKeyId: SYSTEM_KEY_ID,
+        autoRotateOn429: true,
+        systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+        keys: [],
+      }),
+    });
+    clearAllKeyModelQuotas();
+  }
+});
+
+test('Single video TTS automatically rotates out of exhausted registered project (0/10 TTS) to outside personal key instead of throwing app-side 429', async () => {
+  clearAllKeyModelQuotas();
+  resetKeyLoadTracker();
+  resetStrictManagedProjectLockForTesting();
+  const { geminiKeyFingerprint } = await import('./studioApi');
+  const managedHash = await geminiKeyFingerprint('AIzaSyManagedExhaustedTts1');
+
+  let state: ApiKeyState = {
+    activeKeyId: 'managed-1',
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [
+      { id: 'managed-1', label: 'Project 1 (0/10 TTS)', key: 'AIzaSyManagedExhaustedTts1', status: 'ready', addedAt: '2026-01-01' },
+      { id: 'personal-2', label: 'Personal Key #2', key: 'AIzaSyPersonalTtsBackup002', status: 'ready', addedAt: '2026-01-02' },
+      { id: 'personal-3', label: 'Personal Key #3', key: 'AIzaSyPersonalTtsBackup003', status: 'ready', addedAt: '2026-01-03' },
+    ],
+  };
+
+  const originalFetch = globalThis.fetch;
+  setFreeAiProviderAvailability({ geminiManagedQuota: true });
+  globalThis.fetch = (async () =>
+    jsonResponse({
+      managed: true,
+      source: 'app_budget_estimate',
+      matchingKeySha256: [managedHash],
+      models: [
+        { model: 'gemini-3.5-flash-lite', rpd: 500, rpm: 15, remainingDay: 499, remainingMinute: 15 },
+        { model: 'gemini-3.8-flash-tts', rpd: 10, rpm: 3, remainingDay: 0, remainingMinute: 3 },
+        { model: 'gemini-3.8-flash-lite-tts', rpd: 10, rpm: 3, remainingDay: 0, remainingMinute: 3 },
+      ],
+    })) as typeof fetch;
+
+  const executed: string[] = [];
+  try {
+    const result = await executeWithProPriorityAcrossKeys(
+      async (candidate, model) => {
+        executed.push(`${candidate.id}::${model}`);
+        return { keyId: candidate.id, model };
+      },
+      { kind: 'tts', purpose: 'tts_main', preferredModel: 'auto' },
+      {
+        getKeyState: () => state,
+        canUseServerFreeAi: () => true,
+        onRotateKey: (ev) => {
+          state = { ...state, activeKeyId: ev.toKeyId };
+        },
+        now: () => T0,
+        sleep: async () => {},
+      }
+    );
+    assert.equal(result.keyId, 'personal-2');
+    assert.equal(state.activeKeyId, 'personal-2');
+    assert.equal(executed.length, 1);
+    assert.ok(executed[0].startsWith('personal-2::'));
+  } finally {
+    globalThis.fetch = originalFetch;
+    setFreeAiProviderAvailability(null);
+    resetStrictManagedProjectLockForTesting();
+    clearAllKeyModelQuotas();
+  }
+});
+
+test('Unregistered personal BYOK customer runs freely in default flexible mode even when server enables geminiManagedQuota', async () => {
+  clearAllKeyModelQuotas();
+  resetKeyLoadTracker();
+  resetStrictManagedProjectLockForTesting();
+
+  const state: ApiKeyState = {
+    activeKeyId: 'customer-byok',
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [
+      { id: 'customer-byok', label: 'Customer Key', key: 'AIzaSyCustomerOwnKey000001', status: 'ready', addedAt: '2026-01-01' },
+    ],
+  };
+
+  const originalFetch = globalThis.fetch;
+  setFreeAiProviderAvailability({ geminiManagedQuota: true });
+  globalThis.fetch = (async () =>
+    jsonResponse({ managed: false, source: 'unknown' })) as typeof fetch;
+
+  setClientGeminiFactoryForTesting((() => ({
+    models: {
+      get: async () => ({}),
+      generateContent: async () => ({ text: 'OK' }),
+    },
+  })) as unknown as ClientGeminiFactory);
+  registerApiKeyExecutionContext({
+    getKeyState: () => state,
+    canUseServerFreeAi: () => true,
+    now: () => T0,
+    sleep: async () => {},
+  });
+
+  try {
+    const out = await executeWithProPriorityAcrossKeys(
+      async (candidate, model) => ({ keyId: candidate.id, model }),
+      { kind: 'analysis', purpose: 'translate_khmer', preferredModel: 'auto' },
+      { getKeyState: () => state, canUseServerFreeAi: () => true, now: () => T0, sleep: async () => {} }
+    );
+    assert.equal(out.keyId, 'customer-byok');
+
+    // Manual generation probe on an unregistered personal key must also work when strict lock is off
+    const probe = await testGeminiApiKey('AIzaSyCustomerOwnKey000001', undefined, 'gemini-3.5-flash-lite');
+    assert.equal(probe.ok, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+    setClientGeminiFactoryForTesting(null);
+    setFreeAiProviderAvailability(null);
+    resetStrictManagedProjectLockForTesting();
+    registerApiKeyExecutionContext({
+      getKeyState: () => ({
+        activeKeyId: SYSTEM_KEY_ID,
+        autoRotateOn429: true,
+        systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+        keys: [],
+      }),
+    });
+    clearAllKeyModelQuotas();
+  }
+});
+
+test('Flexible multi-key BYOK rotates past a project-wide regional zero-quota key to a healthy personal key on another project', async () => {
+  clearAllKeyModelQuotas();
+  resetKeyLoadTracker();
+  resetStrictManagedProjectLockForTesting();
+  setServerHasSystemApiKey(false);
+
+  let state: ApiKeyState = {
+    activeKeyId: 'blocked-proj',
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [
+      { id: 'blocked-proj', label: 'Blocked Project Key', key: 'AIzaSyBlockedProjKey000001', status: 'ready', addedAt: '2026-01-01' },
+      { id: 'healthy-proj', label: 'Healthy Project Key', key: 'AIzaSyHealthyProjKey000002', status: 'ready', addedAt: '2026-01-02' },
+    ],
+  };
+
+  const rawZeroProject =
+    '{"quota_limit_value":"0","quota_limit":"GenerateContentRequestsPerMinutePerProjectPerRegion","consumer":"projects/414020789593"}';
+  const attempts: string[] = [];
+
+  try {
+    const out = await executeWithProPriorityAcrossKeys(
+      async (candidate, model) => {
+        attempts.push(candidate.id);
+        if (candidate.id === 'blocked-proj') {
+          throw new StudioApiError({
+            status: 429,
+            isRateLimit: true,
+            message: 'Google 429',
+            rawError: rawZeroProject,
+            modelAttempted: model,
+          });
+        }
+        return { keyId: candidate.id, model };
+      },
+      { kind: 'tts', purpose: 'tts_main', preferredModel: 'auto' },
+      {
+        getKeyState: () => state,
+        onMarkKeyStatus: (keyId, status, opts) => {
+          state = updatePoolKeyStatus(state, keyId, status, opts);
+        },
+        onRotateKey: (ev) => {
+          state = { ...state, activeKeyId: ev.toKeyId };
+        },
+        now: () => T0,
+        sleep: async () => {},
+      }
+    );
+
+    assert.deepEqual(attempts, ['blocked-proj', 'healthy-proj']);
+    assert.equal(out.keyId, 'healthy-proj');
+    assert.equal(state.activeKeyId, 'healthy-proj');
+    assert.equal(state.keys.find((k) => k.id === 'blocked-proj')?.status, 'cooldown');
+  } finally {
+    resetStrictManagedProjectLockForTesting();
+    clearAllKeyModelQuotas();
+  }
+});
+
+test('Large 73-key BYOK pool rotates past 55 rate-limited keys on the primary model and succeeds on Key #56', async () => {
+  clearAllKeyModelQuotas();
+  clearDiscoveredModelsCache();
+  resetKeyLoadTracker();
+  resetRoundRobinKeyCursor();
+  resetStrictManagedProjectLockForTesting();
+  setServerHasSystemApiKey(false);
+
+  let state: ApiKeyState = {
+    activeKeyId: 'k1',
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: Array.from({ length: 73 }, (_, idx) => ({
+      id: `k${idx + 1}`,
+      label: `Key #${idx + 1}`,
+      key: `AIzaSyLargeVaultPoolKey${String(idx + 1).padStart(6, '0')}`,
+      addedAt: '2026-01-01',
+      status: 'ready' as const,
+    })),
+  };
+
+  let callCount = 0;
+  try {
+    const out = await executeWithProPriorityAcrossKeys(
+      async (candidate, model) => {
+        callCount += 1;
+        const keyNum = Number(candidate.id.slice(1));
+        if (keyNum <= 55) {
+          throw new StudioApiError({
+            status: 429,
+            isRateLimit: true,
+            message: '429 RESOURCE_EXHAUSTED',
+            rawError: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier exceeded',
+            modelAttempted: model,
+          });
+        }
+        return { keyId: candidate.id, model };
+      },
+      { kind: 'tts', purpose: 'tts_main', preferredModel: 'auto' },
+      {
+        getKeyState: () => state,
+        onRotateKey: (ev) => {
+          state = { ...state, activeKeyId: ev.toKeyId };
+        },
+        now: () => T0,
+        sleep: async () => {},
+      }
+    );
+
+    assert.equal(out.keyId, 'k56');
+    assert.equal(callCount, 56);
+    assert.equal(state.activeKeyId, 'k56');
+  } finally {
+    resetStrictManagedProjectLockForTesting();
+    clearAllKeyModelQuotas();
+  }
+});
+
+test('Daily RPD 429 rotates seamlessly to Key #2, persists modelCooldowns until 00:00 Pacific Time across reloads, and auto-unlocks right after Pacific midnight', async () => {
+  clearAllKeyModelQuotas();
+  clearDiscoveredModelsCache();
+  resetKeyLoadTracker();
+  resetStrictManagedProjectLockForTesting();
+  setServerHasSystemApiKey(false);
+
+  const { updatePoolKeyModelCooldown } = await import('../utils/apiKeyManager');
+  const { hydrateKeyModelCooldownsFromVault, CORE_TTS_QUOTA_MODELS, CORE_ANALYSIS_QUOTA_MODELS } =
+    await import('../utils/geminiModelSelector');
+  const { nextPacificQuotaResetMs } = await import('../utils/quotaReset');
+
+  // 2026-12-25T06:00:00Z = 22:00 PST (2 hours before next Pacific midnight at 08:00:00Z)
+  let currentNowMs = Date.parse('2026-12-25T06:00:00Z');
+  const expectedResetMs = nextPacificQuotaResetMs(currentNowMs);
+
+  let state: ApiKeyState = {
+    activeKeyId: 'k1',
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [
+      { id: 'k1', label: 'Key #1', key: 'AIzaSyDailyPersistKey00001', addedAt: '2026-01-01', status: 'ready' },
+      { id: 'k2', label: 'Key #2', key: 'AIzaSyDailyPersistKey00002', addedAt: '2026-01-02', status: 'ready' },
+    ],
+  };
+
+  const calls: string[] = [];
+  const ctx: Parameters<typeof executeWithProPriorityAcrossKeys>[2] = {
+    getKeyState: () => state,
+    onRotateKey: (ev) => {
+      state = { ...state, activeKeyId: ev.toKeyId };
+    },
+    onMarkKeyStatus: (keyId, status, opts) => {
+      state = updatePoolKeyStatus(state, keyId, status, opts);
+    },
+    onMarkKeyModelCooldown: (keyId, model, untilMs) => {
+      state = updatePoolKeyModelCooldown(state, keyId, model, untilMs, currentNowMs);
+    },
+    now: () => currentNowMs,
+    sleep: async () => {},
+  };
+
+  try {
+    // 1. Key #1 hits daily RPD on TTS -> rotates seamlessly to Key #2 and persists modelCooldowns until Pacific midnight
+    const first = await executeWithProPriorityAcrossKeys(
+      async (candidate, model) => {
+        calls.push(`${candidate.id}::${model}`);
+        if (candidate.id === 'k1') {
+          throw new StudioApiError({
+            status: 429,
+            isRateLimit: true,
+            message: '429 RESOURCE_EXHAUSTED',
+            rawError: 'Quota exceeded: GenerateRequestsPerDayPerProjectPerModel-FreeTier (RPD)',
+            modelAttempted: model,
+          });
+        }
+        return { keyId: candidate.id, model };
+      },
+      { kind: 'tts', purpose: 'tts_main', preferredModel: 'auto' },
+      ctx
+    );
+    assert.equal(first.keyId, 'k2');
+    const exhaustedModel = calls[0].split('::')[1];
+    const storedUntil = state.keys.find((k) => k.id === 'k1')?.modelCooldowns?.[exhaustedModel];
+    assert.ok(storedUntil && storedUntil >= expectedResetMs, 'RPD cooldownUntil must reach next Pacific midnight');
+
+    // 2. Simulate full browser reload / login on another computer: clear RAM, re-hydrate from Cloud Vault state
+    clearAllKeyModelQuotas();
+    state = { ...state, activeKeyId: 'k1' };
+    hydrateKeyModelCooldownsFromVault(state.keys, currentNowMs + 60_000);
+    currentNowMs += 60_000; // Still before 00:00 Pacific
+
+    const afterReloadCalls: string[] = [];
+    const second = await executeWithProPriorityAcrossKeys(
+      async (candidate, model) => {
+        afterReloadCalls.push(`${candidate.id}::${model}`);
+        return { keyId: candidate.id, model };
+      },
+      { kind: 'tts', purpose: 'tts_main', preferredModel: 'auto' },
+      ctx
+    );
+    assert.equal(second.keyId, 'k2', 'After reload, k1 exhausted TTS model must still be skipped');
+    assert.equal(
+      afterReloadCalls.includes(`k1::${exhaustedModel}`),
+      false,
+      'k1 exhausted model must NOT be retried before 00:00 Pacific'
+    );
+
+    // 3. Advance clock right past 00:00 Pacific Time (+10s buffer) -> k1 automatically unlocks!
+    currentNowMs = storedUntil! + 10_000;
+    state = { ...state, activeKeyId: 'k1' };
+    const afterResetCalls: string[] = [];
+    const third = await executeWithProPriorityAcrossKeys(
+      async (candidate, model) => {
+        afterResetCalls.push(`${candidate.id}::${model}`);
+        return { keyId: candidate.id, model };
+      },
+      { kind: 'tts', purpose: 'tts_main', preferredModel: 'auto' },
+      ctx
+    );
+    assert.equal(third.keyId, 'k1', 'k1 must automatically unlock after Gemini Pacific midnight reset');
+    assert.equal(
+      state.keys.find((k) => k.id === 'k1')?.modelCooldowns?.[exhaustedModel],
+      undefined,
+      'Expired modelCooldowns entry must be cleared once k1 succeeds after reset'
+    );
+
+    // 4. When ALL core models (Analysis + TTS) on k1 hit daily RPD, whole k1 is marked cooldown until Pacific midnight
+    currentNowMs = Date.parse('2026-12-26T06:00:00Z');
+    const nextResetMs = nextPacificQuotaResetMs(currentNowMs);
+    const { markKeyModelCooldown } = await import('../utils/geminiModelSelector');
+    for (const m of [...CORE_ANALYSIS_QUOTA_MODELS, ...CORE_TTS_QUOTA_MODELS.slice(1)]) {
+      markKeyModelCooldown('k1', m, Math.ceil((nextResetMs - currentNowMs) / 1000) + 5, currentNowMs, 'PerDay RPD');
+    }
+    state = { ...state, activeKeyId: 'k1' };
+    const fourth = await executeWithProPriorityAcrossKeys(
+      async (candidate, model) => {
+        if (candidate.id === 'k1') {
+          throw new StudioApiError({
+            status: 429,
+            isRateLimit: true,
+            message: '429 RESOURCE_EXHAUSTED',
+            rawError: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier exceeded',
+            modelAttempted: model,
+          });
+        }
+        return { keyId: candidate.id, model };
+      },
+      { kind: 'tts', purpose: 'tts_main', preferredModel: CORE_TTS_QUOTA_MODELS[0] },
+      ctx
+    );
+    assert.equal(fourth.keyId, 'k2');
+    const k1AfterAll = state.keys.find((k) => k.id === 'k1');
+    assert.equal(k1AfterAll?.status, 'cooldown');
+    assert.ok((k1AfterAll?.cooldownUntil ?? 0) >= nextResetMs);
+  } finally {
+    resetStrictManagedProjectLockForTesting();
+    clearAllKeyModelQuotas();
+  }
+});
+
+
 
 

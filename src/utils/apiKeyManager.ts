@@ -49,6 +49,36 @@ function normalizeCooldownUntil(raw: unknown, status: KeyPoolStatus): number | u
   return undefined;
 }
 
+const MAX_MODEL_COOLDOWN_HORIZON_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Sanitizes persisted per-model cooldown expiry timestamps (`model -> epochMs`),
+ * dropping malformed entries and automatically pruning timestamps that already expired.
+ */
+export function sanitizeModelCooldowns(
+  raw: unknown,
+  nowMs: number = Date.now()
+): Record<string, number> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, number> = {};
+  let count = 0;
+  for (const [model, until] of Object.entries(raw as Record<string, unknown>)) {
+    if (count >= 24) break;
+    const cleanModel = model.trim().toLowerCase();
+    if (!cleanModel || cleanModel.length > 80) continue;
+    if (
+      typeof until === 'number' &&
+      Number.isFinite(until) &&
+      until > nowMs &&
+      until <= nowMs + MAX_MODEL_COOLDOWN_HORIZON_MS
+    ) {
+      out[cleanModel] = Math.round(until);
+      count += 1;
+    }
+  }
+  return count > 0 ? out : undefined;
+}
+
 /**
  * Loads persisted BYOK key pool safely from localStorage (migrating v1 entries cleanly).
  */
@@ -70,6 +100,7 @@ export function loadApiKeyState(): ApiKeyState {
 
     const seenKeys = new Set<string>();
     const validKeys: StoredApiKey[] = [];
+    const nowMs = Date.now();
 
     if (Array.isArray(parsed.keys)) {
       for (const item of parsed.keys) {
@@ -81,8 +112,13 @@ export function loadApiKeyState(): ApiKeyState {
         }
         seenKeys.add(cleanKey);
 
-        const status = migrateLegacyStatus(item.status ?? item.lastStatus);
-        const cooldownUntil = normalizeCooldownUntil(item.cooldownUntil, status);
+        const rawStatus = migrateLegacyStatus(item.status ?? item.lastStatus);
+        const rawCooldownUntil = normalizeCooldownUntil(item.cooldownUntil, rawStatus);
+        const isExpiredCooldown =
+          rawStatus === 'cooldown' && (!rawCooldownUntil || rawCooldownUntil <= nowMs);
+        const status: KeyPoolStatus = isExpiredCooldown ? 'ready' : rawStatus;
+        const cooldownUntil = status === 'cooldown' ? rawCooldownUntil : undefined;
+        const modelCooldowns = sanitizeModelCooldowns(item.modelCooldowns, nowMs);
         validKeys.push({
           id:
             typeof item.id === 'string' && item.id.trim()
@@ -97,7 +133,13 @@ export function loadApiKeyState(): ApiKeyState {
             typeof item.addedAt === 'string' ? item.addedAt : new Date().toISOString(),
           status,
           cooldownUntil,
-          lastError: typeof item.lastError === 'string' ? item.lastError : undefined,
+          lastError:
+            status === 'ready'
+              ? undefined
+              : typeof item.lastError === 'string'
+                ? item.lastError
+                : undefined,
+          ...(modelCooldowns ? { modelCooldowns } : {}),
         });
       }
     }
@@ -564,7 +606,7 @@ export function updatePoolKeyStatus(
   state: ApiKeyState,
   keyId: string,
   status: KeyPoolStatus,
-  options?: { cooldownUntil?: number; lastError?: string }
+  options?: { cooldownUntil?: number; lastError?: string; clearModelCooldowns?: boolean }
 ): ApiKeyState {
   const cooldownUntil = status === 'cooldown' ? options?.cooldownUntil : undefined;
   const lastError = status === 'ready' ? undefined : options?.lastError;
@@ -589,9 +631,65 @@ export function updatePoolKeyStatus(
             status,
             cooldownUntil,
             lastError,
+            ...(options?.clearModelCooldowns ? { modelCooldowns: undefined } : {}),
           }
         : k
     ),
+  };
+}
+
+/**
+ * Pure helper to record or clear a persistent per-model cooldown expiry timestamp on a custom key,
+ * automatically pruning any timestamps that have already expired at `nowMs`.
+ * Returns the original `state` reference unchanged when no update is needed (zero wasted renders/syncs).
+ */
+export function updatePoolKeyModelCooldown(
+  state: ApiKeyState,
+  keyId: string,
+  modelName: string,
+  cooldownUntilMs: number | undefined,
+  nowMs: number = Date.now()
+): ApiKeyState {
+  if (keyId === SYSTEM_KEY_ID) return state;
+  const cleanModel = modelName.trim().toLowerCase().replace(/^models\//, '');
+  if (!cleanModel) return state;
+
+  const targetIdx = state.keys.findIndex((k) => k.id === keyId);
+  if (targetIdx < 0) return state;
+  const target = state.keys[targetIdx];
+
+  const prevMap = target.modelCooldowns ?? {};
+  const nextMap: Record<string, number> = {};
+  for (const [m, until] of Object.entries(prevMap)) {
+    if (m === cleanModel) continue;
+    if (typeof until === 'number' && Number.isFinite(until) && until > nowMs) {
+      nextMap[m] = Math.round(until);
+    }
+  }
+  if (
+    typeof cooldownUntilMs === 'number' &&
+    Number.isFinite(cooldownUntilMs) &&
+    cooldownUntilMs > nowMs
+  ) {
+    nextMap[cleanModel] = Math.round(cooldownUntilMs);
+  }
+
+  const prevKeys = Object.keys(prevMap);
+  const nextKeys = Object.keys(nextMap);
+  const unchanged =
+    prevKeys.length === nextKeys.length &&
+    nextKeys.every((m) => prevMap[m] === nextMap[m]);
+  if (unchanged) return state;
+
+  const nextKey: StoredApiKey = {
+    ...target,
+    modelCooldowns: nextKeys.length > 0 ? nextMap : undefined,
+  };
+  const nextKeysArr = [...state.keys];
+  nextKeysArr[targetIdx] = nextKey;
+  return {
+    ...state,
+    keys: nextKeysArr,
   };
 }
 

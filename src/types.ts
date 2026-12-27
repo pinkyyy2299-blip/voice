@@ -88,6 +88,8 @@ export interface StoredApiKey {
   status: KeyPoolStatus;
   cooldownUntil?: number; // epoch ms when 429 cooldown ends
   lastError?: string;
+  /** Persistent per-model cooldown expiry timestamps (epoch ms, e.g. next 00:00 Pacific Time for RPD) */
+  modelCooldowns?: Record<string, number>;
 }
 
 export interface ApiKeyState {

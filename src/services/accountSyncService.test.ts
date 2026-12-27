@@ -8,6 +8,7 @@ import {
   syncAccountVault,
 } from './accountSyncService';
 import { DEFAULT_API_KEY_STATE, API_KEY_STORAGE_KEY } from '../utils/apiKeyManager';
+import type { ApiKeyState } from '../types';
 import type { StorageLike } from './authService';
 
 function createMemoryStorage(): StorageLike {
@@ -209,4 +210,64 @@ test('accountSyncService sanitizes and encrypts personal groqApiKey inside ApiKe
   const loaded = await loadAccountVault('user_groq_1', adapter);
   assert.equal(loaded.apiKeyState.groqApiKey, secretGroqKey);
 });
+
+test('Cloud Vault persists active daily modelCooldowns and auto-recovers expired cooldown keys to ready on load', async () => {
+  const local = createMemoryStorage();
+  const adapter = { local, forceMode: 'local' as const };
+  const now = Date.now();
+  const futureResetMs = now + 6 * 60 * 60 * 1000;
+  const pastResetMs = now - 60_000;
+
+  const stateToSync: ApiKeyState = {
+    ...DEFAULT_API_KEY_STATE,
+    activeKeyId: 'k_active',
+    keys: [
+      {
+        id: 'k_active',
+        label: 'Key Daily Cooldown',
+        key: 'AIzaSyVaultModelCooldownKey001',
+        addedAt: '2026-01-01',
+        status: 'ready',
+        modelCooldowns: {
+          'gemini-3.8-flash-tts': futureResetMs,
+          'gemini-3.5-flash-lite': pastResetMs, // expired -> must be pruned
+        },
+      },
+      {
+        id: 'k_expired',
+        label: 'Key Recovered After Reset',
+        key: 'AIzaSyVaultExpiredCooldownK002',
+        addedAt: '2026-01-02',
+        status: 'cooldown',
+        cooldownUntil: pastResetMs,
+        lastError: 'Hết quota ngày cũ',
+      },
+      {
+        id: 'k_still_cooling',
+        label: 'Key Still Cooling Until PT Midnight',
+        key: 'AIzaSyVaultStillCoolingKey0003',
+        addedAt: '2026-01-03',
+        status: 'cooldown',
+        cooldownUntil: futureResetMs,
+        lastError: 'Hết quota ngày Gemini (RPD)',
+      },
+    ],
+  };
+
+  const syncRes = await syncAccountVault('user_rpd_vault', stateToSync, {}, adapter);
+  assert.equal(syncRes.ok, true);
+
+  const loaded = await loadAccountVault('user_rpd_vault', adapter);
+  const kActive = loaded.apiKeyState.keys.find((k) => k.id === 'k_active');
+  const kExpired = loaded.apiKeyState.keys.find((k) => k.id === 'k_expired');
+  const kStillCooling = loaded.apiKeyState.keys.find((k) => k.id === 'k_still_cooling');
+
+  assert.equal(kActive?.modelCooldowns?.['gemini-3.8-flash-tts'], Math.round(futureResetMs));
+  assert.equal(kActive?.modelCooldowns?.['gemini-3.5-flash-lite'], undefined);
+  assert.equal(kExpired?.status, 'ready', 'Expired cooldown key must auto-recover to ready on load');
+  assert.equal(kExpired?.cooldownUntil, undefined);
+  assert.equal(kStillCooling?.status, 'cooldown');
+  assert.equal(kStillCooling?.cooldownUntil, futureResetMs);
+});
+
 

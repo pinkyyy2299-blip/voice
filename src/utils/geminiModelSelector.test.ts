@@ -880,3 +880,64 @@ test('buildTieredModelPlan for translate_khmer includes 3.8/3.5-lite/3.1-lite/2.
   }
 });
 
+test('markKeyModelCooldown persists to localStorage across reloads and auto-evicts once Pacific midnight reset passes', async () => {
+  const { COOLDOWN_STORAGE_KEY, getKeyDailyCooldownSummary } = await import('./geminiModelSelector');
+  const backing = new Map<string, string>();
+  const mockLocalStorage = {
+    get length() {
+      return backing.size;
+    },
+    key: (idx: number) => Array.from(backing.keys())[idx] ?? null,
+    getItem: (k: string) => backing.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      backing.set(k, v);
+    },
+    removeItem: (k: string) => {
+      backing.delete(k);
+    },
+    clear: () => backing.clear(),
+  };
+
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = { localStorage: mockLocalStorage };
+
+  try {
+    clearAllKeyModelQuotas();
+    const tNow = Date.parse('2026-12-25T06:00:00Z'); // 22:00 PST
+    const secUntilReset = dailyQuotaCooldownSeconds(tNow);
+    const entry = markKeyModelCooldown('key_persist_1', 'gemini-3.8-flash-tts', secUntilReset, tNow, 'RPD exhausted');
+
+    const rawStored = backing.get(COOLDOWN_STORAGE_KEY);
+    assert.ok(rawStored && rawStored.includes('key_persist_1'), 'Cooldown must be persisted to localStorage');
+
+    // Verify daily summary detects the persisted cooldown
+    const summaryBefore = getKeyDailyCooldownSummary('key_persist_1', tNow + 60_000);
+    assert.equal(summaryBefore.anyDailyCooldown, true);
+    assert.equal(summaryBefore.coolingModelCount, 1);
+
+    // Simulate reload: snapshot localStorage, wipe RAM store, restore localStorage
+    const snapshot = backing.get(COOLDOWN_STORAGE_KEY)!;
+    clearAllKeyModelQuotas();
+    backing.set(COOLDOWN_STORAGE_KEY, snapshot);
+
+    const statusBeforeReset = getKeyModelQuotaStatus('key_persist_1', 'gemini-3.8-flash-tts', tNow + 60_000);
+    assert.equal(statusBeforeReset.status, 'cooldown');
+    assert.equal(isKeyModelAvailable('key_persist_1', 'gemini-3.8-flash-tts', tNow + 60_000), false);
+
+    // Advance past Pacific midnight reset -> automatically becomes ready and cleans up localStorage
+    const afterReset = (entry.cooldownUntil ?? tNow) + 5_000;
+    const statusAfterReset = getKeyModelQuotaStatus('key_persist_1', 'gemini-3.8-flash-tts', afterReset);
+    assert.equal(statusAfterReset.status, 'ready');
+    assert.equal(isKeyModelAvailable('key_persist_1', 'gemini-3.8-flash-tts', afterReset), true);
+    assert.equal(backing.get(COOLDOWN_STORAGE_KEY), undefined, 'Expired cooldown entry must be evicted from localStorage');
+  } finally {
+    clearAllKeyModelQuotas();
+    if (prevWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  }
+});
+
+
