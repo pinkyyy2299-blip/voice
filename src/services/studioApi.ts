@@ -111,6 +111,7 @@ import {
   type ModelTaskKind,
   type ModelTaskPurpose,
   type ModelTier,
+  type ModelTierGroup,
 } from '../utils/geminiModelSelector';
 import { addDiagnosticLog } from '../utils/diagnosticsLog';
 
@@ -1382,27 +1383,33 @@ async function selectInitialManagedKey(state:ApiKeyState,ctx:ApiKeyExecutionCont
   const sameProject=candidates.filter((k,i)=>matching.has(hashes[i]));
   const now=ctx.now?.()??Date.now();
   if(status.ops?.blocked||sameProject.some(k=>isKeyProjectQuotaBlocked(k.id))) {
-    if (!strictLock && state.autoRotateOn429) {
-      const outsideReady = candidates.find(
-        (k, i) => !matching.has(hashes[i]) && resolvePoolStatus(k.status, k.cooldownUntil, now) === 'ready' && !isKeyProjectQuotaBlocked(k.id)
-      );
-      if (outsideReady) {
-        ctx.onRotateKey?.({fromKeyId:state.activeKeyId,fromLabel:'Key mặc định hệ thống',toKeyId:outsideReady.id,toLabel:outsideReady.label,reason:'skip_unavailable'});
-        return {...state,activeKeyId:outsideReady.id};
+    if (!strictLock) {
+      if (state.autoRotateOn429) {
+        const outsideReady = candidates.find(
+          (k, i) => !matching.has(hashes[i]) && resolvePoolStatus(k.status, k.cooldownUntil, now) === 'ready' && !isKeyProjectQuotaBlocked(k.id)
+        );
+        if (outsideReady) {
+          ctx.onRotateKey?.({fromKeyId:state.activeKeyId,fromLabel:'Key mặc định hệ thống',toKeyId:outsideReady.id,toLabel:outsideReady.label,reason:'skip_unavailable'});
+          return {...state,activeKeyId:outsideReady.id};
+        }
       }
+      return state;
     }
     throw new StudioApiError({status:429,isRateLimit:true,code:'GEMINI_PROJECT_SHARED_BLOCK',message:'Project Gemini đang bị cách ly; không tự chuyển project.'});
   }
   const key=sameProject.find(k=>resolvePoolStatus(k.status,k.cooldownUntil,now)==='ready');
   if(!key) {
-    if (!strictLock && state.autoRotateOn429) {
-      const outsideReady = candidates.find(
-        (k, i) => !matching.has(hashes[i]) && resolvePoolStatus(k.status, k.cooldownUntil, now) === 'ready' && !isKeyProjectQuotaBlocked(k.id)
-      );
-      if (outsideReady) {
-        ctx.onRotateKey?.({fromKeyId:state.activeKeyId,fromLabel:'Key mặc định hệ thống',toKeyId:outsideReady.id,toLabel:outsideReady.label,reason:'skip_unavailable'});
-        return {...state,activeKeyId:outsideReady.id};
+    if (!strictLock) {
+      if (state.autoRotateOn429) {
+        const outsideReady = candidates.find(
+          (k, i) => !matching.has(hashes[i]) && resolvePoolStatus(k.status, k.cooldownUntil, now) === 'ready' && !isKeyProjectQuotaBlocked(k.id)
+        );
+        if (outsideReady) {
+          ctx.onRotateKey?.({fromKeyId:state.activeKeyId,fromLabel:'Key mặc định hệ thống',toKeyId:outsideReady.id,toLabel:outsideReady.label,reason:'skip_unavailable'});
+          return {...state,activeKeyId:outsideReady.id};
+        }
       }
+      return state;
     }
     throw new StudioApiError({status:429,isRateLimit:true,code:'GEMINI_NO_READY_CREDENTIAL',message:'Project đã đăng ký chưa có key sẵn sàng.'});
   }
@@ -1449,15 +1456,17 @@ export async function beginGeminiManagedVideoJob(jobId:string,isCanceled:()=>boo
     );
     const key=state.keys.find(k=>k.id===state.activeKeyId);
     if(!key||isKeyProjectQuotaBlocked(key.id)) {
-      if (!strictLock && state.autoRotateOn429 && readyPersonal.length > 0) {
-        const nextReady = readyPersonal[0];
-        ctx.onRotateKey?.({
-          fromKeyId: state.activeKeyId,
-          fromLabel: key?.label || 'Key hiện tại',
-          toKeyId: nextReady.id,
-          toLabel: nextReady.label,
-          reason: 'skip_unavailable',
-        });
+      if (!strictLock) {
+        if (state.autoRotateOn429 && readyPersonal.length > 0) {
+          const nextReady = readyPersonal[0];
+          ctx.onRotateKey?.({
+            fromKeyId: state.activeKeyId,
+            fromLabel: key?.label || 'Key hiện tại',
+            toKeyId: nextReady.id,
+            toLabel: nextReady.label,
+            reason: 'skip_unavailable',
+          });
+        }
         return {};
       }
       return {pauseReason:'Chọn một key thuộc project hợp lệ, không bị cách ly.'};
@@ -1471,29 +1480,39 @@ export async function beginGeminiManagedVideoJob(jobId:string,isCanceled:()=>boo
     }
     const reason=getManagedVideoPreflightFailure(status);
     if(reason) {
-      if (!strictLock && state.autoRotateOn429) {
-        const sameProjectHashes = new Set([keySha256, ...(status.matchingKeySha256 ?? [])]);
-        const outsideReady = allPersonal.find(
-          (k, idx) =>
-            !sameProjectHashes.has(hashes[idx]) &&
-            resolvePoolStatus(k.status, k.cooldownUntil, nowMs) === 'ready' &&
-            !isKeyProjectQuotaBlocked(k.id)
-        );
-        if (outsideReady) {
-          addDiagnosticLog({
-            level: 'info',
-            category: 'rotation',
-            message: `Project ngân sách đã hết lượt (${reason}) → tự động chuyển Batch sang ${outsideReady.label} trong Kho Key cá nhân`,
-          });
-          ctx.onRotateKey?.({
-            fromKeyId: key.id,
-            fromLabel: key.label,
-            toKeyId: outsideReady.id,
-            toLabel: outsideReady.label,
-            reason: 'rate_limit',
-          });
-          return {};
+      if (!strictLock) {
+        if (state.autoRotateOn429) {
+          const sameProjectHashes = new Set([keySha256, ...(status.matchingKeySha256 ?? [])]);
+          const outsideReady = allPersonal.find(
+            (k, idx) =>
+              !sameProjectHashes.has(hashes[idx]) &&
+              resolvePoolStatus(k.status, k.cooldownUntil, nowMs) === 'ready' &&
+              !isKeyProjectQuotaBlocked(k.id)
+          );
+          if (outsideReady) {
+            addDiagnosticLog({
+              level: 'info',
+              category: 'rotation',
+              message: `Project ngân sách đã hết lượt (${reason}) → tự động chuyển Batch sang ${outsideReady.label} trong Kho Key cá nhân`,
+            });
+            ctx.onRotateKey?.({
+              fromKeyId: key.id,
+              fromLabel: key.label,
+              toKeyId: outsideReady.id,
+              toLabel: outsideReady.label,
+              reason: 'rate_limit',
+            });
+            return {};
+          }
         }
+        // In default flexible mode, NEVER halt Batch based on an app-side budget estimate
+        // (other TTS models like gemini-2.5-flash-preview-tts, Groq/Azure offload, or real Google quota may still succeed).
+        addDiagnosticLog({
+          level: 'info',
+          category: 'rotation',
+          message: `Bỏ qua chốt chặn ước tính ngân sách app (${reason}) → chạy Batch trực tiếp theo quota thật của Google`,
+        });
+        return {};
       }
       return {pauseReason:reason};
     }
@@ -1507,40 +1526,38 @@ export async function beginGeminiManagedVideoJob(jobId:string,isCanceled:()=>boo
     }
     if(!slot.allowed||isCanceled()){
       await managedJobSlot(keySha256,jobId,'release').catch(()=>undefined);
-      if (!isCanceled() && !strictLock && state.autoRotateOn429) {
-        const sameProjectHashes = new Set([keySha256, ...(status.matchingKeySha256 ?? [])]);
-        const outsideReady = allPersonal.find(
-          (k, idx) =>
-            !sameProjectHashes.has(hashes[idx]) &&
-            resolvePoolStatus(k.status, k.cooldownUntil, nowMs) === 'ready' &&
-            !isKeyProjectQuotaBlocked(k.id)
-        );
-        if (outsideReady) {
-          ctx.onRotateKey?.({
-            fromKeyId: key.id,
-            fromLabel: key.label,
-            toKeyId: outsideReady.id,
-            toLabel: outsideReady.label,
-            reason: 'rate_limit',
-          });
-          return {};
-        }
+      if (isCanceled()) {
+        return { pauseReason: 'Hàng đợi đã dừng.' };
       }
-      return {pauseReason:isCanceled()?'Hàng đợi đã dừng.':slot.reason==='project_blocked'?'Project bị cách ly trên toàn hệ thống.':`Hàng đợi dùng chung đang bận (vị trí ${slot.position??1}). Video vẫn chờ xử lý.`};
+      if (!strictLock) {
+        if (state.autoRotateOn429) {
+          const sameProjectHashes = new Set([keySha256, ...(status.matchingKeySha256 ?? [])]);
+          const outsideReady = allPersonal.find(
+            (k, idx) =>
+              !sameProjectHashes.has(hashes[idx]) &&
+              resolvePoolStatus(k.status, k.cooldownUntil, nowMs) === 'ready' &&
+              !isKeyProjectQuotaBlocked(k.id)
+          );
+          if (outsideReady) {
+            ctx.onRotateKey?.({
+              fromKeyId: key.id,
+              fromLabel: key.label,
+              toKeyId: outsideReady.id,
+              toLabel: outsideReady.label,
+              reason: 'rate_limit',
+            });
+          }
+        }
+        return {};
+      }
+      return {pauseReason:slot.reason==='project_blocked'?'Project bị cách ly trên toàn hệ thống.':`Hàng đợi dùng chung đang bận (vị trí ${slot.position??1}). Video vẫn chờ xử lý.`};
     }
     let stopped=false;
     const timer=setInterval(()=>{if(!stopped)void managedJobSlot(keySha256,jobId,'acquire').catch(()=>undefined);},45000);
     return {release:async()=>{stopped=true;clearInterval(timer);await managedJobSlot(keySha256,jobId,'release').catch(()=>undefined);}};
   }catch(e){
     if (!strictLock) {
-      const fallbackState = ctx.getKeyState();
-      const nowMs = ctx.now?.() ?? Date.now();
-      const hasReadyPersonal = fallbackState.keys.some(
-        (k) => Boolean(k.key?.trim()) && resolvePoolStatus(k.status, k.cooldownUntil, nowMs) === 'ready' && !isKeyProjectQuotaBlocked(k.id)
-      );
-      if (hasReadyPersonal) {
-        return {};
-      }
+      return {};
     }
     return {pauseReason:e instanceof Error?e.message:'Không xác nhận được ngân sách; chưa gọi Gemini.'};
   }
@@ -2690,12 +2707,27 @@ export async function executeWithProPriorityAcrossKeys<T>(
     orderedCandidates = nonBlockedCandidates;
     selectedCandidate = orderedCandidates.find((c) => Boolean(c.apiKey)) || orderedCandidates[0];
   }
+  const fullPoolCandidates = orderedCandidates;
   // Every credential in the selected authorized project uses the SAME central budget.
   // Compare fingerprints in a single status call, never probe unrelated projects for quota.
   let managedGemini: {keySha256:string;status:GeminiBudgetStatus} | undefined;
   const managedCandidateHashes = new Map<string,string>();
   let managedProjectCandidates:KeyCandidate[]=[];
   let managedOutsideCandidates:KeyCandidate[]=[];
+  const prioritizeUnexhaustedModels = (
+    plan: ModelTierGroup[],
+    exhaustedModels?: Set<string>
+  ): ModelTierGroup[] => {
+    if (!exhaustedModels || exhaustedModels.size === 0) return plan;
+    const flat = plan.flatMap((g) => g.models);
+    const fresh = flat.filter((m) => !exhaustedModels.has(m));
+    const deprioritized = flat.filter((m) => exhaustedModels.has(m));
+    if (fresh.length === 0) return plan;
+    return [...fresh, ...deprioritized].map((model) => ({
+      tier: classifyModelTier(model),
+      models: [model],
+    }));
+  };
   const fallbackToOutsidePersonalPool = (fallbackReason: string): boolean => {
     if (strictLock || !workingState?.autoRotateOn429 || managedOutsideCandidates.length === 0) {
       return false;
@@ -2733,6 +2765,30 @@ export async function executeWithProPriorityAcrossKeys<T>(
       level: 'info',
       category: 'rotation',
       message: `Project ngân sách không khả dụng (${fallbackReason}) → tự động xoay sang ${nextKey.label} (${readyOutside.length} Key cá nhân sẵn sàng)`,
+    });
+    return true;
+  };
+  const releaseManagedAppBudgetGate = (fallbackReason: string): boolean => {
+    if (strictLock) return false;
+    if (fallbackToOutsidePersonalPool(fallbackReason)) {
+      return true;
+    }
+    // Even if all remaining keys are in the registered project (or Admin system key is available),
+    // never fail with a local app-side estimate when strict lock is off: try all non-blocked keys
+    // and all models (including models not listed in the app budget JSON, e.g. gemini-2.5-flash-preview-tts)
+    // directly against Google's real API.
+    const nonBlockedPool = fullPoolCandidates.filter((c) => !c.apiKey || !isKeyProjectQuotaBlocked(c.id));
+    if (nonBlockedPool.length === 0) {
+      return false;
+    }
+    managedGemini = undefined;
+    managedProjectCandidates = [];
+    orderedCandidates = nonBlockedPool;
+    selectedCandidate = orderedCandidates.find((c) => Boolean(c.apiKey)) || orderedCandidates[0];
+    addDiagnosticLog({
+      level: 'info',
+      category: 'rotation',
+      message: `Mở chốt ước tính ngân sách app (${fallbackReason}) → gọi trực tiếp Google trên toàn bộ ${orderedCandidates.length} Key & model khả dụng`,
     });
     return true;
   };
@@ -2787,12 +2843,12 @@ export async function executeWithProPriorityAcrossKeys<T>(
       );
 
       if (managedGemini.status.ops?.blocked) {
-        if (!fallbackToOutsidePersonalPool('Project đang bị cách ly')) {
+        if (!releaseManagedAppBudgetGate('Project đang bị cách ly')) {
           throw new StudioApiError({
             status:429,isRateLimit:true,code:'GEMINI_PROJECT_SHARED_BLOCK',message:'Project Gemini đang bị cách ly trên toàn hệ thống.'});
         }
       } else if (userDailyExhausted) {
-        if (!fallbackToOutsidePersonalPool('Tài khoản chạm ngân sách dùng chung trong ngày')) {
+        if (!releaseManagedAppBudgetGate('Tài khoản chạm ngân sách dùng chung trong ngày')) {
           throw new StudioApiError({
             status:429,isRateLimit:true,code:'GEMINI_USER_DAILY_BUDGET',message:'Tài khoản đã chạm ngân sách API riêng trong ngày.'});
         }
@@ -2803,11 +2859,11 @@ export async function executeWithProPriorityAcrossKeys<T>(
         }
       } else {
         // Rotate between ready credentials of the same verified project first; if none are ready,
-        // fall back to outside personal keys when flexible mode is active.
+        // release the managed gate when flexible mode is active.
         let sameProjectReady = sameProject.filter(c=>getCandidateEffectiveStatus(c,workingState,nowStart)==='ready');
         if (!workingState?.autoRotateOn429) sameProjectReady=sameProjectReady.filter(c=>c.id===selectedCandidate!.id);
         if (!sameProjectReady.length) {
-          if (!fallbackToOutsidePersonalPool('Project chưa có key sẵn sàng')) {
+          if (!releaseManagedAppBudgetGate('Project chưa có key sẵn sàng')) {
             throw new StudioApiError({status:429,isRateLimit:true,code:'GEMINI_NO_READY_CREDENTIAL',
               message:'Project đã chọn chưa có key sẵn sàng. Tạm dừng thay vì thử các key đang lỗi hoặc đang nghỉ.'});
           }
@@ -2851,6 +2907,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
       const quota=approved.get(m)!;
       return quota.remainingDay>0&&quota.remainingMinute>0&&quota.rpd>0&&quota.rpm>0;
     }));
+    const exhaustedBudgetModels = new Set(relevant.filter((m) => !usable.has(m)));
     tierPlan = tierPlan.map(g=>({...g,models:g.models.filter(m=>usable.has(m))})).filter(g=>g.models.length>0);
     if (autoModel) {
       const ranked = tierPlan.flatMap(g=>g.models).sort((a,b)=>
@@ -2858,8 +2915,14 @@ export async function executeWithProPriorityAcrossKeys<T>(
       tierPlan=ranked.map(model=>({tier:classifyModelTier(model),models:[model]}));
     }
     if (!tierPlan.length) {
-      if (fallbackToOutsidePersonalPool(hasDayBudget ? 'Chạm RPM ngân sách' : 'Hết lượt RPD ngân sách')) {
+      const rotatedOutside = fallbackToOutsidePersonalPool(
+        hasDayBudget ? 'Chạm RPM ngân sách' : 'Hết lượt RPD ngân sách'
+      );
+      if (rotatedOutside) {
         tierPlan = unfilteredTierPlan;
+      } else if (releaseManagedAppBudgetGate(hasDayBudget ? 'Chạm RPM ngân sách' : 'Hết lượt RPD ngân sách')) {
+        // Prioritize models NOT exhausted in the app budget (e.g. gemini-2.5-flash-preview-tts) FIRST!
+        tierPlan = prioritizeUnexhaustedModels(unfilteredTierPlan, exhaustedBudgetModels);
       } else {
         throw new StudioApiError({
           status:429,isRateLimit:true,code:hasDayBudget?'GEMINI_BUDGET_RPM':'GEMINI_BUDGET_RPD',
@@ -3312,15 +3375,20 @@ export async function executeWithProPriorityAcrossKeys<T>(
               break;
             }
             if (managedGemini?.status.managed && (apiErr.code === 'GEMINI_BUDGET_RPD' || apiErr.code === 'GEMINI_BUDGET_RPM' || apiErr.code === 'GEMINI_MODEL_NOT_IN_FREE_BUDGET' || apiErr.code === 'GEMINI_PROJECT_SHARED_BLOCK' || apiErr.code === 'GEMINI_USER_DAILY_BUDGET')) {
-              if (!didManagedRuntimeFallback && fallbackToOutsidePersonalPool(apiErr.code)) {
-                didManagedRuntimeFallback = true;
-                tierPlan = unfilteredTierPlan;
-                isManagedSharedProject = false;
-                maxRateLimitKeysPerModel = Math.max(1, Math.min(orderedCandidates.length, 100));
-                maxTotalAttempts = Math.max(60, Math.min(orderedCandidates.length, 100) * 3);
-                startTierIdx = 0;
-                pendingRotation = null;
-                continue executionLoop;
+              if (!didManagedRuntimeFallback) {
+                const rotatedOutside = fallbackToOutsidePersonalPool(apiErr.code);
+                if (rotatedOutside || releaseManagedAppBudgetGate(apiErr.code)) {
+                  didManagedRuntimeFallback = true;
+                  tierPlan = rotatedOutside
+                    ? unfilteredTierPlan
+                    : prioritizeUnexhaustedModels(unfilteredTierPlan, new Set([candidateModel]));
+                  isManagedSharedProject = false;
+                  maxRateLimitKeysPerModel = Math.max(1, Math.min(orderedCandidates.length, 100));
+                  maxTotalAttempts = Math.max(60, Math.min(orderedCandidates.length, 100) * 3);
+                  startTierIdx = 0;
+                  pendingRotation = null;
+                  continue executionLoop;
+                }
               }
               // Admission rejection is shared across keys: don't retry the same model on another credential.
               throw apiErr;
@@ -4551,7 +4619,7 @@ export async function testGeminiApiKey(
       } catch(e) {
         if (isAbortError(e)||signal?.aborted) throw e;
         const err=toStudioApiError(e,'test-key',generationModel);
-        if (strictLock || err.code === 'GEMINI_BUDGET_RPD' || err.code === 'GEMINI_BUDGET_RPM' || err.code === 'GEMINI_PROJECT_SHARED_BLOCK' || err.code === 'GEMINI_USER_DAILY_BUDGET') {
+        if (strictLock) {
           return {ok:false,error:err.message,detail:err.detail,rawError:err.rawError,code:err.code,isRateLimit:err.isRateLimit,retryAfterSec:err.retryAfterSec};
         }
       }

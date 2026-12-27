@@ -4354,6 +4354,7 @@ test('registered Gemini project automatically selects a model with remaining RPD
 });
 
 test('registered project with no daily budget stops before making a Gemini generation call',async()=>{
+  setStrictManagedProjectLock(true);
   const state:ApiKeyState={activeKeyId:'blocked-project',autoRotateOn429:true,systemKeyMeta:{...DEFAULT_SYSTEM_KEY_META},keys:[{id:'blocked-project',label:'Blocked',key:'test-key',status:'ready',addedAt:'2026-01-01'}]};
   const original=globalThis.fetch;let calls=0;
   setFreeAiProviderAvailability({geminiManagedQuota:true});
@@ -4362,7 +4363,7 @@ test('registered project with no daily budget stops before making a Gemini gener
     await assert.rejects(()=>executeWithProPriorityAcrossKeys(async()=>{calls++;return 'unexpected';},{kind:'analysis',purpose:'translate_khmer',preferredModel:'auto'},
     {getKeyState:()=>state,canUseServerFreeAi:()=>true,now:()=>T0}), (error:unknown)=>error instanceof StudioApiError&&error.code==='GEMINI_BUDGET_RPD');
     assert.equal(calls,0);
-  }finally{globalThis.fetch=original;setFreeAiProviderAvailability(null);}
+  }finally{resetStrictManagedProjectLockForTesting();globalThis.fetch=original;setFreeAiProviderAvailability(null);}
 });
 
 test('project-wide regional zero quota pauses immediately and blocks every model on that credential',async()=>{
@@ -5795,6 +5796,110 @@ test('Daily RPD 429 rotates seamlessly to Key #2, persists modelCooldowns until 
     clearAllKeyModelQuotas();
   }
 });
+
+test('Flexible default mode NEVER pauses Batch or blocks TTS even when ALL ready keys are in the exhausted registered project, and prioritizes gemini-2.5-flash-preview-tts directly', async () => {
+  clearAllKeyModelQuotas();
+  resetKeyLoadTracker();
+  resetStrictManagedProjectLockForTesting();
+  const { geminiKeyFingerprint } = await import('./studioApi');
+  const h1 = await geminiKeyFingerprint('AIzaSyAllSameProjectKey001');
+  const h2 = await geminiKeyFingerprint('AIzaSyAllSameProjectKey002');
+
+  const state: ApiKeyState = {
+    activeKeyId: 'p1',
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [
+      { id: 'p1', label: 'Registered #1', key: 'AIzaSyAllSameProjectKey001', status: 'ready', addedAt: '2026-01-01' },
+      { id: 'p2', label: 'Registered #2', key: 'AIzaSyAllSameProjectKey002', status: 'ready', addedAt: '2026-01-02' },
+    ],
+  };
+
+  const originalFetch = globalThis.fetch;
+  setFreeAiProviderAvailability({ geminiManagedQuota: true });
+  globalThis.fetch = (async () =>
+    jsonResponse({
+      managed: true,
+      source: 'app_budget_estimate',
+      matchingKeySha256: [h1, h2],
+      models: [
+        { model: 'gemini-3.5-flash-lite', rpd: 500, rpm: 15, remainingDay: 499, remainingMinute: 15 },
+        { model: 'gemini-3.8-flash-tts', rpd: 10, rpm: 3, remainingDay: 0, remainingMinute: 3 },
+        { model: 'gemini-3.8-flash-lite-tts', rpd: 10, rpm: 3, remainingDay: 0, remainingMinute: 3 },
+      ],
+    })) as typeof fetch;
+
+  registerApiKeyExecutionContext({
+    getKeyState: () => state,
+    canUseServerFreeAi: () => true,
+    now: () => T0,
+    sleep: async () => {},
+  });
+
+  try {
+    // 1. Batch preflight must NOT pause even when ZERO outside keys exist
+    const admission = await beginGeminiManagedVideoJob('batch-all-same-proj');
+    assert.equal(admission.pauseReason, undefined, 'Batch must proceed directly to real Google API when strictLock=false');
+
+    // 2. TTS execution must release app-side gate and try gemini-2.5-flash-preview-tts FIRST (not in the 0/10 list)
+    const triedModels: string[] = [];
+    const out = await executeWithProPriorityAcrossKeys(
+      async (candidate, model) => {
+        triedModels.push(`${candidate.id}::${model}`);
+        return { keyId: candidate.id, model };
+      },
+      { kind: 'tts', purpose: 'tts_main', preferredModel: 'auto' },
+      { getKeyState: () => state, canUseServerFreeAi: () => true, now: () => T0, sleep: async () => {} }
+    );
+    assert.equal(out.model, 'gemini-2.5-flash-preview-tts');
+    assert.equal(triedModels[0], 'p1::gemini-2.5-flash-preview-tts');
+  } finally {
+    globalThis.fetch = originalFetch;
+    setFreeAiProviderAvailability(null);
+    resetStrictManagedProjectLockForTesting();
+    registerApiKeyExecutionContext({
+      getKeyState: () => ({
+        activeKeyId: SYSTEM_KEY_ID,
+        autoRotateOn429: true,
+        systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+        keys: [],
+      }),
+    });
+    clearAllKeyModelQuotas();
+  }
+});
+
+test('Bulk metadata testGeminiApiKey falls back to models.list on model-scoped 403 PERMISSION_DENIED instead of falsely marking a valid key invalid', async () => {
+  resetBrowserProxyFallbackForTesting();
+  let listCalled = 0;
+  setClientGeminiFactoryForTesting((() => ({
+    models: {
+      get: async () => {
+        throw Object.assign(new Error('PERMISSION_DENIED: Caller does not have permission for model gemini-3.8-flash'), {
+          status: 403,
+        });
+      },
+      list: async () => {
+        listCalled += 1;
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { name: 'models/gemini-2.5-flash' };
+          },
+        };
+      },
+    },
+  })) as unknown as ClientGeminiFactory);
+
+  try {
+    const res = await testGeminiApiKey('AIzaSyValidKeyWithout38Access');
+    assert.equal(res.ok, true, 'Valid key must pass via models.list fallback');
+    assert.equal(Boolean(res.isInvalidKey), false);
+    assert.equal(listCalled, 1);
+  } finally {
+    setClientGeminiFactoryForTesting(null);
+  }
+});
+
 
 
 
