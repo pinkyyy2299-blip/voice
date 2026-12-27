@@ -146,12 +146,14 @@ export const TTS_FLASH_MODEL = 'gemini-2.5-flash-preview-tts';
 export const MODEL_DISCOVERY_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours per API Key hash in localStorage
 export const RPM_COOLDOWN_SEC = 65; // Standard RPM/TPM 429 cooldown
 export const DAILY_COOLDOWN_SEC = 15 * 60; // 15-minute circuit break for repeated unknown 429; explicit RPD uses Pacific midnight
+export const PERSISTENT_COOLDOWN_SYNC_MIN_SEC = 5 * 60; // Sync cooldowns >= 5m (daily RPD / escalated limits) to Cloud Vault
 export const MODEL_UNAVAILABLE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours (permanent for session/cache until Refresh Model)
 export const SHORT_TTS_WORD_THRESHOLD = 4; // <= 4 words routes directly to fast Flash TTS
 
 /** New v6 model discovery cache prefix — purges all legacy v1..v5 & unavailable 24h caches immediately on startup */
 export const DISCOVERY_STORAGE_KEY_PREFIX = 'model_discovery_v6_';
 const UNAVAILABLE_STORAGE_KEY_PREFIX = 'model_discovery_v6_unavail_';
+export const COOLDOWN_STORAGE_KEY = 'khmer_studio_gemini_model_cooldowns_v1';
 const LEGACY_DISCOVERY_STORAGE_PREFIXES = [
   'khmer_studio_model_list_24h_v1_',
   'khmer_studio_model_list_24h_v2_',
@@ -974,6 +976,140 @@ function clearAllPersistedUnavailableEntries(): void {
   }
 }
 
+interface PersistedCooldownCompact {
+  k: string;
+  m: string;
+  u: number;
+  t: number;
+  r?: string;
+}
+
+function readPersistedCooldownMap(nowMs = Date.now()): Record<string, PersistedCooldownCompact> {
+  if (typeof window === 'undefined' || !window.localStorage) return {};
+  try {
+    const raw = window.localStorage.getItem(COOLDOWN_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, Partial<PersistedCooldownCompact>> | null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const clean: Record<string, PersistedCooldownCompact> = {};
+    let pruned = false;
+    for (const [pairId, item] of Object.entries(parsed)) {
+      if (
+        item &&
+        typeof item.k === 'string' &&
+        typeof item.m === 'string' &&
+        typeof item.u === 'number' &&
+        Number.isFinite(item.u) &&
+        item.u > nowMs
+      ) {
+        clean[pairId] = {
+          k: item.k,
+          m: item.m,
+          u: item.u,
+          t: typeof item.t === 'number' && Number.isFinite(item.t) ? item.t : nowMs,
+          ...(typeof item.r === 'string' && item.r ? { r: item.r.slice(0, 240) } : {}),
+        };
+      } else {
+        pruned = true;
+      }
+    }
+    if (pruned) {
+      writePersistedCooldownMap(clean);
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+function writePersistedCooldownMap(map: Record<string, PersistedCooldownCompact>): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    if (Object.keys(map).length === 0) {
+      window.localStorage.removeItem(COOLDOWN_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(COOLDOWN_STORAGE_KEY, JSON.stringify(map));
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function persistCooldownEntry(pairId: string, entry: KeyModelQuotaEntry, nowMs = Date.now()): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  if (!entry.cooldownUntil || entry.cooldownUntil <= nowMs) return;
+  const map = readPersistedCooldownMap(nowMs);
+  map[pairId] = {
+    k: entry.keyId,
+    m: entry.model,
+    u: entry.cooldownUntil,
+    t: entry.updatedAt,
+    ...(entry.reason ? { r: entry.reason.slice(0, 240) } : {}),
+  };
+  writePersistedCooldownMap(map);
+}
+
+function readPersistedCooldownEntry(pairId: string, nowMs = Date.now()): KeyModelQuotaEntry | null {
+  if (typeof window === 'undefined' || !window.localStorage) return null;
+  const map = readPersistedCooldownMap(nowMs);
+  const item = map[pairId];
+  if (!item || item.u <= nowMs) return null;
+  return {
+    keyId: item.k,
+    model: item.m,
+    status: 'cooldown',
+    cooldownUntil: item.u,
+    updatedAt: item.t,
+    reason: item.r,
+  };
+}
+
+function removePersistedCooldownEntry(pairId: string): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const raw = window.localStorage.getItem(COOLDOWN_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<string, PersistedCooldownCompact> | null;
+    if (!parsed || typeof parsed !== 'object' || !(pairId in parsed)) return;
+    delete parsed[pairId];
+    writePersistedCooldownMap(parsed);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function clearPersistedCooldownEntriesForKey(keyId: string): boolean {
+  if (typeof window === 'undefined' || !window.localStorage) return false;
+  try {
+    const raw = window.localStorage.getItem(COOLDOWN_STORAGE_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as Record<string, PersistedCooldownCompact> | null;
+    if (!parsed || typeof parsed !== 'object') return false;
+    let changed = false;
+    for (const [pairId, item] of Object.entries(parsed)) {
+      if (item?.k === keyId || pairId.startsWith(`${keyId}::`)) {
+        delete parsed[pairId];
+        changed = true;
+      }
+    }
+    if (changed) {
+      writePersistedCooldownMap(parsed);
+    }
+    return changed;
+  } catch {
+    return false;
+  }
+}
+
+function clearAllPersistedCooldownEntries(): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.removeItem(COOLDOWN_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 function notifyQuotaListeners(): void {
   quotaStoreVersion += 1;
   for (const listener of quotaListeners) {
@@ -1322,6 +1458,7 @@ export function markKeyModelCooldown(
     reason,
   };
   keyModelQuotaStore.set(pairId, entry);
+  persistCooldownEntry(pairId, entry, nowMs);
   notifyQuotaListeners();
   return entry;
 }
@@ -1356,6 +1493,7 @@ export function markKeyModelReady(keyId: string, modelName: string): void {
   const pairId = makeKeyModelPairId(keyId, modelName);
   consecutive429ByPair.delete(pairId);
   removePersistedUnavailableEntry(pairId);
+  removePersistedCooldownEntry(pairId);
   if (keyModelQuotaStore.has(pairId)) {
     keyModelQuotaStore.delete(pairId);
     notifyQuotaListeners();
@@ -1370,10 +1508,16 @@ export function getKeyModelQuotaStatus(
   const pairId = makeKeyModelPairId(keyId, modelName);
   let entry = keyModelQuotaStore.get(pairId);
   if (!entry) {
-    const persisted = readPersistedUnavailableEntry(pairId);
-    if (persisted) {
-      entry = persisted;
-      keyModelQuotaStore.set(pairId, persisted);
+    const persistedUnavailable = readPersistedUnavailableEntry(pairId);
+    if (persistedUnavailable) {
+      entry = persistedUnavailable;
+      keyModelQuotaStore.set(pairId, persistedUnavailable);
+    } else {
+      const persistedCooldown = readPersistedCooldownEntry(pairId, nowMs);
+      if (persistedCooldown) {
+        entry = persistedCooldown;
+        keyModelQuotaStore.set(pairId, persistedCooldown);
+      }
     }
   }
   if (!entry) {
@@ -1383,6 +1527,8 @@ export function getKeyModelQuotaStatus(
     keyModelQuotaStore.delete(pairId);
     if (entry.status === 'unavailable') {
       removePersistedUnavailableEntry(pairId);
+    } else if (entry.status === 'cooldown') {
+      removePersistedCooldownEntry(pairId);
     }
     return { status: 'ready', remainingMs: 0 };
   }
@@ -1403,6 +1549,143 @@ export function isKeyModelAvailable(
   return !isKeyProjectQuotaBlocked(keyId) && getKeyModelQuotaStatus(keyId, modelName, nowMs).status === 'ready';
 }
 
+/**
+ * Hydrates active per-model cooldowns synced from Cloud Vault / localStorage into the runtime
+ * quota store so F5 / cross-device logins never retry keys whose daily Gemini RPD is already exhausted.
+ * Automatically ignores any entries whose Pacific midnight reset timestamp has already passed.
+ */
+export function hydrateKeyModelCooldownsFromVault(
+  keys: ReadonlyArray<{ id: string; modelCooldowns?: Record<string, number> }>,
+  nowMs = Date.now()
+): void {
+  let changed = false;
+  for (const key of keys) {
+    if (!key?.id || !key.modelCooldowns || typeof key.modelCooldowns !== 'object') continue;
+    for (const [rawModel, untilMs] of Object.entries(key.modelCooldowns)) {
+      if (typeof untilMs !== 'number' || !Number.isFinite(untilMs) || untilMs <= nowMs) {
+        continue;
+      }
+      const cleanModel = normalizeModelId(rawModel) || rawModel.trim();
+      if (!cleanModel) continue;
+      const pairId = makeKeyModelPairId(key.id, cleanModel);
+      const existing = keyModelQuotaStore.get(pairId);
+      if (existing && existing.cooldownUntil && existing.cooldownUntil >= untilMs) {
+        continue;
+      }
+      const entry: KeyModelQuotaEntry = {
+        keyId: key.id,
+        model: cleanModel,
+        status: 'cooldown',
+        cooldownUntil: untilMs,
+        updatedAt: nowMs,
+        reason: 'Hết hạn mức ngày Gemini (đồng bộ từ hệ thống — tự mở lại khi reset ngày PT)',
+      };
+      keyModelQuotaStore.set(pairId, entry);
+      persistCooldownEntry(pairId, entry, nowMs);
+      changed = true;
+    }
+  }
+  if (changed) notifyQuotaListeners();
+}
+
+export const CORE_ANALYSIS_QUOTA_MODELS = [
+  'gemini-3.8-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-2.5-flash-lite',
+  'gemini-2.5-flash',
+] as const;
+
+export const CORE_TTS_QUOTA_MODELS = [
+  'gemini-3.8-flash-tts',
+  'gemini-3.8-flash-lite-tts',
+  'gemini-2.5-flash-preview-tts',
+] as const;
+
+/**
+ * Checks whether all core models in a given task group ('tts' | 'analysis' | 'all') on `keyId`
+ * are currently blocked by a durable cooldown (>= 5 min / daily Pacific reset) or unavailable status.
+ */
+export function areAllCoreModelsOnDailyCooldown(
+  keyId: string,
+  kind: 'tts' | 'analysis' | 'all',
+  nowMs = Date.now()
+): { exhausted: boolean; earliestResetMs?: number } {
+  const models: readonly string[] =
+    kind === 'tts'
+      ? CORE_TTS_QUOTA_MODELS
+      : kind === 'analysis'
+        ? CORE_ANALYSIS_QUOTA_MODELS
+        : [...CORE_ANALYSIS_QUOTA_MODELS, ...CORE_TTS_QUOTA_MODELS];
+  const minDurableMs = PERSISTENT_COOLDOWN_SYNC_MIN_SEC * 1000;
+  let earliestResetMs: number | undefined;
+  for (const model of models) {
+    const st = getKeyModelQuotaStatus(keyId, model, nowMs);
+    const isDurableBlock =
+      st.status === 'unavailable' ||
+      (st.status === 'cooldown' && st.remainingMs >= minDurableMs && Boolean(st.cooldownUntil));
+    if (!isDurableBlock) {
+      return { exhausted: false };
+    }
+    if (st.cooldownUntil && (earliestResetMs === undefined || st.cooldownUntil < earliestResetMs)) {
+      earliestResetMs = st.cooldownUntil;
+    }
+  }
+  return { exhausted: true, earliestResetMs };
+}
+
+export interface KeyDailyCooldownSummary {
+  ttsExhausted: boolean;
+  analysisExhausted: boolean;
+  anyDailyCooldown: boolean;
+  longestResetUntilMs?: number;
+  coolingModelCount: number;
+}
+
+/**
+ * Summarizes active durable (>= 5 min / daily Pacific reset) model cooldowns for a key row UI.
+ */
+export function getKeyDailyCooldownSummary(
+  keyId: string,
+  nowMs = Date.now(),
+  storedModelCooldowns?: Record<string, number>
+): KeyDailyCooldownSummary {
+  const minDurableMs = PERSISTENT_COOLDOWN_SYNC_MIN_SEC * 1000;
+  const modelsToInspect = new Set<string>([
+    ...CORE_ANALYSIS_QUOTA_MODELS,
+    ...CORE_TTS_QUOTA_MODELS,
+    ...Object.keys(storedModelCooldowns ?? {}),
+  ]);
+  let coolingModelCount = 0;
+  let longestResetUntilMs: number | undefined;
+
+  for (const model of modelsToInspect) {
+    const runtime = getKeyModelQuotaStatus(keyId, model, nowMs);
+    const storedUntil = storedModelCooldowns?.[model];
+    const effectiveUntil = Math.max(
+      runtime.status === 'cooldown' && runtime.cooldownUntil ? runtime.cooldownUntil : 0,
+      typeof storedUntil === 'number' && storedUntil > nowMs ? storedUntil : 0
+    );
+    if (effectiveUntil - nowMs >= minDurableMs) {
+      coolingModelCount += 1;
+      if (longestResetUntilMs === undefined || effectiveUntil > longestResetUntilMs) {
+        longestResetUntilMs = effectiveUntil;
+      }
+    }
+  }
+
+  const ttsStatus = areAllCoreModelsOnDailyCooldown(keyId, 'tts', nowMs);
+  const analysisStatus = areAllCoreModelsOnDailyCooldown(keyId, 'analysis', nowMs);
+
+  return {
+    ttsExhausted: ttsStatus.exhausted,
+    analysisExhausted: analysisStatus.exhausted,
+    anyDailyCooldown: coolingModelCount > 0,
+    longestResetUntilMs,
+    coolingModelCount,
+  };
+}
+
 export function clearKeyModelQuotasForKey(keyId: string): void {
   verifiedTranslationModels.delete(keyId);
   let changed = false;
@@ -1416,10 +1699,14 @@ export function clearKeyModelQuotasForKey(keyId: string): void {
     if (key.startsWith(prefix)) {
       keyModelQuotaStore.delete(key);
       removePersistedUnavailableEntry(key);
+      removePersistedCooldownEntry(key);
       changed = true;
     }
   }
   if (clearPersistedUnavailableEntriesForKey(keyId)) {
+    changed = true;
+  }
+  if (clearPersistedCooldownEntriesForKey(keyId)) {
     changed = true;
   }
   if (changed) notifyQuotaListeners();
@@ -1428,6 +1715,7 @@ export function clearKeyModelQuotasForKey(keyId: string): void {
 export function clearAllKeyModelQuotas(): void {
   verifiedTranslationModels.clear();
   clearAllPersistedUnavailableEntries();
+  clearAllPersistedCooldownEntries();
   clearSessionZeroQuotaDeprioritizedModels();
   clearSessionTimeoutDeprioritizedModels();
   consecutive429ByPair.clear();

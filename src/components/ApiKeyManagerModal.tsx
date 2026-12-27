@@ -77,6 +77,7 @@ import {
   rememberVerifiedTranslationModel,
   clearAllKeyModelQuotas,
   clearKeyModelQuotasForKey,
+  getKeyDailyCooldownSummary,
   getKeyTierBadgeStatus,
   subscribeKeyModelQuotas,
   type KeyTierBadgeStatus,
@@ -148,7 +149,7 @@ interface ApiKeyManagerModalProps {
   onUpdateKeyStatus: (
     keyId: string,
     status: KeyPoolStatus,
-    options?: { cooldownUntil?: number; lastError?: string }
+    options?: { cooldownUntil?: number; lastError?: string; clearModelCooldowns?: boolean }
   ) => void;
   onResetAllStatuses: () => void;
   syncState?: AccountSyncState;
@@ -1390,6 +1391,18 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     );
   };
 
+  const formatLocalResetClock = (epochMs: number): string => {
+    try {
+      return new Intl.DateTimeFormat('vi-VN', {
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }).format(new Date(epochMs));
+    } catch {
+      return '';
+    }
+  };
+
   const renderCompactRow = (params: {
     id: string;
     label: string;
@@ -1399,6 +1412,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     poolStatus: KeyPoolStatus;
     cooldownUntil?: number;
     lastError?: string;
+    modelCooldowns?: Record<string, number>;
     isSystem?: boolean;
     customIndex?: number;
     customTotal?: number;
@@ -1443,6 +1457,20 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
           nowMs
         )
       : null;
+    const dailyCooldownSummary =
+      !isUnconfiguredSystem && !(params.isSystem && !isAdmin)
+        ? getKeyDailyCooldownSummary(params.id, nowMs, params.modelCooldowns)
+        : null;
+    const dailyResetMs = dailyCooldownSummary?.longestResetUntilMs
+      ? Math.max(0, dailyCooldownSummary.longestResetUntilMs - nowMs)
+      : 0;
+    const dailyResetClock = dailyCooldownSummary?.longestResetUntilMs
+      ? formatLocalResetClock(dailyCooldownSummary.longestResetUntilMs)
+      : '';
+    const wholeKeyResetClock =
+      visualState === 'cooldown' && remainingMs >= 300_000 && params.cooldownUntil
+        ? formatLocalResetClock(params.cooldownUntil)
+        : '';
 
     const projectBlocked = isKeyProjectQuotaBlocked(params.id);
     const hasErrorDetail =
@@ -1550,11 +1578,35 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 )}
                 <span>
                   {visualState === 'cooldown' && remainingMs > 0
-                    ? `Lỗi 429 • ${formatCountdownMs(remainingMs)}`
+                    ? `Nghỉ 429 • ${formatCountdownMs(remainingMs)}${wholeKeyResetClock ? ` (mở ${wholeKeyResetClock})` : ''}`
                     : style.badgeLabel}
                 </span>
               </span>
             )}
+
+            {/* Persistent Daily RPD Cooldown Badge (visible across all screen sizes, synced via Cloud Vault until 00:00 Pacific) */}
+            {dailyCooldownSummary?.anyDailyCooldown &&
+            dailyResetMs > 0 &&
+            visualState !== 'cooldown' &&
+            visualState !== 'invalid' ? (
+              <span
+                data-testid={`api-key-daily-cooldown-${params.id}`}
+                title="Đã lưu lên hệ thống để bỏ qua các model hết lượt ngày cho tới mốc reset 00:00 giờ Thái Bình Dương (tự mở lại)"
+                className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/35 whitespace-nowrap shrink-0"
+              >
+                <Clock className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                <span>
+                  {dailyCooldownSummary.ttsExhausted
+                    ? 'Hết lượt ngày TTS'
+                    : dailyCooldownSummary.analysisExhausted
+                      ? 'Hết lượt ngày Dịch'
+                      : `Nghỉ ${dailyCooldownSummary.coolingModelCount} model`}
+                  {' • '}
+                  {formatCountdownMs(dailyResetMs)}
+                  {dailyResetClock ? ` (mở ${dailyResetClock})` : ''}
+                </span>
+              </span>
+            ) : null}
 
             {/* Compact Pro / Flash Indicators (Hidden when system key is unconfigured or for non-admin trial pool row) */}
             {!isUnconfiguredSystem && !(params.isSystem && !isAdmin) && proBadge && flashBadge ? (
@@ -1592,13 +1644,14 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             {!isUnconfiguredSystem &&
             (visualState === 'cooldown' ||
               visualState === 'invalid' ||
+              Boolean(dailyCooldownSummary?.anyDailyCooldown) ||
               (proBadge && proBadge.state !== 'ready') ||
               (flashBadge && flashBadge.state !== 'ready')) ? (
               <button
                 type="button"
                 onClick={() => {
                   clearKeyModelQuotasForKey(params.id);
-                  onUpdateKeyStatus(params.id, 'ready');
+                  onUpdateKeyStatus(params.id, 'ready', { clearModelCooldowns: true });
                   onNotify('info', `Đã mở lại ${params.label}`);
                 }}
                 title="Đưa Key trở lại trạng thái Sẵn sàng"
@@ -3158,6 +3211,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 poolStatus: entry.item.status,
                 cooldownUntil: entry.item.cooldownUntil,
                 lastError: entry.item.lastError,
+                modelCooldowns: entry.item.modelCooldowns,
                 customIndex: entry.index,
                 customTotal: apiKeyState.keys.length,
               })

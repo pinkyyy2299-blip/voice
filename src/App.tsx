@@ -162,6 +162,7 @@ import {
   summarizeApiKeyVaultCounts,
   summarizePoolHealth,
   SYSTEM_KEY_ID,
+  updatePoolKeyModelCooldown,
   updatePoolKeyStatus,
 } from './utils/apiKeyManager';
 import {
@@ -172,8 +173,10 @@ import {
   clearSessionZeroQuotaDeprioritizedModels,
   DEFAULT_ANALYSIS_PRO_MODEL,
   getCachedDiscoveredModelsForKey,
+  hydrateKeyModelCooldownsFromVault,
   isMediaTimeoutProneModel,
   isShortTtsExclamation,
+  PERSISTENT_COOLDOWN_SYNC_MIN_SEC,
   purgeLegacyModelDiscoveryCaches,
   setCachedDiscoveredModelsForKey,
 } from './utils/geminiModelSelector';
@@ -1326,11 +1329,30 @@ export default function App() {
     lastSyncedFingerprintRef.current = null;
     setAccountSyncState('syncing');
 
+    const buildDurableKeyFingerprint = (keys: ApiKeyState['keys'], nowMs = Date.now()) => {
+      const durableMinMs = PERSISTENT_COOLDOWN_SYNC_MIN_SEC * 1000;
+      return keys.map((k) => {
+        const durableStatus =
+          k.status === 'invalid'
+            ? 'invalid'
+            : k.status === 'cooldown' && k.cooldownUntil && k.cooldownUntil - nowMs >= durableMinMs
+              ? `cooldown:${k.cooldownUntil}`
+              : 'ready';
+        const durableModels = k.modelCooldowns
+          ? Object.entries(k.modelCooldowns)
+              .filter(([, until]) => until - nowMs >= durableMinMs)
+              .sort(([a], [b]) => a.localeCompare(b))
+          : [];
+        return [k.id, k.label, k.key, durableStatus, durableModels];
+      });
+    };
+
     loadAccountVault(targetUserId)
       .then((vault) => {
         if (cancelled) return;
         apiKeyStateRef.current = vault.apiKeyState;
         setApiKeyState(vault.apiKeyState);
+        hydrateKeyModelCooldownsFromVault(vault.apiKeyState.keys);
         if (vault.apiKeyState.keys.length === 0) {
           clearKeyModelQuotasForKey(SYSTEM_KEY_ID);
         }
@@ -1372,11 +1394,12 @@ export default function App() {
         setGlossary(resolvedGlossary);
 
         // Snapshot hydrated fingerprint so newly registered accounts with 0 edits do NOT trigger a redundant upsert.
-        // Intentionally omit `activeKeyId` so automatic key rotation during parallel Batch/TTS never spams `/api/vault`.
+        // Intentionally omit `activeKeyId` and short (<5m) RPM cooldowns so routine rotation never spams `/api/vault`,
+        // while durable invalid keys and daily RPD cooldowns (until 00:00 Pacific) DO sync across devices.
         lastSyncedFingerprintRef.current = JSON.stringify({
           userId: targetUserId,
           autoRotateOn429: vault.apiKeyState.autoRotateOn429,
-          keys: vault.apiKeyState.keys.map((k) => [k.id, k.label, k.key]),
+          keys: buildDurableKeyFingerprint(vault.apiKeyState.keys),
           groqApiKeys: getOrderedGroqApiKeys(vault.apiKeyState),
           azureSpeechKey: vault.apiKeyState.azureSpeechKey || '',
           azureSpeechRegion: vault.apiKeyState.azureSpeechRegion || '',
@@ -1434,10 +1457,25 @@ export default function App() {
       return;
     }
 
+    const nowMs = Date.now();
+    const durableMinMs = PERSISTENT_COOLDOWN_SYNC_MIN_SEC * 1000;
     const currentFingerprint = JSON.stringify({
       userId,
       autoRotateOn429: apiKeyState.autoRotateOn429,
-      keys: apiKeyState.keys.map((k) => [k.id, k.label, k.key]),
+      keys: apiKeyState.keys.map((k) => {
+        const durableStatus =
+          k.status === 'invalid'
+            ? 'invalid'
+            : k.status === 'cooldown' && k.cooldownUntil && k.cooldownUntil - nowMs >= durableMinMs
+              ? `cooldown:${k.cooldownUntil}`
+              : 'ready';
+        const durableModels = k.modelCooldowns
+          ? Object.entries(k.modelCooldowns)
+              .filter(([, until]) => until - nowMs >= durableMinMs)
+              .sort(([a], [b]) => a.localeCompare(b))
+          : [];
+        return [k.id, k.label, k.key, durableStatus, durableModels];
+      }),
       groqApiKeys: getOrderedGroqApiKeys(apiKeyState),
       azureSpeechKey: apiKeyState.azureSpeechKey || '',
       azureSpeechRegion: apiKeyState.azureSpeechRegion || '',
@@ -1661,6 +1699,11 @@ export default function App() {
       },
       onMarkKeyStatus: (keyId, status, options) => {
         updateApiKeyStateSync((prev) => updatePoolKeyStatus(prev, keyId, status, options));
+      },
+      onMarkKeyModelCooldown: (keyId, model, cooldownUntilMs) => {
+        updateApiKeyStateSync((prev) =>
+          updatePoolKeyModelCooldown(prev, keyId, model, cooldownUntilMs)
+        );
       },
       onTransientStatus: (event) => {
         // Show 429 Auto-Wait & Resume countdown live in PipelineStatusBar (Cancel remains active);
@@ -3497,9 +3540,9 @@ export default function App() {
   const handleUpdateKeyStatus = (
     keyId: string,
     status: KeyPoolStatus,
-    options?: { cooldownUntil?: number; lastError?: string }
+    options?: { cooldownUntil?: number; lastError?: string; clearModelCooldowns?: boolean }
   ) => {
-    // Metadata-only key checks must not erase model-specific quota evidence.
+    // Metadata-only key checks must not erase model-specific quota evidence unless explicitly requested.
     updateApiKeyStateSync((prev) => updatePoolKeyStatus(prev, keyId, status, options));
   };
 
@@ -3515,6 +3558,7 @@ export default function App() {
         status: 'ready',
         cooldownUntil: undefined,
         lastError: undefined,
+        modelCooldowns: undefined,
       })),
     }));
   };

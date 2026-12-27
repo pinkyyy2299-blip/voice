@@ -12,6 +12,7 @@ import {
   DEFAULT_SYSTEM_KEY_META,
   MAX_GROQ_POOL_KEYS,
   MAX_POOL_KEYS,
+  sanitizeModelCooldowns,
   SYSTEM_KEY_ID,
 } from '../utils/apiKeyManager';
 import { decryptVaultPayload, encryptVaultPayload } from '../utils/authCrypto';
@@ -120,11 +121,17 @@ export function sanitizeAccountApiKeyState(raw: unknown): ApiKeyState {
         continue;
       }
       seenKeys.add(cleanKey);
-      const status = normalizePoolStatus(item.status);
-      const cooldownUntil =
-        status === 'cooldown' && typeof item.cooldownUntil === 'number' && Number.isFinite(item.cooldownUntil)
+      const rawStatus = normalizePoolStatus(item.status);
+      const rawCooldownUntil =
+        rawStatus === 'cooldown' && typeof item.cooldownUntil === 'number' && Number.isFinite(item.cooldownUntil)
           ? item.cooldownUntil
           : undefined;
+      const nowMs = Date.now();
+      const isExpiredCooldown =
+        rawStatus === 'cooldown' && (!rawCooldownUntil || rawCooldownUntil <= nowMs);
+      const status: KeyPoolStatus = isExpiredCooldown ? 'ready' : rawStatus;
+      const cooldownUntil = status === 'cooldown' ? rawCooldownUntil : undefined;
+      const modelCooldowns = sanitizeModelCooldowns(item.modelCooldowns, nowMs);
       validKeys.push({
         id:
           typeof item.id === 'string' && item.id.trim()
@@ -138,22 +145,37 @@ export function sanitizeAccountApiKeyState(raw: unknown): ApiKeyState {
         addedAt: typeof item.addedAt === 'string' ? item.addedAt : new Date().toISOString(),
         status,
         cooldownUntil,
-        lastError: typeof item.lastError === 'string' ? item.lastError : undefined,
+        lastError:
+          status === 'ready'
+            ? undefined
+            : typeof item.lastError === 'string'
+              ? item.lastError
+              : undefined,
+        ...(modelCooldowns ? { modelCooldowns } : {}),
       });
     }
   }
 
   const sysRaw = obj.systemKeyMeta as Partial<SystemKeyMeta> | undefined;
-  const sysStatus = normalizePoolStatus(sysRaw?.status);
+  const rawSysStatus = normalizePoolStatus(sysRaw?.status);
+  const rawSysCooldownUntil =
+    rawSysStatus === 'cooldown' &&
+    typeof sysRaw?.cooldownUntil === 'number' &&
+    Number.isFinite(sysRaw.cooldownUntil)
+      ? sysRaw.cooldownUntil
+      : undefined;
+  const sysExpired =
+    rawSysStatus === 'cooldown' && (!rawSysCooldownUntil || rawSysCooldownUntil <= Date.now());
+  const sysStatus: KeyPoolStatus = sysExpired ? 'ready' : rawSysStatus;
   const systemKeyMeta: SystemKeyMeta = {
     status: sysStatus,
-    cooldownUntil:
-      sysStatus === 'cooldown' &&
-      typeof sysRaw?.cooldownUntil === 'number' &&
-      Number.isFinite(sysRaw.cooldownUntil)
-        ? sysRaw.cooldownUntil
-        : undefined,
-    lastError: typeof sysRaw?.lastError === 'string' ? sysRaw.lastError : undefined,
+    cooldownUntil: sysStatus === 'cooldown' ? rawSysCooldownUntil : undefined,
+    lastError:
+      sysStatus === 'ready'
+        ? undefined
+        : typeof sysRaw?.lastError === 'string'
+          ? sysRaw.lastError
+          : undefined,
   };
 
   const activeExists =

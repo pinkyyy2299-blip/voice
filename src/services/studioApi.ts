@@ -28,6 +28,7 @@ import {
   sanitizeAzureSpeechKey,
   sanitizeAzureSpeechRegion,
   SYSTEM_KEY_ID,
+  updatePoolKeyModelCooldown,
   updatePoolKeyStatus,
   type KeyCandidate,
 } from '../utils/apiKeyManager';
@@ -71,6 +72,7 @@ import {
 } from '../utils/modelSelector';
 import {
   ANALYSIS_SECONDARY_FLASH_MODEL,
+  areAllCoreModelsOnDailyCooldown,
   buildTieredModelPlan,
   classifyCooldownSeconds,
   classifyModelTier,
@@ -96,6 +98,7 @@ import {
   markKeyModelCooldown,
   markKeyModelReady,
   markKeyModelUnavailable,
+  PERSISTENT_COOLDOWN_SYNC_MIN_SEC,
   PINNED_TTS_MODELS,
   rankAnalysisRescueModels,
   rankProPriorityAnalysisModels,
@@ -458,6 +461,11 @@ export interface ApiKeyExecutionContext {
     keyId: string,
     status: KeyPoolStatus,
     options?: { cooldownUntil?: number; lastError?: string }
+  ) => void;
+  onMarkKeyModelCooldown?: (
+    keyId: string,
+    model: string,
+    cooldownUntilMs: number | undefined
   ) => void;
   onTransientStatus?: (event: TransientStatusEvent) => void;
   onModelFailover?: (event: ModelFailoverEvent) => void;
@@ -3174,6 +3182,17 @@ export async function executeWithProPriorityAcrossKeys<T>(
             });
             markKeyModelReady(candidate.id, candidateModel);
             if (workingState) {
+              const clearedModel = updatePoolKeyModelCooldown(
+                workingState,
+                candidate.id,
+                candidateModel,
+                undefined,
+                getNow()
+              );
+              if (clearedModel !== workingState) {
+                workingState = clearedModel;
+                ctx?.onMarkKeyModelCooldown?.(candidate.id, candidateModel, undefined);
+              }
               const updated = updatePoolKeyStatus(workingState, candidate.id, 'ready');
               if (updated !== workingState) {
                 workingState = updated;
@@ -3504,13 +3523,52 @@ export async function executeWithProPriorityAcrossKeys<T>(
               ) {
                 cooldownSec = Math.max(cooldownSec, DAILY_COOLDOWN_SEC);
               }
-              markKeyModelCooldown(
+              const cooldownEntry = markKeyModelCooldown(
                 candidate.id,
                 candidateModel,
                 cooldownSec,
                 errNowMs,
                 raw429Text.slice(0, 1200)
               );
+              if (
+                candidate.id !== SYSTEM_KEY_ID &&
+                cooldownSec >= PERSISTENT_COOLDOWN_SYNC_MIN_SEC &&
+                cooldownEntry.cooldownUntil
+              ) {
+                if (workingState) {
+                  workingState = updatePoolKeyModelCooldown(
+                    workingState,
+                    candidate.id,
+                    candidateModel,
+                    cooldownEntry.cooldownUntil,
+                    errNowMs
+                  );
+                }
+                ctx?.onMarkKeyModelCooldown?.(
+                  candidate.id,
+                  candidateModel,
+                  cooldownEntry.cooldownUntil
+                );
+                const allExhausted = areAllCoreModelsOnDailyCooldown(
+                  candidate.id,
+                  'all',
+                  errNowMs
+                );
+                if (allExhausted.exhausted && workingState) {
+                  const wholeKeyUntil =
+                    allExhausted.earliestResetMs ?? cooldownEntry.cooldownUntil;
+                  const dailyMsg =
+                    'Hết quota ngày Gemini (RPD) — tự mở lại lúc 00:00 giờ Thái Bình Dương';
+                  workingState = updatePoolKeyStatus(workingState, candidate.id, 'cooldown', {
+                    cooldownUntil: wholeKeyUntil,
+                    lastError: dailyMsg,
+                  });
+                  ctx?.onMarkKeyStatus?.(candidate.id, 'cooldown', {
+                    cooldownUntil: wholeKeyUntil,
+                    lastError: dailyMsg,
+                  });
+                }
+              }
 
               if (consecutiveRapid429Count === 0 || errNowMs - rapid429WindowStartMs >= 5_000) {
                 rapid429WindowStartMs = errNowMs;

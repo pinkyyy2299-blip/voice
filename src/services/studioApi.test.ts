@@ -5655,5 +5655,147 @@ test('Large 73-key BYOK pool rotates past 55 rate-limited keys on the primary mo
   }
 });
 
+test('Daily RPD 429 rotates seamlessly to Key #2, persists modelCooldowns until 00:00 Pacific Time across reloads, and auto-unlocks right after Pacific midnight', async () => {
+  clearAllKeyModelQuotas();
+  clearDiscoveredModelsCache();
+  resetKeyLoadTracker();
+  resetStrictManagedProjectLockForTesting();
+  setServerHasSystemApiKey(false);
+
+  const { updatePoolKeyModelCooldown } = await import('../utils/apiKeyManager');
+  const { hydrateKeyModelCooldownsFromVault, CORE_TTS_QUOTA_MODELS, CORE_ANALYSIS_QUOTA_MODELS } =
+    await import('../utils/geminiModelSelector');
+  const { nextPacificQuotaResetMs } = await import('../utils/quotaReset');
+
+  // 2026-12-25T06:00:00Z = 22:00 PST (2 hours before next Pacific midnight at 08:00:00Z)
+  let currentNowMs = Date.parse('2026-12-25T06:00:00Z');
+  const expectedResetMs = nextPacificQuotaResetMs(currentNowMs);
+
+  let state: ApiKeyState = {
+    activeKeyId: 'k1',
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [
+      { id: 'k1', label: 'Key #1', key: 'AIzaSyDailyPersistKey00001', addedAt: '2026-01-01', status: 'ready' },
+      { id: 'k2', label: 'Key #2', key: 'AIzaSyDailyPersistKey00002', addedAt: '2026-01-02', status: 'ready' },
+    ],
+  };
+
+  const calls: string[] = [];
+  const ctx: Parameters<typeof executeWithProPriorityAcrossKeys>[2] = {
+    getKeyState: () => state,
+    onRotateKey: (ev) => {
+      state = { ...state, activeKeyId: ev.toKeyId };
+    },
+    onMarkKeyStatus: (keyId, status, opts) => {
+      state = updatePoolKeyStatus(state, keyId, status, opts);
+    },
+    onMarkKeyModelCooldown: (keyId, model, untilMs) => {
+      state = updatePoolKeyModelCooldown(state, keyId, model, untilMs, currentNowMs);
+    },
+    now: () => currentNowMs,
+    sleep: async () => {},
+  };
+
+  try {
+    // 1. Key #1 hits daily RPD on TTS -> rotates seamlessly to Key #2 and persists modelCooldowns until Pacific midnight
+    const first = await executeWithProPriorityAcrossKeys(
+      async (candidate, model) => {
+        calls.push(`${candidate.id}::${model}`);
+        if (candidate.id === 'k1') {
+          throw new StudioApiError({
+            status: 429,
+            isRateLimit: true,
+            message: '429 RESOURCE_EXHAUSTED',
+            rawError: 'Quota exceeded: GenerateRequestsPerDayPerProjectPerModel-FreeTier (RPD)',
+            modelAttempted: model,
+          });
+        }
+        return { keyId: candidate.id, model };
+      },
+      { kind: 'tts', purpose: 'tts_main', preferredModel: 'auto' },
+      ctx
+    );
+    assert.equal(first.keyId, 'k2');
+    const exhaustedModel = calls[0].split('::')[1];
+    const storedUntil = state.keys.find((k) => k.id === 'k1')?.modelCooldowns?.[exhaustedModel];
+    assert.ok(storedUntil && storedUntil >= expectedResetMs, 'RPD cooldownUntil must reach next Pacific midnight');
+
+    // 2. Simulate full browser reload / login on another computer: clear RAM, re-hydrate from Cloud Vault state
+    clearAllKeyModelQuotas();
+    state = { ...state, activeKeyId: 'k1' };
+    hydrateKeyModelCooldownsFromVault(state.keys, currentNowMs + 60_000);
+    currentNowMs += 60_000; // Still before 00:00 Pacific
+
+    const afterReloadCalls: string[] = [];
+    const second = await executeWithProPriorityAcrossKeys(
+      async (candidate, model) => {
+        afterReloadCalls.push(`${candidate.id}::${model}`);
+        return { keyId: candidate.id, model };
+      },
+      { kind: 'tts', purpose: 'tts_main', preferredModel: 'auto' },
+      ctx
+    );
+    assert.equal(second.keyId, 'k2', 'After reload, k1 exhausted TTS model must still be skipped');
+    assert.equal(
+      afterReloadCalls.includes(`k1::${exhaustedModel}`),
+      false,
+      'k1 exhausted model must NOT be retried before 00:00 Pacific'
+    );
+
+    // 3. Advance clock right past 00:00 Pacific Time (+10s buffer) -> k1 automatically unlocks!
+    currentNowMs = storedUntil! + 10_000;
+    state = { ...state, activeKeyId: 'k1' };
+    const afterResetCalls: string[] = [];
+    const third = await executeWithProPriorityAcrossKeys(
+      async (candidate, model) => {
+        afterResetCalls.push(`${candidate.id}::${model}`);
+        return { keyId: candidate.id, model };
+      },
+      { kind: 'tts', purpose: 'tts_main', preferredModel: 'auto' },
+      ctx
+    );
+    assert.equal(third.keyId, 'k1', 'k1 must automatically unlock after Gemini Pacific midnight reset');
+    assert.equal(
+      state.keys.find((k) => k.id === 'k1')?.modelCooldowns?.[exhaustedModel],
+      undefined,
+      'Expired modelCooldowns entry must be cleared once k1 succeeds after reset'
+    );
+
+    // 4. When ALL core models (Analysis + TTS) on k1 hit daily RPD, whole k1 is marked cooldown until Pacific midnight
+    currentNowMs = Date.parse('2026-12-26T06:00:00Z');
+    const nextResetMs = nextPacificQuotaResetMs(currentNowMs);
+    const { markKeyModelCooldown } = await import('../utils/geminiModelSelector');
+    for (const m of [...CORE_ANALYSIS_QUOTA_MODELS, ...CORE_TTS_QUOTA_MODELS.slice(1)]) {
+      markKeyModelCooldown('k1', m, Math.ceil((nextResetMs - currentNowMs) / 1000) + 5, currentNowMs, 'PerDay RPD');
+    }
+    state = { ...state, activeKeyId: 'k1' };
+    const fourth = await executeWithProPriorityAcrossKeys(
+      async (candidate, model) => {
+        if (candidate.id === 'k1') {
+          throw new StudioApiError({
+            status: 429,
+            isRateLimit: true,
+            message: '429 RESOURCE_EXHAUSTED',
+            rawError: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier exceeded',
+            modelAttempted: model,
+          });
+        }
+        return { keyId: candidate.id, model };
+      },
+      { kind: 'tts', purpose: 'tts_main', preferredModel: CORE_TTS_QUOTA_MODELS[0] },
+      ctx
+    );
+    assert.equal(fourth.keyId, 'k2');
+    const k1AfterAll = state.keys.find((k) => k.id === 'k1');
+    assert.equal(k1AfterAll?.status, 'cooldown');
+    assert.ok((k1AfterAll?.cooldownUntil ?? 0) >= nextResetMs);
+  } finally {
+    resetStrictManagedProjectLockForTesting();
+    clearAllKeyModelQuotas();
+  }
+});
+
+
 
 
