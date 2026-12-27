@@ -43,6 +43,14 @@ export function hasConfiguredGeminiFreeBudget(env:Env=process.env):boolean {
 export function hasGeminiOperationalControls(env:Env=process.env):boolean {
   return hasConfiguredGeminiFreeBudget(env) && cleanEnvString(env.GEMINI_OPS_CONFIRMED)==='1';
 }
+/**
+ * Strict server-enforced single-project app-budget blocking is opt-in via GEMINI_FREE_QUOTA_ENFORCE_STRICT=1.
+ * When unset (default), multi-key personal BYOK vaults rotate freely against Google's real quota
+ * without getting blocked by stale single-project app-side estimates (even on stale cached browser tabs).
+ */
+export function isStrictGeminiBudgetEnforcementEnabled(env:Env=process.env):boolean {
+  return cleanEnvString(env.GEMINI_FREE_QUOTA_ENFORCE_STRICT)==='1';
+}
 function userQuotaLimit(env:Env,model:string):number {
   const raw=Number(cleanEnvString(model.includes('tts')?env.GEMINI_OPS_USER_TTS_RPD:env.GEMINI_OPS_USER_ANALYSIS_RPD));
   return Number.isInteger(raw)&&raw>0&&raw<=10000?raw:model.includes('tts')?100:50;

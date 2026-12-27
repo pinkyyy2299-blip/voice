@@ -1317,7 +1317,7 @@ async function readManagedGeminiBudget(key:string,signal?:AbortSignal,candidateH
   }
   return {keySha256,status};
 }
-export const STRICT_MANAGED_PROJECT_STORAGE_KEY = 'khmer_studio_strict_managed_project_v1';
+export const STRICT_MANAGED_PROJECT_STORAGE_KEY = 'khmer_studio_strict_managed_project_v2';
 let strictManagedProjectLockOverride: boolean | null = null;
 
 /**

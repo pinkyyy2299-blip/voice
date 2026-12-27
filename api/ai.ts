@@ -29,7 +29,13 @@ import {
   serverTranslateVietnameseToKhmer,
   type TranscribedMediaStageResult,
 } from '../server/geminiEngine.ts';
-import { getGeminiFreeBudgetStatus, reserveGeminiFreeBudget, setGeminiProjectOpsBlock, manageGeminiJobSlot } from '../server/geminiFreeBudget.ts';
+import {
+  getGeminiFreeBudgetStatus,
+  isStrictGeminiBudgetEnforcementEnabled,
+  manageGeminiJobSlot,
+  reserveGeminiFreeBudget,
+  setGeminiProjectOpsBlock,
+} from '../server/geminiFreeBudget.ts';
 import { azureTranslateTranscript, azureSynthesizeKhmer, canUseFreeAiProviders, getFreeAiQuotaStatus, FreeAiProviderError } from '../server/freeAiProviders.ts';
 import { enforceZeroConfigTrialAccess } from '../server/zeroConfigTrialGuard.ts';
 import type { GlossaryEntry, SpeakerDetectionMode, VisualKeyframe } from '../src/types.ts';
@@ -466,13 +472,26 @@ export default async function handler(
         return;
       }
       try {
+        const enforceStrictBudget = isStrictGeminiBudgetEnforcementEnabled(process.env);
         if (body.task === 'gemini-quota-status') {
+          if (!enforceStrictBudget) {
+            sendJson(res, 200, { managed: false, source: 'unknown' });
+            return;
+          }
           sendJson(res, 200, await getGeminiFreeBudgetStatus(auth,body.keySha256,undefined,undefined,body.candidateHashes));
         } else if (body.task === 'gemini-reserve') {
+          if (!enforceStrictBudget) {
+            sendJson(res, 200, { allowed: true });
+            return;
+          }
           sendJson(res, 200, await reserveGeminiFreeBudget(auth,body.keySha256,body.model));
         } else if (body.task === 'gemini-ops-block') {
           sendJson(res,200,await setGeminiProjectOpsBlock(auth,body.keySha256,body.blocked));
         } else if (body.task === 'gemini-ops-job') {
+          if (!enforceStrictBudget) {
+            sendJson(res, 200, { allowed: true });
+            return;
+          }
           sendJson(res,200,await manageGeminiJobSlot(auth,body.keySha256,body.jobId,body.action));
         } else if (body.task === 'free-provider-budget-status') {
           sendJson(res, 200, await getFreeAiQuotaStatus(auth));
