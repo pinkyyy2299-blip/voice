@@ -1,6 +1,10 @@
 import 'dotenv/config';
 import aiRouterHandler, { type VercelLikeRequest, type VercelLikeResponse } from './api/ai.ts';
-import { hasConfiguredGeminiFreeBudget, hasGeminiOperationalControls } from './server/geminiFreeBudget.ts';
+import {
+  hasConfiguredGeminiFreeBudget,
+  hasGeminiOperationalControls,
+  isStrictGeminiBudgetEnforcementEnabled,
+} from './server/geminiFreeBudget.ts';
 import { getFreeAiProviderAvailability } from './server/freeAiProviders.ts';
 import { randomUUID } from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
@@ -270,11 +274,16 @@ async function enforceZeroConfigRouteAccess(
 app.get('/api/health', asyncHandler(async (_req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store');
   const hasApiKey = await hasAvailableSystemPoolKey(process.env);
+  const enforceStrictGeminiBudget = isStrictGeminiBudgetEnforcementEnabled(process.env);
   res.json({
     ok: true,
     hasApiKey,
     hasVocalRemovalApi: hasConfiguredVocalRemovalApi(),
-    freeAiProviders: {...getFreeAiProviderAvailability(), geminiManagedQuota:hasConfiguredGeminiFreeBudget(), geminiOpsEnabled:hasGeminiOperationalControls()},
+    freeAiProviders: {
+      ...getFreeAiProviderAvailability(),
+      geminiManagedQuota: enforceStrictGeminiBudget && hasConfiguredGeminiFreeBudget(),
+      geminiOpsEnabled: enforceStrictGeminiBudget && hasGeminiOperationalControls(),
+    },
   });
 }));
 

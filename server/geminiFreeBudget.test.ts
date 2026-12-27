@@ -77,3 +77,11 @@ test('initial lookup matches supplied keys from one approved project, rejects am
   const explicitUnknown=await getGeminiFreeBudgetStatus(auth,unknown,configured,mock,[hash2]);
   assert.equal(explicitUnknown.managed,false);assert.equal(calls,1);
 });
+
+test('isStrictGeminiBudgetEnforcementEnabled defaults to false unless GEMINI_FREE_QUOTA_ENFORCE_STRICT=1 is explicitly set', async () => {
+  const { isStrictGeminiBudgetEnforcementEnabled } = await import('./geminiFreeBudget.ts');
+  assert.equal(isStrictGeminiBudgetEnforcementEnabled(env), false);
+  assert.equal(isStrictGeminiBudgetEnforcementEnabled({ ...env, GEMINI_FREE_QUOTA_ENFORCE_STRICT: '0' }), false);
+  assert.equal(isStrictGeminiBudgetEnforcementEnabled({ ...env, GEMINI_FREE_QUOTA_ENFORCE_STRICT: '1' }), true);
+});
+

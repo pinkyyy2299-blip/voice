@@ -1,6 +1,10 @@
 import type { IncomingMessage, ServerResponse } from 'http';
 import { hasConfiguredVocalRemovalApi } from '../server/vocalRemovalEngine.ts';
-import { hasConfiguredGeminiFreeBudget, hasGeminiOperationalControls } from '../server/geminiFreeBudget.ts';
+import {
+  hasConfiguredGeminiFreeBudget,
+  hasGeminiOperationalControls,
+  isStrictGeminiBudgetEnforcementEnabled,
+} from '../server/geminiFreeBudget.ts';
 import { getFreeAiProviderAvailability } from '../server/freeAiProviders.ts';
 import { hasAvailableSystemPoolKey } from '../server/systemKeyPool.ts';
 
@@ -41,12 +45,17 @@ export default async function handler(
   }
 
   const hasApiKey = await hasAvailableSystemPoolKey(process.env);
+  const enforceStrictGeminiBudget = isStrictGeminiBudgetEnforcementEnabled(process.env);
 
   // Never exposes raw GEMINI_API_KEY, Admin Vault keys, or REPLICATE_API_TOKEN — booleans only
   sendJson(res, 200, {
     ok: true,
     hasApiKey,
     hasVocalRemovalApi: hasConfiguredVocalRemovalApi(process.env),
-    freeAiProviders: {...getFreeAiProviderAvailability(process.env), geminiManagedQuota:hasConfiguredGeminiFreeBudget(process.env), geminiOpsEnabled:hasGeminiOperationalControls(process.env)},
+    freeAiProviders: {
+      ...getFreeAiProviderAvailability(process.env),
+      geminiManagedQuota: enforceStrictGeminiBudget && hasConfiguredGeminiFreeBudget(process.env),
+      geminiOpsEnabled: enforceStrictGeminiBudget && hasGeminiOperationalControls(process.env),
+    },
   });
 }
