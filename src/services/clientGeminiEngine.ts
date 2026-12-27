@@ -2020,13 +2020,11 @@ export async function clientTestGeminiApiKey(
     } catch (getErr) {
       if (isClientAbortError(getErr)) throw getErr;
       const errMsg = extractFullRawApiError(getErr);
-      const isAuthFailure = /API_KEY_INVALID|API key not valid|API_KEY_REVOKED|UNAUTHENTICATED|PERMISSION_DENIED/i.test(
-        errMsg
-      );
-      if (
-        isModelNotFoundError(getErr) ||
-        (!isAuthFailure && /\b404\b|\b400\b|NOT_FOUND|INVALID_ARGUMENT|FAILED_PRECONDITION/i.test(errMsg))
-      ) {
+      const isExplicitKeyRevoked =
+        /API_KEY_INVALID|API key not valid|API_KEY_REVOKED|UNAUTHENTICATED|API_KEY_SERVICE_BLOCKED|CONSUMER_INVALID|API key expired/i.test(
+          errMsg
+        );
+      if (!isExplicitKeyRevoked) {
         const pager = await client.models.list({
           config: { pageSize: 1, ...(signal ? { abortSignal: signal } : {}) },
         });

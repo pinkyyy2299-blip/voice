@@ -1153,10 +1153,10 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     batchAbortRef.current?.abort();
     const controller = new AbortController();
     batchAbortRef.current = controller;
-    // Metadata-only checks (0 generation tokens). Pace across up to 3 workers so a
-    // 70–100 key Vault finishes cleanly in ~15s without halting on one key's 429.
-    const effectiveConcurrency = MAX_CONCURRENT_KEY_TESTS;
-    const effectiveDelayMs = 200;
+    // Metadata-only checks (0 generation tokens). Pace gently (2 workers / 350ms stagger) so
+    // testing 70–100 keys avoids burst 429s and never locks healthy keys for hours.
+    const effectiveConcurrency = Math.min(2, MAX_CONCURRENT_KEY_TESTS);
+    const effectiveDelayMs = 350;
     const orderedTargets = targets;
     let stopProbing = false;
 
@@ -1204,8 +1204,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
               return 'skipped' as const;
             }
             if (res.isRateLimit) {
-              // Individual key hit 429: record its cooldown status and CONTINUE testing remaining keys!
-              const combined = `${res.error ?? ''} ${res.detail ?? ''} ${res.rawError ?? ''}`;
+              // Individual key hit 429 on metadata check: record short cooldown and CONTINUE testing remaining keys!
               if (
                 target.rawKey &&
                 isProjectWideZeroQuotaError({
@@ -1221,13 +1220,16 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                   lastError: PROJECT_QUOTA_BLOCK_REASON,
                 });
               } else {
-                const waitSec = Math.max(
-                  TEST_KEY_429_COOLDOWN_SEC,
-                  classifyCooldownSeconds(combined, res.retryAfterSec)
-                );
+                const waitSec =
+                  typeof res.retryAfterSec === 'number' &&
+                  Number.isFinite(res.retryAfterSec) &&
+                  res.retryAfterSec >= 10 &&
+                  res.retryAfterSec <= 120
+                    ? Math.round(res.retryAfterSec)
+                    : TEST_KEY_429_COOLDOWN_SEC;
                 onUpdateKeyStatus(target.id, 'cooldown', {
                   cooldownUntil: Date.now() + waitSec * 1000,
-                  lastError: res.error || 'Chạm giới hạn 429',
+                  lastError: res.error || 'Chạm nhịp kiểm tra 429 (tự mở lại sau 60s)',
                 });
               }
               return 'cooldown' as const;
