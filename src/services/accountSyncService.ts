@@ -10,6 +10,7 @@ import {
   API_KEY_STORAGE_KEY,
   DEFAULT_API_KEY_STATE,
   DEFAULT_SYSTEM_KEY_META,
+  MAX_GROQ_POOL_KEYS,
   MAX_POOL_KEYS,
   SYSTEM_KEY_ID,
 } from '../utils/apiKeyManager';
@@ -161,7 +162,7 @@ export function sanitizeAccountApiKeyState(raw: unknown): ApiKeyState {
   let groqApiKey: string | undefined;
   const groqKeySet = new Set<string>();
   const addCleanGroq = (candidate: unknown) => {
-    if (groqKeySet.size >= 5 || typeof candidate !== 'string') return;
+    if (groqKeySet.size >= MAX_GROQ_POOL_KEYS || typeof candidate !== 'string') return;
     const clean = candidate.trim();
     if (clean.length > 0 && clean.length <= 256 && !/[\s\r\n]/.test(clean)) {
       groqKeySet.add(clean);

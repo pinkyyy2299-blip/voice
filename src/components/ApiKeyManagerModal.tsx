@@ -49,6 +49,7 @@ import {
   getOrderedGroqApiKeys,
   isValidAzureSpeechKeyFormat,
   isValidAzureSpeechRegion,
+  maskApiKey,
   MAX_GROQ_POOL_KEYS,
   parseApiKeysBackupJson,
   parseBulkApiKeys,
@@ -93,7 +94,7 @@ import {
   type FreeAiQuotaStatus,
   type GeminiBudgetStatus,
 } from '../services/studioApi';
-import { testGroqApiKey } from '../services/groqSttClient';
+import { getGroqKeyCooldownRemainingMs, testGroqApiKey } from '../services/groqSttClient';
 import {
   getDailyQuotaSnapshot,
   resetDailyQuotaTracker,
@@ -240,22 +241,28 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   const [activeTab, setActiveTab] = useState<ApiKeyModalTab>(initialTab);
   const [labelInput, setLabelInput] = useState('');
   const [keyInput, setKeyInput] = useState('');
-  const [showKeyInput, setShowKeyInput] = useState(false);
+  const [showKeyInput, setShowKeyInput] = useState(true);
   const [formError, setFormError] = useState<string | null>(null);
 
-  // Personal Groq API Key Pool state (1–5 keys encrypted in Vault)
+  // Personal Groq API Key Pool state (up to MAX_GROQ_POOL_KEYS keys encrypted in Vault)
+  // Input box stays visible in plain text while pasting/filling and clears/hides immediately on Save.
   const activeGroqKeys = useMemo(() => getOrderedGroqApiKeys(apiKeyState), [apiKeyState]);
-  const [groqInput, setGroqInput] = useState<string>(() => activeGroqKeys.join('\n'));
-  const [showGroqInput, setShowGroqInput] = useState(false);
+  const [groqInput, setGroqInput] = useState<string>('');
+  const [isGroqListOpen, setIsGroqListOpen] = useState(false);
+  const [revealedGroqKeys, setRevealedGroqKeys] = useState<Set<string>>(() => new Set());
   const [groqError, setGroqError] = useState<string | null>(null);
   const [isTestingGroq, setIsTestingGroq] = useState(false);
+  const [testingSingleGroqKey, setTestingSingleGroqKey] = useState<string | null>(null);
   const [groqTestFeedback, setGroqTestFeedback] = useState<{ ok: boolean; text: string } | null>(
     null
   );
 
-  // Personal Azure Speech F0 BYOK state (encrypted in Vault)
+  // Personal Azure Speech F0 BYOK state (optional advanced card, collapsed by default unless configured)
   const hasPersonalAzureSpeech = Boolean(
     apiKeyState.azureSpeechKey && apiKeyState.azureSpeechRegion
+  );
+  const [isAzurePanelOpen, setIsAzurePanelOpen] = useState<boolean>(() =>
+    Boolean(apiKeyState.azureSpeechKey && apiKeyState.azureSpeechRegion)
   );
   const [azureSpeechKeyInput, setAzureSpeechKeyInput] = useState<string>(
     () => apiKeyState.azureSpeechKey ?? ''
@@ -263,7 +270,9 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   const [azureSpeechRegionInput, setAzureSpeechRegionInput] = useState<string>(
     () => apiKeyState.azureSpeechRegion || 'southeastasia'
   );
-  const [showAzureSpeechKey, setShowAzureSpeechKey] = useState(false);
+  const [showAzureSpeechKey, setShowAzureSpeechKey] = useState<boolean>(
+    () => !apiKeyState.azureSpeechKey
+  );
   const [azureSpeechError, setAzureSpeechError] = useState<string | null>(null);
   const [isTestingAzureSpeech, setIsTestingAzureSpeech] = useState(false);
   const [azureSpeechTestFeedback, setAzureSpeechTestFeedback] = useState<{
@@ -383,11 +392,16 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
       setBulkFeedback(null);
       setGroqError(null);
       setGroqTestFeedback(null);
-      setGroqInput(getOrderedGroqApiKeys(apiKeyState).join('\n'));
+      setGroqInput('');
+      setRevealedGroqKeys(new Set());
+      setIsGroqListOpen(false);
+      setShowKeyInput(true);
       setAzureSpeechError(null);
       setAzureSpeechTestFeedback(null);
       setAzureSpeechKeyInput(apiKeyState.azureSpeechKey ?? '');
       setAzureSpeechRegionInput(apiKeyState.azureSpeechRegion || 'southeastasia');
+      setShowAzureSpeechKey(!apiKeyState.azureSpeechKey);
+      setIsAzurePanelOpen(Boolean(apiKeyState.azureSpeechKey && apiKeyState.azureSpeechRegion));
       setStatusFilter('all');
       setSearchQuery('');
       setConfirmDeleteErrors(false);
@@ -404,6 +418,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
       batchAbortRef.current = null;
       setIsBatchTesting(false);
       setConfirmDeleteErrors(false);
+      setRevealedGroqKeys(new Set());
     }
   }, [
     open,
@@ -418,11 +433,10 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
 
   useEffect(() => {
     if (open) {
-      setGroqInput(getOrderedGroqApiKeys(apiKeyState).join('\n'));
       setAzureSpeechKeyInput(apiKeyState.azureSpeechKey ?? '');
       setAzureSpeechRegionInput(apiKeyState.azureSpeechRegion || 'southeastasia');
     }
-  }, [open, apiKeyState]);
+  }, [open, apiKeyState.azureSpeechKey, apiKeyState.azureSpeechRegion]);
 
   useEffect(() => {
     return () => {
@@ -593,7 +607,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     );
     setLabelInput('');
     setKeyInput('');
-    setShowKeyInput(false);
+    setShowKeyInput(true);
   };
 
   const handleBulkSave = () => {
@@ -745,7 +759,9 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     if (!onUpdateGroqApiKeys && !onUpdateGroqApiKey) return;
     const trimmed = groqInput.trim();
     if (!trimmed) {
-      setGroqError('Vui lòng dán 1–5 Groq API Key (bắt đầu bằng gsk_..., mỗi dòng 1 key) hoặc bấm nút Xóa.');
+      setGroqError(
+        `Vui lòng dán 1–${MAX_GROQ_POOL_KEYS} Groq API Key (bắt đầu bằng gsk_..., mỗi dòng 1 key) rồi bấm Lưu.`
+      );
       return;
     }
     const parsed = parseGroqApiKeysInput(trimmed);
@@ -757,23 +773,105 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     }
     setGroqError(null);
     setGroqTestFeedback(null);
-    if (onUpdateGroqApiKeys) {
-      onUpdateGroqApiKeys(parsed.keys);
-    } else if (onUpdateGroqApiKey) {
-      onUpdateGroqApiKey(parsed.keys[0]);
+
+    const existingSet = new Set(activeGroqKeys);
+    const merged: string[] = [...activeGroqKeys];
+    let addedCount = 0;
+    let alreadyInPoolCount = 0;
+    let poolOverflowCount = parsed.overflowCount;
+
+    for (const k of parsed.keys) {
+      if (existingSet.has(k)) {
+        alreadyInPoolCount += 1;
+        continue;
+      }
+      if (merged.length >= MAX_GROQ_POOL_KEYS) {
+        poolOverflowCount += 1;
+        continue;
+      }
+      existingSet.add(k);
+      merged.push(k);
+      addedCount += 1;
     }
+
+    if (onUpdateGroqApiKeys) {
+      onUpdateGroqApiKeys(merged);
+    } else if (onUpdateGroqApiKey) {
+      onUpdateGroqApiKey(merged[0] ?? parsed.keys[0]);
+    }
+
+    // Hide raw keys immediately after saving
+    setGroqInput('');
+    setRevealedGroqKeys(new Set());
+
     const extraParts: string[] = [];
+    if (alreadyInPoolCount > 0) extraParts.push(`${alreadyInPoolCount} key đã có sẵn`);
+    if (parsed.duplicateCount > 0) extraParts.push(`${parsed.duplicateCount} key trùng lặp`);
     if (parsed.invalidCount > 0) extraParts.push(`bỏ qua ${parsed.invalidCount} dòng sai định dạng`);
-    if (parsed.overflowCount > 0) extraParts.push(`giới hạn tối đa ${MAX_GROQ_POOL_KEYS} key`);
+    if (poolOverflowCount > 0) extraParts.push(`giới hạn tối đa ${MAX_GROQ_POOL_KEYS} key`);
+
     onNotify(
-      'success',
-      parsed.keys.length > 1
-        ? `Đã lưu Pool ${parsed.keys.length} Groq API Key (tự xoay vòng khi 429)`
-        : 'Đã lưu Groq API Key',
+      addedCount > 0 ? 'success' : 'info',
+      addedCount > 0
+        ? merged.length > 1
+          ? `Đã thêm ${addedCount} Groq Key (tổng ${merged.length} key trong Pool)`
+          : 'Đã lưu Groq API Key'
+        : `Toàn bộ key dán vào đã có sẵn trong Pool (${merged.length} key)`,
       extraParts.length > 0
         ? `Mã hóa AES-256-GCM trong Vault (${extraParts.join(', ')}).`
-        : 'Khóa Groq được mã hóa AES-256-GCM trong Vault và đồng bộ theo tài khoản của bạn.'
+        : 'Các khóa đã được ẩn an toàn, mã hóa AES-256-GCM và đồng bộ theo tài khoản của bạn.'
     );
+  };
+
+  const handleDeleteSingleGroqKey = (targetKey: string) => {
+    if (!onUpdateGroqApiKeys && !onUpdateGroqApiKey) return;
+    const next = activeGroqKeys.filter((k) => k !== targetKey);
+    setRevealedGroqKeys((prev) => {
+      if (!prev.has(targetKey)) return prev;
+      const copy = new Set(prev);
+      copy.delete(targetKey);
+      return copy;
+    });
+    if (onUpdateGroqApiKeys) {
+      onUpdateGroqApiKeys(next);
+    } else if (onUpdateGroqApiKey) {
+      onUpdateGroqApiKey(next[0] ?? '');
+    }
+    onNotify('info', `Đã xóa 1 Groq Key (còn ${next.length} key trong Pool)`);
+  };
+
+  const handleToggleRevealGroqKey = (targetKey: string) => {
+    setRevealedGroqKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(targetKey)) next.delete(targetKey);
+      else next.add(targetKey);
+      return next;
+    });
+  };
+
+  const handleToggleRevealAllGroqKeys = () => {
+    setRevealedGroqKeys((prev) =>
+      prev.size >= activeGroqKeys.length ? new Set() : new Set(activeGroqKeys)
+    );
+  };
+
+  const handleTestSingleGroqKey = async (targetKey: string, index: number) => {
+    setGroqError(null);
+    setTestingSingleGroqKey(targetKey);
+    try {
+      const res = await testGroqApiKey(targetKey);
+      if (res.ok) {
+        const msg = `Groq #${index + 1} (${maskApiKey(targetKey)}): ${res.message || 'Hoạt động tốt (0 token).'}`;
+        setGroqTestFeedback({ ok: true, text: msg });
+        onNotify('success', `Groq #${index + 1} hoạt động tốt`, msg);
+      } else {
+        const msg = `Groq #${index + 1} (${maskApiKey(targetKey)}): ${res.error || 'Key không hợp lệ.'}`;
+        setGroqTestFeedback({ ok: false, text: msg });
+        onNotify('error', `Groq #${index + 1} gặp lỗi`, msg);
+      }
+    } finally {
+      setTestingSingleGroqKey(null);
+    }
   };
 
   const handleTestGroqKey = async () => {
@@ -787,11 +885,15 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     setIsTestingGroq(true);
     setGroqTestFeedback(null);
     try {
+      const results = await runConcurrentKeyTests(
+        candidateKeys,
+        async (key) => testGroqApiKey(key),
+        { concurrency: 4, delayBetweenStartsMs: 80 }
+      );
       let okCount = 0;
       let lastMessage = '';
       let firstError = '';
-      for (const key of candidateKeys) {
-        const res = await testGroqApiKey(key);
+      for (const res of results) {
         if (res.ok) {
           okCount += 1;
           lastMessage = res.message || 'Groq Key hoạt động tốt.';
@@ -822,6 +924,8 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   const handleClearGroqKey = () => {
     if (!onUpdateGroqApiKeys && !onUpdateGroqApiKey) return;
     setGroqInput('');
+    setRevealedGroqKeys(new Set());
+    setIsGroqListOpen(false);
     setGroqError(null);
     setGroqTestFeedback(null);
     if (onUpdateGroqApiKeys) {
@@ -829,7 +933,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     } else if (onUpdateGroqApiKey) {
       onUpdateGroqApiKey('');
     }
-    onNotify('info', 'Đã xóa Groq API Key khỏi Kho tài khoản');
+    onNotify('info', 'Đã xóa toàn bộ Groq API Key khỏi Kho tài khoản');
   };
 
   const handleSaveAzureSpeech = (e: React.FormEvent) => {
@@ -851,11 +955,12 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
     }
     setAzureSpeechError(null);
     setAzureSpeechTestFeedback(null);
+    setShowAzureSpeechKey(false);
     onUpdateAzureSpeechConfig(cleanKey, cleanRegion);
     onNotify(
       'success',
       `Đã lưu Azure Speech F0 cá nhân (${cleanRegion})`,
-      'Khóa được mã hóa AES-256-GCM trong Vault để giảm tải/cứu hộ TTS khỏi Gemini.'
+      'Khóa đã được ẩn an toàn và mã hóa AES-256-GCM trong Vault.'
     );
   };
 
@@ -890,6 +995,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
   const handleClearAzureSpeech = () => {
     if (!onUpdateAzureSpeechConfig) return;
     setAzureSpeechKeyInput('');
+    setShowAzureSpeechKey(true);
     setAzureSpeechError(null);
     setAzureSpeechTestFeedback(null);
     onUpdateAzureSpeechConfig('', '');
@@ -2216,7 +2322,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             </div>
           ) : null}
 
-          {/* Optional Personal Groq API Key Pool (1–5 keys, AES-256-GCM Encrypted in Vault) */}
+          {/* Optional Personal Groq API Key Pool (up to MAX_GROQ_POOL_KEYS keys, AES-256-GCM Encrypted in Vault) */}
           {onUpdateGroqApiKeys || onUpdateGroqApiKey ? (
             <form
               onSubmit={handleSaveGroqKey}
@@ -2233,7 +2339,7 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                     htmlFor="personal-groq-api-key"
                     className="text-xs font-bold text-slate-900 dark:text-slate-100"
                   >
-                    Groq API Key Pool — Tách thoại &amp; giảm tải dịch (1–{MAX_GROQ_POOL_KEYS} key · Miễn phí)
+                    Groq API Key Pool — Tách thoại &amp; giảm tải dịch (tối đa {MAX_GROQ_POOL_KEYS} key miễn phí)
                   </label>
                   {activeGroqKeys.length > 0 ? (
                     <span
@@ -2242,8 +2348,8 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                     >
                       <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
                       {activeGroqKeys.length > 1
-                        ? `Đã kích hoạt Pool Groq (${activeGroqKeys.length} key)`
-                        : 'Đã kích hoạt Groq Whisper'}
+                        ? `Đã lưu Pool Groq (${activeGroqKeys.length}/${MAX_GROQ_POOL_KEYS} key)`
+                        : 'Đã kích hoạt Groq (1 key)'}
                     </span>
                   ) : null}
                 </div>
@@ -2260,98 +2366,95 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 </a>
               </div>
 
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-start gap-2">
-                <div className="relative flex-1 min-w-0">
-                  {showGroqInput ? (
-                    <textarea
-                      id="personal-groq-api-key"
-                      data-testid="personal-groq-api-key-input"
-                      rows={2}
-                      value={groqInput}
-                      onChange={(e) => {
-                        setGroqInput(e.target.value);
-                        if (groqError) setGroqError(null);
-                        if (groqTestFeedback) setGroqTestFeedback(null);
-                      }}
-                      placeholder={'Dán 1–5 Groq Key (mỗi dòng 1 key hoặc cách nhau dấu phẩy)\ngsk_...'}
-                      autoComplete="off"
-                      className="w-full rounded-lg bg-white dark:bg-[#0B1120] border border-slate-300 dark:border-white/10 pl-3 pr-9 py-1.5 text-xs font-mono text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-cyan-500 resize-y leading-relaxed"
-                    />
-                  ) : (
-                    <input
-                      id="personal-groq-api-key"
-                      data-testid="personal-groq-api-key-input"
-                      type="password"
-                      value={groqInput.replace(/\r?\n/g, ', ')}
-                      onChange={(e) => {
-                        setGroqInput(e.target.value);
-                        if (groqError) setGroqError(null);
-                        if (groqTestFeedback) setGroqTestFeedback(null);
-                      }}
-                      onPaste={(e) => {
-                        const pasted = e.clipboardData?.getData('text') || '';
-                        if (/[\r\n]/.test(pasted)) {
-                          e.preventDefault();
-                          setGroqInput(pasted);
-                          if (groqError) setGroqError(null);
-                          if (groqTestFeedback) setGroqTestFeedback(null);
-                        }
-                      }}
-                      placeholder="gsk_... (dán 1–5 key, mỗi dòng 1 key hoặc ngăn cách dấu phẩy)"
-                      autoComplete="off"
-                      className="w-full rounded-lg bg-white dark:bg-[#0B1120] border border-slate-300 dark:border-white/10 pl-3 pr-9 py-1.5 text-xs font-mono text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-cyan-500"
-                    />
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setShowGroqInput((v) => !v)}
-                    aria-label={showGroqInput ? 'Ẩn Groq API Key' : 'Hiện / nhập nhiều dòng Groq API Key'}
-                    title={showGroqInput ? 'Ẩn Groq API Key' : 'Hiện / nhập nhiều dòng Groq API Key'}
-                    className={`absolute right-2 p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 ${
-                      showGroqInput ? 'top-1.5' : 'top-1/2 -translate-y-1/2'
-                    }`}
-                  >
-                    {showGroqInput ? (
-                      <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
-                    ) : (
-                      <Eye className="w-3.5 h-3.5" aria-hidden="true" />
-                    )}
-                  </button>
-                </div>
+              {/* Plain-text entry box while filling/pasting — automatically clears & hides after clicking Save */}
+              <div className="space-y-2">
+                <textarea
+                  id="personal-groq-api-key"
+                  data-testid="personal-groq-api-key-input"
+                  rows={2}
+                  value={groqInput}
+                  onChange={(e) => {
+                    setGroqInput(e.target.value);
+                    if (groqError) setGroqError(null);
+                    if (groqTestFeedback) setGroqTestFeedback(null);
+                  }}
+                  placeholder={`Dán 1 hoặc nhiều Groq API Key miễn phí (mỗi dòng 1 key hoặc cách nhau dấu phẩy — tối đa ${MAX_GROQ_POOL_KEYS} key)\ngsk_...`}
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="w-full rounded-lg bg-white dark:bg-[#0B1120] border border-slate-300 dark:border-white/10 px-3 py-2 text-xs font-mono text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-cyan-500 resize-y leading-relaxed"
+                />
 
-                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    data-testid="test-groq-key-button"
-                    disabled={isTestingGroq}
-                    onClick={() => void handleTestGroqKey()}
-                    title="Kiểm tra kết nối qua endpoint /models (không tốn token)"
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/80 dark:hover:bg-slate-700 border border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200 text-xs font-semibold disabled:opacity-50 transition-colors whitespace-nowrap"
-                  >
-                    {isTestingGroq ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {groqInput.trim() ? (
+                      (() => {
+                        const preview = parseGroqApiKeysInput(groqInput);
+                        return preview.keys.length > 0 ? (
+                          <span className="text-emerald-700 dark:text-emerald-300 font-semibold">
+                            Đã nhận diện {preview.keys.length} Groq Key hợp lệ — bấm Lưu để thêm vào Pool &amp; ẩn an toàn
+                          </span>
+                        ) : (
+                          <span className="text-amber-700 dark:text-amber-300">
+                            Chưa thấy key bắt đầu bằng gsk_ hợp lệ
+                          </span>
+                        );
+                      })()
+                    ) : (
+                      <span>
+                        Hiển thị rõ khi dán/nhập, tự động ẩn ngay sau khi bấm Lưu và nối thêm vào Pool hiện có.
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {activeGroqKeys.length > 0 ? (
+                      <button
+                        type="button"
+                        data-testid="toggle-groq-key-list-button"
+                        onClick={() => setIsGroqListOpen((v) => !v)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/80 dark:hover:bg-slate-700 border border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200 text-xs font-semibold transition-colors whitespace-nowrap"
+                      >
+                        <ListChecks className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>
+                          {isGroqListOpen
+                            ? `Ẩn danh sách (${activeGroqKeys.length})`
+                            : `Xem danh sách (${activeGroqKeys.length} key)`}
+                        </span>
+                      </button>
                     ) : null}
-                    <span>{isTestingGroq ? 'Đang thử...' : 'Kiểm tra (0 token)'}</span>
-                  </button>
-                  <button
-                    type="submit"
-                    data-testid="save-groq-key-button"
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-colors whitespace-nowrap"
-                  >
-                    <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                    Lưu Groq Key
-                  </button>
-                  {activeGroqKeys.length > 0 ? (
                     <button
                       type="button"
-                      data-testid="delete-groq-key-button"
-                      onClick={handleClearGroqKey}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 text-xs font-semibold transition-colors whitespace-nowrap"
+                      data-testid="test-groq-key-button"
+                      disabled={isTestingGroq}
+                      onClick={() => void handleTestGroqKey()}
+                      title="Kiểm tra kết nối qua endpoint /models (không tốn token)"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/80 dark:hover:bg-slate-700 border border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200 text-xs font-semibold disabled:opacity-50 transition-colors whitespace-nowrap"
                     >
-                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                      Xóa
+                      {isTestingGroq ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                      ) : null}
+                      <span>{isTestingGroq ? 'Đang thử...' : 'Kiểm tra (0 token)'}</span>
                     </button>
-                  ) : null}
+                    <button
+                      type="submit"
+                      data-testid="save-groq-key-button"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-colors whitespace-nowrap"
+                    >
+                      <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                      Lưu Groq Key
+                    </button>
+                    {activeGroqKeys.length > 0 ? (
+                      <button
+                        type="button"
+                        data-testid="delete-groq-key-button"
+                        onClick={handleClearGroqKey}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 text-xs font-semibold transition-colors whitespace-nowrap"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        Xóa hết
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
               </div>
 
@@ -2372,9 +2475,112 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                 </p>
               ) : (
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Được mã hóa AES-256-GCM cùng Kho Key tài khoản. Hỗ trợ Pool 1–{MAX_GROQ_POOL_KEYS} key tự xoay vòng khi 429 cho Groq Whisper tách thoại, dịch kịch bản/transcript Khmer và tự động phân vai nhân vật.
+                  Được mã hóa AES-256-GCM cùng Kho Key tài khoản. Hỗ trợ Pool tối đa {MAX_GROQ_POOL_KEYS} Groq Key miễn phí tự xoay vòng khi 429 cho Groq Whisper tách thoại, dịch kịch bản/transcript Khmer và tự động phân vai nhân vật.
                 </p>
               )}
+
+              {/* Expandable Saved Groq Key List (masked by default, per-key reveal/test/delete) */}
+              {isGroqListOpen && activeGroqKeys.length > 0 ? (
+                <div
+                  data-testid="groq-key-list"
+                  className="rounded-lg border border-slate-200 dark:border-white/10 bg-white/80 dark:bg-[#080F1E]/80 p-2.5 space-y-2"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-slate-200/80 dark:border-white/10">
+                    <span className="text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                      Danh sách Groq Key đã lưu ({activeGroqKeys.length}/{MAX_GROQ_POOL_KEYS})
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="toggle-reveal-all-groq-keys-button"
+                      onClick={handleToggleRevealAllGroqKeys}
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-cyan-700 dark:text-[#22D3EE] hover:underline"
+                    >
+                      {revealedGroqKeys.size >= activeGroqKeys.length ? (
+                        <>
+                          <EyeOff className="w-3 h-3" aria-hidden="true" />
+                          <span>Ẩn tất cả</span>
+                        </>
+                      ) : (
+                        <>
+                          <Eye className="w-3 h-3" aria-hidden="true" />
+                          <span>Hiện tất cả</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  <div className="max-h-52 overflow-y-auto space-y-1.5 pr-1">
+                    {activeGroqKeys.map((gKey, idx) => {
+                      const isRevealed = revealedGroqKeys.has(gKey);
+                      const coolRemMs = getGroqKeyCooldownRemainingMs(gKey, nowMs);
+                      const isTestingThis = testingSingleGroqKey === gKey;
+                      return (
+                        <div
+                          key={gKey}
+                          data-testid={`groq-key-item-${idx}`}
+                          className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 rounded-lg bg-slate-50 dark:bg-[#0D1629] border border-slate-200/80 dark:border-white/10 px-2.5 py-1.5"
+                        >
+                          <div className="min-w-0 flex-1 flex flex-wrap items-center gap-2">
+                            <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300 shrink-0">
+                              Groq #{idx + 1}
+                            </span>
+                            <span className="text-[11px] font-mono text-slate-800 dark:text-slate-200 bg-slate-200/70 dark:bg-slate-800 px-1.5 py-0.5 rounded break-all">
+                              {isRevealed ? gKey : maskApiKey(gKey)}
+                            </span>
+                            {coolRemMs > 0 ? (
+                              <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 whitespace-nowrap">
+                                <Clock className="w-2.5 h-2.5" aria-hidden="true" />
+                                Nghỉ 429 • {formatCountdownMs(coolRemMs)}
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 whitespace-nowrap">
+                                Sẵn sàng
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleToggleRevealGroqKey(gKey)}
+                              aria-label={isRevealed ? `Ẩn Groq #${idx + 1}` : `Hiện Groq #${idx + 1}`}
+                              title={isRevealed ? 'Ẩn key' : 'Hiện key'}
+                              className="p-1 rounded bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300"
+                            >
+                              {isRevealed ? (
+                                <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+                              ) : (
+                                <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isTestingThis || isTestingGroq}
+                              onClick={() => void handleTestSingleGroqKey(gKey, idx)}
+                              title="Kiểm tra riêng key này (0 token)"
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-[10px] font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-50"
+                            >
+                              {isTestingThis ? (
+                                <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                              ) : null}
+                              <span>{isTestingThis ? '...' : 'Thử'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteSingleGroqKey(gKey)}
+                              aria-label={`Xóa Groq #${idx + 1}`}
+                              title="Xóa riêng key này"
+                              className="p-1 rounded bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
 
               {activeGroqKeys.length > 0 ? (
                 <label
@@ -2398,25 +2604,26 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
             </form>
           ) : null}
 
-          {/* Optional Personal Azure Speech F0 BYOK Card (AES-256-GCM Encrypted in Vault) */}
+          {/* Optional Advanced Personal Azure Speech F0 BYOK Card (Collapsed by default unless configured) */}
           {onUpdateAzureSpeechConfig ? (
-            <form
-              onSubmit={handleSaveAzureSpeech}
+            <div
               data-testid="personal-azure-speech-card"
-              className="rounded-xl bg-slate-50 dark:bg-[#0D1629]/75 border border-slate-200 dark:border-white/10 p-3.5 space-y-2.5"
+              className="rounded-xl bg-slate-50/80 dark:bg-[#0D1629]/55 border border-slate-200 dark:border-white/10 overflow-hidden"
             >
-              <div className="flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                data-testid="toggle-personal-azure-card"
+                onClick={() => setIsAzurePanelOpen((v) => !v)}
+                className="w-full px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-slate-100/70 dark:hover:bg-white/[0.03] transition-colors"
+              >
                 <div className="flex flex-wrap items-center gap-2 min-w-0">
                   <Sparkles
                     className="w-3.5 h-3.5 text-cyan-600 dark:text-[#22D3EE] shrink-0"
                     aria-hidden="true"
                   />
-                  <label
-                    htmlFor="personal-azure-speech-key"
-                    className="text-xs font-bold text-slate-900 dark:text-slate-100"
-                  >
-                    Azure Speech F0 cá nhân — Giảm tải Gemini TTS (Tùy chọn · 500k ký tự/tháng miễn phí)
-                  </label>
+                  <span className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                    Azure Speech F0 cá nhân (Tùy chọn nâng cao — Không bắt buộc)
+                  </span>
                   {hasPersonalAzureSpeech ? (
                     <span
                       data-testid="azure-speech-active-badge"
@@ -2425,156 +2632,181 @@ export const ApiKeyManagerModal: React.FC<ApiKeyManagerModalProps> = ({
                       <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
                       Đã kích hoạt ({apiKeyState.azureSpeechRegion})
                     </span>
-                  ) : null}
-                </div>
-
-                <a
-                  href="https://portal.azure.com/#create/Microsoft.CognitiveServicesSpeechServices"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  data-testid="open-azure-speech-portal-link"
-                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-cyan-700 dark:text-[#22D3EE] hover:underline whitespace-nowrap shrink-0"
-                >
-                  <span>Tạo Azure Speech F0</span>
-                  <ExternalLink className="w-3 h-3" aria-hidden="true" />
-                </a>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-[1fr_210px] gap-2">
-                <div className="relative min-w-0">
-                  <input
-                    id="personal-azure-speech-key"
-                    data-testid="personal-azure-speech-key-input"
-                    type={showAzureSpeechKey ? 'text' : 'password'}
-                    value={azureSpeechKeyInput}
-                    onChange={(e) => {
-                      setAzureSpeechKeyInput(e.target.value);
-                      if (azureSpeechError) setAzureSpeechError(null);
-                      if (azureSpeechTestFeedback) setAzureSpeechTestFeedback(null);
-                    }}
-                    placeholder="Azure Speech Subscription Key (Key 1 / Key 2)..."
-                    autoComplete="off"
-                    className="w-full rounded-lg bg-white dark:bg-[#0B1120] border border-slate-300 dark:border-white/10 pl-3 pr-9 py-1.5 text-xs font-mono text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-cyan-500"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowAzureSpeechKey((v) => !v)}
-                    aria-label={showAzureSpeechKey ? 'Ẩn Azure Speech Key' : 'Hiện Azure Speech Key'}
-                    title={showAzureSpeechKey ? 'Ẩn Azure Speech Key' : 'Hiện Azure Speech Key'}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-                  >
-                    {showAzureSpeechKey ? (
-                      <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
-                    ) : (
-                      <Eye className="w-3.5 h-3.5" aria-hidden="true" />
-                    )}
-                  </button>
-                </div>
-
-                <select
-                  id="personal-azure-speech-region"
-                  data-testid="personal-azure-speech-region-select"
-                  aria-label="Azure Speech Region"
-                  value={azureSpeechRegionInput}
-                  onChange={(e) => {
-                    setAzureSpeechRegionInput(e.target.value);
-                    if (azureSpeechError) setAzureSpeechError(null);
-                    if (azureSpeechTestFeedback) setAzureSpeechTestFeedback(null);
-                  }}
-                  className="w-full rounded-lg bg-white dark:bg-[#0B1120] border border-slate-300 dark:border-white/10 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-cyan-500"
-                >
-                  {AZURE_SPEECH_REGION_OPTIONS.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.label} ({opt.id})
-                    </option>
-                  ))}
-                  {!AZURE_SPEECH_REGION_OPTIONS.some((o) => o.id === azureSpeechRegionInput) &&
-                  azureSpeechRegionInput ? (
-                    <option value={azureSpeechRegionInput}>{azureSpeechRegionInput}</option>
-                  ) : null}
-                </select>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="min-w-0 flex-1">
-                  {azureSpeechError ? (
-                    <p role="alert" className="text-xs text-rose-600 dark:text-rose-400">
-                      {azureSpeechError}
-                    </p>
-                  ) : azureSpeechTestFeedback ? (
-                    <p
-                      data-testid="azure-speech-test-feedback"
-                      className={`text-xs font-medium ${
-                        azureSpeechTestFeedback.ok
-                          ? 'text-emerald-700 dark:text-emerald-300'
-                          : 'text-rose-600 dark:text-rose-400'
-                      }`}
-                    >
-                      {azureSpeechTestFeedback.text}
-                    </p>
                   ) : (
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Mã hóa AES-256-GCM trong Vault, gọi thẳng Azure Speech từ trình duyệt (giọng Khmer Neural Nam/Nữ) — tránh hoàn toàn giới hạn 15 RPD của Gemini TTS.
-                    </p>
+                    <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-200/80 dark:bg-white/[0.06] text-slate-600 dark:text-slate-400 text-[10px] font-semibold whitespace-nowrap">
+                      Chỉ dùng nếu đã có sẵn Key Azure
+                    </span>
                   )}
                 </div>
+                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-500 dark:text-slate-400 shrink-0">
+                  <span>{isAzurePanelOpen ? 'Thu gọn' : 'Mở cấu hình'}</span>
+                  {isAzurePanelOpen ? (
+                    <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                </span>
+              </button>
 
-                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    data-testid="test-azure-speech-button"
-                    disabled={isTestingAzureSpeech}
-                    onClick={() => void handleTestAzureSpeech()}
-                    title="Kiểm tra danh sách giọng Khmer qua /voices/list (0 ký tự tính phí)"
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/80 dark:hover:bg-slate-700 border border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200 text-xs font-semibold disabled:opacity-50 transition-colors whitespace-nowrap"
-                  >
-                    {isTestingAzureSpeech ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                    ) : null}
-                    <span>{isTestingAzureSpeech ? 'Đang thử...' : 'Kiểm tra (0 ký tự)'}</span>
-                  </button>
-                  <button
-                    type="submit"
-                    data-testid="save-azure-speech-button"
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold transition-colors whitespace-nowrap"
-                  >
-                    <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                    Lưu Azure TTS
-                  </button>
-                  {hasPersonalAzureSpeech ? (
-                    <button
-                      type="button"
-                      data-testid="delete-azure-speech-button"
-                      onClick={handleClearAzureSpeech}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 text-xs font-semibold transition-colors whitespace-nowrap"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                      Xóa
-                    </button>
-                  ) : null}
-                </div>
-              </div>
-
-              {hasPersonalAzureSpeech ? (
-                <label
-                  data-testid="prefer-personal-azure-tts-toggle"
-                  className="mt-1 flex items-start gap-2 rounded-lg bg-cyan-500/8 border border-cyan-500/20 px-2.5 py-2 text-[11px] text-slate-700 dark:text-slate-200 cursor-pointer"
+              {isAzurePanelOpen ? (
+                <form
+                  onSubmit={handleSaveAzureSpeech}
+                  className="px-3.5 pb-3.5 pt-2 border-t border-slate-200/80 dark:border-white/10 space-y-2.5"
                 >
-                  <input
-                    type="checkbox"
-                    checked={preferPersonalAzureTts}
-                    onChange={(e) => handleTogglePreferPersonalAzure(e.target.checked)}
-                    className="mt-0.5 rounded border-slate-300 dark:border-slate-600 accent-cyan-600"
-                  />
-                  <span>
-                    <strong className="text-cyan-800 dark:text-[#22D3EE]">
-                      Ưu tiên Azure Speech F0 cá nhân cho TTS tiếng Khmer
-                    </strong>{' '}
-                    (tiết kiệm 100% lượt Gemini TTS RPD; đồng bộ theo tài khoản. Khi tắt, Gemini TTS chạy trước và Azure Speech cá nhân tự động cứu hộ khi Gemini TTS chạm 429).
-                  </span>
-                </label>
+                  <div className="rounded-lg bg-amber-500/10 border border-amber-500/25 px-2.5 py-2 text-[11px] text-amber-900 dark:text-amber-200 leading-relaxed">
+                    <strong>Lưu ý:</strong> Microsoft Azure không cấp tài khoản miễn phí cho mọi email (nhiều tài khoản Gmail bị báo <em>&ldquo;không đủ điều kiện&rdquo;</em> hoặc yêu cầu thẻ Pay-As-You-Go). <strong>Bạn hoàn toàn không cần Azure</strong> — chỉ cần Kho Gemini Key (tự nhảy Key khi hết hạn mức) kết hợp Pool Groq Key miễn phí là chạy ổn định.
+                  </div>
+
+                  <div className="flex items-center justify-end">
+                    <a
+                      href="https://portal.azure.com/#create/Microsoft.CognitiveServicesSpeechServices"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      data-testid="open-azure-speech-portal-link"
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-cyan-700 dark:text-[#22D3EE] hover:underline whitespace-nowrap shrink-0"
+                    >
+                      <span>Mở Azure Portal (nếu đã có tài khoản)</span>
+                      <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                    </a>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-[1fr_210px] gap-2">
+                    <div className="relative min-w-0">
+                      <input
+                        id="personal-azure-speech-key"
+                        data-testid="personal-azure-speech-key-input"
+                        type={showAzureSpeechKey ? 'text' : 'password'}
+                        value={azureSpeechKeyInput}
+                        onChange={(e) => {
+                          setAzureSpeechKeyInput(e.target.value);
+                          if (azureSpeechError) setAzureSpeechError(null);
+                          if (azureSpeechTestFeedback) setAzureSpeechTestFeedback(null);
+                        }}
+                        placeholder="Azure Speech Subscription Key (Key 1 / Key 2)..."
+                        autoComplete="off"
+                        className="w-full rounded-lg bg-white dark:bg-[#0B1120] border border-slate-300 dark:border-white/10 pl-3 pr-9 py-1.5 text-xs font-mono text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-cyan-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowAzureSpeechKey((v) => !v)}
+                        aria-label={showAzureSpeechKey ? 'Ẩn Azure Speech Key' : 'Hiện Azure Speech Key'}
+                        title={showAzureSpeechKey ? 'Ẩn Azure Speech Key' : 'Hiện Azure Speech Key'}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                      >
+                        {showAzureSpeechKey ? (
+                          <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+                        ) : (
+                          <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                        )}
+                      </button>
+                    </div>
+
+                    <select
+                      id="personal-azure-speech-region"
+                      data-testid="personal-azure-speech-region-select"
+                      aria-label="Azure Speech Region"
+                      value={azureSpeechRegionInput}
+                      onChange={(e) => {
+                        setAzureSpeechRegionInput(e.target.value);
+                        if (azureSpeechError) setAzureSpeechError(null);
+                        if (azureSpeechTestFeedback) setAzureSpeechTestFeedback(null);
+                      }}
+                      className="w-full rounded-lg bg-white dark:bg-[#0B1120] border border-slate-300 dark:border-white/10 px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-cyan-500"
+                    >
+                      {AZURE_SPEECH_REGION_OPTIONS.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label} ({opt.id})
+                        </option>
+                      ))}
+                      {!AZURE_SPEECH_REGION_OPTIONS.some((o) => o.id === azureSpeechRegionInput) &&
+                      azureSpeechRegionInput ? (
+                        <option value={azureSpeechRegionInput}>{azureSpeechRegionInput}</option>
+                      ) : null}
+                    </select>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      {azureSpeechError ? (
+                        <p role="alert" className="text-xs text-rose-600 dark:text-rose-400">
+                          {azureSpeechError}
+                        </p>
+                      ) : azureSpeechTestFeedback ? (
+                        <p
+                          data-testid="azure-speech-test-feedback"
+                          className={`text-xs font-medium ${
+                            azureSpeechTestFeedback.ok
+                              ? 'text-emerald-700 dark:text-emerald-300'
+                              : 'text-rose-600 dark:text-rose-400'
+                          }`}
+                        >
+                          {azureSpeechTestFeedback.text}
+                        </p>
+                      ) : (
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Mã hóa AES-256-GCM trong Vault, gọi thẳng Azure Speech từ trình duyệt (giọng Khmer Neural Nam/Nữ — 500k ký tự/tháng trên gói F0).
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        data-testid="test-azure-speech-button"
+                        disabled={isTestingAzureSpeech}
+                        onClick={() => void handleTestAzureSpeech()}
+                        title="Kiểm tra danh sách giọng Khmer qua /voices/list (0 ký tự tính phí)"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800/80 dark:hover:bg-slate-700 border border-slate-200 dark:border-white/10 text-slate-700 dark:text-slate-200 text-xs font-semibold disabled:opacity-50 transition-colors whitespace-nowrap"
+                      >
+                        {isTestingAzureSpeech ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                        ) : null}
+                        <span>{isTestingAzureSpeech ? 'Đang thử...' : 'Kiểm tra (0 ký tự)'}</span>
+                      </button>
+                      <button
+                        type="submit"
+                        data-testid="save-azure-speech-button"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold transition-colors whitespace-nowrap"
+                      >
+                        <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                        Lưu Azure TTS
+                      </button>
+                      {hasPersonalAzureSpeech ? (
+                        <button
+                          type="button"
+                          data-testid="delete-azure-speech-button"
+                          onClick={handleClearAzureSpeech}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 text-xs font-semibold transition-colors whitespace-nowrap"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          Xóa
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  {hasPersonalAzureSpeech ? (
+                    <label
+                      data-testid="prefer-personal-azure-tts-toggle"
+                      className="mt-1 flex items-start gap-2 rounded-lg bg-cyan-500/8 border border-cyan-500/20 px-2.5 py-2 text-[11px] text-slate-700 dark:text-slate-200 cursor-pointer"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={preferPersonalAzureTts}
+                        onChange={(e) => handleTogglePreferPersonalAzure(e.target.checked)}
+                        className="mt-0.5 rounded border-slate-300 dark:border-slate-600 accent-cyan-600"
+                      />
+                      <span>
+                        <strong className="text-cyan-800 dark:text-[#22D3EE]">
+                          Ưu tiên Azure Speech F0 cá nhân cho TTS tiếng Khmer
+                        </strong>{' '}
+                        (tiết kiệm 100% lượt Gemini TTS RPD; đồng bộ theo tài khoản. Khi tắt, Gemini TTS chạy trước và Azure Speech cá nhân tự động cứu hộ khi Gemini TTS chạm 429).
+                      </span>
+                    </label>
+                  ) : null}
+                </form>
               ) : null}
-            </form>
+            </div>
           ) : null}
 
           {/* Daily Free Quota & Gemini Offloading Telemetry Panel */}

@@ -283,7 +283,7 @@ test('buildTieredModelPlan prioritizes live Free-Tier 3.x models ahead of legacy
   assert.deepEqual(generalAuto, [
     {
       tier: 'flash',
-      models: ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.6-flash'],
+      models: ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-3.6-flash'],
     },
     {
       tier: 'flash',
@@ -338,8 +338,7 @@ test('buildTieredModelPlan prioritizes live Free-Tier 3.x models ahead of legacy
   assert.equal(flatShortCombined.includes('gemini-3.7-flash'), false);
   assert.equal(flatShortCombined.includes('gemini-3.8-flash'), true);
 
-  // 3. TTS in auto (both tts_main & tts_short): strictly 1 flash tier with all 3 Flash TTS models
-  //    (zero gemini-2.5-pro-preview-tts spam, NEVER appends discoveredTtsModels, respects excludeModels)
+  // 3. TTS in auto: tailored per purpose (tts_main -> 3.8-flash-tts, tts_short -> 3.8-flash-lite-tts, tts_multispeaker -> 2.5-flash-preview-tts)
   const ttsMainAuto = buildTieredModelPlan('tts', {
     purpose: 'tts_main',
     preferredModel: 'auto',
@@ -359,7 +358,18 @@ test('buildTieredModelPlan prioritizes live Free-Tier 3.x models ahead of legacy
   assert.deepEqual(ttsShortAuto, [
     {
       tier: 'flash',
-      models: ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts', 'gemini-2.5-flash-preview-tts'],
+      models: ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts'],
+    },
+  ]);
+
+  const ttsMultiAuto = buildTieredModelPlan('tts', {
+    purpose: 'tts_multispeaker',
+    preferredModel: 'auto',
+  });
+  assert.deepEqual(ttsMultiAuto, [
+    {
+      tier: 'flash',
+      models: ['gemini-2.5-flash-preview-tts', 'gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'],
     },
   ]);
 
@@ -583,7 +593,7 @@ test('unified purpose routing, 24h discovery cache TTL, short TTS detection, and
   assert.deepEqual(shortTtsPlan, [
     {
       tier: 'flash',
-      models: ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts', 'gemini-2.5-flash-preview-tts'],
+      models: ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts'],
     },
   ]);
 

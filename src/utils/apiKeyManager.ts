@@ -143,7 +143,7 @@ export function loadApiKeyState(): ApiKeyState {
   }
 }
 
-export const MAX_GROQ_POOL_KEYS = 5;
+export const MAX_GROQ_POOL_KEYS = 100;
 
 /**
  * Sanitizes an optional personal Groq API key for storage (trim, <= 256 chars, no whitespace/newlines).

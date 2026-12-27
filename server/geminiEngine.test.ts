@@ -1714,18 +1714,33 @@ test('TRIAL_TTS_MODEL_QUEUE rotates 3-way (0->1->2->0) across all 3 Flash TTS mo
     assert.equal(singleRes2.autoFallbackUsed, false);
     assert.ok(singleRes2.audioBase64.length > 0);
 
-    // Assert ZERO speechMetadata across EVERY captured TTS request (including 3.8-flash-tts and 3.8-flash-lite-tts)
+    // Assert single-line TTS NEVER sends speechMetadata, while Gemini 3.x multi-speaker sends per-part speechMetadata.speaker (no style)
     const gemini38Payloads = capturedPayloads.filter((p) => p.model === 'gemini-3.8-flash-tts');
     const gemini38LitePayloads = capturedPayloads.filter((p) => p.model === 'gemini-3.8-flash-lite-tts');
     assert.ok(gemini38Payloads.length >= 1, 'Expected single-line #0 request to hit gemini-3.8-flash-tts first');
     assert.ok(gemini38LitePayloads.length >= 2, 'Expected fallback + round-robin #1 on gemini-3.8-flash-lite-tts');
     for (const payload of capturedPayloads) {
       const serialized = JSON.stringify(payload.contents);
-      assert.equal(
-        serialized.includes('speechMetadata'),
-        false,
-        `TTS payload for ${payload.model} must never contain speechMetadata: ${serialized}`
-      );
+      const isMultiSpeaker = Boolean((payload.config as Record<string, unknown> | undefined)?.speechConfig &&
+        ((payload.config as Record<string, unknown>).speechConfig as Record<string, unknown>).multiSpeakerVoiceConfig);
+      if (isMultiSpeaker && payload.model.startsWith('gemini-3.')) {
+        assert.equal(
+          serialized.includes('"speechMetadata":{"speaker":'),
+          true,
+          `Multi-speaker TTS payload for ${payload.model} must include speechMetadata.speaker per part: ${serialized}`
+        );
+        assert.equal(
+          serialized.includes('"style":'),
+          false,
+          `Multi-speaker TTS speechMetadata for ${payload.model} must omit style: ${serialized}`
+        );
+      } else {
+        assert.equal(
+          serialized.includes('speechMetadata'),
+          false,
+          `Single-line / 2.5 TTS payload for ${payload.model} must never contain speechMetadata: ${serialized}`
+        );
+      }
     }
   } finally {
     resetSystemKeyPoolStateForTesting();

@@ -23,6 +23,7 @@ export type ModelTaskPurpose =
   | 'analyze_short_combined'
   | 'tts_main'
   | 'tts_short'
+  | 'tts_multispeaker'
   | 'general_analysis';
 
 export type KeyModelQuotaStatus = 'ready' | 'cooldown' | 'unavailable';
@@ -282,7 +283,9 @@ export function countTtsWords(text: string): number {
  * allowing Smart Auto to route directly to fast Flash TTS to save Pro TTS quota.
  */
 export function isShortTtsExclamation(text: string): boolean {
-  const words = countTtsWords(text);
+  const trimmed = (text || '').trim();
+  if (!trimmed || trimmed.length > 24) return false;
+  const words = countTtsWords(trimmed);
   return words > 0 && words <= SHORT_TTS_WORD_THRESHOLD;
 }
 
@@ -791,11 +794,17 @@ export function buildTieredModelPlan(
   };
 
   if (kind === 'tts') {
+    const orderedTtsBase: string[] =
+      purpose === 'tts_multispeaker'
+        ? ['gemini-2.5-flash-preview-tts', 'gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts']
+        : purpose === 'tts_short'
+          ? ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts']
+          : [...PINNED_TTS_MODELS];
     if (rawPreferred) {
-      const chosen = dedupeFilter([rawPreferred, ...PINNED_TTS_MODELS]).slice(0, 3);
+      const chosen = dedupeFilter([rawPreferred, ...orderedTtsBase]).slice(0, 3);
       return groupModelsByTier(chosen);
     }
-    const pinnedTts = dedupeFilter([...PINNED_TTS_MODELS]);
+    const pinnedTts = dedupeFilter(orderedTtsBase);
     return pinnedTts.length > 0 ? [{ tier: 'flash', models: pinnedTts }] : [];
   }
 
@@ -827,7 +836,23 @@ export function buildTieredModelPlan(
     return mediaPlan;
   }
 
-  // 2) Pure text Khmer translation & auto-cast (`translate_khmer` / `general_analysis`):
+  // 2) Lightweight structured JSON casting (`general_analysis` / auto-cast):
+  //    Prioritize high-RPD Flash-Lite models first to preserve primary 3.8-flash quota for video & translation
+  if (purpose === 'general_analysis') {
+    const tier1Lite = dedupeFilter([
+      'gemini-3.5-flash-lite',
+      'gemini-3.1-flash-lite',
+      'gemini-3.8-flash',
+      'gemini-3.6-flash',
+    ]);
+    const tier2Lite = dedupeFilter(['gemini-2.5-flash-lite', 'gemini-2.5-flash']);
+    const plan: ModelTierGroup[] = [];
+    if (tier1Lite.length > 0) plan.push({ tier: 'flash', models: tier1Lite });
+    if (tier2Lite.length > 0) plan.push({ tier: 'flash', models: tier2Lite });
+    return plan;
+  }
+
+  // 3) Pure text Khmer translation (`translate_khmer`):
   //    Full 2-tier Flash plan prioritizing live 3.x / Flash-Lite models ahead of legacy 2.5
   const tier1Flash = dedupeFilter([
     'gemini-3.8-flash',

@@ -367,6 +367,17 @@ export function markGroqKeyCooldown(apiKey: string, cooldownMs = GROQ_KEY_429_CO
   groqKeyCooldownMap.set(clean, nowMs + Math.max(5_000, cooldownMs));
 }
 
+export function getGroqKeyCooldownRemainingMs(apiKey: string, nowMs = Date.now()): number {
+  const clean = apiKey.trim();
+  if (!clean) return 0;
+  const until = groqKeyCooldownMap.get(clean) ?? 0;
+  if (until <= nowMs) {
+    if (until > 0) groqKeyCooldownMap.delete(clean);
+    return 0;
+  }
+  return until - nowMs;
+}
+
 /**
  * Orders a list of Groq API keys with non-cooling keys first and cooling keys last (earliest expiry first).
  */

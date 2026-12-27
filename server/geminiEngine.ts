@@ -4316,9 +4316,47 @@ export async function serverSynthesizeMultiSpeakerTts(
       },
     }));
 
-    const pureDialogueScript = normalizedLines
-      .map((line) => `${line.speaker}: ${line.text}`)
-      .join('\n');
+    const buildMultiSpeakerContents = (
+      targetModel: string,
+      linesToSpeak: Array<{ speaker: string; text: string }>,
+      forceSpeechMetadata?: boolean
+    ) => {
+      const normalizedId = normalizeModelId(targetModel).toLowerCase();
+      const useSpeechMetadata =
+        forceSpeechMetadata !== undefined ? forceSpeechMetadata : normalizedId.startsWith('gemini-3.');
+      if (useSpeechMetadata) {
+        return [
+          {
+            role: 'user',
+            parts: linesToSpeak.map((line) => ({
+              text: line.text,
+              speechMetadata: {
+                speaker: line.speaker,
+              },
+            })),
+          },
+        ];
+      }
+      return [
+        {
+          role: 'user',
+          parts: [
+            {
+              text: linesToSpeak.map((line) => `${line.speaker}: ${line.text}`).join('\n'),
+            },
+          ],
+        },
+      ];
+    };
+
+    const buildMultiSpeakerConfig = () => ({
+      responseModalities: ['AUDIO'],
+      speechConfig: {
+        multiSpeakerVoiceConfig: {
+          speakerVoiceConfigs,
+        },
+      },
+    });
 
     const executeMultiTtsForClient = async (
       client: GoogleGenAI,
@@ -4326,33 +4364,37 @@ export async function serverSynthesizeMultiSpeakerTts(
       strictForRun: boolean,
       managedOverload: boolean
     ) => {
-      const firstResult = await generateTtsWithModelFallback(
-        client,
-        targetModel,
-        fallbackModel,
-        () => ({
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  text: pureDialogueScript,
-                },
-              ],
-            },
-          ],
-          config: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              multiSpeakerVoiceConfig: {
-                speakerVoiceConfigs,
-              },
-            },
-          },
-        }),
-        managedOverload,
-        strictForRun
-      );
+      const invokeMultiTts = (forceSpeechMetadata?: boolean) =>
+        generateTtsWithModelFallback(
+          client,
+          targetModel,
+          fallbackModel,
+          (candidateModel) => ({
+            contents: buildMultiSpeakerContents(candidateModel, normalizedLines, forceSpeechMetadata),
+            config: buildMultiSpeakerConfig(),
+          }),
+          managedOverload,
+          strictForRun
+        );
+
+      let firstResult: Awaited<ReturnType<typeof generateTtsWithModelFallback>>;
+      try {
+        firstResult = await invokeMultiTts();
+      } catch (multiErr) {
+        const rawMsg =
+          multiErr instanceof Error
+            ? `${multiErr.message} ${JSON.stringify(multiErr)}`
+            : String(multiErr ?? '');
+        if (/must specify speech_metadata\.speaker/i.test(rawMsg)) {
+          firstResult = await invokeMultiTts(true);
+        } else if (
+          /(?:unknown name|invalid.*field|not supported|unrecognized).*speech_?metadata/i.test(rawMsg)
+        ) {
+          firstResult = await invokeMultiTts(false);
+        } else {
+          throw multiErr;
+        }
+      }
 
       let activeResponse = firstResult.response;
       const { modelUsed, autoFallbackUsed, fallbackReason } = firstResult;
@@ -4362,26 +4404,16 @@ export async function serverSynthesizeMultiSpeakerTts(
 
       // Tier 2 retry with cleaned speaker lines if Tier 1 returned finishReason: "OTHER" / empty audio
       if (!base64Audio) {
-        const strippedScript = normalizedLines
-          .map(
-            (line) =>
-              `${line.speaker}: ${
-                line.text.replace(/["""''«»`~—–\-]+/g, ' ').replace(/\s+/g, ' ').trim() || line.text
-              }`
-          )
-          .join('\n');
+        const strippedLines = normalizedLines.map((line) => ({
+          speaker: line.speaker,
+          text:
+            line.text.replace(/["""''«»`~—–\-]+/g, ' ').replace(/\s+/g, ' ').trim() || line.text,
+        }));
 
         activeResponse = await callGenerateContentWithThinkingFallback(client, {
           model: modelUsed,
-          contents: [{ role: 'user', parts: [{ text: strippedScript }] }],
-          config: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              multiSpeakerVoiceConfig: {
-                speakerVoiceConfigs,
-              },
-            },
-          },
+          contents: buildMultiSpeakerContents(modelUsed, strippedLines),
+          config: buildMultiSpeakerConfig(),
         });
 
         part = activeResponse.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);

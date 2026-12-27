@@ -555,27 +555,28 @@ test('isValidGroqApiKeyFormat validates gsk_ keys and JSON backup/restore preser
   }
 });
 
-test('parseGroqApiKeysInput & getOrderedGroqApiKeys parse 1-5 keys with labels, deduplicate, and enforce MAX_GROQ_POOL_KEYS', () => {
-  assert.equal(MAX_GROQ_POOL_KEYS, 5);
-  const k1 = 'gsk_PoolKeyOne1111111111111111';
-  const k2 = 'gsk_PoolKeyTwo2222222222222222';
-  const k3 = 'gsk_PoolKeyThree33333333333333';
-  const k4 = 'gsk_PoolKeyFour444444444444444';
-  const k5 = 'gsk_PoolKeyFive555555555555555';
-  const k6 = 'gsk_PoolKeySix6666666666666666';
+test('parseGroqApiKeysInput & getOrderedGroqApiKeys parse up to 100 keys with labels, deduplicate, and enforce MAX_GROQ_POOL_KEYS', () => {
+  assert.equal(MAX_GROQ_POOL_KEYS, 100);
+  const generated = Array.from(
+    { length: 101 },
+    (_, idx) => `gsk_PoolKey${String(idx + 1).padStart(3, '0')}_1234567890abcd`
+  );
+  const k1 = generated[0];
+  const k2 = generated[1];
+  const k3 = generated[2];
 
   const parsed = parseGroqApiKeysInput(
     [
       `Groq 1: ${k1}`,
       `${k2}, ${k1}`, // duplicate k1
       'not-a-valid-key',
-      `${k3}; ${k4}`,
-      k5,
-      k6, // overflow beyond 5
+      ...generated.slice(2), // k3..k101 -> k101 overflows 100-key ceiling
     ].join('\n')
   );
 
-  assert.deepEqual(parsed.keys, [k1, k2, k3, k4, k5]);
+  assert.equal(parsed.keys.length, 100);
+  assert.equal(parsed.keys[0], k1);
+  assert.equal(parsed.keys[99], generated[99]);
   assert.equal(parsed.duplicateCount, 1);
   assert.equal(parsed.invalidCount, 1);
   assert.equal(parsed.overflowCount, 1);
