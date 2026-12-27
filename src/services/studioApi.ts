@@ -1874,7 +1874,11 @@ export async function executeWithKeyFailover<T>(
   }
   const keyCap = workingState ? workingState.keys.length + 2 : 1;
   const modelCap = Math.max(1, modelQueue.length * 2 + 3);
-  const maxAttempts = Math.min(8, keyCap * modelCap + 4 + SYSTEM_TRIAL_MAX_SHORT_429_RETRIES);
+  const maxAttempts = Math.min(
+    120,
+    Math.max(8, keyCap * 3),
+    keyCap * modelCap + 4 + SYSTEM_TRIAL_MAX_SHORT_429_RETRIES
+  );
   let systemTrial429Retries = 0;
   let systemTrialTotalWaitedSec = 0;
   let localSystemGateSatisfiedUntilMs = 0;
@@ -2616,10 +2620,18 @@ export async function executeWithProPriorityAcrossKeys<T>(
   let pureTextOnly = false;
   let lastTierName: ModelTier | null = null;
   const orchestratorStartedAt = getNow();
-  // Bounded attempts prevent retry amplification when many keys share quota
-  let maxTotalAttempts = 8; // safety budget across all models and credentials
-  const maxRateLimitKeysPerModel = Math.max(1, Math.min(orderedCandidates.length, 3));
+  // Managed single-project mode stays strictly bounded; multi-key BYOK pools (up to 100 keys)
+  // rotate across ready keys with remaining quota before stepping down models.
+  const isManagedSharedProject = Boolean(managedGemini?.status.managed);
+  const maxRateLimitKeysPerModel = isManagedSharedProject
+    ? Math.max(1, Math.min(orderedCandidates.length, 3))
+    : Math.max(1, Math.min(orderedCandidates.length, 40));
+  let maxTotalAttempts = isManagedSharedProject
+    ? 8
+    : Math.max(60, Math.min(orderedCandidates.length, 50) * 3);
   let totalAttempts = 0;
+  let zeroQuotaTotalAttempts = 0;
+  let sawNormalRateLimit = false;
 
   const allFlattenedPlannedModels = tierPlan.flatMap((g) => g.models);
   const timedOutModels = new Set<string>();
@@ -2675,6 +2687,7 @@ export async function executeWithProPriorityAcrossKeys<T>(
       // Separate per-model caps: strict cap for slow errors (503/504/Timeout/502) vs fast rotation for 429
       let slowFailuresForModel = 0;
       let rateLimitKeysForModel = 0;
+      let zeroQuotaKeysForModel = 0;
       let consecutiveRapid429Count = 0;
       let rapid429WindowStartMs = 0;
       const overloadKeysForModel = new Set<string>();
@@ -3116,6 +3129,8 @@ export async function executeWithProPriorityAcrossKeys<T>(
 
               if (isZeroQuotaFreeTierModelError(apiErr)) {
                 consecutiveRapid429Count = 0;
+                zeroQuotaKeysForModel += 1;
+                zeroQuotaTotalAttempts += 1;
                 recordZeroQuotaHitForModel(
                   candidate.id,
                   candidateModel,
@@ -3126,13 +3141,18 @@ export async function executeWithProPriorityAcrossKeys<T>(
                   fromCandidate: candidate,
                   reason: 'skip_unavailable',
                 };
-                if (rateLimitKeysForModel >= maxRateLimitKeysPerModel) {
+                if (zeroQuotaTotalAttempts >= 8 && !sawNormalRateLimit) {
+                  pendingRotation = null;
+                  break tierLoop;
+                }
+                if (zeroQuotaKeysForModel >= 3 || rateLimitKeysForModel >= maxRateLimitKeysPerModel) {
                   pendingRotation = null;
                   continue modelLoop;
                 }
                 break;
               }
 
+              sawNormalRateLimit = true;
               const pair429Count = recordConsecutive429ForPair(
                 candidate.id,
                 candidateModel,
@@ -3307,6 +3327,27 @@ export async function executeWithProPriorityAcrossKeys<T>(
                 reason: 'skip_unavailable',
               };
               break;
+            }
+
+            // 3b. Multi-speaker TTS model-format incompatibility (HTTP 400 mentioning multi-speaker / speech_metadata):
+            // Skip straight to the next TTS model (e.g. gemini-2.5-flash-preview-tts) WITHOUT poisoning single-line TTS.
+            if (
+              config.kind === 'tts' &&
+              config.purpose === 'tts_multispeaker' &&
+              apiErr.status === 400 &&
+              /multi-?speaker|speech_?metadata/i.test(
+                `${apiErr.message} ${apiErr.detail} ${apiErr.rawError ?? ''}`
+              ) &&
+              hasViableRemainingModelsAfter(tierIdx, modelIdx)
+            ) {
+              addDiagnosticLog({
+                level: 'warn',
+                category: 'tts',
+                message: `Model ${candidateModel} từ chối định dạng Multi-Speaker (HTTP 400) → tự động chuyển sang model TTS kế tiếp`,
+                detail: apiErr.rawError || apiErr.message,
+              });
+              pendingRotation = null;
+              continue modelLoop;
             }
 
             // 4. Client hard timeout (`apiErr.isTimeout`) vs transient 503/500/504:
@@ -4565,7 +4606,7 @@ export function synthesizeMultiSpeakerTts(params: {
                 targetModel
               );
             },
-            { kind: 'tts', purpose: 'tts_main', preferredModel: params.ttsModel },
+            { kind: 'tts', purpose: 'tts_multispeaker', preferredModel: params.ttsModel },
             undefined,
             params.signal ? { signal: params.signal } : undefined
           ),

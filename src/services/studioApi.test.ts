@@ -1809,12 +1809,12 @@ test('smart_auto routes transcribe -> Flash, translate -> Pro, and short <=4 wor
       voiceName: 'Zephyr',
       ttsModel: 'auto',
     });
-    assert.equal(shortTts.modelUsed, 'gemini-3.8-flash-tts');
+    assert.equal(shortTts.modelUsed, 'gemini-3.8-flash-lite-tts');
 
     assert.deepEqual(recorded, [
       { mode: 'text', model: 'gemini-3.8-flash' },
       { mode: 'text', model: 'gemini-3.8-flash' },
-      { mode: 'tts', model: 'gemini-3.8-flash-tts' },
+      { mode: 'tts', model: 'gemini-3.8-flash-lite-tts' },
     ]);
   } finally {
     setClientGeminiFactoryForTesting(null);
@@ -2806,7 +2806,7 @@ test('executeWithProPriorityAcrossKeys Auto-Wait & Resume waits across 60s minut
   }
 });
 
-test('executeWithProPriorityAcrossKeys preserves lastRateLimitError rawError (not trailing 404), caps initial model at 3 rapid 429s across ready keys in <5s, and still throws 429 cleanly under fixed mock clock', async () => {
+test('executeWithProPriorityAcrossKeys preserves lastRateLimitError rawError (not trailing 404), rotates across all 16 ready keys on initial model, and still throws 429 cleanly under fixed mock clock', async () => {
   clearAllKeyModelQuotas();
   clearDiscoveredModelsCache();
   resetKeyLoadTracker();
@@ -2869,9 +2869,9 @@ test('executeWithProPriorityAcrossKeys preserves lastRateLimitError rawError (no
         err.modelAttempted === 'gemini-3.8-flash'
     );
 
-    // 12 consecutive rapid 429s across ready keys on gemini-3.8-flash in <5s switched immediately instead of scanning all 16 keys!
+    // Must try all 16 ready keys on primary gemini-3.8-flash before stepping down instead of aborting after 3 keys
     const flashCalls = trace.filter((t) => t.endsWith('::gemini-3.8-flash'));
-    assert.equal(flashCalls.length, 3);
+    assert.equal(flashCalls.length, 16);
   } finally {
     clearAllKeyModelQuotas();
     setClientGeminiFactoryForTesting(null);
@@ -3519,6 +3519,7 @@ test('executeWithProPriorityAcrossKeys preserves 502 / isEmptyModelResponse inst
           'gemini-3.1-flash-lite',
           'gemini-3.6-flash',
           'gemini-2.5-flash-lite',
+          'gemini-2.5-flash',
         ]);
         return true;
       }
@@ -5175,4 +5176,174 @@ test('synthesizeSingleLineTts & synthesizeMultiSpeakerTts offload to Personal Az
     resetDailyQuotaTracker();
   }
 });
+
+test('executeWithProPriorityAcrossKeys jumps past 12 quota-exhausted keys to ready Key #13 on the SAME optimal model and promotes activeKeyId', async () => {
+  clearAllKeyModelQuotas();
+  clearDiscoveredModelsCache();
+  resetKeyLoadTracker();
+  resetRoundRobinKeyCursor();
+  setServerHasSystemApiKey(false);
+
+  const keys = Array.from({ length: 15 }, (_, idx) => ({
+    id: `k_${idx + 1}`,
+    label: `Key #${idx + 1}`,
+    key: `AIzaSyLargePoolQuotaKey${String(idx + 1).padStart(4, '0')}`,
+    addedAt: '2026-01-01T00:00:00Z',
+    status: 'ready' as const,
+  }));
+
+  let state: ApiKeyState = {
+    activeKeyId: 'k_1',
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys,
+  };
+  const rotatedTo: string[] = [];
+  const calledPairs: string[] = [];
+
+  try {
+    const res = await executeWithProPriorityAcrossKeys(
+      async (candidate, model) => {
+        calledPairs.push(`${candidate.id}::${model}`);
+        const keyNum = Number(candidate.id.split('_')[1]);
+        if (keyNum <= 12) {
+          throw new StudioApiError({
+            message: '429 GenerateRequestsPerDayPerProjectPerModel exhausted',
+            status: 429,
+            isRateLimit: true,
+            rawError: 'RESOURCE_EXHAUSTED: GenerateRequestsPerDayPerProjectPerModel',
+            modelAttempted: model,
+          });
+        }
+        return { keyId: candidate.id, model };
+      },
+      { kind: 'tts', purpose: 'tts_main', preferredModel: 'auto' },
+      {
+        getKeyState: () => state,
+        onRotateKey: (ev) => {
+          state = { ...state, activeKeyId: ev.toKeyId };
+          rotatedTo.push(ev.toKeyId);
+        },
+        now: () => T0,
+        sleep: async () => {},
+      }
+    );
+
+    assert.equal(res.keyId, 'k_13', 'Must keep jumping past 12 exhausted keys to reach ready Key #13');
+    assert.equal(res.model, 'gemini-3.8-flash-tts', 'Must stay on optimal primary model while ready keys remain');
+    assert.equal(calledPairs.length, 13);
+    assert.equal(state.activeKeyId, 'k_13', 'activeKeyId must advance to working Key #13');
+    assert.equal(rotatedTo[rotatedTo.length - 1], 'k_13');
+  } finally {
+    clearAllKeyModelQuotas();
+  }
+});
+
+test('synthesizeMultiSpeakerTts selects gemini-2.5-flash-preview-tts first (no speechMetadata) and falls back to gemini-3.8-flash-tts with per-part speechMetadata.speaker', async () => {
+  clearAllKeyModelQuotas();
+  clearDiscoveredModelsCache();
+  resetPreferPersonalAzureTtsForTesting();
+  resetKeyLoadTracker();
+  resetRoundRobinKeyCursor();
+  setServerHasSystemApiKey(false);
+  setFreeAiProviderAvailability({ azureSpeech: false, azureTranslate: false });
+
+  const state: ApiKeyState = {
+    activeKeyId: 'k-ms-1',
+    autoRotateOn429: true,
+    systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+    keys: [
+      {
+        id: 'k-ms-1',
+        label: 'Key 1',
+        key: 'AIzaSyMultiSpeakerKey000001',
+        addedAt: '2026-01-01',
+        status: 'ready',
+      },
+    ],
+  };
+
+  const capturedCalls: Array<{ model: string; contents: unknown }> = [];
+  setClientGeminiFactoryForTesting((() => ({
+    models: {
+      list: async () => createAsyncIterable([]),
+      generateContent: async (args: { model: string; contents: unknown }) => {
+        capturedCalls.push({ model: args.model, contents: args.contents });
+        if (args.model === 'gemini-2.5-flash-preview-tts') {
+          const err = new Error('RESOURCE_EXHAUSTED: 429 quota exceeded');
+          (err as unknown as { status: number }).status = 429;
+          throw err;
+        }
+        // Simulate live Google gemini-3.8-* requirement: reject if speechMetadata.speaker is missing!
+        const parts = ((args.contents as Array<{ parts?: Array<{ speechMetadata?: { speaker?: string } }> }>)[0]?.parts ?? []);
+        assert.ok(
+          parts.length === 2 &&
+            parts[0].speechMetadata?.speaker === 'Nam' &&
+            parts[1].speechMetadata?.speaker === 'Nu',
+          `gemini-3.8-* multi-speaker MUST specify speechMetadata.speaker on each part, got: ${JSON.stringify(args.contents)}`
+        );
+        return {
+          candidates: [
+            {
+              finishReason: 'STOP',
+              content: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'audio/wav',
+                      data: makeMockWavBase64(64),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      },
+    },
+    files: { upload: async () => ({}), get: async () => ({}), delete: async () => ({}) },
+  })) as unknown as ClientGeminiFactory);
+
+  registerApiKeyExecutionContext({
+    getKeyState: () => state,
+    onRotateKey: () => {},
+    now: () => T0,
+    sleep: async () => {},
+  });
+
+  try {
+    const out = await synthesizeMultiSpeakerTts({
+      lines: [
+        { speaker: 'Nam', text: 'សួស្តីបង!' },
+        { speaker: 'Nu', text: 'ចាស៎ សួស្តី!' },
+      ],
+      speakers: [
+        { speaker: 'Nam', voiceName: 'Puck', gender: 'male' },
+        { speaker: 'Nu', voiceName: 'Kore', gender: 'female' },
+      ],
+      ttsModel: 'auto',
+    });
+
+    assert.equal(capturedCalls[0].model, 'gemini-2.5-flash-preview-tts');
+    assert.equal(
+      JSON.stringify(capturedCalls[0].contents).includes('speechMetadata'),
+      false,
+      'gemini-2.5-flash-preview-tts must NOT send speechMetadata'
+    );
+    assert.equal(out.modelUsed, 'gemini-3.8-flash-tts');
+    assert.equal(out.mimeType, 'audio/wav');
+  } finally {
+    setClientGeminiFactoryForTesting(null);
+    registerApiKeyExecutionContext({
+      getKeyState: () => ({
+        activeKeyId: SYSTEM_KEY_ID,
+        autoRotateOn429: true,
+        systemKeyMeta: { ...DEFAULT_SYSTEM_KEY_META },
+        keys: [],
+      }),
+    });
+    clearAllKeyModelQuotas();
+  }
+});
+
 
